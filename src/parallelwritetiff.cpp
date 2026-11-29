@@ -270,6 +270,15 @@ bool produceChunk(const WriteJob& j, uint64_t s, uint64_t c, Chunk* chunks, uint
     return true;
 }
 
+// The size of a page of the page cache
+static uint64_t pageBytes(){
+#ifndef _WIN32
+    const long p = sysconf(_SC_PAGESIZE);
+    if(p > 0) return (uint64_t)p;
+#endif
+    return 4096;
+}
+
 #ifndef _WIN32
 // File I/O for libtiff that batches writes (Linux and macOS). libtiff writes
 // each strip with a seek and a write, and each directory with about ten small
@@ -342,6 +351,16 @@ public:
         return true;
     }
     bool failed() const { return failed_; }
+    // Starts the early sending (on NFS) at the first page after off, not at
+    // the start of the file
+    void sendEarlyFrom(uint64_t off){
+#ifdef __linux__
+        const uint64_t page = pageBytes();
+        writebackFrom_ = std::max<uint64_t>(writebackFrom_, (off + page - 1)/page*page);
+#else
+        (void)off;
+#endif
+    }
 
     tmsize_t write(const void* data, tmsize_t size){
         if(size <= 0) return size;
@@ -514,8 +533,8 @@ private:
         base_ = end_;
         queued_ = 0;
 #ifdef __linux__
-        if(writebackStep_ && base_ - writebackFrom_ >= writebackStep_ && !onNfs(dev_)) writebackStep_ = 0;
-        if(writebackStep_ && base_ - writebackFrom_ >= writebackStep_){
+        if(writebackStep_ && base_ >= writebackFrom_ + writebackStep_ && !onNfs(dev_)) writebackStep_ = 0;
+        if(writebackStep_ && base_ >= writebackFrom_ + writebackStep_){
             // Only starts sending; a failure is still reported at close.
             sync_file_range(fd_, (off64_t)writebackFrom_, (off64_t)(base_ - writebackFrom_), SYNC_FILE_RANGE_WRITE);
             writebackFrom_ = base_;
@@ -674,7 +693,7 @@ public:
                 a = std::min<uint64_t>(a, where_[2*s + k]);
                 b = std::max<uint64_t>(b, where_[2*s + k] + chunks_*8);
             }
-        if(!put(tif, a, b)) return false;
+        if(!putPages(tif, a, b)) return false;
         a = UINT64_MAX; b = 0;
         for(uint64_t s = s0; s < s1; s++){
             const uint64_t at = s ? nextAt_[s - 1] : 8;
@@ -682,7 +701,7 @@ public:
             a = std::min<uint64_t>(a, at);
             b = std::max<uint64_t>(b, at + 8);
         }
-        return put(tif, a, b);
+        return putPages(tif, a, b);
     }
 private:
     // libtiff writes k directories into memory: meta_, and where each is
@@ -735,6 +754,21 @@ private:
         thandle_t h = TIFFClientdata(tif);
         return TIFFGetSeekProc(tif)(h, (toff_t)a, SEEK_SET) == (toff_t)a
                && (uint64_t)TIFFGetWriteProc(tif)(h, (void*)&meta_[a], (tmsize_t)(b - a)) == b - a;
+    }
+    // meta_[a, b) widened to whole pages of the page cache (but not past the
+    // directories and arrays), all of it as in meta_: the other slices' links
+    // and arrays there are in the file already or still 0. The NFS client
+    // keeps one written range per page, and a write into the page that does
+    // not touch that range first sends the page and waits for the server to
+    // commit the file (it widens a range to the whole page, but not always):
+    // the links of slices 1 MB apart are a directory apart, so a 430 MB LZW
+    // or zstd stack written by 24 threads to an NFS share sent 16-21 pages
+    // alone, each such link waiting 3-10 ms, and took 1.10-1.30 times as long
+    // as 1.7.3's; to VAST, 25-34 pages alone. Whole pages: none, and 0.98-1.01
+    // times as long as 1.7.3's there.
+    bool putPages(TIFF* tif, uint64_t a, uint64_t b) const {
+        static const uint64_t page = pageBytes();
+        return put(tif, a/page*page, std::min<uint64_t>((b + page - 1)/page*page, meta_.size()));
     }
     std::vector<uint8_t> meta_;
     std::vector<uint64_t> where_;    // per slice: where in meta_ its offsets go, then its byte counts
@@ -843,7 +877,16 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
     // the start of the file, and the data after it
     if(dirsFirst){
         if(!firstDirs.build(j.nSlices, j.chunksPerSlice, j.tileSize != 0, setTags, what)) err = 1;
-        else if(!firstDirs.writeAll(tif)){ err = 1; what = "the directories could not be written (disk full or I/O error?)"; }
+        else{
+#ifndef _WIN32
+            // (their pages are written again by every link, so they are sent
+            // at the close: sent with the first 16 MB, a page that a link came
+            // to while it was on its way held the link back 4-43 ms on an NFS
+            // share)
+            io.sendEarlyFrom(firstDirs.dataStart());
+#endif
+            if(!firstDirs.writeAll(tif)){ err = 1; what = "the directories could not be written (disk full or I/O error?)"; }
+        }
         dataAt = linkedAt = firstDirs.dataStart();
     }
     for(uint64_t s = 0; s < j.nSlices && !err; s++){
