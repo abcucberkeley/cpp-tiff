@@ -68,6 +68,13 @@ static inline void gatherTile(uint8_t* tileBuf, const uint8_t* slice, int64_t x,
 // MATLAB arrays are column-major (y, x, z), so each strip or tile is
 // transposed into row-major order as it is prepared, instead of first copying
 // the whole volume. Blocks keep both the strided reads and the writes in cache.
+// A row of a block is copied 8 pixels at a time: copied one at a time, its 64
+// pixels made a loop whose end the branch predictor of Skylake nodes foresaw
+// or not depending on where the loop fell in the code: at one 64-byte offset
+// in four (repeating every 256 bytes) it mispredicted 1.6 times a row, and a
+// 1-thread write of an uncompressed MATLAB stack took 1.07 times as long
+// (1.8.0's LZW decoder change, which moved the later code by 64 bytes, put the
+// loop there). A loop of 8 is foreseen wherever it falls, and copies faster.
 template <typename T>
 static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64_t r0, uint64_t rows){
     const uint64_t B = 64;
@@ -78,7 +85,13 @@ static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64
             for(uint64_t r = rb; r < rEnd; r++){
                 T* o = out + r*x;
                 const T* in = slice + r0 + r;
-                for(uint64_t c = cb; c < cEnd; c++) o[c] = in[c*y];
+                uint64_t c = cb;
+                for(; c + 8 <= cEnd; c += 8){
+                    const T* p = in + c*y;
+                    o[c] = p[0]; o[c + 1] = p[y]; o[c + 2] = p[2*y]; o[c + 3] = p[3*y];
+                    o[c + 4] = p[4*y]; o[c + 5] = p[5*y]; o[c + 6] = p[6*y]; o[c + 7] = p[7*y];
+                }
+                for(; c < cEnd; c++) o[c] = in[c*y];
             }
         }
     }
