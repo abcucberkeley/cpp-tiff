@@ -19,6 +19,17 @@ inline uint64_t load64BigEndian(const uint8_t* p){
 
 }
 
+// The rare cases (a refill of the bit buffer, a wider code, a clear code, the
+// end of the output, bad data) are marked, so that the compiler lays the
+// common paths out straight: a literal code runs through to the loop's own
+// branch, where it had branched around the refill and the code-width step in
+// every code. On Ice Lake nodes, with those taken branches, the decoder ran
+// 5-6% slower when the literal path's loop top fell in the last 16 bytes of a
+// 64-byte line of code (1.8.0's placement, with GCC 13 and 14 alike); without
+// them its speed is within 1-2% at any offset of the function, and 2-4% above
+// the best placement before. Skylake nodes are as fast or faster.
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
 // libtiff decodes a code by walking its string's chain of table entries back
 // to front. Here every string is copied instead from where it was already
 // decoded: a new code's string is the previous code's string plus one byte,
@@ -42,7 +53,7 @@ bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
     // The next code, MSB first. A stream that ends without a code to finish
     // the output is libtiff's error to report.
 #define NEXT_CODE(code) {                                                              \
-        if(bits < nbits){                                                              \
+        if(UNLIKELY(bits < nbits)){                                                    \
             if(bend - bp >= 8){                                                        \
                 const int take = (63 - bits) >> 3;                                     \
                 bitbuf = (bitbuf << (take*8)) | (load64BigEndian(bp) >> (64 - take*8)); \
@@ -60,7 +71,7 @@ bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
     // one code early, as libtiff's (and Aldus's) decoder does.
 #define ADD_ENTRY {                                                                    \
         start[freeEnt] = oldStart; len[freeEnt] = (uint16_t)(oldLen + 1);              \
-        if(++freeEnt > maxcode){                                                       \
+        if(UNLIKELY(++freeEnt > maxcode)){                                             \
             if(++nbits > BITS_MAX) nbits = BITS_MAX;                                   \
             mask = (1u << nbits) - 1; maxcode = mask - 1;                              \
         }                                                                              \
@@ -71,24 +82,24 @@ bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
     // libtiff requires a clear code first
     if(code != CODE_CLEAR) return false;
     for(;;){
-        if(code == CODE_CLEAR){
+        if(UNLIKELY(code == CODE_CLEAR)){
             freeEnt = CODE_FIRST; nbits = BITS_MIN; mask = (1u << BITS_MIN) - 1; maxcode = mask - 1;
             do { NEXT_CODE(code) } while(code == CODE_CLEAR);
             if(code >= CODE_EOI) return false;   // the end before any data, or a code not in the table
             oldStart = (uint32_t)(op - out); oldLen = 1;
             *op++ = (uint8_t)code;
-            if(op == end) return true;
+            if(UNLIKELY(op == end)) return true;
             NEXT_CODE(code)
             continue;
         }
         // Not enough data for the output (libtiff reports it), or a code not
         // yet in the table, or a full table that was not cleared
-        if(code == CODE_EOI || freeEnt >= CSIZE || (code > freeEnt && code >= CODE_FIRST)) return false;
+        if(UNLIKELY(code == CODE_EOI || freeEnt >= CSIZE || (code > freeEnt && code >= CODE_FIRST))) return false;
         if(code < 256){
             ADD_ENTRY
             oldStart = (uint32_t)(op - out); oldLen = 1;
             *op++ = (uint8_t)code;
-            if(op == end) return true;
+            if(UNLIKELY(op == end)) return true;
             NEXT_CODE(code)
             continue;
         }
@@ -123,3 +134,4 @@ bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
 #undef NEXT_CODE
 #undef ADD_ENTRY
 }
+#undef UNLIKELY
