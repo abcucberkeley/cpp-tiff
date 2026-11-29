@@ -1348,14 +1348,15 @@ int main(int argc, char** argv){
         }
     }
 
-    // ---- The two layouts: mode "w" writes every directory, and its strip or
+    // ---- The two layouts: mode "wf" writes every directory, and its strip or
     // tile arrays, before the first slice's data (DirectoriesFirst in
-    // parallelwritetiff.cpp), mode "wc" each slice's directory after its data.
+    // parallelwritetiff.cpp), mode "wc" each slice's directory after its data;
+    // "w" writes the file "wf" writes, on macOS the file "wc" writes.
     // Both read back as the data, whole and as slice ranges, in both layouts,
     // with one thread and every thread, and getTiffInfo finds the same in both:
     // strips and tiles, LZW, zstd and none, gray and RGB, from row-major and
-    // MATLAB-layout data, one slice and many; with "w"'s directories linked
-    // slice by slice and 7 at a time (CPPTIFF_LINK_SLICES); "w"'s file the same
+    // MATLAB-layout data, one slice and many; with "wf"'s directories linked
+    // slice by slice and 7 at a time (CPPTIFF_LINK_SLICES); "wf"'s file the same
     // byte for byte with every directory written by libtiff instead of copied
     // (CPPTIFF_COPY_DIRECTORIES=0); and then with two slices added to each with
     // "a".
@@ -1388,19 +1389,27 @@ int main(int argc, char** argv){
             const std::vector<uint8_t> flip = flipped(first.data(), c.x, c.y, c.z, c.spp, es);
             const std::vector<uint8_t> flipMore = flipped(more.data(), c.x, c.y, 2, c.spp, es);
             const std::vector<uint8_t> flipAll = flipped(src.data(), c.x, c.y, zAll, c.spp, es);
-            const std::string pc = dir + "/" + c.name + "-wc.tif", pf = dir + "/" + c.name + "-w.tif";
+            const std::string pc = dir + "/" + c.name + "-wc.tif", pf = dir + "/" + c.name + "-wf.tif", pw = dir + "/" + c.name + "-w.tif";
             const uint16_t fmt = c.bits == 32 ? 3 : 1;
             step(c.name, "layouts", "write both ways");
             const std::vector<uint8_t>& in = c.transpose ? flip : first;
             bool ok = !writeTiffParallelWrapper(c.x, c.y, c.z, pc.c_str(), in.data(), c.bits, 0, 8, "wc", c.transpose, c.comp, fmt, c.tile, c.spp)
-                      && !writeTiffParallelWrapper(c.x, c.y, c.z, pf.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp);
+                      && !writeTiffParallelWrapper(c.x, c.y, c.z, pf.c_str(), in.data(), c.bits, 0, 8, "wf", c.transpose, c.comp, fmt, c.tile, c.spp);
+            // ("w": the directories first, but the classic layout on macOS)
+            const bool wSame = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pw.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp)
+#ifdef __APPLE__
+                               && readFileBytes(pw) == readFileBytes(pc);
+#else
+                               && readFileBytes(pw) == readFileBytes(pf);
+#endif
+            std::remove(pw.c_str());
             const std::string pl = dir + "/" + c.name + "-wl.tif";
 #ifdef _WIN32
             _putenv_s("CPPTIFF_COPY_DIRECTORIES", "0");
 #else
             setenv("CPPTIFF_COPY_DIRECTORIES", "0", 1);
 #endif
-            bool same = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pl.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp);
+            bool same = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pl.c_str(), in.data(), c.bits, 0, 8, "wf", c.transpose, c.comp, fmt, c.tile, c.spp);
 #ifdef _WIN32
             _putenv_s("CPPTIFF_COPY_DIRECTORIES", "");
 #else
@@ -1408,7 +1417,7 @@ int main(int argc, char** argv){
 #endif
             same = same && readFileBytes(pl) == readFileBytes(pf) && !readFileBytes(pf).empty();
             std::remove(pl.c_str());
-            // The layouts: "w" every directory before the first slice's data and
+            // The layouts: "wf" every directory before the first slice's data and
             // all the data after the last directory, "wc" each directory after its
             // slice's data
             auto layoutOf = [&](const std::string& f, bool& dirsFirst){
@@ -1462,8 +1471,8 @@ int main(int argc, char** argv){
             }
             std::remove(pc.c_str()); std::remove(pf.c_str());
             const std::string how = *link ? std::string(", linked ") + link + " at a time" : "";
-            if(ok && layout && same && appended) std::printf("PASS  %-16s both layouts%s\n", c.name, how.c_str());
-            else { std::printf("FAIL  %-16s both layouts%s  (read back=%d layout=%d same as libtiff's=%d appended=%d)\n", c.name, how.c_str(), (int)ok, (int)layout, (int)same, (int)appended); failures++; }
+            if(ok && layout && same && wSame && appended) std::printf("PASS  %-16s both layouts%s\n", c.name, how.c_str());
+            else { std::printf("FAIL  %-16s both layouts%s  (read back=%d layout=%d same as libtiff's=%d w as it should be=%d appended=%d)\n", c.name, how.c_str(), (int)ok, (int)layout, (int)same, (int)wSame, (int)appended); failures++; }
         }
     }
 #ifdef _WIN32
@@ -1477,9 +1486,10 @@ int main(int argc, char** argv){
     // slices that were finished: getTiffInfo's slices each read back as written,
     // libtiff walks no other directory, and every strip it finds is in the file.
     // Stacks of 2,000 slices of 64 x 64 (whose strips wait in the writer's
-    // queue) and of 120 of 512 x 512, LZW; mode "w" with its slices linked as it
-    // links them (1 MB at a time) and one at a time (CPPTIFF_LINK_SLICES=1).
-    // Mode "w"'s files then take two more slices with "a", after those left.
+    // queue) and of 120 of 512 x 512, LZW; mode "wf" (directories first, as
+    // "w" writes them but on macOS) with its slices linked as it links them
+    // (1 MB at a time) and one at a time (CPPTIFF_LINK_SLICES=1). Mode "wf"'s
+    // files then take two more slices with "a", after those left.
     {
         struct CS { const char* name; uint64_t x, y, z; };
         const CS csCases[] = {{"cut-tiny", 64, 64, 2000}, {"cut-big", 512, 512, 120}};
@@ -1489,17 +1499,17 @@ int main(int argc, char** argv){
         for(const CS& c : csCases)
             for(const char* how : {"w", "w1", "wc"}){
                 total++;
-                const std::string mode = how[1] == 'c' ? "wc" : "w";
+                const std::string mode = how[1] == 'c' ? "wc" : "wf";
                 if(how[1] == '1') setenv("CPPTIFF_LINK_SLICES", "1", 1);
                 else unsetenv("CPPTIFF_LINK_SLICES");
                 const std::string f = dir + "/" + c.name + "-" + how + ".tif";
                 std::string why;
                 uint64_t found = 0;
                 bool ok = true;
-                // (mode "w": two slices added with "a" to what is left, which
+                // (mode "wf": two slices added with "a" to what is left, which
                 // then holds them too, after the slices it held)
                 auto addTwo = [&](const std::string& when){
-                    if(mode != "w") return true;
+                    if(mode != "wf") return true;
                     std::vector<uint16_t> more(2*c.x*c.y);
                     for(uint64_t k = 0; k < 2; k++){
                         const std::vector<uint16_t> sl = cutSlice(c.x, c.y, found + k);

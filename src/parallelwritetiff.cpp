@@ -808,14 +808,29 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
                     bool produceInline, uint8_t* scratch, BufferPool* pool, ChunkClaims* claims){
     // "w": a new file, every directory first; "wc": a new file of the old
     // layout, each slice's directory after its data; "a": slices added to a
-    // file, as "wc" writes them ("wf", the prototype's name, is "w")
+    // file, as "wc" writes them ("wf", the prototype's name, is "w"; on macOS
+    // "w" is "wc", and "wf" puts the directories first)
     if(strcmp(mode,"w") && strcmp(mode,"wc") && strcmp(mode,"wf") && strcmp(mode,"a")){
         printf("Error: mode \"%s\" is not supported. Use w, wc or a for mode type\n", mode);
         failed = true;
         return 1;
     }
     const bool append = !strcmp(mode,"a");
+#ifdef __APPLE__
+    // (macOS: linking the finished slices writes into the directories at the
+    // start of the file while the data goes on at its end, and on APFS such a
+    // write far behind the end turned the kernel's write-behind off for the
+    // rest of the file (its cluster layer held the pages as for random writes
+    // instead), so that close sent all the data written after it and waited
+    // for the disk: 21-24 ms of a 184 MB write of 100 uncompressed slices,
+    // 7-12 ms of a zstd or LZW one, which took 1.7-2.0 and 1.05-1.14 times as
+    // long as 1.7.3's on an M2 Pro. Those pages written through mmap, with
+    // F_NOCACHE, followed by F_FLUSH_DATA, or from another thread waited for
+    // the disk as long, so "w" writes the classic layout there.)
+    const bool dirsFirst = !strcmp(mode,"wf");
+#else
     const bool dirsFirst = !strcmp(mode,"w") || !strcmp(mode,"wf");
+#endif
     // (directories first: the finished slices are linked once at least
     // kLinkBytes of their data has been written since the last link, and at the
     // end, so that slices of 1 MB or more are linked one by one: linked one at a

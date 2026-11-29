@@ -16,7 +16,9 @@
 // cut short holds exactly the slices that were finished. "wc" writes a new file
 // of the classic layout, each slice's directory after its data (as cpp-tiff
 // wrote "w" before). "a" adds slices to a file, of either layout, as "wc"
-// writes them.
+// writes them. On macOS "w" writes the classic layout, as "wc" does, and "wf"
+// writes the directories first (there, linking each slice made the write wait
+// for the disk at its end).
 uint8_t writeTiffSingle(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, uint16_t sampleFormat = 0, uint64_t tileSize = 0, uint64_t samples = 1);
 
 uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, uint16_t sampleFormat = 0, uint64_t tileSize = 0, uint64_t samples = 1);
