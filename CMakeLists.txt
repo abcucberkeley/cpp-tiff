@@ -122,9 +122,17 @@ set(lzma OFF CACHE BOOL "" FORCE)
 set(jbig OFF CACHE BOOL "" FORCE)
 set(webp OFF CACHE BOOL "" FORCE)
 set(lerc OFF CACHE BOOL "" FORCE)
+# The same tarball from a mirror when download.osgeo.org fails or stalls (it
+# answered 502 for most of a day); the hash pins its bytes either way
+set(TIFF_DOWNLOAD_OPTIONS)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.19)
+    list(APPEND TIFF_DOWNLOAD_OPTIONS INACTIVITY_TIMEOUT 60)
+endif()
 FetchContent_Declare(tiff
     URL      https://download.osgeo.org/libtiff/tiff-4.7.1.tar.gz
+             https://ftp.osuosl.org/pub/blfs/conglomeration/tiff/tiff-4.7.1.tar.gz
     URL_HASH SHA256=f698d94f3103da8ca7438d84e0344e453fe0ba3b7486e04c5bf7a9a3fabe9b69
+    ${TIFF_DOWNLOAD_OPTIONS}
 )
 FetchContent_MakeAvailable(tiff)
 set(LIBTIFF_DIR "${tiff_SOURCE_DIR}")
