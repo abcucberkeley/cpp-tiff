@@ -75,6 +75,8 @@ static inline void gatherTile(uint8_t* tileBuf, const uint8_t* slice, int64_t x,
 // 1-thread write of an uncompressed MATLAB stack took 1.07 times as long
 // (1.8.0's LZW decoder change, which moved the later code by 64 bytes, put the
 // loop there). A loop of 8 is foreseen wherever it falls, and copies faster.
+// (On Apple's arm64 CPUs the loop of 8 made that write 1.05 times as long as
+// 1.7.3's, and the one-pixel loop was as fast as 1.7.3's, so they keep it.)
 template <typename T>
 static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64_t r0, uint64_t rows){
     const uint64_t B = 64;
@@ -85,6 +87,9 @@ static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64
             for(uint64_t r = rb; r < rEnd; r++){
                 T* o = out + r*x;
                 const T* in = slice + r0 + r;
+#if defined(__aarch64__) || defined(__arm64__)
+                for(uint64_t c = cb; c < cEnd; c++) o[c] = in[c*y];
+#else
                 uint64_t c = cb;
                 for(; c + 8 <= cEnd; c += 8){
                     const T* p = in + c*y;
@@ -92,6 +97,7 @@ static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64
                     o[c + 4] = p[4*y]; o[c + 5] = p[5*y]; o[c + 6] = p[6*y]; o[c + 7] = p[7*y];
                 }
                 for(; c < cEnd; c++) o[c] = in[c*y];
+#endif
             }
         }
     }
