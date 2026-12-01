@@ -295,6 +295,14 @@ if(BUILD_TESTS)
     target_include_directories(roundtripTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
     target_link_libraries(roundtripTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
+    # Linux and macOS: a program that loaded the library and unloaded it again forks cleanly, three times over
+    # (tests/forkunload.cpp): the handlers the library runs around fork() (src/forksafety.h) go with it
+    if(NOT WIN32)
+        add_executable(forkUnloadTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/forkunload.cpp)
+        target_link_libraries(forkUnloadTest PRIVATE ${CMAKE_DL_LIBS})
+        add_dependencies(forkUnloadTest cppTiff_shared)
+        add_test(NAME forkunload COMMAND forkUnloadTest $<TARGET_FILE:cppTiff_shared>)
+    endif()
     # Windows: a thread that wrote and read through a DLL that loads the library, as MATLAB calls a mex file, exits
     # cleanly after that DLL is unloaded, three times over, with the library and libgomp kept loaded each time
     # (tests/winunload/unloadtest.cpp); built with the release's GCC 12.2, it crashed before src/winruntime.cpp

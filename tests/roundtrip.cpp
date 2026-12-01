@@ -20,6 +20,7 @@
 #ifndef _WIN32
 #include <chrono>
 #include <csignal>
+#include <dirent.h>
 #include <pwd.h>
 #include <spawn.h>
 #include <thread>
@@ -2407,6 +2408,108 @@ int main(int argc, char** argv){
                                (int)setup, (int)!a, (int)!af, (int)!b, (int)!bf); failures++; }
         }
     }
+
+#ifndef _WIN32
+    // ---- A child made by fork() reads and writes on the thread that forked, with the threads set for that
+    // thread (omp_set_num_threads, as the bindings' num_threads does). This thread reads with 4 threads first, so
+    // that GCC's OpenMP keeps a team for it, whose threads the child does not have: there a parallel region of
+    // more than one thread waited for them forever, so the library runs the forking thread's regions of more than
+    // one thread on a thread of the child's, which takes the caller's setting on (src/forksafety.h). Each child
+    // writes (the writer's region), reads the stack back (the 3D reader's), one slice (the 2D reader's), and
+    // reads through the older entry points; it is killed after 120 s if it hangs. On Linux its threads are
+    // counted: one at its start; after the write the forking thread, the child's thread for regions and the
+    // rest of the producers' team (one fewer than the threads when they fill every CPU); after the reads the
+    // forking thread, the child's thread and the rest of its team. With one thread everything stays on the
+    // forking thread, which starts none; with CPPTIFF_FORK_DIRECT=0 its regions of one thread take the child's
+    // thread too. The last child ends through exit(), which ends the child's thread with the library.
+    {
+        const uint64_t fx = 96, fy = 80, fz = 12, fn = fx*fy*fz;
+        std::vector<uint16_t> fd(fn);
+        for(uint64_t i = 0; i < fn; i++) fd[i] = (uint16_t)((i*31 + i/97) % 60000);
+        const std::string fp = dir + "/fork_parent.tif";
+        const int prevThreads = omp_get_max_threads();
+        omp_set_num_threads(4);
+        step("fork", "lzw", "write and read with 4 threads before the forks");
+        bool setup = !writeTiffParallelWrapper(fx, fy, fz, fp.c_str(), fd.data(), 16, 0, 0, "w", false, "lzw", 1, 0);
+        void* first = setup ? readTiffParallelWrapperNoXYFlip(fp.c_str(), {}) : nullptr;
+        setup = first && std::memcmp(first, fd.data(), fn*2) == 0;
+        free(first);
+        auto threadsNow = []{
+            int k = 0;
+#ifdef __linux__
+            if(DIR* d = opendir("/proc/self/task")){
+                while(const dirent* e = readdir(d)) if(e->d_name[0] != '.') k++;
+                closedir(d);
+            }
+#endif
+            return k;
+        };
+        struct ForkCase { int threads; bool direct, viaExit; };
+        const ForkCase forkCases[] = {{1, true, false}, {2, true, false}, {3, true, false}, {1, false, false}, {3, true, true}};
+        for(const ForkCase& fc : forkCases){
+            total++;
+            char what[96];
+            std::snprintf(what, sizeof what, "%d thread%s%s%s", fc.threads, fc.threads == 1 ? "" : "s",
+                          fc.direct ? "" : ", CPPTIFF_FORK_DIRECT=0", fc.viaExit ? ", ending through exit()" : "");
+            step("fork", "zstd", what);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            const pid_t pid = fork();
+            if(pid == 0){
+                int code = 9;
+                alarm(120);
+                if(fc.direct) unsetenv("CPPTIFF_FORK_DIRECT");
+                else setenv("CPPTIFF_FORK_DIRECT", "0", 1);
+                const int atStart = threadsNow();
+                omp_set_num_threads(fc.threads);
+                const std::string cp = dir + "/fork_child.tif";
+                const uint8_t wc = writeTiffParallelWrapper(fx, fy, fz, cp.c_str(), fd.data(), 16, 0, 0, "w", false, "zstd", 1, 0);
+                const int afterWrite = threadsNow();
+                void* all = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
+                const int afterRead = threadsNow();
+                void* one = readTiffParallelWrapperNoXYFlip(cp.c_str(), {5});
+                void* flip = readTiffParallelWrapper(cp.c_str(), {});
+                const std::vector<uint8_t> wantFlip = flipped((const uint8_t*)fd.data(), fx, fy, fz, 1, 2);
+                // (the older entry points: the 3D and 2D readers called directly, and the row-major writer)
+                std::vector<uint16_t> old3(fn), old2(fx*fy);
+                TiffInfo info;
+                const bool known = !getTiffInfo(cp.c_str(), info);
+                const uint8_t r3 = known ? readTiffParallel(fx, fy, fz, cp.c_str(), old3.data(), 16, 0, info.stripSize, 0) : 1;
+                const uint8_t r2 = known ? readTiffParallel2D(fx, fy, 1, cp.c_str(), old2.data(), 16, 7, info.stripSize, 0) : 1;
+                const uint8_t w2 = writeTiffParallel(fx, fy, fz, cp.c_str(), fd.data(), NULL, 16, 0, 0, "w", false, "lzw", 1, 0);
+                void* again = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
+                const int atEnd = threadsNow();
+                const bool data = all && one && flip && again && !r3 && !r2 && !w2
+                                  && std::memcmp(all, fd.data(), fn*2) == 0 && std::memcmp(one, fd.data() + 5*fx*fy, fx*fy*2) == 0
+                                  && std::memcmp(flip, wantFlip.data(), wantFlip.size()) == 0
+                                  && old3 == fd && std::memcmp(old2.data(), fd.data() + 7*fx*fy, fx*fy*2) == 0
+                                  && std::memcmp(again, fd.data(), fn*2) == 0;
+                // (a region of one thread takes the child's thread only with CPPTIFF_FORK_DIRECT=0; a write of
+                // one thread runs no region)
+                const int producers = fc.threads >= omp_get_num_procs() ? std::max(1, fc.threads - 1) : fc.threads;
+                const int wantWrite = fc.threads == 1 ? 1 : 1 + producers;
+                const int wantRead = fc.threads == 1 ? (fc.direct ? 1 : 2) : 1 + fc.threads;
+                code = wc ? 2 : !data ? 1 : 0;
+#ifdef __linux__
+                if(!code) code = atStart != 1 ? 5 : afterWrite != wantWrite ? 4 : afterRead != wantRead || atEnd != wantRead ? 3 : 0;
+#endif
+                if(code) std::fprintf(stderr, "    child (%s): write rc %d, data %d; %d threads at its start, %d after the write, %d after the read, %d at its end (1, %d, %d and %d expected)\n",
+                                      what, (int)wc, (int)data, atStart, afterWrite, afterRead, atEnd, wantWrite, wantRead, wantRead);
+                free(all); free(one); free(flip); free(again);
+                std::remove(cp.c_str());
+                std::fflush(stderr);
+                if(fc.viaExit) std::exit(code);
+                _exit(code);
+            }
+            int status = 0;
+            const bool ok = setup && pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            if(ok) std::printf("PASS  %-14s a forked child reads and writes with %s\n", "fork", what);
+            else { std::printf("FAIL  %-14s a forked child reads and writes with %s  (setup=%d, child's status %d)\n", "fork", what, (int)setup, status); failures++; }
+        }
+        omp_set_num_threads(prevThreads);
+        std::remove(fp.c_str());
+    }
+#endif
 
     std::printf("\n%d/%d round trips passed\n", total - failures, total);
     return failures ? 1 : 0;
