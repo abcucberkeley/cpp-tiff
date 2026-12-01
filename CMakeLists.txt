@@ -14,7 +14,7 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 project(
   cpp-tiff
-  VERSION 1.8.0
+  VERSION 1.8.1
   LANGUAGES CXX)
 
 # Set the RPATH to $ORIGIN when installing if applicable, and only that: entries the toolchain itself adds when
@@ -100,11 +100,14 @@ set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+# zstd 1.6.0 builds no decoders for its pre-1.0 formats by default; forced, so that a build folder configured
+# with an older zstd (whose default built them) does not keep them in its cache
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(zstd
-    URL      https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
-             https://distfiles.gentoo.org/distfiles/49/zstd-1.5.7.tar.gz
-             https://sources.buildroot.net/zstd/zstd-1.5.7.tar.gz
-    URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+    URL      https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+             https://distfiles.gentoo.org/distfiles/45/zstd-1.6.0.tar.gz
+             https://sources.buildroot.net/zstd/zstd-1.6.0.tar.gz
+    URL_HASH SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
     ${DEPS_DOWNLOAD_OPTIONS}
     SOURCE_SUBDIR build/cmake
 )
@@ -178,7 +181,7 @@ add_dependencies(cppTiff_shared tiff)
 
 file(GLOB LIBTIFF_HEADERS "${LIBTIFF_DIR}/libtiff/*.h")
 
-set_target_properties(cppTiff_shared PROPERTIES PUBLIC_HEADER "${LIBTIFF_HEADERS};${tiff_BINARY_DIR}/libtiff/tiffconf.h;${tiff_BINARY_DIR}/libtiff/tiffvers.h;${ZSTD_DIR}/lib/zstd.h;${SRC_DIR}/helperfunctions.h;${SRC_DIR}/lzwencode.h;${SRC_DIR}/parallelreadtiff.h;${SRC_DIR}/parallelwritetiff.h")
+set_target_properties(cppTiff_shared PROPERTIES PUBLIC_HEADER "${LIBTIFF_HEADERS};${tiff_BINARY_DIR}/libtiff/tiffconf.h;${tiff_BINARY_DIR}/libtiff/tiffvers.h;${SRC_DIR}/helperfunctions.h;${SRC_DIR}/lzwencode.h;${SRC_DIR}/parallelreadtiff.h;${SRC_DIR}/parallelwritetiff.h")
 
 # Include the header files
 target_include_directories(cppTiff_shared PRIVATE
@@ -210,8 +213,14 @@ target_link_libraries(cppTiff_shared PRIVATE
 # (std::async failing at a thread limit, or running out of memory) was unwound
 # by that private copy, and a caller catching it with its own C++ runtime
 # (Python, a C++ program) aborted instead.
+# On Linux the zstd, libdeflate and zlib compiled into the library are not exported either (whatever
+# CPPTIFF_PRIVATE_RUNTIME is set to; ld adds these archives to the ones that option names): in a process that
+# loads another copy of one of them (another Python module, a MATLAB toolbox), ELF's single namespace could bind
+# that copy's callers to this one, a different version with different internals. libtiff stays exported: the tests
+# and older mex files call it through this library. macOS and Windows do not bind one image's calls to another's
+# copy, so they are left as they are.
 if(UNIX AND NOT APPLE)
-    target_link_options(cppTiff_shared PRIVATE "-Wl,-Bsymbolic")
+    target_link_options(cppTiff_shared PRIVATE "-Wl,-Bsymbolic" "LINKER:--exclude-libs,libzstd.a:libdeflate.a:libz.a")
 else()
     target_link_libraries(cppTiff_shared PRIVATE -static-libgcc)
 endif()
@@ -223,7 +232,7 @@ endif()
 # runtimes in one process, each with its own exception and locale state, and stream and locale calls that crossed
 # between them aborted without a message; and on macOS the loader merges the exported weak definitions of one name
 # across every image a process loads, so that template code of the runtime could run another image's copy on that
-# copy's state. The libtiff and zstd APIs, whose headers are installed, stay exported. (cpp-zarr has the same
+# copy's state. The libtiff API, whose headers are installed, stays exported. (cpp-zarr has the same
 # option.) A build that gives this target a version script of its own turns the option off: GNU ld takes one
 # anonymous version script ("anonymous version tag cannot be combined with other version tags"). The patterns are
 # mangled names: std's, its short forms (Sa, Sb, Ss, Si, So, Sd), its typeinfo, vtables, guards and thunks,

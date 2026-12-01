@@ -83,9 +83,9 @@ jobs:
           esac
           bash .github/scripts/check_build_paths.sh "$PWD" "$LIB" "$PWD/build"
 
-      # The installed library exports none of its static C++ runtime, and still the libtiff and zstd
-      # APIs (see the script)
-      - name: No C++ runtime in the library's exports
+      # The installed library exports none of its static C++ runtime, on Linux none of the zstd, libdeflate and
+      # zlib it bundles either, and still the libtiff API (see the script)
+      - name: The library's exports
         if: runner.os != 'Windows'
         run: |
           case "$RUNNER_OS" in
