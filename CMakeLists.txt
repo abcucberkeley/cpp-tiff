@@ -58,12 +58,25 @@ endif()
 
 set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
 
+# Every dependency is fetched from its first URL, or from the next when one fails or
+# sends nothing for 60 seconds: the later URLs are mirrors serving the same tarball
+# (GitHub's release downloads failed for one CI job twice in a row, and
+# download.osgeo.org answered 502 for most of a day), and the hash pins its bytes
+# whichever URL it comes from
+set(DEPS_DOWNLOAD_OPTIONS)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.19)
+    list(APPEND DEPS_DOWNLOAD_OPTIONS INACTIVITY_TIMEOUT 60)
+endif()
+
 # zlib: fetched at configure time instead of vendored. Building it in-tree renames
 # the source zconf.h -> zconf.h.included on every configure, dirtying the repo.
 set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(zlib
     URL      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+             https://zlib.net/fossils/zlib-1.3.1.tar.gz
+             https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz
     URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    ${DEPS_DOWNLOAD_OPTIONS}
 )
 FetchContent_MakeAvailable(zlib)
 set_property(TARGET zlibstatic PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -74,7 +87,10 @@ set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(libdeflate
     URL      https://github.com/ebiggers/libdeflate/releases/download/v1.25/libdeflate-1.25.tar.gz
+             https://distfiles.macports.org/libdeflate/libdeflate-1.25.tar.gz
+             https://sources.buildroot.net/libdeflate/libdeflate-1.25.tar.gz
     URL_HASH SHA256=fed5cd22f00f30cc4c2e5329f94e2b8a901df9fa45ee255cb70e2b0b42344477
+    ${DEPS_DOWNLOAD_OPTIONS}
 )
 FetchContent_MakeAvailable(libdeflate)
 set_property(TARGET libdeflate_static PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -86,7 +102,10 @@ set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
 FetchContent_Declare(zstd
     URL      https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+             https://distfiles.gentoo.org/distfiles/49/zstd-1.5.7.tar.gz
+             https://sources.buildroot.net/zstd/zstd-1.5.7.tar.gz
     URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+    ${DEPS_DOWNLOAD_OPTIONS}
     SOURCE_SUBDIR build/cmake
 )
 FetchContent_MakeAvailable(zstd)
@@ -122,17 +141,11 @@ set(lzma OFF CACHE BOOL "" FORCE)
 set(jbig OFF CACHE BOOL "" FORCE)
 set(webp OFF CACHE BOOL "" FORCE)
 set(lerc OFF CACHE BOOL "" FORCE)
-# The same tarball from a mirror when download.osgeo.org fails or stalls (it
-# answered 502 for most of a day); the hash pins its bytes either way
-set(TIFF_DOWNLOAD_OPTIONS)
-if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.19)
-    list(APPEND TIFF_DOWNLOAD_OPTIONS INACTIVITY_TIMEOUT 60)
-endif()
 FetchContent_Declare(tiff
     URL      https://download.osgeo.org/libtiff/tiff-4.7.1.tar.gz
              https://ftp.osuosl.org/pub/blfs/conglomeration/tiff/tiff-4.7.1.tar.gz
     URL_HASH SHA256=f698d94f3103da8ca7438d84e0344e453fe0ba3b7486e04c5bf7a9a3fabe9b69
-    ${TIFF_DOWNLOAD_OPTIONS}
+    ${DEPS_DOWNLOAD_OPTIONS}
 )
 FetchContent_MakeAvailable(tiff)
 set(LIBTIFF_DIR "${tiff_SOURCE_DIR}")
