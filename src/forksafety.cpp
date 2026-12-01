@@ -9,6 +9,9 @@
 #include <thread>
 #include <omp.h>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 namespace cpptiff_fork {
 
@@ -152,9 +155,19 @@ bool direct(){
 }
 
 // Registers the handlers as the library loads, and ends a child's region thread with the library (its
-// code goes with it)
+// code goes with it). glibc ties handlers registered by pthread_atfork to the library that registered them
+// and drops them when it is unloaded (__cxa_finalize); macOS keeps them, so that a fork after an unload
+// called into unmapped code and crashed: there the library stays loaded until the process ends, as on
+// Windows (winruntime.cpp): the handle is never closed
 struct Owner {
-    Owner(){ State::get(); }
+    Owner(){
+        State::get();
+#if defined(__APPLE__)
+        Dl_info self;
+        if(dladdr(reinterpret_cast<const void*>(&forkerNeedsRegionThread), &self) && self.dli_fname)
+            dlopen(self.dli_fname, RTLD_NOW | RTLD_NODELETE);
+#endif
+    }
     ~Owner(){ delete State::get().regions.exchange(nullptr); }
 } owner;
 
