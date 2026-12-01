@@ -30,6 +30,7 @@
 #endif
 #include "tiffio.h"
 #include "lzwencode.h"
+#include "forksafety.h"
 #include "helperfunctions.h"
 #include "parallelwritetiff.h"
 #include "pathutil.h"
@@ -314,13 +315,20 @@ static uint64_t pageBytes(){
 // (read once per filesystem) rather than fstatfs: on NFS fstatfs asks the
 // server (0.07-0.4 ms on the cluster's NFS, 1.3 ms over SSHFS), which every
 // compressed file written would pay.
+// (the filesystems looked up so far; the lock is held around fork(), so that a child never gets it locked by a
+// thread it does not have: see forksafety.h)
+struct NfsKnown {
+    std::mutex m;
+    std::vector<std::pair<dev_t, bool> > known;
+    NfsKnown(){ cpptiff_fork::guardAcrossFork(m); }
+};
+static NfsKnown nfsKnown;
 static bool onNfs(dev_t dev){
     // A filesystem on a disk (a block device) is not NFS, and needs no lookup:
     // NFS, like tmpfs and FUSE, has an anonymous device number (major 0).
     if(major(dev) != 0) return false;
-    static std::mutex m;
-    static std::vector<std::pair<dev_t, bool> > known;
-    std::lock_guard<std::mutex> g(m);
+    std::vector<std::pair<dev_t, bool> >& known = nfsKnown.known;
+    std::lock_guard<std::mutex> g(nfsKnown.m);
     for(const auto& k : known) if(k.first == dev) return k.second;
     bool nfs = false;
     if(FILE* f = fopen("/proc/self/mountinfo", "r")){
@@ -1147,6 +1155,18 @@ uint8_t writeJob(const WriteJob& j, const char* fileName, const char* mode, int 
     return err;
 }
 
+// writeJob for the public functions: in a child made by fork(), on the thread that forked, a job that runs the
+// producers' parallel region (the writer's only one) runs on the child's thread for parallel regions (see
+// forksafety.h)
+uint8_t writeJobRegions(const WriteJob& j, const char* fileName, const char* mode, int threads){
+    if(threads > 1 && !j.direct() && cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = writeJob(j, fileName, mode, threads); });
+        return r;
+    }
+    return writeJob(j, fileName, mode, threads);
+}
+
 // Rows per strip when the caller passes 0. Each strip is compressed by one
 // thread, so 512-row strips left most cores idle on a 2D image (16 strips
 // for 8k x 8k). So strips stay at 512 rows unless the write would have fewer
@@ -1226,14 +1246,14 @@ uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, 
     (void)tiffOld; (void)transpose;   // tiff is already row-major
     WriteJob j;
     if(makeJob(j, x, y, z, tiff, bits, startSlice, stripSize, false, compression, sampleFormat, tileSize, samples)) return 1;
-    return writeJob(j, fileName, mode, omp_get_max_threads());
+    return writeJobRegions(j, fileName, mode, omp_get_max_threads());
 }
 
 // data is row-major (z, y, x[, c]), or column-major MATLAB order (y, x[, c], z) when transpose.
 uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
     WriteJob j;
     if(makeJob(j, x, y, z, data, bits, startSlice, stripSize, transpose, compression, sampleFormat, tileSize, samples)) return 1;
-    return writeJob(j, fileName, mode, omp_get_max_threads());
+    return writeJobRegions(j, fileName, mode, omp_get_max_threads());
 }
 
 uint8_t writeTiffParallelHelper(const char* fileName, const void* tiffOld, uint64_t bits, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t startSlice, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples)

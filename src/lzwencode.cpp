@@ -5,7 +5,11 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include "tiffio.h"
+#include "forksafety.h"
 typedef size_t WordType;
 
 /*
@@ -246,9 +250,12 @@ struct LzwTable {
 
 // Tables kept between encodes, so a strip does not allocate and fault in 2 MB.
 // There are as many as the most strips ever encoded at once with them.
+// The lock is held around fork(), so that a child never gets it locked by a thread it does not have (see
+// forksafety.h).
 struct TablePool {
     std::mutex m;
     std::vector<LzwTable*> tables;
+    TablePool(){ cpptiff_fork::guardAcrossFork(m); }
     ~TablePool(){
         for(LzwTable* t : tables) free(t);
     }
@@ -267,6 +274,13 @@ const uint64_t kEarnBytes = (uint64_t)4 << 20;
 const tmsize_t kTableMinStrip = (tmsize_t)128 << 10;
 std::atomic<uint64_t> hashEncoded(0), tablesMade(0);
 std::atomic<bool> making(false);
+#ifndef _WIN32
+// A child made by fork() while another thread was making a table has no thread that ends the making: it
+// would never make a table again, and encode everything with the hash table.
+struct MakingAcrossFork {
+    MakingAcrossFork(){ pthread_atfork(nullptr, nullptr, []{ making.store(false); }); }
+} makingAcrossFork;
+#endif
 
 // A kept table, or a new one if the process has earned it and no other thread
 // is making one, or NULL.
