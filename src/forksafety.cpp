@@ -1,0 +1,206 @@
+// fork() and the library: see forksafety.h
+#include "forksafety.h"
+#if !defined(_WIN32)
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <thread>
+#include <omp.h>
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+namespace cpptiff_fork {
+
+std::atomic<int> forked{0};
+
+namespace {
+
+// What a parallel region of the calling thread would run with, for the child's thread for regions to
+// take on:
+// - the number of threads (omp_get_max_threads: OMP_NUM_THREADS, omp_set_num_threads, the bindings'
+//   num_threads), held to the thread limit (OMP_THREAD_LIMIT), and one inside an active region of the
+//   caller's own unless regions may nest: a region is not nested on the child's thread, so there the
+//   caller's nesting is answered here;
+// - whether the runtime may use fewer (OMP_DYNAMIC or omp_set_dynamic).
+// Not taken on, as they are the process's and the same for a thread the library starts: the thread
+// limit itself, the binding policy and the places, the wait policy and the stack size. The CPUs the
+// child's thread and its team may run on are those of the forking thread when the child's first call
+// starts them, as a team of the caller's own would have them from its first region.
+struct Caller {
+    int threads, dynamic;
+    // (of the calling thread)
+    Caller() : threads(team()), dynamic(omp_get_dynamic()) {}
+    static bool mayNest(){
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 9
+        // (GCC's OpenMP before 5.0: nesting is a setting of its own, off unless asked for)
+        if(!omp_get_nested()) return false;
+#endif
+        return omp_get_active_level() < omp_get_max_active_levels();
+    }
+    // The threads of a parallel region of the calling thread that has no num_threads clause
+    static int team(){
+        int n = omp_get_max_threads();
+        const int limit = omp_get_thread_limit();
+        if(limit > 0 && n > limit) n = limit;
+        if(omp_in_parallel() && !mayNest()) n = 1;
+        return n > 1 ? n : 1;
+    }
+    // (on the thread that takes it on)
+    void take() const {
+        omp_set_dynamic(dynamic);
+        omp_set_num_threads(threads);
+    }
+};
+
+// A thread of a child for the parallel regions of the thread that forked
+class RegionThread {
+    std::mutex m;
+    std::condition_variable cv;
+    const std::function<void()>* job = nullptr;
+    const Caller* caller = nullptr;
+    std::exception_ptr error;
+    bool busy = false, stop = false;
+    std::thread t;
+    void work(){
+        std::unique_lock<std::mutex> lk(m);
+        while(true){
+            cv.wait(lk, [&]{ return busy || stop; });
+            if(!busy) return;
+            lk.unlock();
+            std::exception_ptr e;
+            try{
+                caller->take();
+                (*job)();
+            }
+            catch(...){
+                e = std::current_exception();
+            }
+            lk.lock();
+            error = e;
+            busy = false;
+            cv.notify_all();
+        }
+    }
+public:
+    RegionThread() : t(&RegionThread::work, this) {}
+    RegionThread(const RegionThread&) = delete;
+    RegionThread& operator=(const RegionThread&) = delete;
+    ~RegionThread(){
+        {
+            std::lock_guard<std::mutex> g(m);
+            stop = true;
+        }
+        cv.notify_all();
+        if(t.joinable()) t.join();
+    }
+    void run(const std::function<void()> &f, const Caller &who){
+        std::unique_lock<std::mutex> lk(m);
+        job = &f;
+        caller = &who;
+        busy = true;
+        cv.notify_all();
+        cv.wait(lk, [&]{ return !busy; });
+        job = nullptr;
+        if(error){
+            std::exception_ptr e = error;
+            error = nullptr;
+            std::rethrow_exception(e);
+        }
+    }
+};
+
+// The process's state (made while the library loads; never destroyed, as a child of a fork may run its
+// handlers until it ends)
+struct State {
+    std::mutex* guarded[8];
+    std::atomic<int> nGuarded{0};
+    pthread_t forker;
+    std::mutex regionMutex;
+    std::atomic<RegionThread*> regions{nullptr};
+    State(){ pthread_atfork(&State::prepare, &State::parent, &State::child); }
+    static State& get(){
+        static State* s = new State();
+        return *s;
+    }
+    static void prepare(){
+        State &s = get();
+        for(int i = 0; i < s.nGuarded.load(std::memory_order_acquire); i++) s.guarded[i]->lock();
+    }
+    static void parent(){
+        State &s = get();
+        for(int i = s.nGuarded.load(std::memory_order_acquire)-1; i >= 0; i--) s.guarded[i]->unlock();
+    }
+    static void child(){
+        State &s = get();
+        for(int i = s.nGuarded.load(std::memory_order_acquire)-1; i >= 0; i--) s.guarded[i]->unlock();
+        // (the parent's region thread, if any, is not in the child: left alone)
+        new (&s.regionMutex) std::mutex();
+        s.regions.store(nullptr, std::memory_order_relaxed);
+        s.forker = pthread_self();
+        forked.fetch_add(1, std::memory_order_release);
+    }
+};
+
+// Whether calls whose regions would run with one thread stay on the thread that forked
+bool direct(){
+    static const bool d = [](){
+        const char* e = std::getenv("CPPTIFF_FORK_DIRECT");
+        return !(e && !std::strcmp(e, "0"));
+    }();
+    return d;
+}
+
+// Registers the handlers as the library loads, and ends a child's region thread with the library (its
+// code goes with it). glibc ties handlers registered by pthread_atfork to the library that registered them
+// and drops them when it is unloaded (__cxa_finalize); macOS keeps them, so that a fork after an unload
+// called into unmapped code and crashed: there the library stays loaded until the process ends, as on
+// Windows (winruntime.cpp): the handle is never closed
+struct Owner {
+    Owner(){
+        State::get();
+#if defined(__APPLE__)
+        Dl_info self;
+        if(dladdr(reinterpret_cast<const void*>(&forkerNeedsRegionThread), &self) && self.dli_fname)
+            dlopen(self.dli_fname, RTLD_NOW | RTLD_NODELETE);
+#endif
+    }
+    ~Owner(){ delete State::get().regions.exchange(nullptr); }
+} owner;
+
+}
+
+bool forkerNeedsRegionThread(){
+    if(!pthread_equal(pthread_self(), State::get().forker)) return false;
+    return !(direct() && Caller::team() == 1);
+}
+
+void onRegionThread(const std::function<void()> &f){
+    State &s = State::get();
+    const Caller caller;
+    RegionThread* r = s.regions.load(std::memory_order_acquire);
+    if(!r){
+        std::lock_guard<std::mutex> g(s.regionMutex);
+        r = s.regions.load(std::memory_order_acquire);
+        if(!r){
+            r = new RegionThread();
+            s.regions.store(r, std::memory_order_release);
+        }
+    }
+    r->run(f, caller);
+}
+
+void guardAcrossFork(std::mutex &m){
+    State &s = State::get();
+    const int i = s.nGuarded.load(std::memory_order_relaxed);
+    if(i < 8){
+        s.guarded[i] = &m;
+        s.nGuarded.store(i+1, std::memory_order_release);
+    }
+}
+
+}
+#endif

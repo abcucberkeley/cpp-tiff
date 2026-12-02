@@ -3,8 +3,9 @@
 # by demangled name, and still exports the libtiff API, whose headers are installed, and cpp-tiff's own. On Linux it
 # also exports nothing of the zstd, libdeflate and zlib it bundles (CMakeLists.txt's --exclude-libs), whose names
 # another copy of them loaded into the same process could otherwise bind to; on macOS, where they cannot, they are
-# neither required nor checked. A Python module given second exports no C++ symbol at all (macOS, where setup.py
-# links it with its entry point alone exported). Linux and macOS.
+# neither required nor checked. Nothing of the fork handling is exported, and on Linux no unique symbol (see below).
+# A Python module given second exports no C++ symbol at all (macOS, where setup.py links it with its entry point
+# alone exported). Linux and macOS.
 # usage: check_exports.sh <installed library> [<Python module>]
 set -u
 lib=$1; mod=${2:-}
@@ -55,6 +56,20 @@ if [ "$(uname -s)" != Darwin ]; then
     nb=$(printf '%s' "$bundled" | grep -c . || true)
     echo "$lib: $nb exports of the bundled zstd, libdeflate and zlib"
     if [ "$nb" -gt 0 ]; then printf '%s\n' "$bundled" | head -10; bad=1; fi
+fi
+# Nothing of the fork handling (src/forksafety.h) is exported, and on Linux no export is a "unique" symbol (GNU's
+# binding for the statics of inline functions and of templates): the loader keeps one object for all the libraries
+# of a process that export such a name, whatever -Bsymbolic says, so that a class of one name defined inline here
+# and in another library (cpp-zarr has the same fork handling) would be one object for both, of whichever layout
+forks=$(printf '%s\n' "$names" | grep -E 'cpptiff_fork|ForkSafety|RegionThread')
+nf=$(printf '%s' "$forks" | grep -c . || true)
+echo "$lib: $nf exports of the fork handling"
+if [ "$nf" -gt 0 ]; then printf '%s\n' "$forks" | head -10; bad=1; fi
+if [ "$(uname -s)" != Darwin ]; then
+    unique=$(readelf -W --dyn-syms "$lib" | awk '$5 == "UNIQUE" && $7 != "UND" {print $8}')
+    nu=$(printf '%s' "$unique" | grep -c . || true)
+    echo "$lib: $nu unique exports"
+    if [ "$nu" -gt 0 ]; then printf '%s\n' "$unique" | demangle | head -10; bad=1; fi
 fi
 # (cpp-tiff's own functions, found by their demangled names)
 for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper('; do

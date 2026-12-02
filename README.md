@@ -108,6 +108,20 @@ cpptiff.read_tiff('filename.tif', out=im)
 cpptiff.write_tiff('outputFilename.tif', im, num_threads=4)
 ````
 
+#### Processes made by fork()
+Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called. Give each worker num_threads (the CPUs divided among the workers, or 1 for workers that make many small reads): workers that each use every CPU make one another's calls several times slower. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too
+````
+import multiprocessing as mp
+import cpptiff
+
+def load(name):
+    return cpptiff.read_tiff(name, num_threads=4).mean()
+
+if __name__ == '__main__':
+    with mp.get_context('fork').Pool(8) as p:
+        means = p.map(load, ['a.tif', 'b.tif'])
+````
+
 ## CMake
 
 The C++ library can be compiled using the CMakeLists.txt file
