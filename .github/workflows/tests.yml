@@ -33,7 +33,7 @@ jobs:
       matrix:
         include:
           - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
-          - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
+          - { name: macOS,   os: macos-26,     shell: bash,        generator: Unix Makefiles }
           - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
     defaults:
       run:
@@ -180,7 +180,7 @@ jobs:
       matrix:
         include:
           - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
-          - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
+          - { name: macOS,   os: macos-26,     shell: bash,        generator: Unix Makefiles }
           - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
     defaults:
       run:
