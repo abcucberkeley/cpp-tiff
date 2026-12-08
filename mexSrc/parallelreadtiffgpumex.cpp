@@ -1,6 +1,7 @@
 // parallelReadTiffGPU(file) or parallelReadTiffGPU(file, [first last]): parallelReadTiff's read, into a gpuArray (the
 // Parallel Computing Toolbox's GPU arrays), for data that is needed on the GPU anyway: the strips' stored bytes are read
-// here, copied to the GPU and decompressed there (zstd and deflate with nvCOMP; LZW and the other codecs on the CPU),
+// here, copied to the GPU and decompressed there (zstd and deflate with nvCOMP, LZW with cpp-tiff's own GPU decoder, the
+// other codecs on the CPU),
 // and put in MATLAB's layout, (y, x, z) or (y, x, c, z) for color, by the GPU (gpureadtiff.h). The values are
 // parallelReadTiff's. Needs an NVIDIA GPU and nvCOMP (see gpureadtiff.h; setenv('CPPTIFF_NVCOMP_LIBRARY', <libnvcomp
 // file>) before the first read tells it where nvCOMP is). Linux only for now.

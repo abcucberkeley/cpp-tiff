@@ -117,8 +117,9 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     writeable and C-contiguous (F-contiguous for order='F'). It is returned.
     out can also be GPU memory: a CuPy array, a PyTorch tensor on a CUDA device,
     or anything with __cuda_array_interface__. The strips' stored bytes are then
-    read, copied to the GPU and decompressed there (zstd and deflate with nvCOMP;
-    LZW and other codecs on the CPU), with the GPU work on stream (a PyTorch or
+    read, copied to the GPU and decompressed there (zstd and deflate with nvCOMP,
+    LZW with cpp-tiff's own GPU decoder, or on the CPU with CPPTIFF_GPU_LZW=0;
+    other codecs on the CPU), with the GPU work on stream (a PyTorch or
     CuPy stream, or a CUDA stream handle; by default the default stream), done
     when this returns. gpu=True returns a new CuPy array read that way. Needs an
     NVIDIA GPU and nvCOMP (pip install "cpp-tiff[gpu]"); see gpu_available().
