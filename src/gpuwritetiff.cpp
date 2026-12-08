@@ -16,6 +16,7 @@
 #include "lzwencode.h"
 #include "parallelwritetiff.h"
 #include "preparedwrite.h"
+#include "forksafety.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 
@@ -142,6 +143,17 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     if(tileSize % 16){
         errString = "tile size "+std::to_string(tileSize)+" is not a multiple of 16";
         return 1;
+    }
+    // (in a child made by fork(), on the thread that forked: the host's parallel region, of at least two threads, where
+    // strips are compressed on the host (hostLoop), runs on the child's thread for parallel regions, see forksafety.h;
+    // uncompressed strips need none, and a tiled write's CPU writer takes that route itself)
+    if(comp != "none" && cpptiff_fork::needRegionThreadFor(std::max(2, threadsGiven > 0 ? threadsGiven : omp_get_max_threads()))){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{
+            r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
+                             stream, threadsGiven, errString);
+        });
+        return r;
     }
     std::string why;
     const Api* a = api(&why);

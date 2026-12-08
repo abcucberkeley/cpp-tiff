@@ -14,6 +14,7 @@
 #include "pathutil.h"
 #include "tiffdirs.h"
 #include "stripdecode.h"
+#include "forksafety.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 
@@ -325,6 +326,13 @@ void gpuReleaseBuffers(){
 
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
                     std::string &errString){
+    // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
+    // on the child's thread for parallel regions, see forksafety.h)
+    if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = gpuReadTiff(reads, flipXY, stream, threadsGiven, errString); });
+        return r;
+    }
     TIFFSetWarningHandler(DummyHandler);
     errString.clear();
     if(reads.empty()) return 0;

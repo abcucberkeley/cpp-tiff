@@ -31,6 +31,7 @@
 // (no fork())
 namespace cpptiff_fork {
 inline bool needRegionThread(){ return false; }
+inline bool needRegionThreadFor(int){ return false; }
 inline void onRegionThread(const std::function<void()> &f){ f(); }
 inline void guardAcrossFork(std::mutex &){}
 }
@@ -40,6 +41,7 @@ namespace cpptiff_fork {
 // The forks this process is at the end of since the library was loaded (0: none)
 extern std::atomic<int> forked;
 bool forkerNeedsRegionThread();
+bool forkerNeedsRegionThreadFor(int team);
 // Whether this thread's parallel regions must run on another: in a child made by fork(), on the thread
 // that forked, unless they would run with one thread. Calls of one thread stay on the forking thread
 // (unless CPPTIFF_FORK_DIRECT=0): a region of one thread needs none of the threads GCC's OpenMP kept
@@ -47,6 +49,11 @@ bool forkerNeedsRegionThread();
 // In a process that did not fork, one load.
 inline bool needRegionThread(){
     return forked.load(std::memory_order_acquire) != 0 && forkerNeedsRegionThread();
+}
+// needRegionThread for a call whose regions run with team threads, whatever this thread's own regions would
+// run with (num_threads clauses of the call's own, as the GPU reads' and writes' host work has)
+inline bool needRegionThreadFor(int team){
+    return forked.load(std::memory_order_acquire) != 0 && forkerNeedsRegionThreadFor(team);
 }
 // Run f on the child's thread for the parallel regions of the thread that forked (made on first use),
 // with the threads this thread's regions would run with, and wait for it; an exception f throws is

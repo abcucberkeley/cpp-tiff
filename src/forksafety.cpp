@@ -178,6 +178,11 @@ bool forkerNeedsRegionThread(){
     return !(direct() && Caller::team() == 1);
 }
 
+bool forkerNeedsRegionThreadFor(int team){
+    if(!pthread_equal(pthread_self(), State::get().forker)) return false;
+    return !(direct() && team <= 1);
+}
+
 void onRegionThread(const std::function<void()> &f){
     State &s = State::get();
     const Caller caller;
