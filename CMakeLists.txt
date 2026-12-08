@@ -299,16 +299,17 @@ if(BUILD_TESTS)
     target_include_directories(roundtripTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
     target_link_libraries(roundtripTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
-    # GPU reads against the CPU reader (skipped without an NVIDIA GPU, driver and nvCOMP)
-    add_executable(gpuTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gputest.cpp)
+    # GPU reads against the CPU reader (skipped without an NVIDIA GPU, driver and nvCOMP); the tests load the driver
+    # with a copy of their own of src/gpu/cudaapi.cpp, since the library exports nothing of its GPU internals
+    add_executable(gpuTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gputest.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
     set_target_properties(gpuTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
-    target_link_libraries(gpuTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
+    target_link_libraries(gpuTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpu COMMAND gpuTest ${CMAKE_CURRENT_BINARY_DIR})
-    add_executable(gpuWriteTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuwritetest.cpp)
+    add_executable(gpuWriteTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuwritetest.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
     set_target_properties(gpuWriteTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gpuWriteTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
-    target_link_libraries(gpuWriteTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
+    target_link_libraries(gpuWriteTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpuwrite COMMAND gpuWriteTest ${CMAKE_CURRENT_BINARY_DIR})
     # Linux and macOS: a program that loaded the library and unloaded it again forks cleanly, three times over
     # (tests/forkunload.cpp): the handlers the library runs around fork() (src/forksafety.h) go with it

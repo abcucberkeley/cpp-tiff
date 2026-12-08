@@ -8,6 +8,11 @@
 // GPU): the writer's file, its tags, layout and I/O, the strips taken as they become ready. Internal to the
 // library (not installed).
 
+// (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
+
 // One strip or tile on its way to the file (the writer's own chunks are these too). Its maker fills data and then
 // publishes size with release order; the writer reads size with acquire order before touching data, so it never sees a
 // size before the bytes behind it.
@@ -29,5 +34,8 @@ uint8_t writePreparedTiff(const char* fileName, const char* mode, uint64_t x, ui
                           uint64_t samples, uint16_t sampleFormat, const std::string &compression, uint64_t stripSize,
                           PreparedChunk* chunks, std::atomic<int64_t> &writerChunk, std::atomic<bool> &failed,
                           std::string &why);
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 #endif

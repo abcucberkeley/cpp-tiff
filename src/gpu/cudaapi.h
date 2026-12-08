@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <string>
 
+// (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
 namespace ctcuda {
 
 typedef int CUresult;
@@ -100,4 +104,7 @@ void setNvcompLibrary(const std::string &path);
 std::string errorText(const Api* a, CUresult r);
 
 }  // namespace ctcuda
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 #endif

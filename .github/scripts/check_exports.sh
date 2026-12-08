@@ -3,7 +3,8 @@
 # by demangled name, and still exports the libtiff API, whose headers are installed, and cpp-tiff's own. On Linux it
 # also exports nothing of the zstd, libdeflate and zlib it bundles (CMakeLists.txt's --exclude-libs), whose names
 # another copy of them loaded into the same process could otherwise bind to; on macOS, where they cannot, they are
-# neither required nor checked. Nothing of the fork handling is exported, and on Linux no unique symbol (see below).
+# neither required nor checked. Nothing of the fork handling or of the GPU internals is exported, and on Linux no
+# unique symbol (see below).
 # A Python module given second exports no C++ symbol at all (macOS, where setup.py links it with its entry point
 # alone exported). Linux and macOS.
 # usage: check_exports.sh <installed library> [<Python module>]
@@ -65,6 +66,12 @@ forks=$(printf '%s\n' "$names" | grep -E 'cpptiff_fork|ForkSafety|RegionThread')
 nf=$(printf '%s' "$forks" | grep -c . || true)
 echo "$lib: $nf exports of the fork handling"
 if [ "$nf" -gt 0 ]; then printf '%s\n' "$forks" | head -10; bad=1; fi
+# Nothing of the GPU reads' and writes' internals (src/gpu, namespace ctcuda; the host decoding and the prepared
+# writes they use, src/stripdecode.h and src/preparedwrite.h) is exported, only their API (gpureadtiff.h, gpuwritetiff.h)
+gpu=$(printf '%s\n' "$names" | grep -E 'ctcuda|decodeStrip|decodeTile|writePreparedTiff|preparedStripRows|PreparedChunk')
+ng=$(printf '%s' "$gpu" | grep -c . || true)
+echo "$lib: $ng exports of the GPU internals"
+if [ "$ng" -gt 0 ]; then printf '%s\n' "$gpu" | head -10; bad=1; fi
 if [ "$(uname -s)" != Darwin ]; then
     unique=$(readelf -W --dyn-syms "$lib" | awk '$5 == "UNIQUE" && $7 != "UND" {print $8}')
     nu=$(printf '%s' "$unique" | grep -c . || true)
@@ -72,7 +79,7 @@ if [ "$(uname -s)" != Darwin ]; then
     if [ "$nu" -gt 0 ]; then printf '%s\n' "$unique" | demangle | head -10; bad=1; fi
 fi
 # (cpp-tiff's own functions, found by their demangled names)
-for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper('; do
+for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper(' 'gpuReadTiff(' 'gpuWriteTiff('; do
     printf '%s\n' "$names" | grep -q "^$api" || { echo "$lib does not export $api...)"; bad=1; }
 done
 if [ -n "$mod" ]; then

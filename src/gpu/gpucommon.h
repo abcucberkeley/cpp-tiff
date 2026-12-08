@@ -12,6 +12,10 @@
 #include <vector>
 #include "cudaapi.h"
 
+// (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
 namespace ctcuda {
 
 struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
@@ -122,4 +126,7 @@ struct CtxScope {
 inline uint64_t alignUp(uint64_t n, uint64_t a){ return a > 1 ? (n + a - 1)/a*a : n; }
 
 }  // namespace ctcuda
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 #endif
