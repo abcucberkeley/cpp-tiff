@@ -20,6 +20,7 @@
 #ifndef _WIN32
 #include <chrono>
 #include <csignal>
+#include <dirent.h>
 #include <pwd.h>
 #include <spawn.h>
 #include <thread>
@@ -1348,14 +1349,15 @@ int main(int argc, char** argv){
         }
     }
 
-    // ---- The two layouts: mode "w" writes every directory, and its strip or
+    // ---- The two layouts: mode "wf" writes every directory, and its strip or
     // tile arrays, before the first slice's data (DirectoriesFirst in
-    // parallelwritetiff.cpp), mode "wc" each slice's directory after its data.
+    // parallelwritetiff.cpp), mode "wc" each slice's directory after its data;
+    // "w" writes the file "wf" writes, on macOS the file "wc" writes.
     // Both read back as the data, whole and as slice ranges, in both layouts,
     // with one thread and every thread, and getTiffInfo finds the same in both:
     // strips and tiles, LZW, zstd and none, gray and RGB, from row-major and
-    // MATLAB-layout data, one slice and many; with "w"'s directories linked
-    // slice by slice and 7 at a time (CPPTIFF_LINK_SLICES); "w"'s file the same
+    // MATLAB-layout data, one slice and many; with "wf"'s directories linked
+    // slice by slice and 7 at a time (CPPTIFF_LINK_SLICES); "wf"'s file the same
     // byte for byte with every directory written by libtiff instead of copied
     // (CPPTIFF_COPY_DIRECTORIES=0); and then with two slices added to each with
     // "a".
@@ -1388,19 +1390,27 @@ int main(int argc, char** argv){
             const std::vector<uint8_t> flip = flipped(first.data(), c.x, c.y, c.z, c.spp, es);
             const std::vector<uint8_t> flipMore = flipped(more.data(), c.x, c.y, 2, c.spp, es);
             const std::vector<uint8_t> flipAll = flipped(src.data(), c.x, c.y, zAll, c.spp, es);
-            const std::string pc = dir + "/" + c.name + "-wc.tif", pf = dir + "/" + c.name + "-w.tif";
+            const std::string pc = dir + "/" + c.name + "-wc.tif", pf = dir + "/" + c.name + "-wf.tif", pw = dir + "/" + c.name + "-w.tif";
             const uint16_t fmt = c.bits == 32 ? 3 : 1;
             step(c.name, "layouts", "write both ways");
             const std::vector<uint8_t>& in = c.transpose ? flip : first;
             bool ok = !writeTiffParallelWrapper(c.x, c.y, c.z, pc.c_str(), in.data(), c.bits, 0, 8, "wc", c.transpose, c.comp, fmt, c.tile, c.spp)
-                      && !writeTiffParallelWrapper(c.x, c.y, c.z, pf.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp);
+                      && !writeTiffParallelWrapper(c.x, c.y, c.z, pf.c_str(), in.data(), c.bits, 0, 8, "wf", c.transpose, c.comp, fmt, c.tile, c.spp);
+            // ("w": the directories first, but the classic layout on macOS)
+            const bool wSame = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pw.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp)
+#ifdef __APPLE__
+                               && readFileBytes(pw) == readFileBytes(pc);
+#else
+                               && readFileBytes(pw) == readFileBytes(pf);
+#endif
+            std::remove(pw.c_str());
             const std::string pl = dir + "/" + c.name + "-wl.tif";
 #ifdef _WIN32
             _putenv_s("CPPTIFF_COPY_DIRECTORIES", "0");
 #else
             setenv("CPPTIFF_COPY_DIRECTORIES", "0", 1);
 #endif
-            bool same = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pl.c_str(), in.data(), c.bits, 0, 8, "w", c.transpose, c.comp, fmt, c.tile, c.spp);
+            bool same = ok && !writeTiffParallelWrapper(c.x, c.y, c.z, pl.c_str(), in.data(), c.bits, 0, 8, "wf", c.transpose, c.comp, fmt, c.tile, c.spp);
 #ifdef _WIN32
             _putenv_s("CPPTIFF_COPY_DIRECTORIES", "");
 #else
@@ -1408,7 +1418,7 @@ int main(int argc, char** argv){
 #endif
             same = same && readFileBytes(pl) == readFileBytes(pf) && !readFileBytes(pf).empty();
             std::remove(pl.c_str());
-            // The layouts: "w" every directory before the first slice's data and
+            // The layouts: "wf" every directory before the first slice's data and
             // all the data after the last directory, "wc" each directory after its
             // slice's data
             auto layoutOf = [&](const std::string& f, bool& dirsFirst){
@@ -1462,8 +1472,8 @@ int main(int argc, char** argv){
             }
             std::remove(pc.c_str()); std::remove(pf.c_str());
             const std::string how = *link ? std::string(", linked ") + link + " at a time" : "";
-            if(ok && layout && same && appended) std::printf("PASS  %-16s both layouts%s\n", c.name, how.c_str());
-            else { std::printf("FAIL  %-16s both layouts%s  (read back=%d layout=%d same as libtiff's=%d appended=%d)\n", c.name, how.c_str(), (int)ok, (int)layout, (int)same, (int)appended); failures++; }
+            if(ok && layout && same && wSame && appended) std::printf("PASS  %-16s both layouts%s\n", c.name, how.c_str());
+            else { std::printf("FAIL  %-16s both layouts%s  (read back=%d layout=%d same as libtiff's=%d w as it should be=%d appended=%d)\n", c.name, how.c_str(), (int)ok, (int)layout, (int)same, (int)wSame, (int)appended); failures++; }
         }
     }
 #ifdef _WIN32
@@ -1477,9 +1487,10 @@ int main(int argc, char** argv){
     // slices that were finished: getTiffInfo's slices each read back as written,
     // libtiff walks no other directory, and every strip it finds is in the file.
     // Stacks of 2,000 slices of 64 x 64 (whose strips wait in the writer's
-    // queue) and of 120 of 512 x 512, LZW; mode "w" with its slices linked as it
-    // links them (1 MB at a time) and one at a time (CPPTIFF_LINK_SLICES=1).
-    // Mode "w"'s files then take two more slices with "a", after those left.
+    // queue) and of 120 of 512 x 512, LZW; mode "wf" (directories first, as
+    // "w" writes them but on macOS) with its slices linked as it links them
+    // (1 MB at a time) and one at a time (CPPTIFF_LINK_SLICES=1). Mode "wf"'s
+    // files then take two more slices with "a", after those left.
     {
         struct CS { const char* name; uint64_t x, y, z; };
         const CS csCases[] = {{"cut-tiny", 64, 64, 2000}, {"cut-big", 512, 512, 120}};
@@ -1489,17 +1500,17 @@ int main(int argc, char** argv){
         for(const CS& c : csCases)
             for(const char* how : {"w", "w1", "wc"}){
                 total++;
-                const std::string mode = how[1] == 'c' ? "wc" : "w";
+                const std::string mode = how[1] == 'c' ? "wc" : "wf";
                 if(how[1] == '1') setenv("CPPTIFF_LINK_SLICES", "1", 1);
                 else unsetenv("CPPTIFF_LINK_SLICES");
                 const std::string f = dir + "/" + c.name + "-" + how + ".tif";
                 std::string why;
                 uint64_t found = 0;
                 bool ok = true;
-                // (mode "w": two slices added with "a" to what is left, which
+                // (mode "wf": two slices added with "a" to what is left, which
                 // then holds them too, after the slices it held)
                 auto addTwo = [&](const std::string& when){
-                    if(mode != "w") return true;
+                    if(mode != "wf") return true;
                     std::vector<uint16_t> more(2*c.x*c.y);
                     for(uint64_t k = 0; k < 2; k++){
                         const std::vector<uint16_t> sl = cutSlice(c.x, c.y, found + k);
@@ -2397,6 +2408,108 @@ int main(int argc, char** argv){
                                (int)setup, (int)!a, (int)!af, (int)!b, (int)!bf); failures++; }
         }
     }
+
+#ifndef _WIN32
+    // ---- A child made by fork() reads and writes on the thread that forked, with the threads set for that
+    // thread (omp_set_num_threads, as the bindings' num_threads does). This thread reads with 4 threads first, so
+    // that GCC's OpenMP keeps a team for it, whose threads the child does not have: there a parallel region of
+    // more than one thread waited for them forever, so the library runs the forking thread's regions of more than
+    // one thread on a thread of the child's, which takes the caller's setting on (src/forksafety.h). Each child
+    // writes (the writer's region), reads the stack back (the 3D reader's), one slice (the 2D reader's), and
+    // reads through the older entry points; it is killed after 120 s if it hangs. On Linux its threads are
+    // counted: one at its start; after the write the forking thread, the child's thread for regions and the
+    // rest of the producers' team (one fewer than the threads when they fill every CPU); after the reads the
+    // forking thread, the child's thread and the rest of its team. With one thread everything stays on the
+    // forking thread, which starts none; with CPPTIFF_FORK_DIRECT=0 its regions of one thread take the child's
+    // thread too. The last child ends through exit(), which ends the child's thread with the library.
+    {
+        const uint64_t fx = 96, fy = 80, fz = 12, fn = fx*fy*fz;
+        std::vector<uint16_t> fd(fn);
+        for(uint64_t i = 0; i < fn; i++) fd[i] = (uint16_t)((i*31 + i/97) % 60000);
+        const std::string fp = dir + "/fork_parent.tif";
+        const int prevThreads = omp_get_max_threads();
+        omp_set_num_threads(4);
+        step("fork", "lzw", "write and read with 4 threads before the forks");
+        bool setup = !writeTiffParallelWrapper(fx, fy, fz, fp.c_str(), fd.data(), 16, 0, 0, "w", false, "lzw", 1, 0);
+        void* first = setup ? readTiffParallelWrapperNoXYFlip(fp.c_str(), {}) : nullptr;
+        setup = first && std::memcmp(first, fd.data(), fn*2) == 0;
+        free(first);
+        auto threadsNow = []{
+            int k = 0;
+#ifdef __linux__
+            if(DIR* d = opendir("/proc/self/task")){
+                while(const dirent* e = readdir(d)) if(e->d_name[0] != '.') k++;
+                closedir(d);
+            }
+#endif
+            return k;
+        };
+        struct ForkCase { int threads; bool direct, viaExit; };
+        const ForkCase forkCases[] = {{1, true, false}, {2, true, false}, {3, true, false}, {1, false, false}, {3, true, true}};
+        for(const ForkCase& fc : forkCases){
+            total++;
+            char what[96];
+            std::snprintf(what, sizeof what, "%d thread%s%s%s", fc.threads, fc.threads == 1 ? "" : "s",
+                          fc.direct ? "" : ", CPPTIFF_FORK_DIRECT=0", fc.viaExit ? ", ending through exit()" : "");
+            step("fork", "zstd", what);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            const pid_t pid = fork();
+            if(pid == 0){
+                int code = 9;
+                alarm(120);
+                if(fc.direct) unsetenv("CPPTIFF_FORK_DIRECT");
+                else setenv("CPPTIFF_FORK_DIRECT", "0", 1);
+                const int atStart = threadsNow();
+                omp_set_num_threads(fc.threads);
+                const std::string cp = dir + "/fork_child.tif";
+                const uint8_t wc = writeTiffParallelWrapper(fx, fy, fz, cp.c_str(), fd.data(), 16, 0, 0, "w", false, "zstd", 1, 0);
+                const int afterWrite = threadsNow();
+                void* all = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
+                const int afterRead = threadsNow();
+                void* one = readTiffParallelWrapperNoXYFlip(cp.c_str(), {5});
+                void* flip = readTiffParallelWrapper(cp.c_str(), {});
+                const std::vector<uint8_t> wantFlip = flipped((const uint8_t*)fd.data(), fx, fy, fz, 1, 2);
+                // (the older entry points: the 3D and 2D readers called directly, and the row-major writer)
+                std::vector<uint16_t> old3(fn), old2(fx*fy);
+                TiffInfo info;
+                const bool known = !getTiffInfo(cp.c_str(), info);
+                const uint8_t r3 = known ? readTiffParallel(fx, fy, fz, cp.c_str(), old3.data(), 16, 0, info.stripSize, 0) : 1;
+                const uint8_t r2 = known ? readTiffParallel2D(fx, fy, 1, cp.c_str(), old2.data(), 16, 7, info.stripSize, 0) : 1;
+                const uint8_t w2 = writeTiffParallel(fx, fy, fz, cp.c_str(), fd.data(), NULL, 16, 0, 0, "w", false, "lzw", 1, 0);
+                void* again = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
+                const int atEnd = threadsNow();
+                const bool data = all && one && flip && again && !r3 && !r2 && !w2
+                                  && std::memcmp(all, fd.data(), fn*2) == 0 && std::memcmp(one, fd.data() + 5*fx*fy, fx*fy*2) == 0
+                                  && std::memcmp(flip, wantFlip.data(), wantFlip.size()) == 0
+                                  && old3 == fd && std::memcmp(old2.data(), fd.data() + 7*fx*fy, fx*fy*2) == 0
+                                  && std::memcmp(again, fd.data(), fn*2) == 0;
+                // (a region of one thread takes the child's thread only with CPPTIFF_FORK_DIRECT=0; a write of
+                // one thread runs no region)
+                const int producers = fc.threads >= omp_get_num_procs() ? std::max(1, fc.threads - 1) : fc.threads;
+                const int wantWrite = fc.threads == 1 ? 1 : 1 + producers;
+                const int wantRead = fc.threads == 1 ? (fc.direct ? 1 : 2) : 1 + fc.threads;
+                code = wc ? 2 : !data ? 1 : 0;
+#ifdef __linux__
+                if(!code) code = atStart != 1 ? 5 : afterWrite != wantWrite ? 4 : afterRead != wantRead || atEnd != wantRead ? 3 : 0;
+#endif
+                if(code) std::fprintf(stderr, "    child (%s): write rc %d, data %d; %d threads at its start, %d after the write, %d after the read, %d at its end (1, %d, %d and %d expected)\n",
+                                      what, (int)wc, (int)data, atStart, afterWrite, afterRead, atEnd, wantWrite, wantRead, wantRead);
+                free(all); free(one); free(flip); free(again);
+                std::remove(cp.c_str());
+                std::fflush(stderr);
+                if(fc.viaExit) std::exit(code);
+                _exit(code);
+            }
+            int status = 0;
+            const bool ok = setup && pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            if(ok) std::printf("PASS  %-14s a forked child reads and writes with %s\n", "fork", what);
+            else { std::printf("FAIL  %-14s a forked child reads and writes with %s  (setup=%d, child's status %d)\n", "fork", what, (int)setup, status); failures++; }
+        }
+        omp_set_num_threads(prevThreads);
+        std::remove(fp.c_str());
+    }
+#endif
 
     std::printf("\n%d/%d round trips passed\n", total - failures, total);
     return failures ? 1 : 0;

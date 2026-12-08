@@ -914,6 +914,110 @@ def main():
         cpptiff.gpu_release_buffers()
         print(f"GPU reads and writes skipped: {gpu_why}")
 
+    # A child made by fork() (a multiprocessing pool's or a data loader's worker) reads and writes on the thread
+    # that forked with the threads num_threads gives it, or the process's default (here OMP_NUM_THREADS=3), after
+    # its parent read with 4 threads: GCC's OpenMP then keeps a team for the parent's thread, whose threads the
+    # child does not have, and there a read or write of more than one thread hung. The library runs the forking
+    # thread's parallel regions of more than one thread on a thread of the child's, which takes the caller's
+    # number of threads on; calls of one thread stay on the forking thread. Each child writes, reads the stack
+    # and one slice back, writes uncompressed, and reads a batch; it is killed after 120 s if it hangs. On Linux
+    # with GCC's OpenMP alone its threads are counted, one at its start, then after the write the forking thread,
+    # the child's thread for regions and the rest of the producers' team (one fewer than the threads when they
+    # fill every CPU), and after the read the forking thread, the child's thread and the rest of its team: 1 and
+    # 1 for num_threads 1 (no thread started at all), 5 after a read with 4 and 4 with the default of 3. With
+    # CPPTIFF_FORK_DIRECT=0 a read of one thread takes the child's thread too (2 threads).
+    if hasattr(os, "fork") and sys.platform != "win32":
+        import json
+        import shutil
+        import subprocess
+        fork_dir = tempfile.mkdtemp()
+        code = """
+import json, os, signal, sys, warnings
+import numpy as np, cpptiff
+d = sys.argv[1]
+def threads():
+    return len(os.listdir('/proc/self/task')) if sys.platform.startswith('linux') else 0
+a = (np.random.default_rng(5).random((24, 200, 180)) * 50000).astype(np.uint16)
+src = os.path.join(d, 'src.tif')
+cpptiff.write_tiff(src, a, compression='lzw', num_threads=1)
+res = {'parent': bool(np.array_equal(cpptiff.read_tiff(src, num_threads=4), a)
+                      and all(np.array_equal(b, a) for b in cpptiff.read_tiff_batch([src, src], num_threads=4)))}
+res['cpus'] = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+if sys.platform.startswith('linux'):
+    res['runtimes'] = sorted({os.path.basename(l.split()[-1]) for l in open('/proc/self/maps')
+                              if 'omp' in os.path.basename(l.split()[-1]) and '.so' in l})
+for n in (1, 4, None):
+    kw = {} if n is None else {'num_threads': n}
+    r, wr = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        out = 'no result'
+        try:
+            signal.alarm(120)
+            start = threads()
+            w = os.path.join(d, 'child.tif')
+            cpptiff.write_tiff(w, a, compression='zstd', **kw)
+            after_write = threads()
+            b = cpptiff.read_tiff(w, **kw)
+            after_read = threads()
+            good = np.array_equal(a, b) and np.array_equal(cpptiff.read_tiff(w, 5, **kw), a[5])
+            cpptiff.write_tiff(w, a, compression='none', **kw)
+            good = good and np.array_equal(cpptiff.read_tiff(w, **kw), a)
+            got = cpptiff.read_tiff_batch([src, (src, (2, 9))], **kw)
+            good = good and np.array_equal(got[0], a) and np.array_equal(got[1], a[2:9])
+            out = [start, after_write, after_read, bool(good)]
+        except BaseException as e:
+            out = repr(e)[:120]
+        os.write(wr, json.dumps(out).encode())
+        os._exit(0)
+    os.close(wr)
+    data = b''
+    while True:
+        part = os.read(r, 65536)
+        if not part:
+            break
+        data += part
+    os.close(r)
+    os.waitpid(pid, 0)
+    res[str(n)] = json.loads(data) if data else 'no answer (the child hung or died)'
+res['after'] = bool(np.array_equal(cpptiff.read_tiff(src, num_threads=4), a))
+print(json.dumps(res))
+"""
+
+        def forked(extra):
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith("CPPTIFF_FORK") and k not in ("OMP_DYNAMIC", "OMP_THREAD_LIMIT")}
+            env["OMP_NUM_THREADS"] = "3"
+            env.update(extra)
+            try:
+                child = subprocess.run([sys.executable, "-c", code, fork_dir], env=env, capture_output=True, text=True,
+                                       timeout=900)
+                return json.loads(child.stdout), child.stdout.strip() or child.stderr.strip()[-300:]
+            except (ValueError, subprocess.TimeoutExpired) as e:
+                return {}, repr(e)[:300]
+
+        for extra in ({}, {"CPPTIFF_FORK_DIRECT": "0"}):
+            got, seen = forked(extra)
+            label = "a forked child" + (", CPPTIFF_FORK_DIRECT=0" if extra else "")
+            check(got.get("parent") is True and got.get("after") is True, f"{label}: the parent's reads ({seen})")
+            cpus = got.get("cpus", 1)
+            # (the producers of a write: one fewer than its threads when they fill every CPU)
+            producers = lambda n: max(1, n - 1) if n >= cpus else n
+            # (counted only where every OpenMP runtime the process has mapped is GCC's)
+            counted = sys.platform.startswith("linux") and bool(got.get("runtimes")) and all("gomp" in r for r in got["runtimes"])
+            for key, n in (("1", 1), ("4", 4), ("None", 3)):
+                r = got.get(key)
+                if not check(isinstance(r, list) and len(r) == 4 and r[3] is True, f"{label}, num_threads={key}: {r!r} ({seen})"):
+                    continue
+                if counted:
+                    want = [1, 1, 2 if extra else 1] if n == 1 else [1, 1 + producers(n), 1 + n]
+                    check(r[:3] == want, f"{label}, num_threads={key}: {r[:3]} threads at its start, after the write and "
+                                         f"after the read, not {want} ({seen})")
+        shutil.rmtree(fork_dir, ignore_errors=True)
+
     if _failures:
         for f in _failures[:20]:
             print("FAIL:", f)

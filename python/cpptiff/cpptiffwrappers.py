@@ -161,6 +161,12 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     num_threads: the threads this call uses, as for read_tiff (the GIL is
     released while writing).
 
+    Every slice's directory goes at the start of the file, before the image
+    data, and a write cut short holds exactly the slices that were finished.
+    On macOS the file has the classic layout instead, each slice's directory
+    after its data: there, linking each finished slice made the write wait for
+    the disk at its end.
+
     data in GPU memory (a CuPy array, a PyTorch tensor on a CUDA device, or
     anything with __cuda_array_interface__) is written from the GPU: zstd strips
     are compressed there (with nvCOMP: pip install "cpp-tiff[gpu]"), and the file

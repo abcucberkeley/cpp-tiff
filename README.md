@@ -56,7 +56,7 @@ import cpptiff
 cpptiff.write_tiff('outputFilename.tif', im, 'zstd')
 cpptiff.write_tiff('tiledFilename.tif', im, tile=256)
 ````
-The writer puts every slice's directory at the start of the file, before the image data, so that a stack of many slices opens with one read of its directories instead of one read per slice: cold from network storage, a stack of 256 slices opened 67 to 101 times as fast and one of 10,000 slices 59 to 260 times (read whole, 5 to 17 times as fast), and stacks of many small slices are written faster too. It is the same TIFF to every reader: libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout. A write cut short holds exactly the slices that were finished. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'.)
+The writer puts every slice's directory at the start of the file, before the image data, so that a stack of many slices opens with one read of its directories instead of one read per slice: cold from network storage, a stack of 256 slices opened 67 to 101 times as fast and one of 10,000 slices 59 to 260 times (read whole, 5 to 17 times as fast), and stacks of many small slices are written faster too. It is the same TIFF to every reader: libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout. A write cut short holds exactly the slices that were finished. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'.) On macOS the writer writes the classic layout, because there linking each finished slice into the directories made the write wait for the disk at its end; the C++ and MATLAB writers put the directories first there in mode 'wf'.
 
 #### Write an RGB or RGBA tiff file
 ````
@@ -151,6 +151,20 @@ GPU reads and writes keep their GPU buffers (and pinned host memory) for the nex
 
 CPPTIFF_GPU_WRITE_PART_MB sets the most a write takes from the GPU at once (by default 256 MB, and for zstd about 6 strips for each of the GPU's multiprocessors, up to 2 GB: nvCOMP compresses a part's strips side by side)
 
+#### Processes made by fork()
+Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called. Give each worker num_threads (the CPUs divided among the workers, or 1 for workers that make many small reads): workers that each use every CPU make one another's calls several times slower. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too
+````
+import multiprocessing as mp
+import cpptiff
+
+def load(name):
+    return cpptiff.read_tiff(name, num_threads=4).mean()
+
+if __name__ == '__main__':
+    with mp.get_context('fork').Pool(8) as p:
+        means = p.map(load, ['a.tif', 'b.tif'])
+````
+
 ## CMake
 
 The C++ library can be compiled using the CMakeLists.txt file
@@ -216,7 +230,7 @@ im = rand(100,100,100);
 parallelWriteTiff('path/to/file.tif',im);
 ````
 
-The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds exactly the slices that were finished. 'wc' writes each directory after its slice's data, as cpp-tiff wrote 'w' before
+The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds exactly the slices that were finished. 'wc' writes each directory after its slice's data, as cpp-tiff wrote 'w' before. On macOS 'w' writes the classic layout, as 'wc' does, because there linking each finished slice made the write wait for the disk at its end; 'wf' puts the directories first there.
 ````
 parallelWriteTiff('path/to/file.tif',im,'w','zstd');
 parallelWriteTiff('path/to/tiled.tif',im,'w','lzw',256);

@@ -9,6 +9,7 @@
 #include <omp.h>
 #include "tiffio.h"
 #include "../src/helperfunctions.h"
+#include "forksafety.h"
 #include "lzwdecode.h"
 #include "pathutil.h"
 #include "tiffdirs.h"
@@ -837,6 +838,12 @@ static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const c
 }
 
 uint8_t readTiffParallelBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
+    // (in a child made by fork(), on the thread that forked: see forksafety.h)
+    if(cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr); });
+        return r;
+    }
     return readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr);
 }
 
@@ -1274,6 +1281,12 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
 // one in row order. Reports an error if a row still cannot be read rather than
 // leaving it unwritten.
 uint8_t readTiffParallel(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY, uint16_t compression){
+    // (in a child made by fork(), on the thread that forked: see forksafety.h)
+    if(cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr); });
+        return r;
+    }
     return readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr);
 }
 
@@ -1360,6 +1373,12 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
 
 
 uint8_t readTiffParallel2DBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
+    // (in a child made by fork(), on the thread that forked: see forksafety.h)
+    if(cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr); });
+        return r;
+    }
     return readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr);
 }
 
@@ -1605,6 +1624,12 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
 
 
 uint8_t readTiffParallel2D(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
+    // (in a child made by fork(), on the thread that forked: see forksafety.h)
+    if(cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr); });
+        return r;
+    }
     return readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr);
 }
 
@@ -1730,6 +1755,12 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
 
 uint8_t readTiffParallelImageJ(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
     (void)stripSize;
+    // (in a child made by fork(), on the thread that forked: see forksafety.h)
+    if(cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY); });
+        return r;
+    }
     return readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY);
 }
 
@@ -1799,6 +1830,19 @@ static uint8_t readTiffParallelInfoAt(const char* fileName, const TiffInfo &info
 	return err;
 }
 
+// readTiffParallelInfoAt for the readers below: in a child made by fork(), on the thread that forked, the read
+// runs on the child's thread for parallel regions (see forksafety.h), once for the whole read
+static uint8_t readTiffParallelInfoRegions(const char* fileName, const TiffInfo &info, const SliceOut &out, uint8_t flipXY,
+                                           uint64_t startSlice, uint64_t z)
+{
+	if(cpptiff_fork::needRegionThread()){
+		uint8_t r = 1;
+		cpptiff_fork::onRegionThread([&]{ r = readTiffParallelInfoAt(fileName, info, out, flipXY, startSlice, z); });
+		return r;
+	}
+	return readTiffParallelInfoAt(fileName, info, out, flipXY, startSlice, z);
+}
+
 void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange)
 {
 	TIFFSetWarningHandler(DummyHandler);
@@ -1815,7 +1859,7 @@ void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tif
 	}
 	// A failed read leaves part of the buffer unwritten, so report it instead of
 	// returning partial data. The reader has already printed why.
-	if(readTiffParallelInfoAt(fileName, info, SliceOut{tiff, nullptr}, flipXY, startSlice, z)){
+	if(readTiffParallelInfoRegions(fileName, info, SliceOut{tiff, nullptr}, flipXY, startSlice, z)){
 		if(allocated) free(tiff);
 		return NULL;
 	}
@@ -1842,7 +1886,7 @@ bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std:
 			return false;
 		}
 	}
-	return !readTiffParallelInfoAt(fileName, info, SliceOut{nullptr, slices.data()}, flipXY, startSlice, z);
+	return !readTiffParallelInfoRegions(fileName, info, SliceOut{nullptr, slices.data()}, flipXY, startSlice, z);
 }
 
 // One open and one walk of the directories for everything the read needs (it

@@ -1,8 +1,11 @@
 #!/bin/bash
 # The installed library exports none of its static C++ runtime (CMakeLists.txt's CPPTIFF_PRIVATE_RUNTIME), counted
-# by demangled name, and still exports the libtiff and zstd APIs, whose headers are installed, and cpp-tiff's own. A
-# Python module given second exports no C++ symbol at all (macOS, where setup.py links it with its entry point alone
-# exported). Linux and macOS.
+# by demangled name, and still exports the libtiff API, whose headers are installed, and cpp-tiff's own. On Linux it
+# also exports nothing of the zstd, libdeflate and zlib it bundles (CMakeLists.txt's --exclude-libs), whose names
+# another copy of them loaded into the same process could otherwise bind to; on macOS, where they cannot, they are
+# neither required nor checked. Nothing of the fork handling is exported, and on Linux no unique symbol (see below).
+# A Python module given second exports no C++ symbol at all (macOS, where setup.py links it with its entry point
+# alone exported). Linux and macOS.
 # usage: check_exports.sh <installed library> [<Python module>]
 set -u
 lib=$1; mod=${2:-}
@@ -23,6 +26,20 @@ for probe in 'std::exception::~exception()' 'virtual thunk to std::basic_ostream
              'typeinfo for char const*' '__cxa_throw'; do
     printf '%s\n' "$probe" | grep -qE "$runtime_re" || { echo "the runtime pattern misses $probe"; exit 1; }
 done
+# The names of the bundled zstd (its API, legacy decoders and the internals named like them; its few other global
+# names, such as COVER_* and divsufsort, are hidden with the rest of its archive but not matched here), libdeflate and
+# zlib (its API and the internals a static zlib leaves global), matched on the exported names as they are (C names, not mangled); the
+# check fails if the pattern misses one of these probes or takes one of the names that must stay exported
+bundled_re='^(ZSTD|HUF|FSE|ZBUFF|ZDICT|HIST_|POOL_|XXH|libdeflate_|deflate|inflate|crc32|adler32|compress|uncompress|zlib|zError|gz|ERR_getErrorString|get_crc_table|_tr_|zcalloc|zcfree|z_errmsg|_length_code|_dist_code)'
+for probe in ZSTD_compress ZSTD_decompressStream ZSTDv07_decompress ZSTDMT_initCStream HUF_decompress HUFv05_decompress \
+             FSE_decompress FSEv06_buildDTable ZBUFF_createCCtx ZBUFFv07_decompressContinue ZDICT_trainFromBuffer \
+             libdeflate_alloc_compressor deflate deflateInit_ inflate inflateEnd crc32 crc32_z adler32 compress2 \
+             uncompress zlibVersion zlibCompileFlags zError gzopen get_crc_table _tr_flush_block ERR_getErrorString; do
+    printf '%s\n' "$probe" | grep -qE "$bundled_re" || { echo "the bundled-library pattern misses $probe"; exit 1; }
+done
+for keep in TIFFOpen TIFFReadDirectory TIFFGetField _TIFFmalloc _Z11getTiffInfoPKc lzwEncode lzwDecode; do
+    printf '%s\n' "$keep" | grep -qE "$bundled_re" && { echo "the bundled-library pattern takes $keep"; exit 1; }
+done
 [ -f "$lib" ] || { echo "no library at $lib"; exit 1; }
 bad=0
 all=$(exports "$lib")
@@ -31,9 +48,29 @@ runtime=$(printf '%s\n' "$names" | grep -E "$runtime_re")
 n=$(printf '%s' "$runtime" | grep -c . || true)
 echo "$lib: $(printf '%s\n' "$all" | grep -c .) exports, $n of the C++ runtime"
 if [ "$n" -gt 0 ]; then printf '%s\n' "$runtime" | head -10; bad=1; fi
-for api in TIFFOpen TIFFReadDirectory ZSTD_compress ZSTD_decompress; do
+for api in TIFFOpen TIFFReadDirectory; do
     printf '%s\n' "$names" | grep -qx "$api" || { echo "$lib does not export $api"; bad=1; }
 done
+if [ "$(uname -s)" != Darwin ]; then
+    bundled=$(printf '%s\n' "$all" | grep -E "$bundled_re")
+    nb=$(printf '%s' "$bundled" | grep -c . || true)
+    echo "$lib: $nb exports of the bundled zstd, libdeflate and zlib"
+    if [ "$nb" -gt 0 ]; then printf '%s\n' "$bundled" | head -10; bad=1; fi
+fi
+# Nothing of the fork handling (src/forksafety.h) is exported, and on Linux no export is a "unique" symbol (GNU's
+# binding for the statics of inline functions and of templates): the loader keeps one object for all the libraries
+# of a process that export such a name, whatever -Bsymbolic says, so that a class of one name defined inline here
+# and in another library (cpp-zarr has the same fork handling) would be one object for both, of whichever layout
+forks=$(printf '%s\n' "$names" | grep -E 'cpptiff_fork|ForkSafety|RegionThread')
+nf=$(printf '%s' "$forks" | grep -c . || true)
+echo "$lib: $nf exports of the fork handling"
+if [ "$nf" -gt 0 ]; then printf '%s\n' "$forks" | head -10; bad=1; fi
+if [ "$(uname -s)" != Darwin ]; then
+    unique=$(readelf -W --dyn-syms "$lib" | awk '$5 == "UNIQUE" && $7 != "UND" {print $8}')
+    nu=$(printf '%s' "$unique" | grep -c . || true)
+    echo "$lib: $nu unique exports"
+    if [ "$nu" -gt 0 ]; then printf '%s\n' "$unique" | demangle | head -10; bad=1; fi
+fi
 # (cpp-tiff's own functions, found by their demangled names)
 for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper('; do
     printf '%s\n' "$names" | grep -q "^$api" || { echo "$lib does not export $api...)"; bad=1; }

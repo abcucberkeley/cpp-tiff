@@ -31,6 +31,7 @@
 #include "preparedwrite.h"
 #include "tiffio.h"
 #include "lzwencode.h"
+#include "forksafety.h"
 #include "helperfunctions.h"
 #include "parallelwritetiff.h"
 #include "pathutil.h"
@@ -69,6 +70,15 @@ static inline void gatherTile(uint8_t* tileBuf, const uint8_t* slice, int64_t x,
 // MATLAB arrays are column-major (y, x, z), so each strip or tile is
 // transposed into row-major order as it is prepared, instead of first copying
 // the whole volume. Blocks keep both the strided reads and the writes in cache.
+// A row of a block is copied 8 pixels at a time: copied one at a time, its 64
+// pixels made a loop whose end the branch predictor of Skylake nodes foresaw
+// or not depending on where the loop fell in the code: at one 64-byte offset
+// in four (repeating every 256 bytes) it mispredicted 1.6 times a row, and a
+// 1-thread write of an uncompressed MATLAB stack took 1.07 times as long
+// (1.8.0's LZW decoder change, which moved the later code by 64 bytes, put the
+// loop there). A loop of 8 is foreseen wherever it falls, and copies faster.
+// (On Apple's arm64 CPUs the loop of 8 made that write 1.05 times as long as
+// 1.7.3's, and the one-pixel loop was as fast as 1.7.3's, so they keep it.)
 template <typename T>
 static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64_t r0, uint64_t rows){
     const uint64_t B = 64;
@@ -79,7 +89,17 @@ static void transposeRows(T* out, const T* slice, uint64_t x, uint64_t y, uint64
             for(uint64_t r = rb; r < rEnd; r++){
                 T* o = out + r*x;
                 const T* in = slice + r0 + r;
+#if defined(__aarch64__) || defined(__arm64__)
                 for(uint64_t c = cb; c < cEnd; c++) o[c] = in[c*y];
+#else
+                uint64_t c = cb;
+                for(; c + 8 <= cEnd; c += 8){
+                    const T* p = in + c*y;
+                    o[c] = p[0]; o[c + 1] = p[y]; o[c + 2] = p[2*y]; o[c + 3] = p[3*y];
+                    o[c + 4] = p[4*y]; o[c + 5] = p[5*y]; o[c + 6] = p[6*y]; o[c + 7] = p[7*y];
+                }
+                for(; c < cEnd; c++) o[c] = in[c*y];
+#endif
             }
         }
     }
@@ -270,6 +290,15 @@ bool produceChunk(const WriteJob& j, uint64_t s, uint64_t c, Chunk* chunks, uint
     return true;
 }
 
+// The size of a page of the page cache
+static uint64_t pageBytes(){
+#ifndef _WIN32
+    const long p = sysconf(_SC_PAGESIZE);
+    if(p > 0) return (uint64_t)p;
+#endif
+    return 4096;
+}
+
 #ifndef _WIN32
 // File I/O for libtiff that batches writes (Linux and macOS). libtiff writes
 // each strip with a seek and a write, and each directory with about ten small
@@ -286,13 +315,20 @@ bool produceChunk(const WriteJob& j, uint64_t s, uint64_t c, Chunk* chunks, uint
 // (read once per filesystem) rather than fstatfs: on NFS fstatfs asks the
 // server (0.07-0.4 ms on the cluster's NFS, 1.3 ms over SSHFS), which every
 // compressed file written would pay.
+// (the filesystems looked up so far; the lock is held around fork(), so that a child never gets it locked by a
+// thread it does not have: see forksafety.h)
+struct NfsKnown {
+    std::mutex m;
+    std::vector<std::pair<dev_t, bool> > known;
+    NfsKnown(){ cpptiff_fork::guardAcrossFork(m); }
+};
+static NfsKnown nfsKnown;
 static bool onNfs(dev_t dev){
     // A filesystem on a disk (a block device) is not NFS, and needs no lookup:
     // NFS, like tmpfs and FUSE, has an anonymous device number (major 0).
     if(major(dev) != 0) return false;
-    static std::mutex m;
-    static std::vector<std::pair<dev_t, bool> > known;
-    std::lock_guard<std::mutex> g(m);
+    std::vector<std::pair<dev_t, bool> >& known = nfsKnown.known;
+    std::lock_guard<std::mutex> g(nfsKnown.m);
     for(const auto& k : known) if(k.first == dev) return k.second;
     bool nfs = false;
     if(FILE* f = fopen("/proc/self/mountinfo", "r")){
@@ -342,6 +378,16 @@ public:
         return true;
     }
     bool failed() const { return failed_; }
+    // Starts the early sending (on NFS) at the first page after off, not at
+    // the start of the file
+    void sendEarlyFrom(uint64_t off){
+#ifdef __linux__
+        const uint64_t page = pageBytes();
+        writebackFrom_ = std::max<uint64_t>(writebackFrom_, (off + page - 1)/page*page);
+#else
+        (void)off;
+#endif
+    }
 
     tmsize_t write(const void* data, tmsize_t size){
         if(size <= 0) return size;
@@ -514,8 +560,8 @@ private:
         base_ = end_;
         queued_ = 0;
 #ifdef __linux__
-        if(writebackStep_ && base_ - writebackFrom_ >= writebackStep_ && !onNfs(dev_)) writebackStep_ = 0;
-        if(writebackStep_ && base_ - writebackFrom_ >= writebackStep_){
+        if(writebackStep_ && base_ >= writebackFrom_ + writebackStep_ && !onNfs(dev_)) writebackStep_ = 0;
+        if(writebackStep_ && base_ >= writebackFrom_ + writebackStep_){
             // Only starts sending; a failure is still reported at close.
             sync_file_range(fd_, (off64_t)writebackFrom_, (off64_t)(base_ - writebackFrom_), SYNC_FILE_RANGE_WRITE);
             writebackFrom_ = base_;
@@ -674,7 +720,7 @@ public:
                 a = std::min<uint64_t>(a, where_[2*s + k]);
                 b = std::max<uint64_t>(b, where_[2*s + k] + chunks_*8);
             }
-        if(!put(tif, a, b)) return false;
+        if(!putPages(tif, a, b)) return false;
         a = UINT64_MAX; b = 0;
         for(uint64_t s = s0; s < s1; s++){
             const uint64_t at = s ? nextAt_[s - 1] : 8;
@@ -682,7 +728,7 @@ public:
             a = std::min<uint64_t>(a, at);
             b = std::max<uint64_t>(b, at + 8);
         }
-        return put(tif, a, b);
+        return putPages(tif, a, b);
     }
 private:
     // libtiff writes k directories into memory: meta_, and where each is
@@ -736,6 +782,21 @@ private:
         return TIFFGetSeekProc(tif)(h, (toff_t)a, SEEK_SET) == (toff_t)a
                && (uint64_t)TIFFGetWriteProc(tif)(h, (void*)&meta_[a], (tmsize_t)(b - a)) == b - a;
     }
+    // meta_[a, b) widened to whole pages of the page cache (but not past the
+    // directories and arrays), all of it as in meta_: the other slices' links
+    // and arrays there are in the file already or still 0. The NFS client
+    // keeps one written range per page, and a write into the page that does
+    // not touch that range first sends the page and waits for the server to
+    // commit the file (it widens a range to the whole page, but not always):
+    // the links of slices 1 MB apart are a directory apart, so a 430 MB LZW
+    // or zstd stack written by 24 threads to an NFS share sent 16-21 pages
+    // alone, each such link waiting 3-10 ms, and took 1.10-1.30 times as long
+    // as 1.7.3's; to VAST, 25-34 pages alone. Whole pages: none, and 0.98-1.01
+    // times as long as 1.7.3's there.
+    bool putPages(TIFF* tif, uint64_t a, uint64_t b) const {
+        static const uint64_t page = pageBytes();
+        return put(tif, a/page*page, std::min<uint64_t>((b + page - 1)/page*page, meta_.size()));
+    }
     std::vector<uint8_t> meta_;
     std::vector<uint64_t> where_;    // per slice: where in meta_ its offsets go, then its byte counts
     std::vector<uint64_t> ifdAt_;    // per slice: where its directory is
@@ -781,14 +842,29 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
     };
     // "w": a new file, every directory first; "wc": a new file of the old
     // layout, each slice's directory after its data; "a": slices added to a
-    // file, as "wc" writes them ("wf", the prototype's name, is "w")
+    // file, as "wc" writes them ("wf", the prototype's name, is "w"; on macOS
+    // "w" is "wc", and "wf" puts the directories first)
     if(strcmp(mode,"w") && strcmp(mode,"wc") && strcmp(mode,"wf") && strcmp(mode,"a")){
         report(std::string("mode \"")+mode+"\" is not supported. Use w, wc or a for mode type");
         failed = true;
         return 1;
     }
     const bool append = !strcmp(mode,"a");
+#ifdef __APPLE__
+    // (macOS: linking the finished slices writes into the directories at the
+    // start of the file while the data goes on at its end, and on APFS such a
+    // write far behind the end turned the kernel's write-behind off for the
+    // rest of the file (its cluster layer held the pages as for random writes
+    // instead), so that close sent all the data written after it and waited
+    // for the disk: 21-24 ms of a 184 MB write of 100 uncompressed slices,
+    // 7-12 ms of a zstd or LZW one, which took 1.7-2.0 and 1.05-1.14 times as
+    // long as 1.7.3's on an M2 Pro. Those pages written through mmap, with
+    // F_NOCACHE, followed by F_FLUSH_DATA, or from another thread waited for
+    // the disk as long, so "w" writes the classic layout there.)
+    const bool dirsFirst = !strcmp(mode,"wf");
+#else
     const bool dirsFirst = !strcmp(mode,"w") || !strcmp(mode,"wf");
+#endif
     // (directories first: the finished slices are linked once at least
     // kLinkBytes of their data has been written since the last link, and at the
     // end, so that slices of 1 MB or more are linked one by one: linked one at a
@@ -850,7 +926,16 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
     // the start of the file, and the data after it
     if(dirsFirst){
         if(!firstDirs.build(j.nSlices, j.chunksPerSlice, j.tileSize != 0, setTags, what)) err = 1;
-        else if(!firstDirs.writeAll(tif)){ err = 1; what = "the directories could not be written (disk full or I/O error?)"; }
+        else{
+#ifndef _WIN32
+            // (their pages are written again by every link, so they are sent
+            // at the close: sent with the first 16 MB, a page that a link came
+            // to while it was on its way held the link back 4-43 ms on an NFS
+            // share)
+            io.sendEarlyFrom(firstDirs.dataStart());
+#endif
+            if(!firstDirs.writeAll(tif)){ err = 1; what = "the directories could not be written (disk full or I/O error?)"; }
+        }
         dataAt = linkedAt = firstDirs.dataStart();
     }
     for(uint64_t s = 0; s < j.nSlices && !err; s++){
@@ -1078,6 +1163,18 @@ uint8_t writeJob(const WriteJob& j, const char* fileName, const char* mode, int 
     return err;
 }
 
+// writeJob for the public functions: in a child made by fork(), on the thread that forked, a job that runs the
+// producers' parallel region (the writer's only one) runs on the child's thread for parallel regions (see
+// forksafety.h)
+uint8_t writeJobRegions(const WriteJob& j, const char* fileName, const char* mode, int threads){
+    if(threads > 1 && !j.direct() && cpptiff_fork::needRegionThread()){
+        uint8_t r = 1;
+        cpptiff_fork::onRegionThread([&]{ r = writeJob(j, fileName, mode, threads); });
+        return r;
+    }
+    return writeJob(j, fileName, mode, threads);
+}
+
 // Rows per strip when the caller passes 0. Each strip is compressed by one
 // thread, so 512-row strips left most cores idle on a 2D image (16 strips
 // for 8k x 8k). So strips stay at 512 rows unless the write would have fewer
@@ -1157,14 +1254,14 @@ uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, 
     (void)tiffOld; (void)transpose;   // tiff is already row-major
     WriteJob j;
     if(makeJob(j, x, y, z, tiff, bits, startSlice, stripSize, false, compression, sampleFormat, tileSize, samples)) return 1;
-    return writeJob(j, fileName, mode, omp_get_max_threads());
+    return writeJobRegions(j, fileName, mode, omp_get_max_threads());
 }
 
 // data is row-major (z, y, x[, c]), or column-major MATLAB order (y, x[, c], z) when transpose.
 uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
     WriteJob j;
     if(makeJob(j, x, y, z, data, bits, startSlice, stripSize, transpose, compression, sampleFormat, tileSize, samples)) return 1;
-    return writeJob(j, fileName, mode, omp_get_max_threads());
+    return writeJobRegions(j, fileName, mode, omp_get_max_threads());
 }
 
 uint8_t writeTiffParallelHelper(const char* fileName, const void* tiffOld, uint64_t bits, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t startSlice, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples)

@@ -13,6 +13,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The wheels take their license files from python/ (setuptools takes none from outside the project folder), so
+  # python/ holds copies of the repository's own, which must not drift from them
+  license-copies:
+    name: License files in python/ match the root's
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the copies
+        run: cmp LICENSE python/LICENSE && cmp THIRD_PARTY_NOTICES.md python/THIRD_PARTY_NOTICES.md && diff -r licenses python/licenses
+
   cpp-python:
     name: C++ and Python (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -72,9 +83,9 @@ jobs:
           esac
           bash .github/scripts/check_build_paths.sh "$PWD" "$LIB" "$PWD/build"
 
-      # The installed library exports none of its static C++ runtime, and still the libtiff and zstd
-      # APIs (see the script)
-      - name: No C++ runtime in the library's exports
+      # The installed library exports none of its static C++ runtime, on Linux none of the zstd, libdeflate and
+      # zlib it bundles either, and still the libtiff API (see the script)
+      - name: The library's exports
         if: runner.os != 'Windows'
         run: |
           case "$RUNNER_OS" in
