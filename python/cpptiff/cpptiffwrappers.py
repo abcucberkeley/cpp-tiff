@@ -119,10 +119,17 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     or anything with __cuda_array_interface__. The strips' stored bytes are then
     read, copied to the GPU and decompressed there (zstd and deflate with nvCOMP,
     LZW with cpp-tiff's own GPU decoder, or on the CPU with CPPTIFF_GPU_LZW=0;
-    other codecs on the CPU), with the GPU work on stream (a PyTorch or
-    CuPy stream, or a CUDA stream handle; by default the default stream), done
-    when this returns. gpu=True returns a new CuPy array read that way. Needs an
-    NVIDIA GPU and nvCOMP (pip install "cpp-tiff[gpu]"); see gpu_available().
+    other codecs on the CPU; without nvCOMP, zstd and deflate on the CPU too),
+    with the GPU work on stream (a PyTorch or CuPy stream, or a CUDA stream
+    handle), after the work queued there before, and done when this returns. By
+    default stream is the current stream of out's library: PyTorch's on the
+    tensor's device for a tensor, CuPy's on the array's device for a CuPy array
+    and for gpu=True; for other GPU memory the stream its
+    __cuda_array_interface__ names (version 3's 'stream': 1 the legacy default
+    stream, 2 the per-thread default stream), and the default stream when it
+    names none. gpu=True returns a new CuPy array read that way. Needs an NVIDIA
+    GPU and its driver; nvCOMP (pip install "cpp-tiff[gpu]") decompresses zstd
+    and deflate on the GPU. See gpu_available().
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -172,10 +179,12 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     anything with __cuda_array_interface__) is written from the GPU: zstd strips
     are compressed there (with nvCOMP: pip install "cpp-tiff[gpu]"), and the file
     reads as the CPU writer's (LZW and uncompressed files are the CPU writer's,
-    byte for byte). The GPU work goes on stream (a PyTorch or CuPy stream, or a
-    CUDA stream handle; by default the current stream of the data's library,
-    where the work that made the data most likely went), after the work queued
-    there before, and is done when this returns.
+    byte for byte; without nvCOMP zstd strips are compressed on the CPU). The GPU
+    work goes on stream (a PyTorch or CuPy stream, or a CUDA stream handle; by
+    default the current stream of the data's library, on the data's device,
+    where the work that made the data most likely went, or for other GPU memory
+    the stream its __cuda_array_interface__ names, as for read_tiff), after the
+    work queued there before, and is done when this returns.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -284,7 +293,9 @@ def read_tiff_batch(requests, num_threads=None, order='C', gpu=False, stream=Non
     # least one, at most all of them), and as many reads as the threads allow run
     # at once.
     # With gpu=True, or GPU memory as outs (see read_tiff), the batch goes to the GPU
-    # together, which decompresses all of its strips at once, on stream.
+    # together, which decompresses all of its strips at once, on stream: by default
+    # the first out's stream as read_tiff picks it (CuPy's current stream for
+    # gpu=True), after which the work on the other outs' streams is waited for.
     order = _order(order)
     reqs = []
     for r in requests:
@@ -402,6 +413,52 @@ def _stream_handle(stream):
     raise TypeError(f'stream must be a PyTorch or CuPy stream, or a CUDA stream handle, not {stream!r}')
 
 
+def _cai_stream(a):
+    # The stream __cuda_array_interface__ (version 3 and later) names for GPU memory a, whose work the consumer must
+    # order its own after: a handle, 1 the legacy default stream, 2 the per-thread default stream (which the driver
+    # API takes as they are); None when it names none
+    cai = getattr(a, '__cuda_array_interface__', None)
+    if not cai or cai.get('version', 0) < 3:
+        return None
+    st = cai.get('stream')
+    if st is None:
+        return None
+    if isinstance(st, bool) or not isinstance(st, int) or st == 0:
+        raise ValueError(f"__cuda_array_interface__ names stream {st!r}: it must be None, 1, 2 or a stream's handle, not 0")
+    return st
+
+
+def _stream_of(a):
+    # The stream the work on GPU memory a goes after, by default: a stream object of its library (PyTorch's current
+    # stream on the tensor's device, CuPy's on the array's device), or a handle (what its __cuda_array_interface__
+    # names), or None (the default stream)
+    module = type(a).__module__.split('.')[0]
+    if module == 'torch':
+        import torch
+        return torch.cuda.current_stream(a.device)
+    if module == 'cupy':
+        import cupy
+        with a.device:
+            return cupy.cuda.get_current_stream()
+    return _cai_stream(a)
+
+
+def _same_stream(h1, h2):
+    # (0 and 1 are both the legacy default stream)
+    return (h1 or 1) == (h2 or 1)
+
+
+def _wait_stream(a, stream):
+    # The work queued for GPU memory a done (its library's stream waited for), where the call's GPU work goes on another
+    # stream; a stream only __cuda_array_interface__ names cannot be waited for from here
+    module = type(a).__module__.split('.')[0]
+    if module in ('torch', 'cupy'):
+        stream.synchronize()
+    else:
+        raise ValueError('outs whose __cuda_array_interface__ names different streams: read them in batches of one stream, '
+                         'or pass stream= (and order the outs\' work before it yourself)')
+
+
 _nvcomp_looked = False
 
 
@@ -438,8 +495,10 @@ def _find_nvcomp():
 
 
 def gpu_available():
-    """(True, '') when reads into GPU memory can run here; (False, why) when not (no NVIDIA driver or GPU, no
-    nvCOMP: pip install "cpp-tiff[gpu]")"""
+    """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU and a driver
+    that works (it is started, so a child made by fork() after this call cannot use the GPU); (False, why) when not.
+    nvCOMP (pip install "cpp-tiff[gpu]") is not needed for this: GPU reads and writes load it when they first have
+    zstd or deflate strips to decompress, or zstd strips to compress, and without it do those on the CPU."""
     _find_nvcomp()
     return pybind11_gpu_available()
 
@@ -468,6 +527,14 @@ def _read_gpu(requests, order, num_threads, stream):
         elif _cuda_array(out) is None:
             raise TypeError('out must be GPU memory for a read into GPU memory (a CuPy array, a PyTorch CUDA tensor, ...)')
         outs.append(out)
+    if stream is None:
+        # (the first out's stream, or CuPy's current stream for a new array; the others' work waited for first)
+        stream = _stream_of(outs[0])
+        h = _stream_handle(stream)
+        for out in outs[1:]:
+            other = _stream_of(out)
+            if other is not None and not _same_stream(_stream_handle(other), h):
+                _wait_stream(out, other)
     reqs = []
     for (file_name, z_range, _), out in zip(requests, outs):
         ptr, typestr, shape, c, f = _cuda_array(out)
@@ -481,15 +548,16 @@ def _read_gpu(requests, order, num_threads, stream):
 
 
 def _current_stream(a):
-    # The current stream of GPU data's library (PyTorch's on the tensor's device, or CuPy's), which the work that
-    # made the data most likely went on; None (the default stream) for other data
+    # The current stream of GPU data's library (PyTorch's on the tensor's device, or CuPy's on the array's), which the
+    # work that made the data most likely went on; None (the default stream) for other data
     module = type(a).__module__.split('.')[0]
     if module == 'torch':
         import torch
         return torch.cuda.current_stream(a.device)
     if module == 'cupy':
         import cupy
-        return cupy.cuda.get_current_stream()
+        with a.device:
+            return cupy.cuda.get_current_stream()
     return None
 
 
@@ -516,7 +584,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
     # write_tiff of GPU memory (see write_tiff)
     _find_nvcomp()
     if stream is None:
-        stream = _current_stream(data)
+        stream = _stream_of(data)
     _, typestr, shape, c, f = _cuda_array(data, 'data')
     if typestr[0] == '>' and type(data).__module__.split('.')[0] == 'cupy':
         data = data.astype(data.dtype.newbyteorder('='))
