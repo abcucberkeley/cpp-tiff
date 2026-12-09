@@ -27,8 +27,9 @@
 // CUDA, CUDA cannot be used: the reads fail and say so.
 //
 // Environment variables: CPPTIFF_NVCOMP_LIBRARY (nvCOMP's library file); CPPTIFF_GPU_TIMEOUT (seconds a
-// read waits for the GPU before it fails, 0 for no limit; by default 30 plus 1 per 50 MB: nvCOMP can hang
-// on damaged data); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
+// read waits for each part's GPU work before it fails, counted from when the work the caller queued on its
+// stream before the call is done, 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
+// nvCOMP can hang on damaged data); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
 // stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
@@ -71,8 +72,10 @@ struct GpuTiffRead {
 // (y, x[, c], z) as MATLAB has it, with the GPU work on stream (a CUstream / cudaStream_t, nullptr for the
 // default stream, CU_STREAM_PER_THREAD for the calling thread's) after the work queued on it before, and returns
 // once it is done: 0, or 1 with the reason in errString. After an error too none of its GPU work writes into the
-// outputs once it has returned, unless waiting for that work timed out (CPPTIFF_GPU_TIMEOUT; its buffers are then
-// never reused): the time includes waiting behind the work the caller queued on stream before the call. threads: the host
+// outputs once it has returned, unless waiting for that work timed out (CPPTIFF_GPU_TIMEOUT, which does not count
+// waiting behind the work the caller queued on stream before the call): then errString starts with "the GPU did not
+// finish this read within CPPTIFF_GPU_TIMEOUT (<n> s); its work may still write into out", and the outputs must be
+// kept alive and not reused (the read's buffers are set aside for good). threads: the host
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.

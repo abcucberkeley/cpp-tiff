@@ -129,7 +129,10 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     stream, 2 the per-thread default stream), and the default stream when it
     names none. gpu=True returns a new CuPy array read that way. Needs an NVIDIA
     GPU and its driver; nvCOMP (pip install "cpp-tiff[gpu]") decompresses zstd
-    and deflate on the GPU. See gpu_available().
+    and deflate on the GPU. See gpu_available(). An error that starts with "the
+    GPU did not finish this read within CPPTIFF_GPU_TIMEOUT" (seconds of the
+    read's own GPU work, by default 30 plus 1 per 50 MB) means that its work may
+    still write into out: keep out alive and do not reuse it.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -184,7 +187,9 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     default the current stream of the data's library, on the data's device,
     where the work that made the data most likely went, or for other GPU memory
     the stream its __cuda_array_interface__ names, as for read_tiff), after the
-    work queued there before, and is done when this returns.
+    work queued there before, and is done when this returns. An error that
+    starts with "the GPU did not finish this write within CPPTIFF_GPU_TIMEOUT"
+    means that its GPU work may still read the data: keep it alive and unchanged.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -295,7 +300,9 @@ def read_tiff_batch(requests, num_threads=None, order='C', gpu=False, stream=Non
     # With gpu=True, or GPU memory as outs (see read_tiff), the batch goes to the GPU
     # together, which decompresses all of its strips at once, on stream: by default
     # the first out's stream as read_tiff picks it (CuPy's current stream for
-    # gpu=True), after which the work on the other outs' streams is waited for.
+    # gpu=True), after which the work on the other outs' streams is waited for. On an
+    # error that starts with "the GPU did not finish this read within
+    # CPPTIFF_GPU_TIMEOUT", keep the outs alive and do not reuse them (see read_tiff).
     order = _order(order)
     reqs = []
     for r in requests:

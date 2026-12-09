@@ -163,15 +163,31 @@ void releaseBuffers(const Api* a){
     }
 }
 
-void waitFor(const Api* a, CUevent ev, double timeout, const char* what){
-    const auto t0 = std::chrono::steady_clock::now();
+std::string timeoutText(const char* what, double timeout){
+    char t[64];
+    std::snprintf(t, sizeof t, "%g", timeout);
+    const bool read = !std::strcmp(what, "read");
+    return std::string("the GPU did not finish this ")+what+" within CPPTIFF_GPU_TIMEOUT ("+t+" s); its work may still "+
+           (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
+           what+"'s GPU buffers are set aside, never to be used again; damaged data can make nvCOMP hang)";
+}
+
+void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after){
+    const std::string gpuWhat = std::string("GPU ")+what;
+    auto t0 = std::chrono::steady_clock::now();
+    bool started = after == nullptr;
     for(;;){
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0) return;
-        if(r != 600 /* CUDA_ERROR_NOT_READY */) ck(a, r, what);
-        if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout)
-            throw Fail(std::string(what)+": the GPU did not finish within "+std::to_string((long long)timeout)+
-                       " s (damaged data can make nvCOMP hang; CPPTIFF_GPU_TIMEOUT sets the limit)");
+        if(r != 600 /* CUDA_ERROR_NOT_READY */) ck(a, r, gpuWhat.c_str());
+        // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
+        if(!started){
+            const CUresult q = a->cuEventQuery(after);
+            if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
+            else if(q != 600) ck(a, q, gpuWhat.c_str());
+        }
+        else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout)
+            throw Fail(timeoutText(what, timeout));
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }

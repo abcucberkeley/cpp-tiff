@@ -695,6 +695,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     double tInfo = 0, tPlan = 0, tFill = 0, tWait = 0, tCpu = 0;
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
     size_t nParts = 0;
+    // (set when GPU work of the call's may still be running as it returns: its error then says so first)
+    bool timedOut = false;
+    double timeoutUsed = 0;
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -809,36 +812,39 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         uint64_t totalBytes = 0;
         for(const auto &q : rs) totalBytes += q.bytes;
         const double timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
+        timeoutUsed = timeout;
 
+        // (the caller's work on its stream before the call, which the slots' streams wait for, and which the timeout does
+        // not count: see waitFor; made before the slots, which wait for it as the call ends)
+        CUevent callerDone = nullptr;
+        ck(a, a->cuEventCreate(&callerDone, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
+        struct EventGone { const Api* a; CUevent e; ~EventGone(){ a->cuEventDestroy(e); } } callerGone{a, callerDone};
         Slot* slots[2] = {&takeSlot(c), &takeSlot(c)};
         // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
         // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
         // on each stream now is waited for (as long as a read waits for the GPU); a slot whose work does not finish then,
-        // or that already timed out, is never reused.
+        // or that already timed out, is never reused, and the call's error says so (timedOut).
         bool ended = false;
         struct Give {
-            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout;
+            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout; CUevent after; bool &timedOut;
             ~Give(){
                 for(int k = 0; k < 2; k++){
                     Slot &sl = *s[k];
                     if(!ended && !sl.lost && sl.stream && sl.done){
-                        if(a->cuEventRecord(sl.done, sl.stream)) sl.lost = true;
+                        if(a->cuEventRecord(sl.done, sl.stream)){ sl.lost = true; timedOut = true; }
                         else{
-                            try{ waitFor(a, sl.done, timeout, "GPU read"); }
-                            catch(...){ sl.lost = true; }
+                            try{ waitFor(a, sl.done, timeout, "read", after); }
+                            catch(...){ sl.lost = true; timedOut = true; }
                         }
                     }
-                    else if(sl.done && a->cuEventQuery(sl.done) != 0) sl.lost = true;
+                    else if(sl.done && a->cuEventQuery(sl.done) != 0){ sl.lost = true; timedOut = true; }
                     giveSlot(c, sl);
                 }
             }
-        } give{a, c, slots, ended, timeout};
+        } give{a, c, slots, ended, timeout, callerDone, timedOut};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
-        CUevent callerDone = nullptr;
-        ck(a, a->cuEventCreate(&callerDone, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
-        struct EventGone { const Api* a; CUevent e; ~EventGone(){ a->cuEventDestroy(e); } } callerGone{a, callerDone};
         ck(a, a->cuEventRecord(callerDone, s), "cuEventRecord");
         for(Slot* sl : slots){
             if(!sl->stream) ck(a, a->cuStreamCreate(&sl->stream, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
@@ -856,7 +862,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             if(inSlot[k] < 0) return;
             Slot &sl = *slots[k];
             const auto tw = std::chrono::steady_clock::now();
-            try{ waitFor(a, sl.done, timeout, "GPU read"); }
+            try{ waitFor(a, sl.done, timeout, "read", callerDone); }
             catch(...){ sl.lost = true; throw; }
             tWait += secondsSince(tw);
             const uint32_t bad = reinterpret_cast<const uint32_t*>(sl.small)[0];
@@ -1092,18 +1098,19 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                          "Info %.3f s, plan %.3f s, host reads and decoding %.3f s, waiting for the GPU %.3f s, CPU reads %.3f s; %.3f s in "
                          "all\n", reads.size(), nParts, bRaw/1e6, bGpu/1e6, bGpuOut/1e6, bLzw/1e6, bLzwOut/1e6, bHost/1e6, (size_t)nCpu,
                          tInfo, tPlan, tFill, tWait, tCpu, secondsSince(tStart));
+        return 0;
     }
     catch(const Fail &e){
         errString = e.what();
-        return 1;
     }
     catch(const std::bad_alloc&){
         errString = "Not enough host memory for the GPU read";
-        return 1;
     }
     catch(const std::exception &e){
         errString = std::string("GPU read: ")+e.what();
-        return 1;
     }
-    return 0;
+    // (GPU work that may still write into the outputs: said first, whatever the error was)
+    const std::string tt = timeoutText("read", timeoutUsed);
+    if(timedOut && errString.compare(0, 40, tt, 0, 40)) errString = tt+": "+errString;
+    return 1;
 }

@@ -32,7 +32,9 @@ bool gpuWriteTiffAvailable(std::string &why);
 // (mode "w", "wc" or "a", as for writeTiffParallelWrapper), compressed as compression says ("lzw", "zstd" or
 // "none"), in strips (tileSize 0) or tiles of tileSize pixels, with the GPU work on stream (a CUstream /
 // cudaStream_t, nullptr for the default stream) after the work queued on it before; returns once the file is
-// written: 0, or 1 with the reason in errString. threads: the host threads that compress strips nvCOMP does
+// written: 0, or 1 with the reason in errString. When waiting for its GPU work timed out (CPPTIFF_GPU_TIMEOUT, as for
+// reads), errString starts with "the GPU did not finish this write within CPPTIFF_GPU_TIMEOUT (<n> s); its work may
+// still read the data": keep the data alive and unchanged then. threads: the host threads that compress strips nvCOMP does
 // not (0: the call's threads, as for writeTiffParallelWrapper). A tiled write is copied to the host whole and
 // written by the CPU writer.
 uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,

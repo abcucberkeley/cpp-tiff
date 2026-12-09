@@ -93,8 +93,15 @@ void giveSlot(Ctx &c, Slot &s);
 WriteSlot& takeWriteSlot(Ctx &c);
 void giveWriteSlot(Ctx &c, WriteSlot &s);
 
-// Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit)
-void waitFor(const Api* a, CUevent ev, double timeout, const char* what);
+// Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText; with after, the
+// clock starts once after has completed (the caller's work queued before the call: only the call's own work is timed).
+// what: "read" or "write".
+void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after = nullptr);
+
+// The error of a read or write ("read", "write") whose GPU work did not finish within timeout seconds: it starts with
+// "the GPU did not finish this <what> within CPPTIFF_GPU_TIMEOUT (<timeout> s); its work may still write into out" (a
+// write: "read the data")
+std::string timeoutText(const char* what, double timeout);
 
 // The seconds a GPU read or write waits for the GPU before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt when it
 // is unset or empty, and also, with a warning, when it is not a number of seconds of 0 or more
