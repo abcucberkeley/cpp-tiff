@@ -30,11 +30,6 @@ TIFF* tiffOpenPath(const char* path, const char* mode){
     return wide.empty() ? TIFFOpen(path, mode) : TIFFOpenW(wide.c_str(), mode);
 }
 
-FILE* fopenPath(const char* path, const char* mode){
-    const std::wstring wide = widePath(path), wideMode = widePath(mode);
-    return wide.empty() ? fopen(path, mode) : _wfopen(wide.c_str(), wideMode.c_str());
-}
-
 bool folderExistsPath(const char* path){
     const std::wstring wide = widePath(path);
     struct _stat64 info;
@@ -56,10 +51,6 @@ bool fileSizePath(const char* path, uint64_t &size){
 #else
 TIFF* tiffOpenPath(const char* path, const char* mode){
     return TIFFOpen(path, mode);
-}
-
-FILE* fopenPath(const char* path, const char* mode){
-    return fopen(path, mode);
 }
 
 bool folderExistsPath(const char* path){

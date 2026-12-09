@@ -8,7 +8,7 @@ A Python version of cpp-tiff is available through pip
 ### Prerequisites
 
 #### Python
-1. Python version 3.9-3.14
+1. Python version 3.9-3.15
 
 #### OS
 Linux: All Linux distros made within the past 10 years should work

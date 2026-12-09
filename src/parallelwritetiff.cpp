@@ -331,7 +331,7 @@ static bool onNfs(dev_t dev){
     std::lock_guard<std::mutex> g(nfsKnown.m);
     for(const auto& k : known) if(k.first == dev) return k.second;
     bool nfs = false;
-    if(FILE* f = fopen("/proc/self/mountinfo", "r")){
+    if(FILE* f = fopen("/proc/self/mountinfo", "re")){
         char line[4096], type[64];
         unsigned maj, mnr;
         while(fgets(line, sizeof line, f)){
@@ -357,7 +357,8 @@ public:
     BatchedFile(bool stable, bool compressed) : stable_(stable), compressed_(compressed) {}
     ~BatchedFile(){ if(fd_ >= 0) ::close(fd_); }
     bool open(const char* fileName, bool append){
-        fd_ = ::open(fileName, O_RDWR | O_CREAT | (append ? 0 : O_TRUNC), 0666);
+        // (close-on-exec: a program another thread starts while the file is written does not inherit it)
+        fd_ = ::open(fileName, O_RDWR | O_CREAT | O_CLOEXEC | (append ? 0 : O_TRUNC), 0666);
         struct stat st;
         if(fd_ < 0 || fstat(fd_, &st) != 0) return false;
         base_ = end_ = (uint64_t)st.st_size;
@@ -1031,7 +1032,7 @@ bool dataNodeCpus(const uint8_t* p, uint64_t bytes, cpu_set_t& cpus){
     if(!seen) return false;
     char path[64];
     snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", (int)(std::max_element(counts, counts + 64) - counts));
-    FILE* f = fopen(path, "r");
+    FILE* f = fopen(path, "re");
     if(!f) return false;
     char list[4096];
     const size_t n = fread(list, 1, sizeof list - 1, f);
