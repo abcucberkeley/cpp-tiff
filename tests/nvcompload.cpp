@@ -1,5 +1,5 @@
 // How GPU reads find nvCOMP, in a process of their own each (Linux): nvcompLoadTest <mode> <fake nvCOMP library> <dir>
-// refused:  only a library that calls itself nvCOMP 4.0.0 is a candidate: gpuNvcompVersion refuses it and says so.
+// refused:  only a library that calls itself nvCOMP 4.0.0 is a candidate: gpuTiffNvcompVersion refuses it and says so.
 // fallback: that library first (gpuReadTiffSetNvcompLibrary), then CPPTIFF_NVCOMP_LIBRARY's: the first is refused and
 //           closed, and the second used.
 // note:     no nvCOMP (CPPTIFF_NVCOMP_LIBRARY names no file): an LZW GPU read prints nothing, and two zstd GPU reads
@@ -28,7 +28,7 @@ int main(int argc, char** argv){
     if(mode == "refused"){
         unsetenv("CPPTIFF_NVCOMP_LIBRARY");
         gpuReadTiffSetNvcompLibrary(fake);
-        const bool ok = gpuNvcompVersion(version, why);
+        const bool ok = gpuTiffNvcompVersion(version, why);
         if(ok){ std::printf("nvCOMP load test refused skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
         const bool good = why.find("4.0.0") != std::string::npos && why.find("5 or 6") != std::string::npos;
         std::printf("%s  refused: %s\n", good ? "ok  " : "FAIL", why.c_str());
@@ -37,14 +37,14 @@ int main(int argc, char** argv){
     if(mode == "fallback"){
         if(realPath.empty()){ std::printf("nvCOMP load test fallback skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
         gpuReadTiffSetNvcompLibrary(fake);
-        const bool ok = gpuNvcompVersion(version, why);
+        const bool ok = gpuTiffNvcompVersion(version, why);
         const bool good = ok && (version[0] == '5' || version[0] == '6');
         std::printf("%s  fallback: %s\n", good ? "ok  " : "FAIL", ok ? version.c_str() : why.c_str());
         return good ? 0 : 1;
     }
     if(mode == "note"){
         setenv("CPPTIFF_NVCOMP_LIBRARY", (dir + "/no_such_libnvcomp.so.6").c_str(), 1);
-        if(gpuNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
+        if(gpuTiffNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
         const Api* A = api(&why);
         CUdevice dev = 0; CUcontext ctx = nullptr; CUdeviceptr d = 0;
         const uint64_t x = 300, y = 200, z = 3;

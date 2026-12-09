@@ -635,7 +635,7 @@ bool gpuReadTiffAvailable(std::string &why){
     return true;
 }
 
-bool gpuNvcompVersion(std::string &version, std::string &why){
+bool gpuTiffNvcompVersion(std::string &version, std::string &why){
     version.clear();
     why.clear();
     const Api* a = api(&why);
@@ -649,7 +649,7 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path){
     setNvcompLibrary(path);
 }
 
-void gpuReleaseBuffers(){
+void gpuReleaseTiffBuffers(){
     // (no GPU read or write has loaded the driver: nothing was kept)
     if(const Api* a = apiIfLoaded()) releaseBuffers(a);
 }

@@ -79,9 +79,15 @@ if [ "$(uname -s)" != Darwin ]; then
     if [ "$nu" -gt 0 ]; then printf '%s\n' "$unique" | demangle | head -10; bad=1; fi
 fi
 # (cpp-tiff's own functions, found by their demangled names)
-for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper(' 'gpuReadTiff(' 'gpuWriteTiff(' 'gpuNvcompVersion('; do
+for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper(' 'gpuReadTiff(' 'gpuWriteTiff(' 'gpuTiffNvcompVersion(' 'gpuReleaseTiffBuffers('; do
     printf '%s\n' "$names" | grep -q "^$api" || { echo "$lib does not export $api...)"; bad=1; }
 done
+# The GPU API's names all say Tiff (or tiff): cpp-zarr exports gpuReleaseBuffers() and its own GPU functions, and a
+# process can load both libraries into one lookup scope (on Linux, where a call can then bind to the other's)
+gpuapi=$(printf '%s\n' "$names" | grep -E '^gpu[A-Za-z0-9_]*\(' | grep -v -E '^gpu[A-Za-z0-9_]*[Tt]iff[A-Za-z0-9_]*\(')
+nga=$(printf '%s' "$gpuapi" | grep -c . || true)
+echo "$lib: $nga GPU API exports without Tiff in their names"
+if [ "$nga" -gt 0 ]; then printf '%s\n' "$gpuapi" | head -10; bad=1; fi
 if [ -n "$mod" ]; then
     [ -f "$mod" ] || { echo "no module at $mod"; exit 1; }
     cxx=$(exports "$mod" | grep -c '^_Z' || true)

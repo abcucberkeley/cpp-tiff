@@ -388,7 +388,7 @@ int main(int argc, char** argv){
         readsBack(pg, c, data, label);
     }
 
-    // The buffers kept between writes freed (gpuReleaseBuffers), and the context reset (as MATLAB's reset(gpuDevice)
+    // The buffers kept between writes freed (gpuReleaseTiffBuffers), and the context reset (as MATLAB's reset(gpuDevice)
     // resets it): the writes after make new buffers, and write nothing into memory that is no longer theirs
     {
         const Case z{512, 512, 8, 1, 16, SAMPLEFORMAT_UINT}, w{300, 200, 4, 3, 8, SAMPLEFORMAT_UINT};
@@ -399,8 +399,8 @@ int main(int argc, char** argv){
             }
         };
         both("before freeing the buffers:");
-        gpuReleaseBuffers();
-        gpuReleaseBuffers();
+        gpuReleaseTiffBuffers();
+        gpuReleaseTiffBuffers();
         both("after freeing the buffers:");
         if(A->cuDevicePrimaryCtxReset){
             const uint64_t each = (uint64_t)64 << 20;

@@ -371,7 +371,7 @@ pybind11::tuple pybind11_gpu_nvcomp_version(){
     bool ok;
     {
         pybind11::gil_scoped_release release;
-        ok = gpuNvcompVersion(version, why);
+        ok = gpuTiffNvcompVersion(version, why);
     }
     if(ok) return pybind11::make_tuple(version, std::string());
     return pybind11::make_tuple(pybind11::none(), why);
@@ -405,7 +405,7 @@ PYBIND11_MODULE(cpptiff, m) {
 	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, "Where to load nvCOMP from, before the first GPU read");
 	m.def("pybind11_gpu_release_buffers", [](){
 	          pybind11::gil_scoped_release release;
-	          gpuReleaseBuffers();
+	          gpuReleaseTiffBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
 	m.def("pybind11_default_threads", &callThreads,

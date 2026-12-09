@@ -33,8 +33,8 @@ static std::string textArg(const mxArray* a, const char* what){
 }
 
 // At clear (of this MEX file, or clear mex) and when MATLAB exits, the GPU memory GPU reads and writes keep for the next
-// call is freed (gpuReleaseBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
-static void releaseAtClear(){ gpuReleaseBuffers(); }
+// call is freed (gpuReleaseTiffBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
+static void releaseAtClear(){ gpuReleaseTiffBuffers(); }
 
 void mexFunction(int nlhs, mxArray *plhs[],
                  int nrhs, const mxArray *prhs[])

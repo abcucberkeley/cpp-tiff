@@ -84,7 +84,7 @@ Ctx& context(const Api* a, CUcontext c);
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
 void setAlignments(const Api* a, Ctx &c);
 
-// Frees the buffers of every context's slots that no read or write is using (gpuReleaseBuffers)
+// Frees the buffers of every context's slots that no read or write is using (gpuReleaseTiffBuffers)
 void releaseBuffers(const Api* a);
 
 // A slot of the context, free until given back

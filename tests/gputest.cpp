@@ -436,17 +436,17 @@ int main(int argc, char** argv){
     // refuses, not strict)
     auto strict = [&](bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); };
     strict(true);
-    // The library's answer to which nvCOMP it uses (gpuNvcompVersion): this test's own load's
+    // The library's answer to which nvCOMP it uses (gpuTiffNvcompVersion): this test's own load's
     {
         total++;
         std::string version, why;
-        const bool ok = gpuNvcompVersion(version, why);
+        const bool ok = gpuTiffNvcompVersion(version, why);
         if(ok != haveNv || (ok && version != A->nvcompVersion) || (!ok && why.empty()) || (ok && !why.empty())){
-            std::printf("FAIL  gpuNvcompVersion: %s \"%s\" (\"%s\"), where this test loaded %s\n", ok ? "true" : "false", version.c_str(),
+            std::printf("FAIL  gpuTiffNvcompVersion: %s \"%s\" (\"%s\"), where this test loaded %s\n", ok ? "true" : "false", version.c_str(),
                         why.c_str(), haveNv ? A->nvcompVersion.c_str() : "none");
             failures++;
         }
-        else std::printf("ok    gpuNvcompVersion: %s\n", ok ? version.c_str() : ("none: "+why).c_str());
+        else std::printf("ok    gpuTiffNvcompVersion: %s\n", ok ? version.c_str() : ("none: "+why).c_str());
     }
     std::mt19937 rng(91);
     // (smooth data, so that the predictor and the codecs have something to do, with noise in the low bits)
@@ -578,15 +578,15 @@ int main(int argc, char** argv){
         }
     }
 
-    // The buffers kept between reads freed (gpuReleaseBuffers), and the context reset (as MATLAB's reset(gpuDevice) resets
+    // The buffers kept between reads freed (gpuReleaseTiffBuffers), and the context reset (as MATLAB's reset(gpuDevice) resets
     // it): the reads after make new buffers, and write nothing into memory that is no longer theirs
     {
         const Spec s{512, 512, 8, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_HORIZONTAL, 32, 0, false, false};
         const Spec l{300, 200, 4, 1, 16, 1, COMPRESSION_LZW, PREDICTOR_NONE, 16, 0, false, false};
         const std::string ps = fileFor(s), pl = fileFor(l);
         for(bool flip : {false, true}) compare({ps, pl}, {{}, {}}, flip, std::string("before freeing the buffers") + (flip ? " flip" : ""));
-        gpuReleaseBuffers();
-        gpuReleaseBuffers();
+        gpuReleaseTiffBuffers();
+        gpuReleaseTiffBuffers();
         for(bool flip : {false, true}) compare({ps, pl}, {{}, {}}, flip, std::string("after freeing the buffers") + (flip ? " flip" : ""));
         if(A->cuDevicePrimaryCtxReset){
             const uint64_t each = (uint64_t)64 << 20;
@@ -594,7 +594,7 @@ int main(int argc, char** argv){
             for(bool flip : {false, true}) compare({ps, pl}, {{}, {}}, flip, std::string("after a reset") + (flip ? " flip" : ""));
             total++;
             if(!unchanged(fill, each)){ std::printf("FAIL  after a reset: a read wrote into memory allocated after it\n"); failures++; }
-            gpuReleaseBuffers();
+            gpuReleaseTiffBuffers();
             compare({ps}, {{}}, false, "after a reset and freeing the buffers");
         }
         else std::printf("(no cuDevicePrimaryCtxReset: the reset case is left out)\n");

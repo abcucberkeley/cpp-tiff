@@ -40,14 +40,14 @@
 // made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above): without it
 // (or with a version other than 5 or 6) zstd and deflate are decoded, and zstd compressed, on the host, which the
 // first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not available (why), ..."), and
-// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuNvcompVersion tells whether it is in use.
+// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuTiffNvcompVersion tells whether it is in use.
 bool gpuReadTiffAvailable(std::string &why);
 
 // The nvCOMP GPU reads and writes use: true with its version ("major.minor.patch", from nvcompGetProperties) in
 // version, after loading it as a read with zstd strips would (and the driver: see gpuReadTiffAvailable), or false
 // with why (no usable driver, nvCOMP not found, a version other than 5 or 6, functions missing, a child made by
 // fork() after the parent used CUDA). The load is tried once: the answer stays the same for the process.
-bool gpuNvcompVersion(std::string &version, std::string &why);
+bool gpuTiffNvcompVersion(std::string &version, std::string &why);
 
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);
@@ -57,7 +57,7 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // sized to the GPU). The next call makes new ones. Buffers of reads and writes running at the time are left to them.
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
-void gpuReleaseBuffers();
+void gpuReleaseTiffBuffers();
 
 // One file to read: its slices (all of them, or zRange: {first} or {first, end}, as for
 // readTiffParallelInfo) and the GPU memory they go to, every read's in one CUDA context (the device's
