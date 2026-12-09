@@ -27,6 +27,8 @@
 #include "helperfunctions.h"
 #include "parallelreadtiff.h"
 #include "tiffio.h"
+#define ZSTD_STATIC_LINKING_ONLY
+#include "zstd.h"
 
 using namespace ctcuda;
 
@@ -314,6 +316,41 @@ static void mustFail(const std::string &path, const std::vector<uint64_t> &range
     else std::printf("ok    %s: %s\n", label.c_str(), err.c_str());
 }
 
+// A stack of zstd strips (s: 16-bit gray, strips of s.rps rows) whose frames carry a content checksum (XXH64), as
+// libtiff and cpp-tiff do not write them; damage(slice, strip, frame) may change a frame before it is written
+static bool writeZstdChecksummed(const std::string &path, const Spec &s, const std::vector<uint8_t> &data,
+                                 const std::function<void(uint64_t, uint32_t, std::vector<uint8_t>&)> &damage){
+    TIFF* tif = TIFFOpen(path.c_str(), "w8l");
+    if(!tif) return false;
+    ZSTD_CCtx* cc = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 1);
+    bool ok = true;
+    const uint64_t row = s.x*2, strips = (s.y + s.rps - 1)/s.rps;
+    for(uint64_t k = 0; k < s.z && ok; k++){
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)s.x);
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)s.y);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, s.rps);
+        for(uint32_t i = 0; i < strips && ok; i++){
+            const uint64_t rows = std::min<uint64_t>(s.rps, s.y - i*s.rps);
+            const uint8_t* src = data.data() + k*s.y*row + (uint64_t)i*s.rps*row;
+            std::vector<uint8_t> f(ZSTD_compressBound(rows*row));
+            const size_t n = ZSTD_compress2(cc, f.data(), f.size(), src, rows*row);
+            ok = !ZSTD_isError(n);
+            f.resize(ok ? n : 0);
+            if(ok) damage(k, i, f);
+            ok = ok && TIFFWriteRawStrip(tif, i, f.data(), (tmsize_t)f.size()) == (tmsize_t)f.size();
+        }
+        ok = ok && TIFFWriteDirectory(tif);
+    }
+    ZSTD_freeCCtx(cc);
+    TIFFClose(tif);
+    return ok;
+}
+
 // Where the first block header of a zstd frame is (after its frame header), or 0
 static uint64_t zstdFirstBlock(const std::vector<uint8_t> &f, uint64_t at, uint64_t n){
     if(n < 6 || getLE(f, at, 4) != 0xFD2FB528u) return 0;
@@ -398,6 +435,18 @@ int main(int argc, char** argv){
     // refuses, not strict)
     auto strict = [&](bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); };
     strict(true);
+    // The library's answer to which nvCOMP it uses (gpuNvcompVersion): this test's own load's
+    {
+        total++;
+        std::string version, why;
+        const bool ok = gpuNvcompVersion(version, why);
+        if(ok != haveNv || (ok && version != A->nvcompVersion) || (!ok && why.empty()) || (ok && !why.empty())){
+            std::printf("FAIL  gpuNvcompVersion: %s \"%s\" (\"%s\"), where this test loaded %s\n", ok ? "true" : "false", version.c_str(),
+                        why.c_str(), haveNv ? A->nvcompVersion.c_str() : "none");
+            failures++;
+        }
+        else std::printf("ok    gpuNvcompVersion: %s\n", ok ? version.c_str() : ("none: "+why).c_str());
+    }
     std::mt19937 rng(91);
     // (smooth data, so that the predictor and the codecs have something to do, with noise in the low bits)
     auto make = [&](const Spec &s){
@@ -771,6 +820,69 @@ int main(int argc, char** argv){
         std::remove(path.c_str());
     }
 
+    // zstd frames with a content checksum (XXH64, which nvCOMP does not check and libtiff's zstd does): read on the CPU,
+    // which checks it, so that a frame damaged inside its entropy-coded data, which still decodes to the strip's size,
+    // fails as the CPU read fails (on the GPU it read as data), and an undamaged one reads as on the CPU
+    {
+        const Spec s{200, 120, 3, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 40, 0, false, false};
+        const std::vector<uint8_t> data = make(s);
+        const std::string good = dir + "/gpu_zsum_" + std::to_string(fileNo++) + ".tif", bad = dir + "/gpu_zsum_bad_" + std::to_string(fileNo++) + ".tif";
+        // (the damage: a byte of a compressed block changed where the frame still decodes, checksum aside, to the strip's
+        // size with other values)
+        bool damaged = false;
+        auto damage = [&](uint64_t k, uint32_t i, std::vector<uint8_t> &f){
+            if(k != 1 || i != 1) return;
+            const uint64_t want = s.rps*s.x*2;
+            ZSTD_DCtx* dc = ZSTD_createDCtx();
+            ZSTD_DCtx_setParameter(dc, ZSTD_d_forceIgnoreChecksum, ZSTD_d_ignoreChecksum);
+            std::vector<uint8_t> out(want + 16), ref(want + 16);
+            const size_t r0 = ZSTD_decompressDCtx(dc, ref.data(), ref.size(), f.data(), f.size());
+            for(size_t at = f.size()/2; at + 8 < f.size() && !damaged && !ZSTD_isError(r0); at++){
+                f[at] ^= 0x04;
+                const size_t r = ZSTD_decompressDCtx(dc, out.data(), out.size(), f.data(), f.size());
+                if(!ZSTD_isError(r) && r == want && std::memcmp(out.data(), ref.data(), want)) damaged = true;
+                else f[at] ^= 0x04;
+            }
+            ZSTD_freeDCtx(dc);
+        };
+        const bool made = writeZstdChecksummed(good, s, data, [](uint64_t, uint32_t, std::vector<uint8_t>&){}) &&
+                          writeZstdChecksummed(bad, s, data, damage) && damaged;
+        if(!made){ std::printf("FAIL  could not write the checksummed zstd files\n"); failures++; }
+        else{
+            // (in strict mode the read fails, as it goes to the CPU reader; without nvCOMP the host decodes it)
+            if(haveNv) mustFail(good, {}, s.x*s.y*s.z*2, "would have been read on the CPU", "zstd frames with a checksum (strict)");
+            strict(false);
+            compare({good}, {{}}, false, "zstd frames with a checksum");
+            compare({bad}, {{}}, false, "zstd frame with a checksum, damaged where it still decodes", true);
+            mustFail(bad, {}, s.x*s.y*s.z*2, "could not be read", "zstd frame with a checksum, damaged where it still decodes");
+            strict(true);
+        }
+        std::remove(good.c_str());
+        std::remove(bad.c_str());
+    }
+
+    // Compressed strips whose byte counts claim more than any encoder makes of them, inside the file (a damaged count of
+    // 40 GB in a file of 50 GB sized the read's parts and staging from it, and the read failed for want of memory): 3
+    // times the strip and 1 MB more, the file padded to hold it; decoded on the host as libtiff decodes them, which
+    // reads them as the CPU does (strict mode allows that)
+    for(uint16_t comp : {(uint16_t)COMPRESSION_ZSTD, (uint16_t)COMPRESSION_ADOBE_DEFLATE, (uint16_t)COMPRESSION_LZW}){
+        const Spec s{64, 64, 3, 1, 16, 1, comp, PREDICTOR_NONE, 16, 0, false, false};
+        const std::string path = fileFor(s);
+        const uint64_t decoded = s.rps*s.x*2, claim = 3*decoded + ((uint64_t)1 << 20);
+        TIFF* tif = TIFFOpen(path.c_str(), "r");
+        uint64_t at = 0;
+        if(tif){ TIFFSetDirectory(tif, 1); at = TIFFGetStrileOffset(tif, 2); TIFFClose(tif); }
+        std::vector<uint8_t> f = readFile(path);
+        bool made = at && !f.empty();
+        if(made && f.size() < at + claim) f.resize(at + claim, 0);
+        made = made && writeFile(path, f) && patchTag(path, 1, TIFFTAG_STRIPBYTECOUNTS, 2, claim);
+        const std::string label = std::string("a ") + (comp == COMPRESSION_ZSTD ? "zstd" : comp == COMPRESSION_LZW ? "LZW" : "deflate") +
+                                  " strip claiming 3 times its size and 1 MB";
+        if(!made){ std::printf("FAIL  could not make %s\n", label.c_str()); failures++; }
+        else for(bool flip : {false, true}) compare({path}, {{}}, flip, label + (flip ? " flip" : ""));
+        std::remove(path.c_str());
+    }
+
     // Without nvCOMP: zstd and deflate strips decoded on the host, but in strict mode such a read fails and says why;
     // LZW and uncompressed strips need no nvCOMP
     if(!haveNv){
@@ -858,6 +970,26 @@ int main(int argc, char** argv){
         for(const std::string &p : paths) std::remove(p.c_str());
     }
 #endif
+
+    // Rows of more elements than a unit holds in 32 bits (2^31 RGB pixels: 6 GB), here a file claiming them: the read
+    // goes to the CPU reader, and fails or reads as it does
+    if(mode == "big"){
+        const Spec s{64, 1, 1, 3, 8, 1, COMPRESSION_NONE, PREDICTOR_NONE, 1, 0, false, false};
+        const std::string path = fileFor(s);
+        if(path.empty() || !patchTag(path, 0, TIFFTAG_IMAGEWIDTH, 0, 0x80000000ull)){ std::printf("FAIL  could not make the wide file\n"); failures++; }
+        else{
+            TiffInfo info;
+            bool cpuFails = getTiffInfo(path.c_str(), info) != 0;
+            if(!cpuFails){
+                std::vector<uint8_t> h(info.x*info.y*info.samples*(info.bits/8));
+                cpuFails = !readTiffParallelInfo(path.c_str(), info, h.data(), 0, {});
+            }
+            strict(false);
+            compare({path}, {{}}, false, "rows of 2^31 RGB pixels", cpuFails);
+            strict(true);
+        }
+        std::remove(path.c_str());
+    }
 
     // A strip that decodes to almost 4 GB (65536 x 65535 bytes, LZW), more than the GPU's LZW decoder takes (its byte
     // counts are 32-bit): decoded on the host, as the CPU reads it

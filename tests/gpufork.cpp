@@ -6,9 +6,11 @@
 // Case "nothreads": the child can start no thread (RLIMIT_NPROC 0): the calls of more than one thread, which run on a
 // thread the child starts (src/forksafety.h), must fail with an error (GPU reads and writes say why), not throw, and
 // a CPU read of one thread must still work.
+// Case "failedparent": the parent's load of the driver failed (CUDA hidden with CUDA_VISIBLE_DEVICES, or no driver):
+// the child must give the parent's reason, not that the parent used CUDA. Runs with or without a GPU.
 // Each child is killed by alarm(120) if it hangs; the parent reports how it ended. Without a GPU, clean and
 // cudaparent are skipped.
-// usage: gpuFork <scratch dir> clean|cudaparent|nothreads
+// usage: gpuFork <scratch dir> clean|cudaparent|nothreads|failedparent
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,11 +54,37 @@ int main(int argc, char** argv){
     if(argc < 3){ fprintf(stderr, "usage: gpuFork <dir> clean|cudaparent\n"); return 2; }
     const std::string dir = argv[1], mode = argv[2];
     std::string whyNot;
+    if(mode == "failedparent"){
+        setenv("CUDA_VISIBLE_DEVICES", "", 1);
+        std::string pw, cw;
+        if(gpuReadTiffAvailable(pw)){ printf("GPU fork test failedparent skipped: the driver started with CUDA hidden\n"); return 0; }
+        fflush(stdout);
+        int fd[2];
+        if(pipe(fd)) return 1;
+        const pid_t c = fork();
+        if(c == 0){
+            close(fd[0]);
+            alarm(120);
+            const bool ok = gpuReadTiffAvailable(cw);
+            const std::string line = std::string(ok ? "1" : "0") + cw;
+            if(write(fd[1], line.data(), line.size()) < 0) _exit(3);
+            _exit(0);
+        }
+        close(fd[1]);
+        std::string got; char buf[4096]; ssize_t n;
+        while((n = read(fd[0], buf, sizeof buf)) > 0) got.append(buf, n);
+        int st = 0; waitpid(c, &st, 0);
+        const bool good = WIFEXITED(st) && !WEXITSTATUS(st) && !got.empty() && got[0] == '0' && got.substr(1) == pw &&
+                          got.find("child made by fork()") == std::string::npos;
+        printf("parent: %s\nchild:  %s\nRESULT failedparent: %s\n", pw.c_str(), got.size() > 1 ? got.substr(1).c_str() : got.c_str(),
+               good ? "the child gives the parent's reason" : "WRONG");
+        return good ? 0 : 1;
+    }
     // (RLIMIT_NPROC does not hold for root)
     if(mode == "nothreads" && geteuid() == 0){ printf("GPU fork test nothreads skipped: running as root\n"); return 0; }
     // (whether there is a GPU, asked in a child of its own: asked here, the driver would be started in this process,
     // and the clean case's child could not use it)
-    if(mode != "nothreads"){
+    if(mode != "nothreads" && mode != "failedparent"){
         const pid_t probe = fork();
         if(probe == 0) _exit(gpuReadTiffAvailable(whyNot) ? 0 : 1);
         int pst = 0;

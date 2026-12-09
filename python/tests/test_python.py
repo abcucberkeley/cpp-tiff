@@ -11,6 +11,7 @@ Only numpy is available here (see test-requires in pyproject.toml), so file
 layout is checked with the small TIFF tag reader below.
 """
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -968,8 +969,21 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         check(np.array_equal(cpptiff.read_tiff(pg), a), "GPU write after gpu_release_buffers")
         cpptiff.gpu_release_buffers()
         print(f"GPU writes checked{' (and from PyTorch tensors)' if torch is not None else ''}")
+        # The nvCOMP in use: (version, '') or (None, why); CPPTIFF_TEST_NVCOMP_VERSION, when set, says which to expect
+        # ('none', or a version such as 6.1.0)
+        nv, nv_why = cpptiff.gpu_nvcomp_version()
+        check((nv is None and isinstance(nv_why, str) and nv_why != '') or
+              (isinstance(nv, str) and re.fullmatch(r'\d+\.\d+\.\d+', nv) is not None and nv_why == ''), f"gpu_nvcomp_version() = {(nv, nv_why)}")
+        expect_nv = os.environ.get('CPPTIFF_TEST_NVCOMP_VERSION')
+        if expect_nv:
+            check(nv == (None if expect_nv == 'none' else expect_nv), f"gpu_nvcomp_version() = {(nv, nv_why)}, expected {expect_nv}")
+        check(cpptiff.gpu_nvcomp_version() == (nv, nv_why), "gpu_nvcomp_version() the same the second time")
+        print(f"GPU nvCOMP: {nv if nv else 'none: ' + nv_why}")
     else:
         # (nothing kept: freeing is nothing)
+        if not gpu_ok:
+            nv, nv_why = cpptiff.gpu_nvcomp_version()
+            check(nv is None and nv_why != '', f"gpu_nvcomp_version() without a GPU = {(nv, nv_why)}")
         cpptiff.gpu_release_buffers()
         print(f"GPU reads and writes skipped: {gpu_why}")
 
