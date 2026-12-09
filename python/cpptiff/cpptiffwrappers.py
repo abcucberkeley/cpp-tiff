@@ -129,10 +129,13 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     stream, 2 the per-thread default stream), and the default stream when it
     names none. gpu=True returns a new CuPy array read that way. Needs an NVIDIA
     GPU and its driver; nvCOMP (pip install "cpp-tiff[gpu]") decompresses zstd
-    and deflate on the GPU. See gpu_available(). An error that starts with "the
-    GPU did not finish this read within CPPTIFF_GPU_TIMEOUT" (seconds of the
-    read's own GPU work, by default 30 plus 1 per 50 MB) means that its work may
-    still write into out: keep out alive and do not reuse it.
+    and deflate on the GPU. See gpu_available(). An error that says "its work
+    may still write into out" (after "the GPU did not finish this read within
+    CPPTIFF_GPU_TIMEOUT", seconds of the read's own GPU work, by default 30 plus
+    1 per 50 MB, or after "could not confirm that the GPU finished this read" and
+    a CUDA error) means that its GPU work may still write into out: keep out alive
+    and do not reuse it. cpp-tiff keeps a reference to such outs itself (gpu=True's
+    too), for the life of the process.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -187,9 +190,11 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     default the current stream of the data's library, on the data's device,
     where the work that made the data most likely went, or for other GPU memory
     the stream its __cuda_array_interface__ names, as for read_tiff), after the
-    work queued there before, and is done when this returns. An error that
-    starts with "the GPU did not finish this write within CPPTIFF_GPU_TIMEOUT"
-    means that its GPU work may still read the data: keep it alive and unchanged.
+    work queued there before, and is done when this returns. An error that says
+    "its work may still read the data" (a timeout, or a CUDA error while waiting,
+    as for read_tiff) means that its GPU work may still read the data: keep it
+    alive and unchanged (a copy cpp-tiff made of it is kept for the life of the
+    process).
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -301,8 +306,8 @@ def read_tiff_batch(requests, num_threads=None, order='C', gpu=False, stream=Non
     # together, which decompresses all of its strips at once, on stream: by default
     # the first out's stream as read_tiff picks it (CuPy's current stream for
     # gpu=True), after which the work on the other outs' streams is waited for. On an
-    # error that starts with "the GPU did not finish this read within
-    # CPPTIFF_GPU_TIMEOUT", keep the outs alive and do not reuse them (see read_tiff).
+    # error that says "its work may still write into out", keep the outs alive and
+    # do not reuse them (see read_tiff; cpp-tiff keeps references to them too).
     order = _order(order)
     reqs = []
     for r in requests:
@@ -530,7 +535,10 @@ def gpu_nvcomp_version():
 def gpu_release_buffers():
     """Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it keep for the next
     call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory.
-    The next GPU read or write makes new ones. Buffers of reads and writes running in other threads are left to them."""
+    The next GPU read or write makes new ones. Buffers of reads and writes running in other threads are left to them.
+    Buffers set aside after a read or write whose GPU work may still run (an error saying "its work may still write
+    into out" or "its work may still read the data") are not freed: they stay allocated for the life of the process,
+    as do the arrays cpp-tiff made for such a call (gpu=True's, and the copies a write makes)."""
     pybind11_gpu_release_buffers()
 
 
@@ -567,7 +575,14 @@ def _read_gpu(requests, order, num_threads, stream):
         if order == 'F' and not f:
             raise ValueError("out must be F-contiguous for order='F'")
         reqs.append((file_name, list(z_range or []), ptr, typestr, list(shape)))
-    pybind11_read_tiff_gpu(reqs, order, _threads(num_threads), _stream_handle(stream))
+    try:
+        pybind11_read_tiff_gpu(reqs, order, _threads(num_threads), _stream_handle(stream))
+    except RuntimeError as e:
+        # (the read's GPU work may still write into the outs: kept for the life of the process, so that no pool hands
+        # their memory on, the arrays made here for gpu=True included)
+        if _WORK_MAY_RUN[0] in str(e):
+            _kept_after_lost_work.extend(outs)
+        raise
     return outs
 
 
@@ -596,8 +611,15 @@ def _gpu_copy(a, order):
     return b
 
 
+# The phrases of an error after which a GPU read's or write's work may still run (a timeout, or a CUDA error while
+# waiting for it), and the memory that work may still use, kept for the life of the process
+_WORK_MAY_RUN = ('its work may still write into out', 'its work may still read the data')
+_kept_after_lost_work = []
+
+
 def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stream):
     # write_tiff of GPU memory (see write_tiff)
+    given = data
     _find_nvcomp()
     if stream is None:
         stream = _stream_of(data)
@@ -639,5 +661,11 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         spp = shape[-1] if rgb else 1
         y, x = (shape[-3], shape[-2]) if rgb else (shape[-2], shape[-1])
         z = shape[0] if (rgb and ndims == 4) or (not rgb and ndims == 3) else 1
-    pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile, _threads(num_threads),
-                            _stream_handle(stream))
+    try:
+        pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile,
+                                _threads(num_threads), _stream_handle(stream))
+    except RuntimeError as e:
+        # (the write's GPU work may still read the copy made here: kept for the life of the process)
+        if _WORK_MAY_RUN[1] in str(e) and data is not given:
+            _kept_after_lost_work.append(data)
+        raise

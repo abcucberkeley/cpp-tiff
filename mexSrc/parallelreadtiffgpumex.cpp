@@ -20,6 +20,11 @@
 // call is freed (gpuReleaseTiffBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
 static void releaseAtClear(){ gpuReleaseTiffBuffers(); }
 
+// Outputs of reads whose GPU work may still write into them (an error that says "its work may still write into
+// out": a timeout, or a CUDA error while waiting for that work): kept, never destroyed, and this MEX file locked, so
+// that MATLAB never hands their memory on while that work may still write there
+static std::vector<mxGPUArray*> keptAfterLostWork;
+
 void mexFunction(int nlhs, mxArray *plhs[],
                  int nrhs, const mxArray *prhs[])
 {
@@ -88,7 +93,11 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // (on MATLAB's device, with the GPU work on the default stream, done when gpuReadTiff returns)
     std::string err;
     if(gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err)){
-        mxGPUDestroyGPUArray(out);
+        if(err.find("its work may still write into out") != std::string::npos){
+            keptAfterLostWork.push_back(out);
+            mexLock();
+        }
+        else mxGPUDestroyGPUArray(out);
         mexErrMsgIdAndTxt("tiff:tiffError","%s",err.c_str());
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);

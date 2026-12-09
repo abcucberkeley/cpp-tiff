@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "mex.h"
 #include "gpu/mxGPUArray.h"
 #include "tiffio.h"
@@ -35,6 +36,10 @@ static std::string textArg(const mxArray* a, const char* what){
 // At clear (of this MEX file, or clear mex) and when MATLAB exits, the GPU memory GPU reads and writes keep for the next
 // call is freed (gpuReleaseTiffBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
 static void releaseAtClear(){ gpuReleaseTiffBuffers(); }
+
+// The data of writes whose GPU work may still read it (an error that says "its work may still read the data"): its
+// handle kept, never destroyed, and this MEX file locked
+static std::vector<const mxGPUArray*> keptAfterLostWork;
 
 void mexFunction(int nlhs, mxArray *plhs[],
                  int nrhs, const mxArray *prhs[])
@@ -122,6 +127,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
     std::string err;
     const uint8_t r = gpuWriteTiff(fileName.c_str(), mxGPUGetDataReadOnly(g), x, y, z, bits, samples, sampleFormat, compression,
                                    mode.c_str(), true, tileSize, nullptr, 0, err);
-    mxGPUDestroyGPUArray(g);
+    if(r && err.find("its work may still read the data") != std::string::npos){
+        keptAfterLostWork.push_back(g);
+        mexLock();
+    }
+    else mxGPUDestroyGPUArray(g);
     if(r) mexErrMsgIdAndTxt("tiff:tiffError","%s",err.c_str());
 }
