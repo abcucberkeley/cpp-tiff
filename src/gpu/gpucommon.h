@@ -103,6 +103,14 @@ void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent
 // write: "read the data")
 std::string timeoutText(const char* what, double timeout);
 
+// The error of a read or write whose wait for its GPU work ended in a CUDA error (cudaError) rather than the clock:
+// "could not confirm that the GPU finished this <what> (<error>); its work may still write into out" (a write: "read
+// the data"). Callers match either on "its work may still write into out" or "its work may still read the data".
+std::string unconfirmedText(const char* what, const std::string &cudaError);
+
+// Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
+bool saysWorkMayRun(const std::string &message);
+
 // The seconds a GPU read or write waits for the GPU before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt when it
 // is unset or empty, and also, with a warning, when it is not a number of seconds of 0 or more
 double gpuTimeout(double dflt);
@@ -143,6 +151,8 @@ void noteNoNvcomp(const std::string &why);
 // For tests (CPPTIFF_GPU_TEST_FAIL=<where>:<n>): throws Fail at the nth time (from 0) a read or write passes where
 // (a GPU read's "part": after queuing part n's GPU work, before its event)
 void testFailure(const char* where, uint64_t n);
+// Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n> (for tests: "writetimeout:n", a write's part n timing out)
+bool testHook(const char* where, uint64_t n);
 
 // c current on this thread for the scope's life
 struct CtxScope {

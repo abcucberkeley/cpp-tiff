@@ -73,9 +73,10 @@ struct GpuTiffRead {
 // default stream, CU_STREAM_PER_THREAD for the calling thread's) after the work queued on it before, and returns
 // once it is done: 0, or 1 with the reason in errString. After an error too none of its GPU work writes into the
 // outputs once it has returned, unless waiting for that work timed out (CPPTIFF_GPU_TIMEOUT, which does not count
-// waiting behind the work the caller queued on stream before the call): then errString starts with "the GPU did not
-// finish this read within CPPTIFF_GPU_TIMEOUT (<n> s); its work may still write into out", and the outputs must be
-// kept alive and not reused (the read's buffers are set aside for good). threads: the host
+// waiting behind the work the caller queued on stream before the call) or ended in a CUDA error: then errString says
+// "its work may still write into out" (match on that), after "the GPU did not finish this read within
+// CPPTIFF_GPU_TIMEOUT (<n> s)" or "could not confirm that the GPU finished this read (<CUDA error>)", and the
+// outputs must be kept alive and not reused (the read's buffers are set aside for good). threads: the host
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.

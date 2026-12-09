@@ -1,4 +1,5 @@
 #include "cudaapi.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,16 @@ void* openLibrary(const std::string &name){
 #endif
 }
 
+// Why the last openLibrary failed (the loader's text)
+std::string openError(){
+#ifdef _WIN32
+    return "error "+std::to_string((unsigned long)GetLastError());
+#else
+    const char* e = dlerror();
+    return e ? e : "unknown error";
+#endif
+}
+
 void closeLibrary(void* lib){
 #ifdef _WIN32
     FreeLibrary((HMODULE)lib);
@@ -49,8 +60,8 @@ void* symbol(void* lib, const char* name){
 
 std::mutex loadMutex;
 std::string nvcompPathSet;
-bool tried = false;
-bool loading = false;    // (api() is loading the driver, under loadMutex)
+std::atomic<bool> tried{false};
+std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
 Api loaded;
 const Api* result = nullptr;
 std::string failure;
@@ -78,7 +89,8 @@ struct ForkChildFlag {
     ForkChildFlag(){
         pthread_atfork(nullptr, nullptr, [](){
             forkChild.store(true, std::memory_order_relaxed);
-            if(loading) loadCutShort = true;
+            // (loading, or between api()'s marking it tried and starting: a load that failed has its reason)
+            if(loading.load() || (tried.load() && !result && failure.empty())) loadCutShort = true;
             new (&loadMutex) std::mutex();
         });
     }
@@ -160,11 +172,24 @@ bool loadNvcomp(Api &a, std::string &why){
 #else
     for(const char* n : {"libnvcomp.so.6", "libnvcomp.so.5", "libnvcomp.so"}) names.push_back(n);
 #endif
-    // (each candidate that opens tried in turn: one that is refused is closed, and the next tried)
+    // (each candidate that opens tried in turn: one that is refused is closed, and the next tried; a file named by a
+    // path that is there but does not open is reported with the loader's reason; a name given twice is tried once)
     std::string refused;
+    std::vector<std::string> seen;
     for(const auto &n : names){
+        if(std::find(seen.begin(), seen.end(), n) != seen.end()) continue;
+        seen.push_back(n);
         void* lib = openLibrary(n);
-        if(!lib) continue;
+        if(!lib){
+            const std::string err = openError();
+            const bool path = n.find('/') != std::string::npos || n.find('\\') != std::string::npos;
+            FILE* f = path ? std::fopen(n.c_str(), "rb") : nullptr;
+            if(f){
+                std::fclose(f);
+                refused += (refused.empty() ? "" : "; ")+std::string("the nvCOMP at ")+n+" could not be loaded ("+err+")";
+            }
+            continue;
+        }
         Api t = a;
         t.nvcompPath = n;
         std::string w;

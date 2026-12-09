@@ -348,7 +348,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want){
         if(made > want) return false;
         if(last) break;
     }
-    if(checksum) q += 4;
+    // (no checksum follows: frames with one were refused above)
     return q == n && upTo >= want;
 }
 
@@ -696,8 +696,8 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
     size_t nParts = 0;
     // (set when GPU work of the call's may still be running as it returns: its error then says so first)
-    bool timedOut = false;
-    double timeoutUsed = 0;
+    // (why GPU work of the call's may still run as it returns, when it may: its error then says so first)
+    std::string lostWhy;
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -812,7 +812,6 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         uint64_t totalBytes = 0;
         for(const auto &q : rs) totalBytes += q.bytes;
         const double timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
-        timeoutUsed = timeout;
 
         // (the caller's work on its stream before the call, which the slots' streams wait for, and which the timeout does
         // not count: see waitFor; made before the slots, which wait for it as the call ends)
@@ -823,25 +822,30 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
         // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
         // on each stream now is waited for (as long as a read waits for the GPU); a slot whose work does not finish then,
-        // or that already timed out, is never reused, and the call's error says so (timedOut).
+        // or that already timed out, is never reused, and the call's error says so (lostWhy).
         bool ended = false;
         struct Give {
-            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout; CUevent after; bool &timedOut;
+            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout; CUevent after; std::string &lostWhy;
             ~Give(){
                 for(int k = 0; k < 2; k++){
                     Slot &sl = *s[k];
                     if(!ended && !sl.lost && sl.stream && sl.done){
-                        if(a->cuEventRecord(sl.done, sl.stream)){ sl.lost = true; timedOut = true; }
+                        const CUresult r = a->cuEventRecord(sl.done, sl.stream);
+                        if(r){ sl.lost = true; lostWhy = unconfirmedText("read", errorText(a, r)); }
                         else{
                             try{ waitFor(a, sl.done, timeout, "read", after); }
-                            catch(...){ sl.lost = true; timedOut = true; }
+                            catch(const std::exception &e){ sl.lost = true; lostWhy = e.what(); }
+                            catch(...){ sl.lost = true; lostWhy = unconfirmedText("read", "unknown error"); }
                         }
                     }
-                    else if(sl.done && a->cuEventQuery(sl.done) != 0){ sl.lost = true; timedOut = true; }
+                    else if(sl.done){
+                        const CUresult r = a->cuEventQuery(sl.done);
+                        if(r){ sl.lost = true; lostWhy = unconfirmedText("read", errorText(a, r)); }
+                    }
                     giveSlot(c, sl);
                 }
             }
-        } give{a, c, slots, ended, timeout, callerDone, timedOut};
+        } give{a, c, slots, ended, timeout, callerDone, lostWhy};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
@@ -1110,7 +1114,6 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         errString = std::string("GPU read: ")+e.what();
     }
     // (GPU work that may still write into the outputs: said first, whatever the error was)
-    const std::string tt = timeoutText("read", timeoutUsed);
-    if(timedOut && errString.compare(0, 40, tt, 0, 40)) errString = tt+": "+errString;
+    if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
     return 1;
 }

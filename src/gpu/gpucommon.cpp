@@ -172,19 +172,31 @@ std::string timeoutText(const char* what, double timeout){
            what+"'s GPU buffers are set aside, never to be used again; damaged data can make nvCOMP hang)";
 }
 
+std::string unconfirmedText(const char* what, const std::string &cudaError){
+    const bool read = !std::strcmp(what, "read");
+    return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
+           (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
+           what+"'s GPU buffers are set aside, never to be used again)";
+}
+
+bool saysWorkMayRun(const std::string &message){
+    return message.find("its work may still write into out") != std::string::npos ||
+           message.find("its work may still read the data") != std::string::npos;
+}
+
 void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after){
-    const std::string gpuWhat = std::string("GPU ")+what;
     auto t0 = std::chrono::steady_clock::now();
     bool started = after == nullptr;
     for(;;){
         const CUresult r = a->cuEventQuery(ev);
         if(r == 0) return;
-        if(r != 600 /* CUDA_ERROR_NOT_READY */) ck(a, r, gpuWhat.c_str());
+        // (a CUDA error, not the clock: whether the work has ended is not known)
+        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
         if(!started){
             const CUresult q = a->cuEventQuery(after);
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
-            else if(q != 600) ck(a, q, gpuWhat.c_str());
+            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q)));
         }
         else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout)
             throw Fail(timeoutText(what, timeout));
@@ -244,6 +256,13 @@ void noteNoNvcomp(const std::string &why){
     if(was == me || !printedBy.compare_exchange_strong(was, me)) return;
     std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so GPU reads and writes decode and encode zstd and deflate "
                  "strips on the CPU, which can be much slower; install it with pip install \"cpp-tiff[gpu]\"\n", why.c_str());
+}
+
+bool testHook(const char* where, uint64_t n){
+    const char* e = std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    if(!e || !*e) return false;
+    const size_t k = std::strlen(where);
+    return !std::strncmp(e, where, k) && e[k] == ':' && std::strtoull(e + k + 1, nullptr, 10) == n;
 }
 
 void testFailure(const char* where, uint64_t n){

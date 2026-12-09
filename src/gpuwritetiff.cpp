@@ -207,24 +207,39 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     CUevent callerDone = nullptr;
     // At the end, and after an error: the writer ends (an error has set failed, which stops it), and the slots are
     // given back once their GPU work has finished (after an error, work may have been queued after the slot's last
-    // event: a slot whose work does not finish within the timeout is never reused, and the error says so: timedOut)
+    // event: a slot whose work does not finish within the timeout is never reused, and the error says so: lostWhy).
+    // Every part's GPU work uses the buffers the first slot holds for the write (sh, below), so when the second slot's
+    // work is lost the first slot is set aside too; both are decided before either is given back.
     double timeout = 0;
-    bool timedOut = false;
+    std::string lostWhy;
+    int setAside = 0;   // (slots set aside as the write ended, for its error)
     auto finish = [&](bool afterError){
         if(writer.valid()) writer.wait();
         if(!cx) return;
         CtxScope sc(a, cx->ctx);
-        for(WriteSlot* &sl : slots){
+        for(WriteSlot* sl : slots){
             if(!sl) continue;
             if(afterError && sl->stream && sl->done){
-                if(sl->lost) timedOut = true;
-                else if(a->cuEventRecord(sl->done, sl->stream)){ sl->lost = true; timedOut = true; }
+                if(sl->lost){ if(lostWhy.empty()) lostWhy = timeoutText("write", timeout); }
                 else{
-                    try{ waitFor(a, sl->done, timeout, "write", callerDone); }
-                    catch(...){ sl->lost = true; timedOut = true; }
+                    const CUresult r = a->cuEventRecord(sl->done, sl->stream);
+                    if(r){ sl->lost = true; lostWhy = unconfirmedText("write", errorText(a, r)); }
+                    else{
+                        try{ waitFor(a, sl->done, timeout, "write", callerDone); }
+                        catch(const std::exception &e){ sl->lost = true; lostWhy = e.what(); }
+                        catch(...){ sl->lost = true; lostWhy = unconfirmedText("write", "unknown error"); }
+                    }
                 }
             }
-            else if(sl->done && a->cuEventQuery(sl->done) != 0){ sl->lost = true; timedOut = true; }
+            else if(sl->done){
+                const CUresult r = a->cuEventQuery(sl->done);
+                if(r){ sl->lost = true; lostWhy = unconfirmedText("write", errorText(a, r)); }
+            }
+        }
+        if(slots[0] && slots[1] && slots[1]->lost) slots[0]->lost = true;
+        for(WriteSlot* &sl : slots){
+            if(!sl) continue;
+            setAside += sl->lost ? 1 : 0;
             giveWriteSlot(*cx, *sl);
             sl = nullptr;
         }
@@ -574,11 +589,11 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                             for(;;){
                                 const CUresult r = a->cuEventQuery(sl.done);
                                 if(r == 0) break;
-                                if(r != 600 /* CUDA_ERROR_NOT_READY */){ sl.lost = true; ck(a, r, "GPU write"); }
+                                if(r != 600 /* CUDA_ERROR_NOT_READY */){ sl.lost = true; throw Fail(unconfirmedText("write", errorText(a, r))); }
                                 if(!started){
                                     const CUresult q = a->cuEventQuery(callerDone);
                                     if(q == 0){ started = true; tg = std::chrono::steady_clock::now(); }
-                                    else if(q != 600){ sl.lost = true; ck(a, q, "GPU write"); }
+                                    else if(q != 600){ sl.lost = true; throw Fail(unconfirmedText("write", errorText(a, q))); }
                                 }
                                 else if(timeout > 0 && secondsSince(tg) > timeout){
                                     sl.lost = true;
@@ -635,6 +650,8 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 if(pi >= 1) waitWritten(parts[pi - 1].end);
                 queueA(pi + 1);
             }
+            // (for tests: part pi's GPU work timing out, CPPTIFF_GPU_TEST_FAIL=writetimeout:pi)
+            if(how == OnGpu && testHook("writetimeout", pi)){ sl.lost = true; throw Fail(timeoutText("write", timeout)); }
             if(how == OnGpu) waitGpu(sl);
             if(failed.load()) throw WriterFailed();
             publish(pi);
@@ -656,9 +673,9 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         const bool writers = dynamic_cast<const WriterFailed*>(&e) != nullptr;
         std::string m = writers && !writerWhy.empty() ? writerWhy : std::string(e.what());
         // (GPU work that may still read the data: said first, whatever the error was)
-        const std::string tt = timeoutText("write", timeout);
-        if(timedOut && m.compare(0, 40, tt, 0, 40)) m = tt+": "+m;
-        errString = !m.compare(0, 40, tt, 0, 40) ? m+" (writing \""+name+"\")" : std::string("GPU write of \"")+name+"\": "+m;
+        if(!lostWhy.empty() && !saysWorkMayRun(m)) m = lostWhy+": "+m;
+        errString = saysWorkMayRun(m) ? m+" (writing \""+name+"\"; "+std::to_string(setAside)+" of its 2 sets of GPU buffers set aside)"
+                                      : std::string("GPU write of \"")+name+"\": "+m;
         return 1;
     }
     if(profile){
