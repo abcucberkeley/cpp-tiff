@@ -728,9 +728,11 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             q.z = z;
             q.es = info.bits/8;
             uint64_t b = 0;
+            // (the CPU reader's messages, word for word: an ImageJ stack's data then cannot fit in the file)
             if(!mulFits(info.x, info.y, b) || !mulFits(b, info.samples, b) || !mulFits(b, q.es, b) || !mulFits(b, z, b))
-                throw Fail("\""+reads[i].fileName+"\": "+std::to_string(info.x)+" x "+std::to_string(info.y)+" x "+std::to_string(z)+
-                           " pixels are more bytes than memory can hold");
+                throw Fail(info.imageJ ? "File \""+reads[i].fileName+"\" ends before its image data does"
+                                       : "File \""+reads[i].fileName+"\" is "+std::to_string(info.x)+" x "+std::to_string(info.y)+" x "+
+                                         std::to_string(z)+" pixels, more bytes than memory can hold");
             q.bytes = b;
         }
 
