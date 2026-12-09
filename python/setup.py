@@ -123,7 +123,7 @@ ext_modules = [
 # Packaging for PyPI
 setup(
     name="cpp-tiff",
-    version="1.8.1",
+    version="1.8.2",
     description="Python wrappers for cpp-tiff",
     url='https://github.com/abcucberkeley/cpp-tiff',
     author='Matthew Mueller',
