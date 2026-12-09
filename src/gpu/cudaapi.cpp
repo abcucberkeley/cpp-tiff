@@ -31,6 +31,14 @@ void* openLibrary(const std::string &name){
 #endif
 }
 
+void closeLibrary(void* lib){
+#ifdef _WIN32
+    FreeLibrary((HMODULE)lib);
+#else
+    dlclose(lib);
+#endif
+}
+
 void* symbol(void* lib, const char* name){
 #ifdef _WIN32
     return (void*)GetProcAddress((HMODULE)lib, name);
@@ -42,6 +50,7 @@ void* symbol(void* lib, const char* name){
 std::mutex loadMutex;
 std::string nvcompPathSet;
 bool tried = false;
+bool loading = false;    // (api() is loading the driver, under loadMutex)
 Api loaded;
 const Api* result = nullptr;
 std::string failure;
@@ -53,10 +62,15 @@ std::string nvFailure;
 pid_t loadedBy = 0;
 #endif
 
-// Whether this process is a child made by fork(), and whether the parent was loading the driver or nvCOMP then: set by
-// a handler registered as the library loads, which also unlocks loadMutex anew in the child (another thread of the
-// parent may have held it; it is not held across fork(), since the driver forks from inside cuInit where the device
-// files are missing, to run nvidia-modprobe, while api() holds it)
+// Whether this process is a child made by fork(), and whether the parent was loading the driver then (it had started
+// CUDA, or was starting it): set by a handler registered as the library loads, which also unlocks loadMutex anew in
+// the child (another thread of the parent may have held it; it is not held across fork(), since the driver forks from
+// inside cuInit where the device files are missing, to run nvidia-modprobe, while api() holds it). A load that had
+// failed in the parent stays failed, with its reason. Two windows are left open, as unlikely and harmless enough: a
+// C++ child that ends through exit() after a parent thread was in the middle of adding to the contexts' table, their
+// slots or the primary contexts (gpucommon.cpp), whose destructors may then see them half changed; and a child of a
+// parent that never loaded the driver reading nvcompPathSet while a parent thread was setting it
+// (setNvcompLibrary), which can leave the child with a damaged path.
 std::atomic<bool> forkChild{false};
 bool loadCutShort = false;
 #if !defined(_WIN32)
@@ -64,7 +78,7 @@ struct ForkChildFlag {
     ForkChildFlag(){
         pthread_atfork(nullptr, nullptr, [](){
             forkChild.store(true, std::memory_order_relaxed);
-            if(tried && !result) loadCutShort = true;
+            if(loading) loadCutShort = true;
             new (&loadMutex) std::mutex();
         });
     }
@@ -130,8 +144,11 @@ bool loadDriver(Api &a, std::string &why){
 }
 
 // nvCOMP's properties (nvcompProperties_t: its version as major * 1000 + minor * 100 + patch, then the CUDA runtime's
-// version it was built with; nvCOMP 5 and 6 have more fields after them, which the room here leaves for)
+// version it was built with, 8 bytes in all: nvCOMP 6.0.0.12 writes 6000 and 12090; the room after them is for a
+// version that writes more)
 struct NvcompProperties { uint32_t version; uint32_t cudartVersion; uint8_t more[248]; };
+
+bool useNvcomp(Api &a, void* lib, std::string &why);
 
 bool loadNvcomp(Api &a, std::string &why){
     std::vector<std::string> names;
@@ -143,18 +160,28 @@ bool loadNvcomp(Api &a, std::string &why){
 #else
     for(const char* n : {"libnvcomp.so.6", "libnvcomp.so.5", "libnvcomp.so"}) names.push_back(n);
 #endif
-    void* lib = nullptr;
+    // (each candidate that opens tried in turn: one that is refused is closed, and the next tried)
+    std::string refused;
     for(const auto &n : names){
-        lib = openLibrary(n);
-        if(lib){
-            a.nvcompPath = n;
-            break;
+        void* lib = openLibrary(n);
+        if(!lib) continue;
+        Api t = a;
+        t.nvcompPath = n;
+        std::string w;
+        if(useNvcomp(t, lib, w)){
+            a = t;
+            return true;
         }
+        closeLibrary(lib);
+        refused += (refused.empty() ? "" : "; ")+w;
     }
-    if(!lib){
-        why = "nvCOMP was not found (pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp)";
-        return false;
-    }
+    why = !refused.empty() ? refused :
+          "nvCOMP was not found (pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp)";
+    return false;
+}
+
+// nvCOMP's functions from lib (opened from a.nvcompPath) into a, if it is a version cpp-tiff takes
+bool useNvcomp(Api &a, void* lib, std::string &why){
     // Versions 5 and 6 only, the ones whose calls cpp-tiff makes (by the version it reports: the functions' names
     // alone do not tell nvCOMP 4's and 6's compression calls apart, nor a later version's)
     int (*getProperties)(NvcompProperties*) = nullptr;
@@ -225,7 +252,10 @@ const Api* api(std::string* why){
     if(!tried){
         tried = true;
         Api a{};
-        if(loadDriver(a, failure)){
+        loading = true;
+        const bool ok = loadDriver(a, failure);
+        loading = false;
+        if(ok){
             loaded = a;
             result = &loaded;
 #if !defined(_WIN32)
@@ -291,7 +321,10 @@ bool inForkChild(){
 }
 
 std::string cudaUnusable(const Api* a, CUresult r){
-    if((r == 3 || r == 4) && (inForkChild() || !sameProcess())) return forkMessage;
+    // (the parent's CUDA: in a child made by fork() after the parent loaded the driver here, which api() refuses before
+    // anything reaches this; a child that loaded the driver itself had a parent that did not start CUDA through cpp-tiff,
+    // and its errors are the driver's)
+    if((r == 3 || r == 4) && !sameProcess()) return forkMessage;
     return "CUDA cannot be used here ("+errorText(a, r)+")";
 }
 
