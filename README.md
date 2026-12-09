@@ -225,7 +225,7 @@ im = parallelReadTiff('path/to/file.tif',[1 10]);
 ````
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
-For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU; zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it
+For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU; zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it. The release archives do not include parallelReadTiffGPU and parallelWriteTiffGPU: build cpp-tiff from source and install it into jenkinsBuild/install (`cmake -DCMAKE_INSTALL_PREFIX=install ..` and `make install` in a folder jenkinsBuild), then run compile_parallelReadTiffGPU.m and compile_parallelWriteTiffGPU.m from mexSrc
 ````
 setenv('CPPTIFF_NVCOMP_LIBRARY', '/path/to/libnvcomp.so.6');
 im = parallelReadTiffGPU('path/to/file.tif');
