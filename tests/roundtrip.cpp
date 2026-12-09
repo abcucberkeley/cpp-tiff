@@ -129,6 +129,101 @@ static bool writeImageJTiff(const std::string& path, const uint8_t* data,
     return w == v.size();
 }
 
+// An ImageJ stack of 16-bit grayscale slices (little-endian), classic or BigTIFF, whose description says images=
+// images and whose StripOffsets is offset (0: where the slices are, pad bytes after the description), with the z
+// slices of data after it: the crafted stacks below
+static bool writeImageJCrafted(const std::string& path, const uint16_t* data, uint64_t x, uint64_t y, uint64_t z,
+                               bool big, const std::string& images, uint64_t offset, uint64_t pad = 0){
+    std::string desc = "ImageJ=1.11a\nimages=" + images + "\nslices=" + images + "\n";
+    desc.push_back('\0');
+    const uint64_t n = 9, ew = big ? 20 : 12, cw = big ? 8 : 2, ow = big ? 8 : 4;
+    const uint64_t ifd = big ? 16 : 8, descOff = ifd + cw + n*ew + ow, pixOff = descOff + desc.size() + pad;
+    std::vector<uint8_t> v;
+    auto put = [&](uint64_t val, int w){ for(int i = 0; i < w; i++) v.push_back((uint8_t)(val >> (8*i))); };
+    v.push_back('I'); v.push_back('I');
+    if(big){ put(43, 2); put(8, 2); put(0, 2); put(ifd, 8); }
+    else   { put(42, 2); put(ifd, 4); }
+    put(n, (int)cw);
+    // (tag, type, count, value: SHORT values in the low bytes of the value field)
+    auto entry = [&](uint16_t tag, uint16_t type, uint64_t count, uint64_t val){ put(tag, 2); put(type, 2); put(count, (int)ow); put(val, (int)ow); };
+    entry(256, 3, 1, x);                                         // ImageWidth
+    entry(257, 3, 1, y);                                         // ImageLength
+    entry(258, 3, 1, 16);                                        // BitsPerSample
+    entry(259, 3, 1, 1);                                         // Compression: none
+    entry(262, 3, 1, 1);                                         // Photometric
+    entry(270, 2, desc.size(), descOff);                         // ImageDescription
+    entry(273, big ? 16 : 4, 1, offset ? offset : pixOff);       // StripOffsets
+    entry(278, 3, 1, y);                                         // RowsPerStrip
+    entry(279, big ? 16 : 4, 1, x*y*2);                          // StripByteCounts
+    put(0, (int)ow);                                             // next IFD
+    v.insert(v.end(), desc.begin(), desc.end());
+    v.resize(pixOff, 0);
+    for(uint64_t i = 0; i < x*y*z; i++) put(data[i], 2);
+    FILE* f = openUtf8(path, "wb");
+    if(!f) return false;
+    const size_t w = std::fwrite(v.data(), 1, v.size(), f);
+    std::fclose(f);
+    return w == v.size();
+}
+
+// A classic TIFF of 2^31 x 2^20 pixels of 1024 planar 64-bit samples (LZW, one strip a plane of 16 bytes that are
+// not data), whose bytes are 2^64: their product wraps to exactly 0
+static bool writeHugeTiff(const std::string& path){
+    std::vector<uint8_t> v;
+    auto put = [&](uint64_t val, int w){ for(int i = 0; i < w; i++) v.push_back((uint8_t)(val >> (8*i))); };
+    const uint32_t n = 10, planes = 1024, offs = 8 + 2 + n*12 + 4, cnts = offs + 4*planes, data = cnts + 4*planes;
+    v.push_back('I'); v.push_back('I'); put(42, 2); put(8, 4); put(n, 2);
+    auto entry = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t val){ put(tag, 2); put(type, 2); put(count, 4); put(val, 4); };
+    entry(256, 4, 1, 1u << 31);          // ImageWidth
+    entry(257, 4, 1, 1u << 20);          // ImageLength
+    entry(258, 3, 1, 64);                // BitsPerSample
+    entry(259, 3, 1, 5);                 // Compression: LZW
+    entry(262, 3, 1, 1);                 // Photometric
+    entry(273, 4, planes, offs);         // StripOffsets
+    entry(277, 3, 1, planes);            // SamplesPerPixel
+    entry(278, 4, 1, 1u << 20);          // RowsPerStrip
+    entry(279, 4, planes, cnts);         // StripByteCounts
+    entry(284, 3, 1, 2);                 // PlanarConfig: planar
+    put(0, 4);
+    for(uint32_t i = 0; i < planes; i++) put(data, 4);
+    for(uint32_t i = 0; i < planes; i++) put(16, 4);
+    for(int i = 0; i < 16; i++) v.push_back(0x80);
+    FILE* f = openUtf8(path, "wb");
+    if(!f) return false;
+    const size_t w = std::fwrite(v.data(), 1, v.size(), f);
+    std::fclose(f);
+    return w == v.size();
+}
+
+// What f prints to stdout (the library's messages), which still goes there too; on Windows f runs and "" is
+// returned, the messages not checked
+static std::string printedBy(const std::string& file, const std::function<void()>& f){
+#ifndef _WIN32
+    std::fflush(stdout);
+    const int saved = dup(1);
+    FILE* out = std::fopen(file.c_str(), "w+b");
+    if(saved < 0 || !out){ if(out) std::fclose(out); if(saved >= 0) close(saved); f(); return ""; }
+    dup2(fileno(out), 1);
+    f();
+    std::fflush(stdout);
+    dup2(saved, 1);
+    close(saved);
+    std::string text;
+    std::rewind(out);
+    char buf[4096];
+    size_t got;
+    while((got = std::fread(buf, 1, sizeof buf, out)) > 0) text.append(buf, got);
+    std::fclose(out);
+    std::remove(file.c_str());
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return text;
+#else
+    (void)file;
+    f();
+    return "";
+#endif
+}
+
 // ---- Plain multi-page fixture writer -----------------------------------------
 // Classic TIFF, uncompressed, one strip per page, chunky samples; little-endian
 // unless bigEndian (data is in host order and swapped as written). The library's
@@ -2406,6 +2501,141 @@ int main(int argc, char** argv){
             if(ppass) std::printf("PASS  %-14s damaged\n", "truncated-2d");
             else { std::printf("FAIL  %-14s damaged  (setup=%d all=%d allFlip=%d one=%d oneFlip=%d)\n", "truncated-2d",
                                (int)setup, (int)!a, (int)!af, (int)!b, (int)!bf); failures++; }
+        }
+
+        // ImageJ stacks whose data cannot be in the file, where the end of the data asked for overflowed 64 bits in
+        // the ImageJ reader's check and wrapped to a place inside the file: each read must fail, say that the file
+        // "ends before its image data does" (not checked on Windows) and leave its output as it was. A BigTIFF
+        // stack with its data at 2^64 less two slices (slices 2 and 3 wrapped to offsets 16 and 16 + a slice, the
+        // header, which was read as slice 2), a classic stack with its data at 4 GB, the ImageJ reader's own entry
+        // point asked for slice 2^52 - 1 of 4096-byte slices (its end wrapped to 0 and the slice was read from 4 KB
+        // before the data), images= counts whose bytes do not fit in 64 bits (2^52 + 1 slices of 4 KB, whose
+        // bytes wrapped to one slice's, so that a read of the stack wrote five slices past its output, and -1),
+        // and one whose bytes fit in 64 bits but not in the file (2^40 slices, whose 4 PB were allocated first);
+        // the slices of those that are in the file still read.
+        {
+            const uint64_t cx = 32, cy = 64, cz = 6, slice = cx*cy*2;
+            std::vector<uint16_t> cd(cx*cy*cz);
+            for(uint64_t i = 0; i < cd.size(); i++) cd[i] = (uint16_t)((i*37 + 3) % 65000 + 1);
+            struct Crafted { const char* name; bool big; const char* images; uint64_t offset; uint64_t pad; };
+            const Crafted crafted[] = {
+                {"ij-big-2^64", true, "6", 0ull - 2*slice + 16, 0},
+                {"ij-at-4GB", false, "6", 0xFFFFF000ull, 0},
+                {"ij-start-wrap", false, "6", 0, 2*slice},
+                {"ij-images-wrap", false, "4503599627370497", 0, 0},
+                {"ij-images-neg", false, "-1", 0, 0},
+                {"ij-images-big", false, "1099511627776", 0, 0},
+            };
+            const std::string want = "ends before its image data does";
+            for(const Crafted& c : crafted){
+                total++;
+                const std::string cp = dir + "/crafted_" + std::string(c.name).substr(3) + ".tif";
+                step(c.name, "damaged", "write");
+                const bool setup = writeImageJCrafted(cp, cd.data(), cx, cy, cz, c.big, c.images, c.offset, c.pad);
+                TiffInfo info;
+                const bool ij = setup && !getTiffInfo(cp.c_str(), info) && info.imageJ;
+                std::string bad;
+                // (each read: whether it failed and printed want, and left out as it was)
+                auto refused = [&](const char* what, const std::function<bool(void*)>& read, uint64_t bytes){
+                    std::vector<uint8_t> out(bytes, 0xAB);
+                    bool ok = false;
+                    const std::string said = printedBy(dir + "/crafted_said.txt", [&]{ ok = read(out.data()); });
+                    bool kept = true;
+                    for(uint8_t b : out) kept = kept && b == 0xAB;
+#ifndef _WIN32
+                    const bool told = said.find(want) != std::string::npos;
+#else
+                    const bool told = true;
+#endif
+                    if(ok || !told || !kept) bad += std::string(" ") + what + (ok ? ":read" : !told ? ":unsaid" : ":written");
+                };
+                // (the library's entry points; a read into out fails when it returns NULL)
+                auto viaInfo = [&](std::vector<uint64_t> zr, uint8_t flip){
+                    return [&, zr, flip](void* o){ return readTiffParallelInfo(cp.c_str(), info, o, flip, zr) != nullptr; };
+                };
+                auto alloc = [&](std::vector<uint64_t> zr, uint8_t flip){
+                    return [&, zr, flip](void*){
+                        void* r = flip ? readTiffParallelWrapper(cp.c_str(), zr) : readTiffParallelWrapperNoXYFlip(cp.c_str(), zr);
+                        free(r);
+                        return r != nullptr;
+                    };
+                };
+                step(c.name, "damaged", "reads");
+                bool inFile = true;
+                if(!ij) bad += " setup";
+                else if(!std::strcmp(c.name, "ij-start-wrap")){
+                    refused("slice 2^52-1", [&](void* o){ return !readTiffParallelImageJ(cx, cy, 1, cp.c_str(), o, 16, ((uint64_t)1 << 52) - 1, cy, 0); }, slice);
+                    refused("slice 2^52-1 flip", [&](void* o){ return !readTiffParallelImageJ(cx, cy, 1, cp.c_str(), o, 16, ((uint64_t)1 << 52) - 1, cy, 1); }, slice);
+                    // (the stack itself is whole)
+                    std::vector<uint16_t> back(cx*cy*cz);
+                    inFile = readTiffParallelInfo(cp.c_str(), info, back.data(), 0, {}) && back == cd;
+                }
+                else if(c.offset){
+                    refused("[2,3)", viaInfo({2, 3}, 0), slice);
+                    refused("[1,2)", viaInfo({1, 2}, 0), slice);
+                    refused("[2,3) flip", viaInfo({2, 3}, 1), slice);
+                    refused("all", viaInfo({}, 0), cz*slice);
+                    refused("all allocated", alloc({}, 0), 0);
+                    refused("all allocated flip", alloc({}, 1), 0);
+                    refused("[2,4) allocated", alloc({2, 4}, 0), 0);
+                }
+                else{
+                    // (the stack's bytes, which the allocating reads need, do not fit in 64 bits; the slices past the
+                    // data, its 6th of them, do not fit in the file; and the data's slices read)
+                    refused("all allocated", alloc({}, 0), 0);
+                    refused("all allocated flip", alloc({}, 1), 0);
+                    // (readTiffParallelInfo's own check, before it allocates: given a file that is not there, the
+                    // reader, had it been called, would say that it cannot be opened. Bytes that do not fit in 64
+                    // bits need no file; the 2^40 slices of ij-images-big, whose 2^52 bytes do, are refused by the
+                    // file's size, and failed without a word when their allocation failed)
+                    if(info.z > ((uint64_t)1 << 52)){
+                        const std::string missing = dir + "/crafted_not_there.tif";
+                        refused("own check", [&](void*){ void* r = readTiffParallelInfo(missing.c_str(), info, nullptr, 0, {}); free(r); return r != nullptr; }, 0);
+                    }
+                    // (the ImageJ reader given the stack's count, into an output of the 6 slices there are: its end
+                    // check wrapped for 2^52 + 1, and the slices in the file were read into it before the 7th failed,
+                    // as the allocating reads above wrote them past the one slice they allocated)
+                    if(info.z > cz && info.z <= ((uint64_t)1 << 62))
+                        refused("ImageJ reader", [&](void* o){ return !readTiffParallelImageJ(cx, cy, info.z, cp.c_str(), o, 16, 0, cy, 0); }, cz*slice);
+                    refused("[6,7)", viaInfo({6, 7}, 0), slice);
+                    refused("[5,7) allocated", alloc({5, 7}, 0), 0);
+                    std::vector<uint16_t> back(cx*cy*cz);
+                    inFile = readTiffParallelInfo(cp.c_str(), info, back.data(), 0, {0, cz}) && back == cd;
+                }
+                if(!inFile) bad += " data-not-read";
+                std::remove(cp.c_str());
+                if(bad.empty()) std::printf("PASS  %-14s damaged\n", c.name);
+                else { std::printf("FAIL  %-14s damaged  (%s)\n", c.name, bad.c_str() + 1); failures++; }
+            }
+        }
+
+        // A file that is not an ImageJ stack whose bytes do not fit in 64 bits (2^64, which wrapped to 0, so that its
+        // output was malloc(0)): the allocating reads fail, saying so (not checked on Windows)
+        {
+            total++;
+            const std::string hp = dir + "/crafted_huge.tif";
+            step("huge-2^64", "damaged", "write + reads");
+            TiffInfo hinfo;
+            const bool setup = writeHugeTiff(hp) && !getTiffInfo(hp.c_str(), hinfo) && !hinfo.imageJ && hinfo.x == (1ull << 31) &&
+                               hinfo.samples == 1024;
+            std::string bad = setup ? "" : " setup";
+            const char* want = "is 2147483648 x 1048576 x 1 pixels, more bytes than memory can hold";
+            for(int k = 0; setup && k < 3; k++){
+                void* r = nullptr;
+                const std::string said = printedBy(dir + "/crafted_said.txt", [&]{
+                    r = k == 0 ? readTiffParallelWrapperNoXYFlip(hp.c_str(), {}) : k == 1 ? readTiffParallelWrapper(hp.c_str(), {})
+                                                                                   : readTiffParallelInfo(hp.c_str(), hinfo, nullptr, 0, {0, 1}); });
+                free(r);
+#ifndef _WIN32
+                const bool told = said.find(want) != std::string::npos;
+#else
+                const bool told = true;
+#endif
+                if(r || !told) bad += std::string(" ") + (k == 0 ? "noflip" : k == 1 ? "flip" : "info") + (r ? ":read" : ":unsaid");
+            }
+            std::remove(hp.c_str());
+            if(bad.empty()) std::printf("PASS  %-14s damaged\n", "huge-2^64");
+            else { std::printf("FAIL  %-14s damaged  (%s)\n", "huge-2^64", bad.c_str() + 1); failures++; }
         }
     }
 

@@ -1660,6 +1660,13 @@ static void flipImageJBlock(void* out, const uint8_t* buf, uint64_t x, uint64_t 
     }
 }
 
+// a*b into p, or false when it does not fit in 64 bits
+static inline bool mulFits(uint64_t a, uint64_t b, uint64_t &p){
+    if(a && b > ~0ull/a) return false;
+    p = a*b;
+    return true;
+}
+
 // Reading images saved by ImageJ. ImageJ writes a stack as one directory and
 // then every slice, uncompressed and back to back, so the slices are read
 // straight from the file. Each thread opens the file itself and reads its own
@@ -1670,7 +1677,8 @@ static void flipImageJBlock(void* out, const uint8_t* buf, uint64_t x, uint64_t 
 // One thread used to read the whole stack, a second pass then swapped it, and
 // a flip read made a copy of the whole stack to transpose it from: a 40 GB
 // stack took 48.9 s to read from VAST cold and 21.1 s warm.
-static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, const SliceOut& out, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
+static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, const SliceOut& out, uint64_t bits, uint64_t startSlice, uint8_t flipXY,
+                                        uint64_t wantSamples){
     // ("m": the reads below go through read procs, so a memory map would go unused)
     TiffPtr tif(tiffOpenPath(fileName, "rm"));
     if(!tif){
@@ -1688,6 +1696,13 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     // scales by samples. Grayscale (samples==1) is unchanged.
     uint16_t spp = 1;
     TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLESPERPIXEL, &spp);
+    // (the output was sized for wantSamples, read from the file when it was opened before, unless it is 0: a file
+    // replaced in between with more samples would be written past it)
+    if(wantSamples && spp != wantSamples){
+        printf("File \"%s\" has %u samples per pixel, not the %llu it had when its size was read\n", fileName, (unsigned)spp,
+               (unsigned long long)wantSamples);
+        return 1;
+    }
     const uint64_t samples = spp, bytes = bits/8;
     // The reads bypass libtiff, so bytes are swapped only when the file's byte
     // order differs from the host's (ImageJ itself writes big-endian, but other
@@ -1695,11 +1710,18 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     const bool swap = bytes > 1 && TIFFIsByteSwapped(tif.get());
     const uint64_t fileSize = (uint64_t)TIFFGetSizeProc(tif.get())(TIFFClientdata(tif.get()));
     tif.reset();
-    const uint64_t rowBytes = x*samples*bytes, sliceBytes = y*rowBytes;
-    if(!sliceBytes || !z) return 0;
+    // (x < 2^32, samples < 2^16 and bytes <= 8, so a row's bytes fit in 64 bits; a slice's may not)
+    const uint64_t rowBytes = x*samples*bytes;
+    uint64_t sliceBytes = 0, need = 0;
+    const bool sized = mulFits(y, rowBytes, sliceBytes);
+    if(sized && (!sliceBytes || !z)) return 0;
     // A stack cut short, as an interrupted copy leaves it, is an error rather
-    // than the rest of the output left unread.
-    if(dataOffset + (startSlice + z)*sliceBytes > fileSize){
+    // than the rest of the output left unread; so is data that starts past the
+    // end, or whose end is past 2^64 (an offset near 2^64, or an images= count
+    // or slices asked for whose bytes do not fit in 64 bits), checked without
+    // the sum overflowing, which made such data wrap to a place inside the file.
+    if(!sized || dataOffset > fileSize || startSlice + z < z || !mulFits(startSlice + z, sliceBytes, need) ||
+       need > fileSize - dataOffset){
         printf("File \"%s\" ends before its image data does\n", fileName);
         return 1;
     }
@@ -1758,10 +1780,10 @@ uint8_t readTiffParallelImageJ(uint64_t x, uint64_t y, uint64_t z, const char* f
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY); });
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, 0); });
         return r;
     }
-    return readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY);
+    return readTiffParallelImageJAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, 0);
 }
 
 
@@ -1820,7 +1842,7 @@ static uint8_t readTiffParallelInfoAt(const char* fileName, const TiffInfo &info
 	                          && 2*z <= std::min<uint64_t>((uint64_t)omp_get_max_threads(), sliceStrips);
 	const std::vector<uint64_t>* offsets = info.offsets.size() == info.directories ? &info.offsets : nullptr;
 	uint8_t err = 0;
-	if(imageJIm)    err = readTiffParallelImageJAt(x,y,z,fileName, out, bits, startSlice, flipXY);
+	if(imageJIm)    err = readTiffParallelImageJAt(x,y,z,fileName, out, bits, startSlice, flipXY, samples);
 	else if(z <= 1) err = readTiffParallel2DAt(x,y,z,fileName, out.at(0, sliceBytesAll), bits, startSlice, stripSize, flipXY, offsets);
 	else if(sliceBySlice){
 		for(uint64_t s = 0; s < z && !err; s++)
@@ -1854,8 +1876,26 @@ void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tif
 	if(bits != 8 && bits != 16 && bits != 32 && bits != 64) return NULL;
 	const bool allocated = !tiff;
 	if(allocated){
-		tiff = malloc(info.x*info.y*z*info.samples*(bits/8));
-		if(!tiff) return NULL;
+		// (an ImageJ stack's images= count can be any number: its bytes, which cannot all be in a file when they do not
+		// fit in 64 bits, made this size wrap, and bytes that fit in 64 bits but not in the file were allocated before
+		// the reader found that, which failed without a word when they could not be, or took a mapping of that size.
+		// The slices asked for must fit in the file, which one stat of it tells: the reader checks exactly where they
+		// are, after this.)
+		uint64_t bytes = 0, fileSize = 0;
+		const bool fits = mulFits(info.x, info.y, bytes) && mulFits(bytes, z, bytes) && mulFits(bytes, info.samples, bytes) &&
+		                  mulFits(bytes, bits/8, bytes);
+		if(!fits || (info.imageJ && fileSizePath(fileName, fileSize) && bytes > fileSize)){
+			if(info.imageJ) printf("File \"%s\" ends before its image data does\n", fileName);
+			else printf("File \"%s\" is %llu x %llu x %llu pixels, more bytes than memory can hold\n", fileName,
+			            (unsigned long long)info.x, (unsigned long long)info.y, (unsigned long long)z);
+			return NULL;
+		}
+		tiff = malloc(bytes);
+		if(!tiff){
+			printf("File \"%s\" needs %llu bytes of memory for its pixels, which could not be allocated\n", fileName,
+			       (unsigned long long)bytes);
+			return NULL;
+		}
 	}
 	// A failed read leaves part of the buffer unwritten, so report it instead of
 	// returning partial data. The reader has already printed why.

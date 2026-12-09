@@ -135,6 +135,99 @@ def make(shape, dt, rng):
     return (rng.standard_normal(shape) * 1000).astype(dt)
 
 
+def write_imagej_crafted(path, arr, big, images, offset=0, pad=0):
+    """An ImageJ stack of uint16 (z, y, x) slices, little-endian, classic or BigTIFF, whose description says
+    images=images and whose StripOffsets is offset (0: where the slices are, pad bytes after the description): the
+    crafted stacks of check_imagej_crafted."""
+    z, y, x = arr.shape
+    desc = f"ImageJ=1.11a\nimages={images}\nslices={images}\n".encode() + b"\x00"
+    n, ew, cw, ow = 9, (20 if big else 12), (8 if big else 2), (8 if big else 4)
+    ifd = 16 if big else 8
+    desc_off = ifd + cw + n * ew + ow
+    pix_off = desc_off + len(desc) + pad
+    o = "Q" if big else "I"
+
+    def entry(tag, typ, count, value):
+        return struct.pack("<HH" + o + o, tag, typ, count, value)
+
+    ents = [entry(256, 3, 1, x), entry(257, 3, 1, y), entry(258, 3, 1, 16), entry(259, 3, 1, 1), entry(262, 3, 1, 1),
+            entry(270, 2, len(desc), desc_off), entry(273, 16 if big else 4, 1, offset or pix_off),
+            entry(278, 3, 1, y), entry(279, 16 if big else 4, 1, x * y * 2)]
+    head = b"II" + (struct.pack("<HHHQ", 43, 8, 0, ifd) if big else struct.pack("<HI", 42, ifd))
+    body = head + struct.pack("<" + ("Q" if big else "H"), n) + b"".join(ents) + struct.pack("<" + o, 0) + desc
+    with open(path, "wb") as f:
+        f.write(body + b"\x00" * (pix_off - len(body)) + arr.astype("<u2").tobytes())
+
+
+def check_imagej_crafted(tmp):
+    """ImageJ stacks whose data cannot be in the file, where the end of the data asked for overflowed 64 bits in the
+    ImageJ reader's check and wrapped to a place inside the file: each read must raise, the library must say that the
+    file "ends before its image data does", and out= must be left as it was. A BigTIFF stack with its data at 2^64
+    less two slices (slice 2 wrapped to offset 16 and was read from the header), a classic one with its data at 4 GB,
+    and images= counts whose bytes do not fit in 64 bits (2^52 + 1 slices of 4 KB, whose bytes wrapped to one slice's,
+    so that the read wrote five slices past its output, and -1), and 2^40 slices, whose 4 PB fit in 64 bits but not
+    in the file (they were allocated first, and the read failed without a word when they could not be). The reads run
+    in a child process, which prints what the library says; the slices that are in the file still read."""
+    import json
+    import subprocess
+    z, y, x = 6, 64, 32
+    arr = ((np.arange(z * y * x, dtype=np.uint64) * 37 + 3) % 65000 + 1).astype(np.uint16).reshape(z, y, x)
+    slice_bytes = y * x * 2
+    cases = [
+        ("big 2^64", True, "6", (1 << 64) - 2 * slice_bytes + 16, [[2, 3], [1, 2], None]),
+        ("classic 4 GB", False, "6", 0xFFFFF000, [[2, 3], None]),
+        ("images 2^52+1", False, str((1 << 52) + 1), 0, [None, [6, 7], [5, 7]]),
+        ("images -1", False, "-1", 0, [None, [6, 7]]),
+        ("images 2^40", False, str(1 << 40), 0, [None, [6, 7], [5, 7]]),
+    ]
+    code = r"""
+import json, sys
+import numpy as np
+import cpptiff
+path, ranges, z, y, x = sys.argv[1], json.loads(sys.argv[2]), 6, 64, 32
+res = []
+for zr in ranges:
+    for order in ("C", "F"):
+        for use_out in ((False, True) if zr else (False,)):
+            n = zr[1] - zr[0] if zr else 0
+            out = None
+            if use_out:
+                out = np.full((n, y, x), 0xABAB, np.uint16) if order == "C" else np.full((y, x, n), 0xABAB, np.uint16, order="F")
+            try:
+                cpptiff.read_tiff(path, zr, out=out, order=order)
+                got = "read"
+            except (RuntimeError, ValueError, IndexError, MemoryError) as e:
+                got = "raised" if out is None or bool((out == 0xABAB).all()) else "raised, out written"
+            res.append([str(zr), order, use_out, got])
+sys.stdout.flush()
+print("RESULT " + json.dumps(res), flush=True)
+"""
+    for name, big, images, offset, ranges in cases:
+        path = os.path.join(tmp, "ij_crafted.tif")
+        write_imagej_crafted(path, arr, big, images, offset)
+        said, res, why = "", None, "timed out"
+        try:
+            child = subprocess.run([sys.executable, "-c", code, path, json.dumps(ranges)], capture_output=True,
+                                   text=True, timeout=300)
+            said, why = child.stdout, f"exit {child.returncode}: {(child.stdout + child.stderr)[-300:]}"
+            lines = [ln for ln in said.splitlines() if ln.startswith("RESULT ")]
+            res = json.loads(lines[-1][7:]) if lines else None
+        except subprocess.TimeoutExpired:
+            pass
+        if not check(res is not None, f"crafted imagej {name}: the child died or hung ({why})"):
+            os.remove(path)
+            continue
+        for zr, order, use_out, got in res:
+            check(got == "raised", f"crafted imagej {name}: z_range {zr} order {order} out={use_out}: {got}")
+        check(said.count("ends before its image data does") >= len(res),
+              f"crafted imagej {name}: the library said \"ends before its image data does\" "
+              f"{said.count('ends before its image data does')} times for {len(res)} reads")
+        # (the data's slices, where the stack's offset is where they are)
+        if not offset:
+            check(np.array_equal(cpptiff.read_tiff(path, [0, z]), arr), f"crafted imagej {name}: its slices in the file")
+        os.remove(path)
+
+
 def write_imagej_tiff(path, arr, byteorder="<"):
     """Minimal single-IFD ImageJ-format TIFF: one IFD describing slice 0, every
     slice's raw data contiguous after it, and an ImageJ description carrying
@@ -440,6 +533,9 @@ def main():
             pass
     check(np.array_equal(cpptiff.read_tiff(path, [0, 3]), ij_g16[0:3]), "truncated imagej: complete slices")
     os.remove(path)
+
+    # ImageJ stacks whose data cannot be in the file (see check_imagej_crafted)
+    check_imagej_crafted(tmp)
 
     # Writes that cannot succeed raise instead of returning normally (the path
     # runs through a regular file, so its folder can never be created).

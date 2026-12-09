@@ -813,24 +813,18 @@ int main(int argc, char** argv){
             strict(false);
             mustFail(big, {2, 3}, slice, "ends before its image data does", "BigTIFF ImageJ stack with its data at 2^64 - 2 slices");
             strict(true);
-            // (the CPU reader must refuse it too, writing nothing: checked with CPPTIFF_TEST_CPU_IMAGEJ=1, as the CPU
-            // reader's own check overflowed the same way until its fix, on another branch; reported otherwise)
+            // (the CPU reader must refuse it too, writing nothing)
             std::vector<uint8_t> cpuOut(slice, 0xab);
             const bool cpuRead = readTiffParallelInfo(big.c_str(), info, cpuOut.data(), 0, {2, 3}) != nullptr;
             bool untouched = true;
             for(uint8_t v : cpuOut) untouched = untouched && v == 0xab;
-            const char* cpuCheck = std::getenv("CPPTIFF_TEST_CPU_IMAGEJ");
-            if(cpuCheck && std::atoi(cpuCheck) == 1){
-                total++;
-                if(cpuRead || !untouched){
-                    std::printf("FAIL  BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read %s\n",
-                                cpuRead ? "read it" : "failed but wrote into its output");
-                    failures++;
-                }
-                else std::printf("ok    BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read refuses it too, writing nothing\n");
+            total++;
+            if(cpuRead || !untouched){
+                std::printf("FAIL  BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read %s\n",
+                            cpuRead ? "read it" : "failed but wrote into its output");
+                failures++;
             }
-            else std::printf("note  the CPU reader %s that BigTIFF ImageJ stack's slice 2%s\n", cpuRead ? "READ" : "refused",
-                             untouched ? "" : ", writing into its output");
+            else std::printf("ok    BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read refuses it too, writing nothing\n");
         }
         std::remove(big.c_str());
     }
