@@ -163,8 +163,9 @@ def check_imagej_crafted(tmp):
     file "ends before its image data does", and out= must be left as it was. A BigTIFF stack with its data at 2^64
     less two slices (slice 2 wrapped to offset 16 and was read from the header), a classic one with its data at 4 GB,
     and images= counts whose bytes do not fit in 64 bits (2^52 + 1 slices of 4 KB, whose bytes wrapped to one slice's,
-    so that the read wrote five slices past its output, and -1). The reads run in a child process, which prints what
-    the library says; the slices that are in the file still read."""
+    so that the read wrote five slices past its output, and -1), and 2^40 slices, whose 4 PB fit in 64 bits but not
+    in the file (they were allocated first, and the read failed without a word when they could not be). The reads run
+    in a child process, which prints what the library says; the slices that are in the file still read."""
     import json
     import subprocess
     z, y, x = 6, 64, 32
@@ -175,6 +176,7 @@ def check_imagej_crafted(tmp):
         ("classic 4 GB", False, "6", 0xFFFFF000, [[2, 3], None]),
         ("images 2^52+1", False, str((1 << 52) + 1), 0, [None, [6, 7], [5, 7]]),
         ("images -1", False, "-1", 0, [None, [6, 7]]),
+        ("images 2^40", False, str(1 << 40), 0, [None, [6, 7], [5, 7]]),
     ]
     code = r"""
 import json, sys

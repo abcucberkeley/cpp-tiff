@@ -73,7 +73,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
         mexCallMATLAB(1, &range, 1, &given, "double");
         const double first = mxGetPr(range)[0], last = mxGetPr(range)[1];
         mxDestroyArray(range);
-        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z){
+        // ((double)info.z of a crafted ImageJ count near 2^64 is 2^64, which a uint64_t cannot hold)
+        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z ||
+           last >= 18446744073709551616.0){
             mexErrMsgIdAndTxt("tiff:rangeOutOfBound","Range is out of bounds");
         }
         startSlice = (uint64_t)first - 1;

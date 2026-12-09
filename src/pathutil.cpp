@@ -45,6 +45,14 @@ int mkdirPath(const char* path){
     const std::wstring wide = widePath(path);
     return wide.empty() ? -1 : _wmkdir(wide.c_str());
 }
+
+bool fileSizePath(const char* path, uint64_t &size){
+    const std::wstring wide = widePath(path);
+    struct _stat64 info;
+    if(wide.empty() || _wstat64(wide.c_str(), &info) != 0) return false;
+    size = (uint64_t)info.st_size;
+    return true;
+}
 #else
 TIFF* tiffOpenPath(const char* path, const char* mode){
     return TIFFOpen(path, mode);
@@ -61,5 +69,12 @@ bool folderExistsPath(const char* path){
 
 int mkdirPath(const char* path){
     return mkdir(path, 0777);
+}
+
+bool fileSizePath(const char* path, uint64_t &size){
+    struct stat info;
+    if(stat(path, &info) != 0) return false;
+    size = (uint64_t)info.st_size;
+    return true;
 }
 #endif

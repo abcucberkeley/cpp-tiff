@@ -149,7 +149,8 @@ uint64_t imageJImGetZ(const char* fileName){
                 // the close only worked by allocator luck on Linux/Windows and
                 // returned garbage on macOS.
                 char* temp;
-                uint64_t z = strtol(nZ+7,&temp,10);
+                // (strtoull: long is 32 bits on Windows, where strtol held a larger count to 2^31 - 1)
+                uint64_t z = strtoull(nZ+7,&temp,10);
                 TIFFClose(tif);
                 return z;
             }
@@ -222,7 +223,9 @@ uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
         const char* images = strstr(desc, "images=");
         if(images){
             char* end;
-            info.imageJImages = strtol(images+7, &end, 10);
+            // (64 bits on every platform: long, which strtol returns, is 32 bits on Windows, where a count past
+            // 2^31 - 1 was held to it, so that a crafted count read differently there)
+            info.imageJImages = strtoull(images+7, &end, 10);
         }
     }
     info.directories = countDirectories(tif);

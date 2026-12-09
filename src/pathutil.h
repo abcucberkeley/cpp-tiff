@@ -1,5 +1,6 @@
 #ifndef CPPTIFF_PATHUTIL_H
 #define CPPTIFF_PATHUTIL_H
+#include <cstdint>
 #include <cstdio>
 #include "tiffio.h"
 
@@ -12,5 +13,15 @@ TIFF* tiffOpenPath(const char* path, const char* mode);
 FILE* fopenPath(const char* path, const char* mode);
 bool folderExistsPath(const char* path);
 int mkdirPath(const char* path);
+
+// (hidden: not exported from the library; .github/scripts/check_exports.sh)
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
+// The size of the file at path in bytes, from one stat of it; false when it cannot be found
+bool fileSizePath(const char* path, uint64_t &size);
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 #endif
