@@ -171,7 +171,7 @@ static bool gpuReadsBack(const std::string &path, const std::vector<uint8_t> &da
 
 // A GPU write of the case against the CPU writer's file of it
 static bool check(const Case &c, const std::string &comp, bool flip, const std::string &dir, const std::string &label,
-                  bool sameBytes){
+                  bool sameBytes, int threads = 4){
     total++;
     const std::vector<uint8_t> data = make(c);
     const std::vector<uint8_t> in = flip ? toF(c, data) : data;
@@ -179,7 +179,7 @@ static bool check(const Case &c, const std::string &comp, bool flip, const std::
     const CUdeviceptr d = toGpu(in);
     std::string err;
     const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, c.x, c.y, c.z, c.bits, c.spp, c.fmt, comp, "w", flip, 0,
-                                   nullptr, 4, err);
+                                   nullptr, threads, err);
     A->cuMemFree(d);
     if(r) return fail(label, "the GPU write failed: "+err);
     if(writeTiffParallelHelper(pc.c_str(), in.data(), c.bits, "w", c.x, c.y, c.z, 0, flip, comp, c.fmt, 0, c.spp))
@@ -485,6 +485,23 @@ int main(int argc, char** argv){
         else std::printf("ok    a failure at writepart:0 whose wait then times out: %s\n", err.substr(0, 140).c_str());
         std::this_thread::sleep_for(std::chrono::seconds(2));
         A->cuMemFree(d);
+    }
+
+    // The host's threads do not change the file: LZW and uncompressed writes are the CPU writer's, byte for byte, with 1,
+    // 2, 3, 4 and 8 threads and the default (the calling thread's, 0), in both orders, gray and color, in parts of 1 MB
+    // (so that a write's strips are compressed by a team of threads as its parts come back)
+    {
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", "1");
+        int swept = 0, before = failures;
+        for(const char* comp : {"lzw", "none"})
+            for(bool flip : {false, true})
+                for(const Case &c : {Case{512, 384, 9, 1, 16, SAMPLEFORMAT_UINT}, Case{200, 150, 5, 3, 8, SAMPLEFORMAT_UINT}})
+                    for(int t : {1, 2, 3, 4, 8, 0}){
+                        check(c, comp, flip, dir, std::string("threads ")+std::to_string(t)+" "+comp+(c.spp > 1 ? " rgb" : "")+(flip ? " flip" : ""), true, t);
+                        swept++;
+                    }
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
+        std::printf("%s  the threads sweep: %d of %d writes are the CPU writer's files\n", failures == before ? "ok  " : "FAIL", swept - (failures - before), swept);
     }
 
     // Errors: host memory, an unknown compression or mode, a file that cannot be made
