@@ -3,13 +3,40 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <cstdio>
 #include <thread>
 #include "kernels_ptx.h"
+#include <new>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 namespace ctcuda {
 namespace {
 std::mutex ctxMutex;
 std::vector<std::unique_ptr<Ctx>> ctxs;
+// (the contexts' slots: taken and given back under it)
+std::mutex slotMutex;
+// (each device's primary context, retained once)
+std::mutex primaryMutex;
+std::map<int, CUcontext> primary;
+// In a child made by fork(), these locks unlocked anew, as another thread of the parent may have held them (not held
+// across fork() as the library's other tables' are, see forksafety.h: the driver forks from inside its own calls, such
+// as cuInit, which nvidia-modprobe runs from where the device files are missing, while a lock here is held around the
+// call, and the fork handler would wait for it forever). Their tables are left as they were: in a child of a parent
+// that loaded the driver, CUDA cannot be used and api() refuses every GPU call before they are reached; in a child of
+// one that did not, they were never taken.
+#if !defined(_WIN32)
+struct UnlockInChild {
+    UnlockInChild(){
+        pthread_atfork(nullptr, nullptr, [](){
+            new (&ctxMutex) std::mutex();
+            new (&slotMutex) std::mutex();
+            new (&primaryMutex) std::mutex();
+        });
+    }
+} unlockInChild;
+#endif
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
@@ -54,6 +81,7 @@ Ctx& context(const Api* a, CUcontext c){
     }
     ck(a, a->cuModuleGetFunction(&x->unpredict, x->mod, "ct_unpredict"), "cuModuleGetFunction");
     ck(a, a->cuModuleGetFunction(&x->check, x->mod, "ct_check"), "cuModuleGetFunction");
+    ck(a, a->cuModuleGetFunction(&x->adler, x->mod, "ct_adler"), "cuModuleGetFunction");
     ck(a, a->cuModuleGetFunction(&x->lzw, x->mod, "ct_lzw"), "cuModuleGetFunction");
     for(int i = 0; i < 4; i++)
         ck(a, a->cuModuleGetFunction(&x->gatherF[i], x->mod, (std::string("ct_gather_f")+names[i]).c_str()), "cuModuleGetFunction");
@@ -62,19 +90,26 @@ Ctx& context(const Api* a, CUcontext c){
     CUdevice dev = 0;
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
-    for(int k = 0; k < NCodecs; k++){
-        x->align[k] = {1, 1, 1};
-        if(a->alignments[k]){
-            NvcompOpts o{};
-            if(a->alignments[k](o, &x->align[k])) x->align[k] = {1, 1, 1};
-        }
-    }
+    for(int k = 0; k < NCodecs; k++) x->align[k] = {1, 1, 1};
     ctxs.push_back(std::move(x));
     return *ctxs.back();
 }
 
+void setAlignments(const Api* a, Ctx &c){
+    std::lock_guard<std::mutex> g(ctxMutex);
+    if(c.alignsSet) return;
+    for(int k = 0; k < NCodecs; k++){
+        c.align[k] = {1, 1, 1};
+        if(a->alignments[k]){
+            NvcompOpts o{};
+            if(a->alignments[k](o, &c.align[k])) c.align[k] = {1, 1, 1};
+        }
+    }
+    c.alignsSet = true;
+}
+
 Slot& takeSlot(Ctx &c){
-    std::lock_guard<std::mutex> g(c.m);
+    std::lock_guard<std::mutex> g(slotMutex);
     for(auto &s : c.slots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
     c.slots.emplace_back(new Slot());
     c.slots.back()->busy = true;
@@ -82,12 +117,13 @@ Slot& takeSlot(Ctx &c){
 }
 
 void giveSlot(Ctx &c, Slot &s){
-    std::lock_guard<std::mutex> g(c.m);
+    (void)c;
+    std::lock_guard<std::mutex> g(slotMutex);
     s.busy = false;
 }
 
 WriteSlot& takeWriteSlot(Ctx &c){
-    std::lock_guard<std::mutex> g(c.m);
+    std::lock_guard<std::mutex> g(slotMutex);
     for(auto &s : c.writeSlots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
     c.writeSlots.emplace_back(new WriteSlot());
     c.writeSlots.back()->busy = true;
@@ -95,7 +131,8 @@ WriteSlot& takeWriteSlot(Ctx &c){
 }
 
 void giveWriteSlot(Ctx &c, WriteSlot &s){
-    std::lock_guard<std::mutex> g(c.m);
+    (void)c;
+    std::lock_guard<std::mutex> g(slotMutex);
     s.busy = false;
 }
 
@@ -104,7 +141,7 @@ void releaseBuffers(const Api* a){
     for(auto &x : ctxs){
         if(x->stale || !stillValid(a, *x)) continue;
         CtxScope scope(a, x->ctx);
-        std::lock_guard<std::mutex> gs(x->m);
+        std::lock_guard<std::mutex> gs(slotMutex);
         // (a slot no call holds has finished its GPU work: slots are given back once it has, or marked lost)
         for(auto &s : x->slots){
             if(s->busy || s->lost) continue;
@@ -141,11 +178,48 @@ void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, u
     ck(a, a->cuLaunchKernel(f, gx, gy, 1, bx, by, 1, 0, s, args, nullptr), "cuLaunchKernel");
 }
 
-uint64_t envNumber(const char* name, uint64_t dflt){
+uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most){
     const char* e = std::getenv(name);
     if(!e || !*e) return dflt;
-    const long long v = std::atoll(e);
-    return v >= 0 ? (uint64_t)v : dflt;
+    const char* p = e;
+    while(*p == ' ' || *p == '\t') p++;
+    char* end = nullptr;
+    const unsigned long long v = *p == '-' ? 0 : std::strtoull(p, &end, 10);
+    if(*p == '-' || end == p || !end || *end){
+        std::fprintf(stderr, "cpp-tiff: %s=\"%s\" is not a whole number of 0 or more: %llu is used\n", name, e, (unsigned long long)dflt);
+        return dflt;
+    }
+    return v > most ? most : (uint64_t)v;
+}
+
+double gpuTimeout(double dflt){
+    const char* e = std::getenv("CPPTIFF_GPU_TIMEOUT");
+    if(!e || !*e) return dflt;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    if(end == e || *end || !(v >= 0) || v > 1e9){
+        std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
+        return dflt;
+    }
+    return v;
+}
+
+void* streamForHandOff(void* stream){
+    if(stream != (void*)2) return stream;
+    std::string why;
+    const Api* a = api(&why);
+    if(!a) throw Fail("GPU work cannot run here: "+why);
+    CUcontext cur = nullptr;
+    if(!a->cuCtxGetCurrent(&cur) && cur) ck(a, a->cuStreamSynchronize((CUstream)2), "cuStreamSynchronize (the per-thread default stream)");
+    return nullptr;
+}
+
+void testFailure(const char* where, uint64_t n){
+    const char* e = std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    if(!e || !*e) return;
+    const size_t k = std::strlen(where);
+    if(std::strncmp(e, where, k) || e[k] != ':') return;
+    if(std::strtoull(e + k + 1, nullptr, 10) == n) throw Fail(std::string("a failure for tests (CPPTIFF_GPU_TEST_FAIL=")+e+")");
 }
 
 void growDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need){
@@ -178,9 +252,7 @@ CUcontext memoryContext(const Api* a, const void* p){
     ck(a, a->cuPointerGetAttribute(&ordinal, 9 /* CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL */, (CUdeviceptr)(uintptr_t)p),
        "cuPointerGetAttribute (device)");
     // (each device's primary context retained once: the runtime keeps it anyway)
-    static std::mutex m;
-    static std::map<int, CUcontext> primary;
-    std::lock_guard<std::mutex> g(m);
+    std::lock_guard<std::mutex> g(primaryMutex);
     auto it = primary.find(ordinal);
     if(it != primary.end()) return it->second;
     CUdevice dev = 0;
@@ -190,10 +262,12 @@ CUcontext memoryContext(const Api* a, const void* p){
     return c;
 }
 
-bool isGpuMemory(const Api* a, const void* p){
+void requireGpuMemory(const Api* a, const void* p, const std::string &what){
     unsigned int mt = 0;
-    return !a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p) &&
-           (mt == 2 /* DEVICE */ || mt == 4 /* UNIFIED */);
+    const CUresult r = p ? a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p) : 0;
+    // (CUDA_ERROR_NOT_INITIALIZED, CUDA_ERROR_DEINITIALIZED: as in a child made by fork() after the parent used CUDA)
+    if(r == 3 || r == 4) throw Fail(cudaUnusable(a, r));
+    if(!p || r || (mt != 2 /* DEVICE */ && mt != 4 /* UNIFIED */)) throw Fail(what+" is not GPU memory");
 }
 
 }  // namespace ctcuda

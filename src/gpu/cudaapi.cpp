@@ -1,6 +1,9 @@
 #include "cudaapi.h"
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <new>
 #include <vector>
 #ifdef _WIN32
 // (without windows.h's min and max macros, which the std::min and std::max calls would expand)
@@ -13,6 +16,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 namespace ctcuda {
@@ -40,6 +45,34 @@ bool tried = false;
 Api loaded;
 const Api* result = nullptr;
 std::string failure;
+// nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why)
+std::atomic<int> nvState{0};
+std::string nvFailure;
+#if !defined(_WIN32)
+// The process that loaded the driver: in a child made by fork() after that, CUDA cannot be used
+pid_t loadedBy = 0;
+#endif
+
+// Whether this process is a child made by fork(), and whether the parent was loading the driver or nvCOMP then: set by
+// a handler registered as the library loads, which also unlocks loadMutex anew in the child (another thread of the
+// parent may have held it; it is not held across fork(), since the driver forks from inside cuInit where the device
+// files are missing, to run nvidia-modprobe, while api() holds it)
+std::atomic<bool> forkChild{false};
+bool loadCutShort = false;
+#if !defined(_WIN32)
+struct ForkChildFlag {
+    ForkChildFlag(){
+        pthread_atfork(nullptr, nullptr, [](){
+            forkChild.store(true, std::memory_order_relaxed);
+            if(tried && !result) loadCutShort = true;
+            new (&loadMutex) std::mutex();
+        });
+    }
+} forkChildFlag;
+#endif
+
+const char* const forkMessage = "CUDA cannot be used in a child made by fork() after the parent used CUDA (start such processes "
+                                "with the spawn or forkserver method, or fork them before the parent's first use of the GPU)";
 
 template <typename F>
 bool get(void* lib, F &f, const char* name){
@@ -84,6 +117,10 @@ bool loadDriver(Api &a, std::string &why){
     }
     const CUresult r = a.cuInit(0);
     if(r){
+        if((r == 3 || r == 4) && forkChild.load(std::memory_order_relaxed)){
+            why = forkMessage;
+            return false;
+        }
         const char* s = nullptr;
         a.cuGetErrorString(r, &s);
         why = std::string("the NVIDIA driver could not start (") + (s ? s : "error "+std::to_string(r)) + ")";
@@ -91,6 +128,10 @@ bool loadDriver(Api &a, std::string &why){
     }
     return true;
 }
+
+// nvCOMP's properties (nvcompProperties_t: its version as major * 1000 + minor * 100 + patch, then the CUDA runtime's
+// version it was built with; nvCOMP 5 and 6 have more fields after them, which the room here leaves for)
+struct NvcompProperties { uint32_t version; uint32_t cudartVersion; uint8_t more[248]; };
 
 bool loadNvcomp(Api &a, std::string &why){
     std::vector<std::string> names;
@@ -111,28 +152,43 @@ bool loadNvcomp(Api &a, std::string &why){
         }
     }
     if(!lib){
-        why = "nvCOMP was not found (pip install nvidia-libnvcomp-cu12, or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp)";
+        why = "nvCOMP was not found (pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp)";
         return false;
     }
-    // nvCOMP 5 and later take options in their batched calls (nvCOMP 4 does not: refused)
+    // Versions 5 and 6 only, the ones whose calls cpp-tiff makes (by the version it reports: the functions' names
+    // alone do not tell nvCOMP 4's and 6's compression calls apart, nor a later version's)
+    int (*getProperties)(NvcompProperties*) = nullptr;
+    NvcompProperties props{};
+    if(!get(lib, getProperties, "nvcompGetProperties") || getProperties(&props) || !props.version){
+        why = "the nvCOMP found ("+a.nvcompPath+") does not report its version: cpp-tiff needs nvCOMP 5 or 6 "
+              "(pip install \"nvidia-libnvcomp-cu12>=5,<7\")";
+        return false;
+    }
+    const uint32_t major = props.version/1000;
+    a.nvcompVersion = std::to_string(major)+"."+std::to_string(props.version/100 % 10)+"."+std::to_string(props.version % 100);
+    if(major != 5 && major != 6){
+        why = "the nvCOMP found ("+a.nvcompPath+") is version "+a.nvcompVersion+", and cpp-tiff needs nvCOMP 5 or 6 "
+              "(pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to such a libnvcomp)";
+        return false;
+    }
+    // Decompression: each codec's temporary memory size as the version asks for it (nvCOMP 6: ...GetTempSize, which
+    // takes a stream; nvCOMP 5: ...GetTempSizeAsync)
     for(int c = 0; c < NCodecs; c++){
         const std::string n = std::string("nvcompBatched")+codecNames[c]+"Decompress";
-        get(lib, a.alignments[c], (n+"GetRequiredAlignments").c_str());
-        get(lib, a.decompressAsync[c], (n+"Async").c_str());
-        if(!a.alignments[c]) a.decompressAsync[c] = nullptr;
-        if(a.decompressAsync[c] && !get(lib, a.tempSize6[c], (n+"GetTempSize").c_str()) &&
-           !get(lib, a.tempSize5[c], (n+"GetTempSizeAsync").c_str())){
+        const bool ok = get(lib, a.alignments[c], (n+"GetRequiredAlignments").c_str()) && get(lib, a.decompressAsync[c], (n+"Async").c_str()) &&
+                        (major >= 6 ? get(lib, a.tempSize6[c], (n+"GetTempSize").c_str()) : get(lib, a.tempSize5[c], (n+"GetTempSizeAsync").c_str()));
+        if(!ok){
             a.decompressAsync[c] = nullptr;
+            a.tempSize6[c] = nullptr;
+            a.tempSize5[c] = nullptr;
         }
-        if(a.tempSize6[c]) a.nvcompMajor = 6;
-        else if(a.tempSize5[c] && !a.nvcompMajor) a.nvcompMajor = 5;
     }
+    a.nvcompMajor = (int)major;
     if(!a.decompressAsync[Zstd]){
-        why = "the nvCOMP found ("+a.nvcompPath+") is older than version 5, which cpp-tiff needs";
+        why = "the nvCOMP found ("+a.nvcompPath+", version "+a.nvcompVersion+") lacks the functions cpp-tiff calls";
         return false;
     }
-    // (compression, for GPU writes: each codec's temporary memory size as this nvCOMP version asks for it, since
-    // nvCOMP 4's ...CompressGetTempSize has the name of nvCOMP 6's and other arguments)
+    // (compression, for GPU writes: each codec's temporary memory size as this nvCOMP version asks for it)
     for(int c = 0; c < NCodecs; c++){
         const std::string n = std::string("nvcompBatched")+codecNames[c]+"Compress";
         bool ok = get(lib, a.compressAsync[c], (n+"Async").c_str()) && get(lib, a.compMaxOutput[c], (n+"GetMaxOutputChunkSize").c_str()) &&
@@ -152,7 +208,16 @@ bool loadNvcomp(Api &a, std::string &why){
 
 void setNvcompLibrary(const std::string &path){
     std::lock_guard<std::mutex> g(loadMutex);
-    if(!tried) nvcompPathSet = path;
+    if(!nvState.load()) nvcompPathSet = path;
+}
+
+// (in a child made by fork() after this process loaded the driver: false)
+static bool sameProcess(){
+#if defined(_WIN32)
+    return true;
+#else
+    return getpid() == loadedBy;
+#endif
 }
 
 const Api* api(std::string* why){
@@ -160,18 +225,74 @@ const Api* api(std::string* why){
     if(!tried){
         tried = true;
         Api a{};
-        if(loadDriver(a, failure) && loadNvcomp(a, failure)){
+        if(loadDriver(a, failure)){
             loaded = a;
             result = &loaded;
+#if !defined(_WIN32)
+            loadedBy = getpid();
+#endif
         }
     }
-    if(!result && why) *why = failure;
+    if(result && !sameProcess()){
+        if(why) *why = forkMessage;
+        return nullptr;
+    }
+    if(!result && why) *why = loadCutShort ? std::string(forkMessage) : failure;
     return result;
 }
 
 const Api* apiIfLoaded(){
     std::lock_guard<std::mutex> g(loadMutex);
-    return result;
+    return result && sameProcess() ? result : nullptr;
+}
+
+bool nvcomp(const Api* a, std::string* why){
+    int st = nvState.load(std::memory_order_acquire);
+    if(!st){
+        std::lock_guard<std::mutex> g(loadMutex);
+        st = nvState.load(std::memory_order_relaxed);
+        if(!st && a == &loaded){
+            // (into a copy, then into `loaded` field by field: the driver's pointers, which other threads read, stay put)
+            Api n = loaded;
+            if(loadNvcomp(n, nvFailure)){
+                for(int c = 0; c < NCodecs; c++){
+                    loaded.decompressAsync[c] = n.decompressAsync[c];
+                    loaded.tempSize6[c] = n.tempSize6[c];
+                    loaded.tempSize5[c] = n.tempSize5[c];
+                    loaded.alignments[c] = n.alignments[c];
+                    loaded.compressAsync[c] = n.compressAsync[c];
+                    loaded.compTempSize6[c] = n.compTempSize6[c];
+                    loaded.compTempSize5[c] = n.compTempSize5[c];
+                    loaded.compMaxOutput[c] = n.compMaxOutput[c];
+                    loaded.compAlignments[c] = n.compAlignments[c];
+                }
+                loaded.nvcompMajor = n.nvcompMajor;
+                loaded.nvcompPath = n.nvcompPath;
+                loaded.nvcompVersion = n.nvcompVersion;
+                st = 1;
+            }
+            else st = 2;
+            nvState.store(st, std::memory_order_release);
+        }
+        else if(!st){
+            if(why) *why = "the CUDA driver is not loaded";
+            return false;
+        }
+    }
+    if(st != 1 && why){
+        std::lock_guard<std::mutex> g(loadMutex);
+        *why = nvFailure;
+    }
+    return st == 1;
+}
+
+bool inForkChild(){
+    return forkChild.load(std::memory_order_relaxed);
+}
+
+std::string cudaUnusable(const Api* a, CUresult r){
+    if((r == 3 || r == 4) && (inForkChild() || !sameProcess())) return forkMessage;
+    return "CUDA cannot be used here ("+errorText(a, r)+")";
 }
 
 std::string errorText(const Api* a, CUresult r){

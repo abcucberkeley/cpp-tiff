@@ -86,22 +86,37 @@ struct Api {
     int (*compMaxOutput[NCodecs])(size_t, NvcompOpts, size_t*);
     int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
     int nvcompMajor = 0;
-    std::string nvcompPath;
+    std::string nvcompPath, nvcompVersion;
 };
 
-// The loaded API, or nullptr with the reason in why (no NVIDIA driver, no nvCOMP, ...). Loads once.
+// The loaded driver API, or nullptr with the reason in why (no NVIDIA driver, or a child made by fork() after
+// the parent had loaded it, where CUDA cannot be used). Loads once. nvCOMP is not loaded here (see nvcomp): its
+// functions in the Api are null until nvcomp has returned true.
 const Api* api(std::string* why);
 
-// The API if a GPU read or write has loaded it, without loading it
+// The API if a GPU read or write has loaded it, without loading it (nullptr in a child made by fork() after
+// the parent loaded it)
 const Api* apiIfLoaded();
 
-// Where to load nvCOMP from (a libnvcomp file), before the first GPU read: bindings that know where a
+// Whether nvCOMP (version 5 or 6) is loaded into a, loading it the first time it is asked for, when a GPU read
+// has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.
+// Only after it has returned true are a's nvCOMP functions set.
+bool nvcomp(const Api* a, std::string* why);
+
+// Where to load nvCOMP from (a libnvcomp file), before it is first loaded: bindings that know where a
 // pip-installed nvCOMP is (the nvidia-libnvcomp-cu12 package) set it. Otherwise CPPTIFF_NVCOMP_LIBRARY,
 // then the system's library path.
 void setNvcompLibrary(const std::string &path);
 
 // A driver error's text
 std::string errorText(const Api* a, CUresult r);
+
+// Whether this process is a child made by fork() (Linux; false elsewhere)
+bool inForkChild();
+
+// What to say when CUDA fails with r, as it fails with CUDA_ERROR_NOT_INITIALIZED (3) in a child made by fork()
+// after the parent used CUDA: that, in such a child, and the driver's error otherwise
+std::string cudaUnusable(const Api* a, CUresult r);
 
 }  // namespace ctcuda
 #if defined(__GNUC__) && !defined(_WIN32)

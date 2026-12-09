@@ -67,12 +67,12 @@ struct Ctx {
     CUmodule mod = nullptr;
     CUfunction placeC[4] = {nullptr, nullptr, nullptr, nullptr};   // (by element size: 1, 2, 4, 8 bytes)
     CUfunction placeF[4] = {nullptr, nullptr, nullptr, nullptr};
-    CUfunction unpredict = nullptr, check = nullptr, lzw = nullptr;
+    CUfunction unpredict = nullptr, check = nullptr, lzw = nullptr, adler = nullptr;
     CUfunction gatherF[4] = {nullptr, nullptr, nullptr, nullptr};   // (GPU writes)
     CUfunction scan = nullptr, pack = nullptr;
     int sms = 1;
-    NvcompAlignments align[NCodecs];
-    std::mutex m;
+    NvcompAlignments align[NCodecs];   // (nvCOMP's, set once nvCOMP is loaded: alignsSet)
+    bool alignsSet = false;
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
 };
@@ -80,6 +80,9 @@ struct Ctx {
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset); c
 // must be current
 Ctx& context(const Api* a, CUcontext c);
+
+// nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
+void setAlignments(const Api* a, Ctx &c);
 
 // Frees the buffers of every context's slots that no read or write is using (gpuReleaseBuffers)
 void releaseBuffers(const Api* a);
@@ -93,11 +96,16 @@ void giveWriteSlot(Ctx &c, WriteSlot &s);
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit)
 void waitFor(const Api* a, CUevent ev, double timeout, const char* what);
 
+// The seconds a GPU read or write waits for the GPU before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt when it
+// is unset or empty, and also, with a warning, when it is not a number of seconds of 0 or more
+double gpuTimeout(double dflt);
+
 // Launches f on a grid of gx x gy blocks of bx x by threads on stream s
 void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, unsigned by, CUstream s, void** args);
 
-// The environment variable name as a number (dflt when unset, empty or negative)
-uint64_t envNumber(const char* name, uint64_t dflt);
+// The environment variable name as a whole number of at most most (dflt when unset or empty, and also, with a warning,
+// when it is not a whole number of 0 or more; most when it is more)
+uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most = ~0ull);
 
 // GPU memory of at least need bytes in p (have of them), its contents not kept
 void growDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need);
@@ -110,8 +118,20 @@ void growPinned(const Api* a, uint8_t* &p, size_t &have, const size_t need);
 // are) its device's primary context, the one the CUDA runtime uses
 CUcontext memoryContext(const Api* a, const void* p);
 
-// Whether p is GPU memory (device or managed)
-bool isGpuMemory(const Api* a, const void* p);
+// Throws Fail unless p is GPU memory (device or managed): "<what> is not GPU memory", or, when CUDA cannot be used, why
+// (as in a child made by fork() after the parent used CUDA: cudaUnusable)
+void requireGpuMemory(const Api* a, const void* p, const std::string &what);
+
+// The stream a call handed to another thread (the child's thread for parallel regions, see forksafety.h) runs its GPU
+// work after: the caller's, but for the per-thread default stream (handle 2, CU_STREAM_PER_THREAD), which on another
+// thread is that thread's: there the caller's per-thread stream is waited for first, and the call orders its work after
+// the legacy default stream (nullptr) instead. The call is done when it returns, so work the caller queues after it
+// stays after it.
+void* streamForHandOff(void* stream);
+
+// For tests (CPPTIFF_GPU_TEST_FAIL=<where>:<n>): throws Fail at the nth time (from 0) a read or write passes where
+// (a GPU read's "part": after queuing part n's GPU work, before its event)
+void testFailure(const char* where, uint64_t n);
 
 // c current on this thread for the scope's life
 struct CtxScope {

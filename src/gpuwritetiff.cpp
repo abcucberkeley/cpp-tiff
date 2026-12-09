@@ -147,15 +147,34 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         errString = "tile size "+std::to_string(tileSize)+" is not a multiple of 16";
         return 1;
     }
+    // (the data's bytes, which every size below is a part of, in 64 bits)
+    {
+        uint64_t n = 0;
+        if(__builtin_mul_overflow(x, y, &n) || __builtin_mul_overflow(n, samples*(bits/8), &n) || __builtin_mul_overflow(n, z, &n)){
+            errString = std::to_string(x)+" x "+std::to_string(y)+" x "+std::to_string(z)+" pixels are more bytes than memory can hold";
+            return 1;
+        }
+    }
     // (in a child made by fork(), on the thread that forked: the host's parallel region, of at least two threads, where
     // strips are compressed on the host (hostLoop), runs on the child's thread for parallel regions, see forksafety.h;
     // uncompressed strips need none, and a tiled write's CPU writer takes that route itself)
     if(comp != "none" && cpptiff_fork::needRegionThreadFor(std::max(2, threadsGiven > 0 ? threadsGiven : omp_get_max_threads()))){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{
-            r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
-                             stream, threadsGiven, errString);
-        });
+        try{
+            void* const s = streamForHandOff(stream);
+            std::string why;
+            if(!cpptiff_fork::onRegionThread([&]{
+                   r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
+                                    s, threadsGiven, errString);
+               }, &why)){
+                errString = "GPU write of \""+name+"\": "+why;
+                return 1;
+            }
+        }
+        catch(const std::exception &e){
+            errString = "GPU write of \""+name+"\": "+e.what();
+            return 1;
+        }
         return r;
     }
     std::string why;
@@ -212,7 +231,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     uint64_t gpuBytes = 0, pinnedBytes = 0;   // (the slots' buffers, for CPPTIFF_GPU_PROFILE)
     How how = AsTheyAre;
     try{
-        if(!data || !isGpuMemory(a, data)) throw Fail("the data is not GPU memory");
+        requireGpuMemory(a, data, "the data");
         const CUcontext ctx = memoryContext(a, data);
         CtxScope scope(a, ctx);
         Ctx &c = context(a, ctx);
@@ -234,9 +253,12 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         // How the strips are made, and their rows: the CPU writer's, but for zstd strips bigger than nvCOMP compresses
         g.rows = preparedStripRows(x, y, z, samples*es);
         how = comp == "zstd" ? OnGpu : comp == "lzw" ? OnHost : AsTheyAre;
-        std::string hostWhy;
+        std::string hostWhy, nvWhy;
         if(how == OnGpu){
+            // (nvCOMP loaded only now, when a write would compress zstd strips with it: without it they are compressed
+            // on the host)
             if(envOn("CPPTIFF_GPU_WRITE_HOST")) hostWhy = "CPPTIFF_GPU_WRITE_HOST is set";
+            else if(!nvcomp(a, &nvWhy)) hostWhy = nvWhy;
             else if(!a->compressAsync[Zstd]) hostWhy = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd";
             else if(g.rowBytes > zstdMaxStream) hostWhy = "a row is more than nvCOMP compresses in one zstd frame";
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
@@ -278,7 +300,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         if(how == OnGpu)
             partMax = std::min<uint64_t>((uint64_t)2 << 30, std::max<uint64_t>(partMax, 6*(uint64_t)std::max(1, c.sms)*maxStrip));
         if(std::getenv("CPPTIFF_GPU_WRITE_PART_MB") && *std::getenv("CPPTIFF_GPU_WRITE_PART_MB"))
-            partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_WRITE_PART_MB", 256)) << 20;
+            partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_WRITE_PART_MB", 256, (uint64_t)1 << 30)) << 20;
         else{
             size_t freeMem = 0, totalMem = 0;
             if(!a->cuMemGetInfo(&freeMem, &totalMem) && freeMem)
@@ -301,8 +323,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             parts.push_back(p);
         }
         nParts = parts.size();
-        const double timeout = std::getenv("CPPTIFF_GPU_TIMEOUT") ? (double)envNumber("CPPTIFF_GPU_TIMEOUT", 0)
-                                                                   : 30.0 + (double)totalBytes/50e6;
+        const double timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
         // (C-order strips nvCOMP can take where they are: every one aligned as it needs)
         bool inPlace = !flipXY;
         if(how == OnGpu && inPlace && al.input > 1)
@@ -350,7 +371,8 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             }
         }
 
-        // The writer, on a thread of its own, writing the strips as they become ready
+        // The writer, on a thread of its own, writing the strips as they become ready (its arguments checked above, so that
+        // it does not refuse them: see preparedwrite.h)
         chunks.reset(new PreparedChunk[nChunks]);
         writer = std::async(std::launch::async, [&]{
             return writePreparedTiff(fileName, mode, x, y, z, bits, samples, sampleFormat, comp, g.rows, chunks.get(),

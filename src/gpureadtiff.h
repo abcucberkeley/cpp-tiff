@@ -9,12 +9,16 @@
 // nvCOMP, LZW, which nvCOMP does not have, with cpp-tiff's own decoder; the other codecs are decoded on
 // the host, into the same copy), and the GPU undoes the horizontal predictor, swaps the bytes of
 // big-endian files and puts each strip in its place: what readTiffParallelInfo gives, in GPU memory, for
-// when the data is needed on the GPU anyway.
+// when the data is needed on the GPU anyway. Damaged files fail as readTiffParallelInfo fails: zstd frames
+// are checked on the host before nvCOMP is given them, deflate strips' Adler-32 on the GPU, and a strip
+// that is not all inside the file sends the read to the CPU reader.
 //
-// Needs, at run time only, an NVIDIA driver and nvCOMP 5 or later (pip install nvidia-libnvcomp-cu12, or
-// set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file): cpp-tiff loads them on the first GPU read, and builds
-// and runs without them. Supported on Linux for now; macOS has no NVIDIA GPUs (gpuReadTiffAvailable says
-// why a machine cannot read).
+// Needs, at run time only, an NVIDIA driver, which cpp-tiff loads on the first GPU read, and for zstd and
+// deflate strips nvCOMP 5 or 6 (pip install "nvidia-libnvcomp-cu12>=5,<7", or set CPPTIFF_NVCOMP_LIBRARY to
+// its libnvcomp file), which it loads when a read first has such strips: without it they are decoded on the
+// host. cpp-tiff builds and runs without either. Supported on Linux for now; macOS has no NVIDIA GPUs
+// (gpuReadTiffAvailable says why a machine cannot read). In a child made by fork() after the parent used
+// CUDA, CUDA cannot be used: the reads fail and say so.
 //
 // Environment variables: CPPTIFF_NVCOMP_LIBRARY (nvCOMP's library file); CPPTIFF_GPU_TIMEOUT (seconds a
 // read waits for the GPU before it fails, 0 for no limit; by default 30 plus 1 per 50 MB: nvCOMP can hang
@@ -23,12 +27,13 @@
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (for tests: a read that would be read on
-// the CPU fails instead).
+// the CPU, or whose zstd or deflate strips would be decoded on the host for want of nvCOMP, fails instead).
 
-// Whether GPU reads can run here; if not, why (no NVIDIA driver or GPU, no nvCOMP, ...)
+// Whether GPU reads (and writes) can run here: an NVIDIA GPU and a driver that works, which this starts (a child
+// made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above).
 bool gpuReadTiffAvailable(std::string &why);
 
-// Where to load nvCOMP from (a libnvcomp file), before the first GPU read
+// Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);
 
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritetiff.h) keep for the next call: a
@@ -49,10 +54,12 @@ struct GpuTiffRead {
 
 // Reads the files' slices into their GPU memory, row-major (z, y, x[, c]), or with flipXY column-major
 // (y, x[, c], z) as MATLAB has it, with the GPU work on stream (a CUstream / cudaStream_t, nullptr for the
-// default stream), and returns once it is done: 0, or 1 with the reason in errString. threads: the host
+// default stream, CU_STREAM_PER_THREAD for the calling thread's) after the work queued on it before, and returns
+// once it is done (an error included: none of its work writes into the outputs after it returns): 0, or 1 with the
+// reason in errString. threads: the host
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
-// rejects, or a layout the GPU path does not take) is read on the CPU and copied.
+// rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
 

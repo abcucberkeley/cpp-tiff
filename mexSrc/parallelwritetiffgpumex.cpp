@@ -2,8 +2,9 @@
 // Parallel Computing Toolbox's GPU arrays), with the arguments parallelWriteTiff takes: the GPU puts the data in the file's
 // row order and compresses zstd strips (nvCOMP, at its one level: the file reads as parallelWriteTiff's does), and LZW and
 // uncompressed strips are copied back and written as parallelWriteTiff writes them (the same file, byte for byte)
-// (gpuwritetiff.h). Needs an NVIDIA GPU and nvCOMP (see gpureadtiff.h; setenv('CPPTIFF_NVCOMP_LIBRARY', <libnvcomp file>)
-// before the first write tells it where nvCOMP is). Linux only for now.
+// (gpuwritetiff.h). Needs an NVIDIA GPU; zstd strips are compressed on the GPU with nvCOMP, and on the CPU without it
+// (see gpureadtiff.h; setenv('CPPTIFF_NVCOMP_LIBRARY', <libnvcomp file>) before the first write tells it where nvCOMP
+// is). Linux only for now.
 #include <cctype>
 #include <cstdint>
 #include <cstring>

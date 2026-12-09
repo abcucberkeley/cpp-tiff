@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <omp.h>
 #include "tiffio.h"
@@ -63,21 +64,290 @@ struct ReadState {
     TiffInfo info;
     uint64_t start = 0, z = 0, es = 0, bytes = 0;
     bool cpu = false;          // read on the CPU and copied
+    std::string strictWhy;     // (CPPTIFF_GPU_STRICT: why its zstd or deflate strips would be decoded on the host)
 };
 
-// Each thread's handle of each file, opened when first needed
+// Each thread's handles of the files, opened when needed: at most handlesPerThread at a time (the one used longest ago
+// closed for a new one), and a read's closed once its units are read, so that a batch of many files keeps few open (one
+// a file and thread until the call ended made batches of a thousand files with 16 threads run out of file descriptors,
+// at a limit of 1024 a process, and then their reads on the CPU failed too)
+const size_t handlesPerThread = 4;
 struct Handles {
-    std::vector<std::vector<TIFF*>> h;
+    struct Open { uint32_t read; TIFF* tif; };
+    std::vector<std::vector<Open>> h;          // (each thread's, the one used last at the back)
     std::vector<std::vector<uint8_t>> raw;
     const std::vector<ReadState>& reads;
-    Handles(int threads, const std::vector<ReadState>& r) : h(threads, std::vector<TIFF*>(r.size(), nullptr)), raw(threads), reads(r){}
-    ~Handles(){ for(auto &t : h) for(TIFF* x : t) if(x) TIFFClose(x); }
+    Handles(int threads, const std::vector<ReadState>& r) : h(threads), raw(threads), reads(r){}
+    ~Handles(){ closeAll(); }
     TIFF* get(int t, uint32_t read){
-        TIFF*& x = h[t][read];
-        if(!x) x = tiffOpenPath(reads[read].r->fileName.c_str(), "rm");
+        std::vector<Open> &v = h[(size_t)t];
+        for(size_t i = v.size(); i-- > 0;)
+            if(v[i].read == read){
+                const Open o = v[i];
+                v.erase(v.begin() + (std::ptrdiff_t)i);
+                v.push_back(o);
+                return o.tif;
+            }
+        if(v.size() >= handlesPerThread){
+            TIFFClose(v.front().tif);
+            v.erase(v.begin());
+        }
+        TIFF* x = tiffOpenPath(reads[read].r->fileName.c_str(), "rm");
+        if(x) v.push_back(Open{read, x});
         return x;
     }
+    // (outside parallel regions)
+    void close(uint32_t read){
+        for(auto &v : h)
+            for(size_t i = v.size(); i-- > 0;)
+                if(v[i].read == read){ TIFFClose(v[i].tif); v.erase(v.begin() + (std::ptrdiff_t)i); }
+    }
+    void closeAll(){
+        for(auto &v : h){ for(const Open &o : v) TIFFClose(o.tif); v.clear(); }
+    }
 };
+
+// a*b, or false when it does not fit in 64 bits
+bool mulFits(uint64_t a, uint64_t b, uint64_t &p){
+    if(a && b > ~0ull/a) return false;
+    p = a*b;
+    return true;
+}
+
+// ---- zstd frames checked before nvCOMP decodes them (cpp-zarr's zstdFrameOk, src/gpureadzarr.cpp there)
+
+uint32_t rd32(const uint8_t* p){ uint32_t v; memcpy(&v, p, 4); return v; }
+
+// Bits of a byte range from its start, lowest first, as zstd writes its table descriptions; bits
+// past the end read as 0
+struct Bits {
+    const uint8_t* p;
+    uint64_t n, at;
+    uint32_t peek(const int k) const {
+        uint64_t w = 0;
+        for(uint64_t i = 0; i < 5 && (at >> 3)+i < n; i++) w |= (uint64_t)p[(at >> 3)+i] << (8*i);
+        return (uint32_t)((w >> (at & 7)) & ((uint64_t(1) << k)-1));
+    }
+    uint32_t get(const int k){ const uint32_t v = peek(k); at += (uint64_t)k; return v; }
+};
+
+// Whether bytes start a zstd FSE table description (RFC 8878 4.1.1) that zstd accepts: an
+// accuracy log of at most maxLog, probabilities that add up, symbols up to maxSymbol; used, its
+// bytes
+bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int maxSymbol, uint64_t &used){
+    Bits r{p, n, 0};
+    const int log = (int)r.get(4)+5;
+    if(log > maxLog) return false;
+    int remaining = (1 << log)+1, threshold = 1 << log, nbBits = log+1, symbol = 0;
+    bool zero = false;
+    while(true){
+        if(zero){
+            // (symbols of probability 0 after one: 2-bit counts of more, 3 meaning more follow)
+            uint32_t k;
+            do{ k = r.get(2); symbol += (int)k; } while(k == 3 && symbol <= maxSymbol);
+            if(symbol > maxSymbol) return false;
+        }
+        const int max = (2*threshold-1)-remaining;
+        const uint32_t v = r.peek(nbBits);
+        int count;
+        if((int)(v & (uint32_t)(threshold-1)) < max){ count = (int)(v & (uint32_t)(threshold-1)); r.at += (uint64_t)(nbBits-1); }
+        else{
+            count = (int)(v & (uint32_t)(2*threshold-1));
+            if(count >= threshold) count -= max;
+            r.at += (uint64_t)nbBits;
+        }
+        count--;
+        remaining -= count >= 0 ? count : -count;
+        symbol++;
+        zero = count == 0;
+        if(remaining < threshold){
+            if(remaining <= 1) break;
+            int hb = 0;
+            while((2 << hb) <= remaining) hb++;
+            nbBits = hb+1;
+            threshold = 1 << hb;
+        }
+        if(symbol > maxSymbol) break;
+    }
+    if(remaining != 1 || symbol > maxSymbol+1) return false;
+    used = (r.at+7)/8;
+    return used <= n;
+}
+
+// What a zstd frame's blocks have set up for the blocks after them
+struct ZstdFrameState { bool huffman = false, seqTables = false; };
+
+// Whether a compressed zstd block (RFC 8878 3.1.1.3) is laid out as zstd decodes it: its literals
+// section (the header, a Huffman tree description that zstd accepts, the streams' sizes and end
+// marks) and its sequences section (their number, a mode and table description for each kind of
+// symbol, the bitstream's end mark), within the block, and no more output than a block holds.
+bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, ZstdFrameState &st){
+    const uint8_t* const end = b+size;
+    // ---- literals
+    const int ltype = b[0] & 3, sf = (b[0] >> 2) & 3;
+    uint64_t regen = 0, comp = 0, hdr = 0;
+    if(ltype <= 1){
+        if(sf == 0 || sf == 2){ hdr = 1; regen = b[0] >> 3; }
+        else if(sf == 1){ hdr = 2; if(size < 2) return false; regen = (b[0] >> 4) | ((uint64_t)b[1] << 4); }
+        else{ hdr = 3; if(size < 3) return false; regen = (b[0] >> 4) | ((uint64_t)b[1] << 4) | ((uint64_t)b[2] << 12); }
+        comp = ltype == 0 ? regen : 1;
+    }
+    else{
+        hdr = sf <= 1 ? 3 : sf == 2 ? 4 : 5;
+        if(size < hdr) return false;
+        uint64_t v = 0;
+        for(uint64_t k = 0; k < hdr; k++) v |= (uint64_t)b[k] << (8*k);
+        v >>= 4;
+        const int bits = sf <= 1 ? 10 : sf == 2 ? 14 : 18;
+        regen = v & ((uint64_t(1) << bits)-1);
+        comp = (v >> bits) & ((uint64_t(1) << bits)-1);
+    }
+    if(regen > blockMax || hdr+comp > size) return false;
+    if(ltype >= 2){
+        const uint8_t* l = b+hdr;
+        uint64_t tree = 0;
+        if(ltype == 2){
+            // the Huffman tree description: FSE-compressed weights, or 4-bit weights
+            if(comp < 1) return false;
+            const uint8_t h = l[0];
+            if(h < 128){
+                uint64_t used = 0;
+                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used)) return false;
+                tree = 1+(uint64_t)h;
+            }
+            else{
+                const uint64_t nw = (uint64_t)h-127, nb = (nw+1)/2;
+                if(1+nb > comp) return false;
+                uint32_t total = 0, ones = 0;
+                for(uint64_t i = 0; i < nw; i++){
+                    const uint32_t w = (i & 1) ? (l[1+i/2] & 15) : (l[1+i/2] >> 4);
+                    if(w > 12) return false;
+                    if(w) total += (1u << w) >> 1;
+                    ones += w == 1;
+                }
+                if(!total) return false;
+                int hb = 0;
+                while((2u << hb) <= total) hb++;
+                if(hb+1 > 12) return false;
+                const uint32_t rest = (1u << (hb+1))-total;
+                if(rest & (rest-1)) return false;           // (the last weight's share: a power of 2)
+                if(rest == 1) ones++;
+                if(ones < 2 || (ones & 1)) return false;
+                tree = 1+nb;
+            }
+            st.huffman = true;
+        }
+        else if(!st.huffman) return false;                  // (treeless, with no tree before it)
+        const uint8_t* q = l+tree;
+        const uint64_t streams = comp-tree;
+        if(sf == 0){
+            if(streams < 1 || q[streams-1] == 0) return false;
+        }
+        else{
+            if(streams < 10 || regen < 6) return false;
+            const uint64_t s1 = q[0] | ((uint64_t)q[1] << 8), s2 = q[2] | ((uint64_t)q[3] << 8), s3 = q[4] | ((uint64_t)q[5] << 8);
+            if(!s1 || !s2 || !s3 || 6+s1+s2+s3 >= streams) return false;
+            const uint64_t ends[4] = {6+s1, 6+s1+s2, 6+s1+s2+s3, streams};
+            for(const uint64_t e : ends) if(q[e-1] == 0) return false;
+        }
+    }
+    // ---- sequences
+    const uint8_t* s = b+hdr+comp;
+    if(s >= end) return false;
+    uint64_t nseq = *s++;
+    if(nseq == 0xff){
+        if(s+2 > end) return false;
+        nseq = s[0]+((uint64_t)s[1] << 8)+0x7f00;
+        s += 2;
+    }
+    else if(nseq > 0x7f){
+        if(s >= end) return false;
+        nseq = ((nseq-0x80) << 8)+*s++;
+    }
+    if(nseq == 0) return s == end;
+    // (every sequence makes at least 3 bytes)
+    if(regen+3*nseq > blockMax) return false;
+    if(s >= end || (*s & 3)) return false;
+    const uint8_t modes = *s++;
+    static const int maxLog[3] = {9, 8, 9}, maxSym[3] = {35, 31, 52};
+    for(int k = 0; k < 3; k++){
+        const int mode = (modes >> (6-2*k)) & 3;
+        if(mode == 1){
+            if(s >= end || *s > maxSym[k]) return false;
+            s++;
+        }
+        else if(mode == 2){
+            uint64_t used = 0;
+            if(!fseTableOk(s, (uint64_t)(end-s), maxLog[k], maxSym[k], used)) return false;
+            s += used;
+        }
+        else if(mode == 3 && !st.seqTables) return false;   // (repeats a table no block had)
+    }
+    st.seqTables = true;
+    return s < end && end[-1] != 0;
+}
+
+// Whether a zstd stream is one whole frame that decodes to `want` bytes, as far as its structure
+// tells: nvCOMP decodes what it is given without checking it, and damaged frames made it read and
+// write outside its buffers (which ends the process's CUDA context) or never finish. Checked: the
+// magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
+// size when it is there), every block's type and size and a compressed block's layout
+// (zstdBlockOk), and that the blocks end where the stream does. (Damage inside entropy-coded data
+// can still get through: what only decoding finds.) A stream that fails is decoded on the host,
+// which reports the damage.
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want){
+    if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
+    const uint8_t fhd = p[4];
+    if(fhd & 0x08) return false;                               // (reserved)
+    const int fcsFlag = fhd >> 6, single = (fhd >> 5) & 1, checksum = (fhd >> 2) & 1, did = fhd & 3;
+    if(did) return false;                                      // (a dictionary)
+    uint64_t q = 5;
+    uint64_t window = 0;
+    if(!single){
+        const uint8_t wd = p[q++];
+        const uint64_t e = wd >> 3, m = wd & 7;
+        window = (uint64_t(1) << (10+e)) + ((uint64_t(1) << (10+e))/8)*m;
+        if(10+e > 27) return false;
+    }
+    const int fcsBytes = fcsFlag == 0 ? (single ? 1 : 0) : fcsFlag == 1 ? 2 : fcsFlag == 2 ? 4 : 8;
+    if(q+fcsBytes > n) return false;
+    if(fcsBytes){
+        uint64_t fcs = 0;
+        for(int k = 0; k < fcsBytes; k++) fcs |= (uint64_t)p[q+k] << (8*k);
+        if(fcsBytes == 2) fcs += 256;
+        if(fcs != want) return false;
+        if(single) window = fcs;
+    }
+    q += fcsBytes;
+    const uint64_t blockMax = std::min<uint64_t>(window ? window : (uint64_t(1) << 17), uint64_t(1) << 17);
+    uint64_t made = 0, upTo = 0;                               // (decoded bytes known, and at most)
+    ZstdFrameState st;
+    while(true){
+        if(q+3 > n) return false;
+        const uint32_t h = (uint32_t)p[q] | ((uint32_t)p[q+1] << 8) | ((uint32_t)p[q+2] << 16);
+        q += 3;
+        const int last = h & 1, type = (h >> 1) & 3;
+        const uint64_t size = h >> 3;
+        if(type == 3) return false;                            // (reserved)
+        if(type == 0){                                         // raw
+            if(size > blockMax || q+size > n) return false;
+            q += size; made += size; upTo += size;
+        }
+        else if(type == 1){                                    // one byte, repeated
+            if(size > blockMax || q+1 > n) return false;
+            q += 1; made += size; upTo += size;
+        }
+        else{                                                  // compressed
+            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st)) return false;
+            q += size;
+            upTo += blockMax;
+        }
+        if(made > want) return false;
+        if(last) break;
+    }
+    if(checksum) q += 4;
+    return q == n && upTo >= want;
+}
 
 // Directory dir current on tif, read straight from where the walk found it
 bool toDirectory(TIFF* tif, uint64_t dir, const TiffInfo &info){
@@ -99,10 +369,27 @@ Unit unitFor(void* out, uint64_t slice, uint64_t row0, uint64_t col0, uint64_t r
 
 // The units of read ri: its slices' strips or tiles (or, for an ImageJ stack, blocks of its slices' rows) and how
 // each is decoded; false for a file the GPU path does not take (it is then read on the CPU)
-bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads, std::vector<Planned> &units){
+// The file's size in bytes
+uint64_t fileSizeOf(TIFF* tif){
+    return (uint64_t)TIFFGetSizeProc(tif)(TIFFClientdata(tif));
+}
+
+// Whether nvCOMP can decompress for this read: loaded (the first time it is needed), or, with CPPTIFF_GPU_STRICT, a
+// note in rs of why not, which fails the read
+bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m){
+    std::string why;
+    if(nvcomp(a, &why)) return true;
+    if(strict){
+        std::lock_guard<std::mutex> g(m);
+        if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "+why+" (CPPTIFF_GPU_STRICT)";
+    }
+    return false;
+}
+
+bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
     const TiffInfo &info = rs.info;
     const uint64_t x = info.x, y = info.y, spp = info.samples, es = rs.es, bits = info.bits;
-    const uint64_t rowElems = x*spp, sliceBytes = y*rowElems*es;
+    const uint64_t rowElems = x*spp, sliceBytes = y*rowElems*es;   // (rs.bytes, of which these are factors, fits in 64 bits)
     void* const out = rs.r->out;
     if(info.imageJ){
         // One directory, and the slices back to back from its strip's offset (see readTiffParallelImageJ): in blocks
@@ -112,6 +399,12 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         if(!tif || !TIFFGetField(tif, TIFFTAG_STRIPOFFSETS, &offsets) || !offsets) return false;
         const bool swap = es > 1 && TIFFIsByteSwapped(tif);
         const uint64_t data = offsets[0];
+        // (a stack cut short, or an offset past its end: the CPU reader's error, here without its sum overflowing,
+        // which an offset near 2^64 made wrap to a place inside the file)
+        const uint64_t fileSize = fileSizeOf(tif), endSlice = rs.start + rs.z;
+        uint64_t need = 0;
+        if(data > fileSize || !mulFits(endSlice, sliceBytes, need) || need > fileSize - data)
+            throw Fail("File \""+rs.r->fileName+"\" ends before its image data does");
         const uint64_t blockRows = std::max<uint64_t>(1, std::min<uint64_t>(y, ((uint64_t)64 << 20)/std::max<uint64_t>(1, rowElems*es)));
         for(uint64_t k = 0; k < rs.z; k++)
             for(uint64_t r0 = 0; r0 < y; r0 += blockRows){
@@ -129,6 +422,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
     // Each directory's strips or tiles, the directories shared out between the threads
     std::vector<std::vector<Planned>> per(rs.z);
     std::atomic<int> bad{0};
+    std::mutex strictM;
     #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
     for(int64_t k = 0; k < (int64_t)rs.z; k++){
         if(bad) continue;
@@ -136,6 +430,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         TIFF* tif = hs.get(t, ri);
         const uint64_t dir = rs.start + (uint64_t)k;
         if(!tif || !toDirectory(tif, dir, info)){ bad = 1; continue; }
+        const uint64_t fileSize = fileSizeOf(tif);
         uint32_t w = 0, h = 0;
         uint16_t b = 1, s = 1, comp = COMPRESSION_NONE, pred = PREDICTOR_NONE, fill = FILLORDER_MSB2LSB, pc = PLANARCONFIG_CONTIG;
         TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
@@ -155,8 +450,10 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         const bool kernelsTake = fill == FILLORDER_MSB2LSB && (pred == PREDICTOR_NONE || pred == PREDICTOR_HORIZONTAL);
         if(kernelsTake){
             if(comp == COMPRESSION_NONE) gpuHow = Raw;
-            else if(comp == COMPRESSION_ZSTD && a->decompressAsync[Zstd]) gpuHow = GpuZstd;
-            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && a->decompressAsync[Deflate]) gpuHow = GpuDeflate;
+            // (zstd and deflate: by nvCOMP, loaded when first needed; without it decoded on the host)
+            else if(comp == COMPRESSION_ZSTD && nvcompFor(a, rs, strict, strictM) && a->decompressAsync[Zstd]) gpuHow = GpuZstd;
+            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && nvcompFor(a, rs, strict, strictM) &&
+                    a->decompressAsync[Deflate]) gpuHow = GpuDeflate;
         }
         const uint64_t planes = planar ? spp : 1, unitSpp = planar ? 1 : spp;
         uint32_t tw = 0, th = 0, rps32 = 0;
@@ -164,7 +461,11 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         if(tiled){
             TIFFGetField(tif, TIFFTAG_TILEWIDTH, &tw);
             TIFFGetField(tif, TIFFTAG_TILELENGTH, &th);
-            if(!tw || !th){ bad = 1; continue; }
+            // (a tile's bytes, and its row's elements, which a unit holds in 32 bits: a damaged tile size is the CPU
+            // reader's to report)
+            uint64_t tileElems = 0, tileBytes = 0;
+            if(!tw || !th || (uint64_t)tw*unitSpp > 0xFFFFFFFFull || !mulFits((uint64_t)tw*unitSpp, th, tileElems) ||
+               !mulFits(tileElems, es, tileBytes)){ bad = 1; continue; }
             across = (x + tw - 1)/tw;
             perPlane = across*((y + th - 1)/th);
         }
@@ -201,9 +502,14 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
             p.at = TIFFGetStrileOffset(tif, (uint32_t)i);
             p.stored = TIFFGetStrileByteCount(tif, (uint32_t)i);
             How how = gpuHow;
-            // (a short or empty uncompressed strip, or an empty compressed one: libtiff's to decode)
-            if(!p.stored || (how == Raw && p.stored < decoded) || (how == GpuDeflate && p.stored < 7) || (how == GpuLzw && p.stored < 2)) how = Host;
+            // (a short or empty uncompressed strip, or an empty compressed one: libtiff's to decode; a strip that decodes
+            // to more than the GPU's LZW decoder takes, see kernels.cu, is decoded on the host)
+            if(!p.stored || (how == Raw && p.stored < decoded) || (how == GpuDeflate && p.stored < 7) || (how == GpuLzw && p.stored < 2) ||
+               (how == GpuLzw && decoded > 0xFFFE0000ull)) how = Host;
             if(how == Raw) p.stored = decoded;
+            // (stored bytes that are not all in the file, as a damaged or crafted byte count or offset claims: the read
+            // goes to the CPU reader, which reports it, before any staging is sized for them)
+            if(p.stored && (p.at > fileSize || p.stored > fileSize - p.at)){ bad = 1; break; }
             const bool gpu = how != Host;
             p.u = unitFor(out, (uint64_t)k, row0, col0, rows, cols, pitch, x, y, spp, planar ? (uint16_t)plane : (uint16_t)0xFFFF,
                           es, gpu && byteSwapped, gpu ? pred : PREDICTOR_NONE);
@@ -327,10 +633,21 @@ void gpuReleaseBuffers(){
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
                     std::string &errString){
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
-    // on the child's thread for parallel regions, see forksafety.h)
+    // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = gpuReadTiff(reads, flipXY, stream, threadsGiven, errString); });
+        try{
+            void* const s = streamForHandOff(stream);
+            std::string why;
+            if(!cpptiff_fork::onRegionThread([&]{ r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString); }, &why)){
+                errString = "GPU read: "+why;
+                return 1;
+            }
+        }
+        catch(const std::exception &e){
+            errString = std::string("GPU read: ")+e.what();
+            return 1;
+        }
         return r;
     }
     TIFFSetWarningHandler(DummyHandler);
@@ -346,14 +663,17 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
     const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
+    // (CPPTIFF_GPU_STRICT=1, for tests: a read that would be read on the CPU, or whose zstd or deflate strips would be
+    // decoded on the host for want of nvCOMP, fails instead, so that a GPU path that does not work cannot pass for one
+    // that does)
+    const bool strict = std::getenv("CPPTIFF_GPU_STRICT") && std::atoi(std::getenv("CPPTIFF_GPU_STRICT")) == 1;
     const auto tStart = std::chrono::steady_clock::now();
     double tInfo = 0, tPlan = 0, tFill = 0, tWait = 0, tCpu = 0;
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
     size_t nParts = 0;
     try{
         // Every read's output in one context, the one the GPU work runs in
-        for(const auto &r : reads)
-            if(!r.out || !isGpuMemory(a, r.out)) throw Fail("\""+r.fileName+"\": its output is not GPU memory");
+        for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
         const CUcontext ctx = memoryContext(a, reads[0].out);
         for(const auto &r : reads)
             if(memoryContext(a, r.out) != ctx) throw Fail("the reads' outputs are on more than one GPU (CUDA context)");
@@ -383,7 +703,11 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             q.start = start;
             q.z = z;
             q.es = info.bits/8;
-            q.bytes = info.x*info.y*info.samples*q.es*z;
+            uint64_t b = 0;
+            if(!mulFits(info.x, info.y, b) || !mulFits(b, info.samples, b) || !mulFits(b, q.es, b) || !mulFits(b, z, b))
+                throw Fail("\""+reads[i].fileName+"\": "+std::to_string(info.x)+" x "+std::to_string(info.y)+" x "+std::to_string(z)+
+                           " pixels are more bytes than memory can hold");
+            q.bytes = b;
         }
 
         tInfo = secondsSince(t0);
@@ -393,11 +717,21 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         std::vector<Planned> units;
         for(size_t i = 0; i < rs.size(); i++){
             const size_t before = units.size();
-            if(!planRead(rs[i], (uint32_t)i, a, hs, threads, units)){
+            if(!planRead(rs[i], (uint32_t)i, a, hs, threads, strict, units)){
                 units.resize(before);
                 rs[i].cpu = true;
+                hs.close((uint32_t)i);
             }
+            if(!rs[i].strictWhy.empty()) throw Fail(rs[i].strictWhy);
         }
+        // (each read's last unit, after which its handles are closed)
+        std::vector<size_t> lastUnit(rs.size(), 0);
+        bool anyNvcomp = false;
+        for(size_t i = 0; i < units.size(); i++){
+            lastUnit[units[i].read] = i;
+            anyNvcomp = anyNvcomp || units[i].how == GpuZstd || units[i].how == GpuDeflate;
+        }
+        if(anyNvcomp) setAlignments(a, c);
 
         tPlan = secondsSince(t0);
         for(const Planned &q : units){
@@ -422,7 +756,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         size_t freeMem = 0, totalMem = 0;
         if(!a->cuMemGetInfo(&freeMem, &totalMem) && freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/8, (uint64_t)64 << 20));
         if(std::getenv("CPPTIFF_GPU_PART_MAX_MB") && *std::getenv("CPPTIFF_GPU_PART_MAX_MB"))
-            partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_PART_MAX_MB", 256)) << 20;
+            partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_PART_MAX_MB", 256, (uint64_t)1 << 30)) << 20;
         std::vector<Part> parts;
         {
             Part p;
@@ -448,15 +782,31 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         nParts = parts.size();
         uint64_t totalBytes = 0;
         for(const auto &q : rs) totalBytes += q.bytes;
-        const double timeoutDefault = 30.0 + (double)totalBytes/50e6;
-        const double timeout = std::getenv("CPPTIFF_GPU_TIMEOUT") ? (double)envNumber("CPPTIFF_GPU_TIMEOUT", 0) : timeoutDefault;
+        const double timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
         Slot* slots[2] = {&takeSlot(c), &takeSlot(c)};
-        // (given back as the call ends; one whose GPU work has not finished, as when the call fails, is never reused)
+        // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
+        // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
+        // on each stream now is waited for (as long as a read waits for the GPU); a slot whose work does not finish then,
+        // or that already timed out, is never reused.
+        bool ended = false;
         struct Give {
-            const Api* a; Ctx &c; Slot** s;
-            ~Give(){ for(int k = 0; k < 2; k++){ if(s[k]->done && a->cuEventQuery(s[k]->done) != 0) s[k]->lost = true; giveSlot(c, *s[k]); } }
-        } give{a, c, slots};
+            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout;
+            ~Give(){
+                for(int k = 0; k < 2; k++){
+                    Slot &sl = *s[k];
+                    if(!ended && !sl.lost && sl.stream && sl.done){
+                        if(a->cuEventRecord(sl.done, sl.stream)) sl.lost = true;
+                        else{
+                            try{ waitFor(a, sl.done, timeout, "GPU read"); }
+                            catch(...){ sl.lost = true; }
+                        }
+                    }
+                    else if(sl.done && a->cuEventQuery(sl.done) != 0) sl.lost = true;
+                    giveSlot(c, sl);
+                }
+            }
+        } give{a, c, slots, ended, timeout};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
@@ -485,7 +835,8 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             tWait += secondsSince(tw);
             const uint32_t bad = reinterpret_cast<const uint32_t*>(sl.small)[0];
             if(bad){
-                // (streams nvCOMP could not decompress whole: each read with a unit in that part is read again on the CPU)
+                // (streams nvCOMP could not decompress whole, or whose checksum differs: each read with a unit in that
+                // part is read again on the CPU)
                 const Part &p = parts[(size_t)inSlot[k]];
                 for(size_t i = p.begin; i < p.end; i++) rs[units[i].read].cpu = true;
             }
@@ -555,10 +906,16 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                     // (a zlib stream nvCOMP takes: deflate, no preset dictionary, a valid header check)
                     if(ok && q.how == GpuDeflate)
                         ok = (dst[0] & 0x0F) == 8 && (dst[0] >> 4) <= 7 && !(dst[1] & 0x20) && ((dst[0] << 8) | dst[1]) % 31 == 0;
+                    // (a zstd frame laid out as zstd decodes it, as far as its headers tell, and of the strip's size:
+                    // nvCOMP decodes what it is given unchecked, and on damaged frames it read and wrote outside its
+                    // buffers, which ends the context, or never finished, in cpp-zarr's tests)
+                    if(ok && q.how == GpuZstd) ok = zstdFrameOk(dst, q.stored, q.decoded);
                 }
                 if(!ok) readBad[q.read] = 1;
             }
             for(size_t i = 0; i < rs.size(); i++) if(readBad[i]) rs[i].cpu = true;
+            // (the reads whose units are all read: their handles closed)
+            for(size_t i = p.begin; i < p.end; i++) if(lastUnit[units[i].read] == i) hs.close(units[i].read);
             tFill += secondsSince(tf);
 
             // The tables: the units (by element size), the predictor's list, nvCOMP's arrays
@@ -635,6 +992,15 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                     reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
                     reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
                 if(dr) throw Fail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
+                // (deflate: each stream's Adler-32 checked, which nvCOMP does not check; see kernels.cu's ct_adler)
+                if(codec == Deflate){
+                    CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
+                    CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
+                    CUdeviceptr badp = checkAt;
+                    uint32_t nn = n;
+                    void* args[] = {&ip, &ib, &ob, &op, &nn, &badp};
+                    launch(a, c.adler, std::min<uint32_t>(n, 65535), 1, 256, 1, ss, args);
+                }
                 base += n;
             }
             if(nActive[LzwKind]){
@@ -669,18 +1035,18 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                 if(flipXY) launch(a, c.placeF[e], n, std::max<uint32_t>(1, std::min<uint32_t>(p.maxTiles[e], 65535)), 32, 8, ss, args);
                 else launch(a, c.placeC[e], n, std::max<uint32_t>(1, std::min<uint32_t>((p.maxRows[e] + 3)/4, 65535)), 256, 1, ss, args);
             }
+            testFailure("part", pi);
             ck(a, a->cuEventRecord(sl.done, ss), "cuEventRecord");
             inSlot[k] = (long long)pi;
         }
         checkSlot(0);
         checkSlot(1);
+        ended = true;
 
         // The reads the GPU path did not take, read on the CPU and copied (after the GPU's work, which may have
-        // written parts of them)
+        // written parts of them), each by the CPU reader with handles of its own
+        hs.closeAll();
         t0 = std::chrono::steady_clock::now();
-        // (CPPTIFF_GPU_STRICT=1, for tests: such a read fails instead, so that a GPU path that does not work cannot
-        // pass for one that does)
-        const bool strict = std::getenv("CPPTIFF_GPU_STRICT") && std::atoi(std::getenv("CPPTIFF_GPU_STRICT")) == 1;
         for(auto &q : rs){
             if(!q.cpu) continue;
             if(strict) throw Fail("\""+q.r->fileName+"\" would have been read on the CPU (CPPTIFF_GPU_STRICT)");
@@ -707,6 +1073,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     }
     catch(const std::bad_alloc&){
         errString = "Not enough host memory for the GPU read";
+        return 1;
+    }
+    catch(const std::exception &e){
+        errString = std::string("GPU read: ")+e.what();
         return 1;
     }
     return 0;

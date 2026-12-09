@@ -11,14 +11,17 @@
 // file is written on the host as the CPU writer writes it (with its strips), while the GPU works on the next
 // part.
 //
-// Needs, at run time only, what GPU reads need (gpureadtiff.h): an NVIDIA driver and nvCOMP 5 or later.
+// Needs, at run time only, what GPU reads need (gpureadtiff.h): an NVIDIA driver, and for zstd strips compressed
+// on the GPU nvCOMP 5 or 6, loaded when a write first compresses zstd (without it they are compressed on the host,
+// as CPPTIFF_GPU_WRITE_HOST=1 has them).
 // Supported on Linux for now. Environment variables: CPPTIFF_GPU_WRITE_PART_MB (a write goes to the GPU in
 // parts of at most this many MB of its data, so that writing one part overlaps the GPU's work on the next
 // and the write's own buffers stay small; by default 256, and for zstd about 6 strips for each of the GPU's
 // multiprocessors, up to 2 GB, so that nvCOMP has enough of them at once); CPPTIFF_GPU_PROFILE (each write
 // prints where its time went to stderr); CPPTIFF_GPU_TIMEOUT (as for reads); CPPTIFF_GPU_WRITE_HOST=1 (for
 // tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (for tests: a write that would be
-// copied to the host whole and written by the CPU writer fails instead).
+// copied to the host whole and written by the CPU writer, or whose zstd strips would be compressed on the host
+// for want of nvCOMP, fails instead).
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

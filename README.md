@@ -25,7 +25,7 @@ pip install cpp-tiff
 ````
 
 #### With GPU reads and writes
-Reading straight into GPU memory and writing from it need Linux, an NVIDIA GPU (Volta or newer) and its driver. The gpu extra also installs nvCOMP, which decompresses and compresses on the GPU and which cpptiff finds by itself (see "Read straight into GPU memory" and "Write from GPU memory" below)
+Reading straight into GPU memory and writing from it need Linux, an NVIDIA GPU (Volta or newer) and its driver. The gpu extra also installs nvCOMP (version 5 or 6), which decompresses zstd and deflate and compresses zstd on the GPU and which cpptiff finds by itself; without it those are done on the CPU, and LZW and uncompressed files need it not at all (see "Read straight into GPU memory" and "Write from GPU memory" below)
 ````
 pip install "cpp-tiff[gpu]"
 # gpu=True returns CuPy arrays, so it also needs CuPy (reading into PyTorch tensors does not)
@@ -117,28 +117,30 @@ cpptiff.write_tiff('outputFilename.tif', im, num_threads=4)
 ````
 
 #### Read straight into GPU memory
-For data needed on the GPU anyway, the strips' stored bytes are read, copied to the GPU and decompressed there: zstd and deflate with nvCOMP, LZW (which nvCOMP does not have) with cpp-tiff's own GPU decoder, and the other codecs on the CPU, into the same copy. The GPU then undoes the predictor, swaps the bytes of big-endian files and puts the slices in place, in either order. The values are the same as read_tiff's. Linux only for now
+For data needed on the GPU anyway, the strips' stored bytes are read, copied to the GPU and decompressed there: zstd and deflate with nvCOMP, LZW (which nvCOMP does not have) with cpp-tiff's own GPU decoder, and the other codecs on the CPU, into the same copy (zstd and deflate too when nvCOMP is not installed). The GPU then undoes the predictor, swaps the bytes of big-endian files and puts the slices in place, in either order. The values are the same as read_tiff's, and damaged files fail as read_tiff fails: zstd frames are checked before nvCOMP is given them, deflate strips' Adler-32 checksums are checked on the GPU (nvCOMP checks none), byte counts and offsets past the end of the file send the read to the CPU reader, which reports them. Linux only for now
 ````
 import cpptiff
 # A CuPy array instead of a NumPy array (needs CuPy: pip install cupy-cuda12x)
 im = cpptiff.read_tiff('filename.tif', gpu=True)
 im = cpptiff.read_tiff('filename.tif', [0, 2], order='F', gpu=True)
 
-# Or read into GPU memory you have: a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__
+# Or read into GPU memory you have: a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__.
+# The GPU work goes after the work on out's library's current stream (PyTorch's for a tensor, CuPy's for a CuPy array
+# and for gpu=True; the stream __cuda_array_interface__ names for other memory), or on stream=
 import torch
 out = torch.empty(cpptiff.get_image_shape('filename.tif'), dtype=torch.uint16, device='cuda')
-cpptiff.read_tiff('filename.tif', out=out, stream=torch.cuda.current_stream())
+cpptiff.read_tiff('filename.tif', out=out)
 
 # A batch goes to the GPU together (one decompression for all of its strips, which is what GPUs do best)
 ims = cpptiff.read_tiff_batch(['a.tif', ('b.tif', [0, 10])], gpu=True)
 
-# Whether GPU reads can run here, and if not, why
+# Whether GPU reads and writes can run here (a GPU and a driver that works), and if not, why
 ok, why = cpptiff.gpu_available()
 ````
-CPPTIFF_GPU_PROFILE=1 prints where each GPU read's time went; CPPTIFF_GPU_PART_MAX_MB sets the most a read sends to the GPU at once (a bigger read goes in parts, the next one read while the GPU works on the one before; by default sized to the GPU and the file's strips, 256 MB to 1 GB), CPPTIFF_GPU_TIMEOUT the seconds a read waits for the GPU (nvCOMP can hang on damaged data; by default 30 plus 1 per 50 MB), and CPPTIFF_GPU_LZW=0 decodes LZW on the CPU instead of the GPU
+CPPTIFF_GPU_PROFILE=1 prints where each GPU read's time went; CPPTIFF_GPU_PART_MAX_MB sets the most a read sends to the GPU at once (a bigger read goes in parts, the next one read while the GPU works on the one before; by default sized to the GPU and the file's strips, 256 MB to 1 GB), CPPTIFF_GPU_TIMEOUT the seconds a read waits for the GPU (nvCOMP can hang on damaged data; by default 30 plus 1 per 50 MB; 0: no limit; text that is not a number is warned about and the default used), and CPPTIFF_GPU_LZW=0 decodes LZW on the CPU instead of the GPU
 
 #### Write from GPU memory
-write_tiff writes GPU data (a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__) from the GPU, which puts MATLAB's layout in the file's order and compresses zstd strips with nvCOMP, at nvCOMP's one level: the file reads as write_tiff's of the same data does, with other compressed bytes. LZW (which nvCOMP does not have) and uncompressed strips are copied back a part at a time and compressed here as write_tiff compresses them, so those files are write_tiff's, byte for byte. The file is written here while the GPU works on the next part. Tiled writes are copied back whole and written by the CPU writer. Linux only for now
+write_tiff writes GPU data (a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__) from the GPU, which puts MATLAB's layout in the file's order and compresses zstd strips with nvCOMP (without nvCOMP they are copied back and compressed here, as write_tiff does), at nvCOMP's one level: the file reads as write_tiff's of the same data does, with other compressed bytes. LZW (which nvCOMP does not have) and uncompressed strips are copied back a part at a time and compressed here as write_tiff compresses them, so those files are write_tiff's, byte for byte. The file is written here while the GPU works on the next part. Tiled writes are copied back whole and written by the CPU writer. Linux only for now
 ````
 import cupy
 import cpptiff
@@ -152,7 +154,7 @@ GPU reads and writes keep their GPU buffers (and pinned host memory) for the nex
 CPPTIFF_GPU_WRITE_PART_MB sets the most a write takes from the GPU at once (by default 256 MB, and for zstd about 6 strips for each of the GPU's multiprocessors, up to 2 GB: nvCOMP compresses a part's strips side by side)
 
 #### Processes made by fork()
-Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called. Give each worker num_threads (the CPUs divided among the workers, or 1 for workers that make many small reads): workers that each use every CPU make one another's calls several times slower. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too. GPU reads and writes take the same route, but a child can use the GPU only if its parent had not used CUDA before forking (CUDA's rule, for any library): otherwise they fail with an error. Use the spawn or forkserver start method for workers that use the GPU
+Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called. Give each worker num_threads (the CPUs divided among the workers, or 1 for workers that make many small reads): workers that each use every CPU make one another's calls several times slower. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too. GPU reads and writes take the same route, but a child can use the GPU only if its parent had not used CUDA before forking (CUDA's rule, for any library): otherwise they fail with an error that says so. `cpptiff.gpu_available()` starts CUDA too, so children forked after it cannot use the GPU. Use the spawn or forkserver start method for workers that use the GPU
 ````
 import multiprocessing as mp
 import cpptiff
@@ -185,7 +187,7 @@ make install
 ````
 
 ### Reading into GPU memory and writing from it
-gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, and gpuwritetiff.h writes them from GPU memory, compressing zstd strips on the GPU (see the Python section; Linux only for now). Building needs nothing more: the library loads the NVIDIA driver and nvCOMP (5 or later: pip install nvidia-libnvcomp-cu12, or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file) when a GPU read or write first needs them, and builds and runs without either
+gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, and gpuwritetiff.h writes them from GPU memory, compressing zstd strips on the GPU (see the Python section; Linux only for now). Building needs nothing more: the library loads the NVIDIA driver when a GPU read or write first needs it, and nvCOMP (version 5 or 6: pip install "nvidia-libnvcomp-cu12>=5,<7", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file) when one first has zstd or deflate strips to decompress or zstd strips to compress, and builds and runs without either (without nvCOMP, those are done on the CPU). A stream given as CU_STREAM_PER_THREAD (2) in a child made by fork(), where the call runs on another thread, is waited for before the call (the call then orders its work after the legacy default stream)
 
 ## MATLAB
 
@@ -217,7 +219,7 @@ im = parallelReadTiff('path/to/file.tif',[1 10]);
 ````
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
-For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox, an NVIDIA GPU and nvCOMP (pip install nvidia-libnvcomp-cu12), whose library file CPPTIFF_NVCOMP_LIBRARY names
+For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU; zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it
 ````
 setenv('CPPTIFF_NVCOMP_LIBRARY', '/path/to/libnvcomp.so.6');
 im = parallelReadTiffGPU('path/to/file.tif');

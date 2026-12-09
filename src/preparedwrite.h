@@ -29,7 +29,10 @@ uint64_t preparedStripRows(uint64_t x, uint64_t y, uint64_t nSlices, uint64_t pi
 // strip c of slice s is chunks[s*stripsPerSlice + c], written once its size is set. writerChunk tells the maker how far
 // the writer is: every chunk before it is written, and its bytes are free. failed is set when the writer fails (and
 // the maker sets it to stop the writer). The parent folder is made if it does not exist. Returns 0 on success, or 1
-// with the reason in why.
+// with the reason in why. The caller checks the dimensions, samples, bits and compression first (gpuWriteTiff does,
+// with the reasons in its errString): this does not, beyond what the writer's makeJob refuses, which also prints its
+// reason to stdout. (It is left as it is: a change to it changed how the compiler specialized writeSlices, the CPU
+// writer's, for all of its callers.)
 uint8_t writePreparedTiff(const char* fileName, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t bits,
                           uint64_t samples, uint16_t sampleFormat, const std::string &compression, uint64_t stripSize,
                           PreparedChunk* chunks, std::atomic<int64_t> &writerChunk, std::atomic<bool> &failed,
