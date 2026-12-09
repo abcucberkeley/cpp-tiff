@@ -1660,6 +1660,13 @@ static void flipImageJBlock(void* out, const uint8_t* buf, uint64_t x, uint64_t 
     }
 }
 
+// a*b into p, or false when it does not fit in 64 bits
+static inline bool mulFits(uint64_t a, uint64_t b, uint64_t &p){
+    if(a && b > ~0ull/a) return false;
+    p = a*b;
+    return true;
+}
+
 // Reading images saved by ImageJ. ImageJ writes a stack as one directory and
 // then every slice, uncompressed and back to back, so the slices are read
 // straight from the file. Each thread opens the file itself and reads its own
@@ -1695,11 +1702,18 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     const bool swap = bytes > 1 && TIFFIsByteSwapped(tif.get());
     const uint64_t fileSize = (uint64_t)TIFFGetSizeProc(tif.get())(TIFFClientdata(tif.get()));
     tif.reset();
-    const uint64_t rowBytes = x*samples*bytes, sliceBytes = y*rowBytes;
-    if(!sliceBytes || !z) return 0;
+    // (x < 2^32, samples < 2^16 and bytes <= 8, so a row's bytes fit in 64 bits; a slice's may not)
+    const uint64_t rowBytes = x*samples*bytes;
+    uint64_t sliceBytes = 0, need = 0;
+    const bool sized = mulFits(y, rowBytes, sliceBytes);
+    if(sized && (!sliceBytes || !z)) return 0;
     // A stack cut short, as an interrupted copy leaves it, is an error rather
-    // than the rest of the output left unread.
-    if(dataOffset + (startSlice + z)*sliceBytes > fileSize){
+    // than the rest of the output left unread; so is data that starts past the
+    // end, or whose end is past 2^64 (an offset near 2^64, or an images= count
+    // or slices asked for whose bytes do not fit in 64 bits), checked without
+    // the sum overflowing, which made such data wrap to a place inside the file.
+    if(!sized || dataOffset > fileSize || startSlice + z < z || !mulFits(startSlice + z, sliceBytes, need) ||
+       need > fileSize - dataOffset){
         printf("File \"%s\" ends before its image data does\n", fileName);
         return 1;
     }
@@ -1854,7 +1868,17 @@ void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tif
 	if(bits != 8 && bits != 16 && bits != 32 && bits != 64) return NULL;
 	const bool allocated = !tiff;
 	if(allocated){
-		tiff = malloc(info.x*info.y*z*info.samples*(bits/8));
+		// (an ImageJ stack's images= count can be any number: its bytes, which cannot all be in a file when they do not
+		// fit in 64 bits, made this size wrap)
+		uint64_t bytes = 0;
+		if(!mulFits(info.x, info.y, bytes) || !mulFits(bytes, z, bytes) || !mulFits(bytes, info.samples, bytes) ||
+		   !mulFits(bytes, bits/8, bytes)){
+			if(info.imageJ) printf("File \"%s\" ends before its image data does\n", fileName);
+			else printf("Error: \"%s\"'s %llu x %llu x %llu pixels are more bytes than memory can hold\n", fileName,
+			            (unsigned long long)info.x, (unsigned long long)info.y, (unsigned long long)z);
+			return NULL;
+		}
+		tiff = malloc(bytes);
 		if(!tiff) return NULL;
 	}
 	// A failed read leaves part of the buffer unwritten, so report it instead of
