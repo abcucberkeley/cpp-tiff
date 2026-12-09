@@ -5,6 +5,7 @@
 // many parts, after work queued on a stream, from two threads at once, tiled writes (copied to the host), and
 // errors. Exits 0 with a message when this machine has no NVIDIA GPU, driver or nvCOMP.
 // Usage: gpuWriteTest <scratch folder>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -410,6 +411,33 @@ int main(int argc, char** argv){
             if(!unchanged(fill, each)){ std::printf("FAIL  after a reset: a write wrote into memory allocated after it\n"); failures++; }
         }
         else std::printf("(no cuDevicePrimaryCtxReset: the reset case is left out)\n");
+    }
+
+    // A zstd write whose second part's GPU work times out (CPPTIFF_GPU_TEST_FAIL=writetimeout:1, parts of 1 MB): the error
+    // says that its work may still read the data, both of its slots are set aside (every part uses the first slot's
+    // buffers, which the lost work may still use), and the next write is right
+    if(haveNv){
+        total++;
+        const Case c{512, 512, 12, 1, 16, SAMPLEFORMAT_UINT};
+        const std::vector<uint8_t> data = make(c);
+        const CUdeviceptr d = toGpu(data);
+        const std::string pg = dir + "/gw_gpu.tif";
+        std::string err;
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", "1");
+        setEnv("CPPTIFF_GPU_TEST_FAIL", "writetimeout:1");
+        const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, c.x, c.y, c.z, 16, 1, SAMPLEFORMAT_UINT, "zstd", "w", false, 0,
+                                       nullptr, 4, err);
+        setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+        if(!r) fail("a write timing out in part 1", "the write did not fail");
+        else if(err.find("its work may still read the data") == std::string::npos || err.find("2 of its 2 sets of GPU buffers set aside") == std::string::npos)
+            fail("a write timing out in part 1", "the error is not the timeout's, with both slots set aside: "+err);
+        else std::printf("ok    a write timing out in part 1: %s\n", err.c_str());
+        // (the lost work has ended by now: it was only waited for no longer)
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        A->cuMemFree(d);
+        for(bool flip : {false, true})
+            check(c, "zstd", flip, dir, std::string("the write after a write timing out in part 1") + (flip ? " flip" : ""), false);
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
     }
 
     // Errors: host memory, an unknown compression or mode, a file that cannot be made

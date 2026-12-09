@@ -19,6 +19,7 @@ import zlib
 
 import numpy as np
 import cpptiff
+from cpptiff import cpptiffwrappers
 
 
 DTYPES = [np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32,
@@ -969,6 +970,34 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         check(np.array_equal(cpptiff.read_tiff(pg), a), "GPU write after gpu_release_buffers")
         cpptiff.gpu_release_buffers()
         print(f"GPU writes checked{' (and from PyTorch tensors)' if torch is not None else ''}")
+        # A read and a write whose GPU work outlasts CPPTIFF_GPU_TIMEOUT (1 ms, 64 MB of LZW; 64 MB of zstd from a
+        # strided array, which is copied first): the error says that the work may still use the memory, and the arrays
+        # cpp-tiff made (gpu=True's, the write's copy) are kept for the life of the process
+        big_a = (np.arange(8*2048*2048) % 3001).astype(np.uint16).reshape(8, 2048, 2048)
+        big_p = os.path.join(tmp, "gpu_timeout.tif")
+        cpptiff.write_tiff(big_p, big_a, 'lzw')
+        kept = cpptiffwrappers._kept_after_lost_work
+        n0 = len(kept)
+        os.environ['CPPTIFF_GPU_TIMEOUT'] = '0.001'
+        try:
+            cpptiff.read_tiff(big_p, gpu=True)
+            check(False, "GPU read with a timeout of 1 ms: did not fail")
+        except RuntimeError as e:
+            check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray),
+                  f"GPU read with a timeout of 1 ms keeps its array: {str(e)[:120]} (kept {len(kept) - n0})")
+        g_big = cupy.zeros((8, 2048, 4096), dtype=cupy.uint16)[:, :, ::2]
+        n1 = len(kept)
+        try:
+            cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd')
+            check(False, "GPU write with a timeout of 1 ms: did not fail")
+        except RuntimeError as e:
+            check('its work may still read the data' in str(e) and len(kept) == n1 + 1 and kept[-1] is not g_big,
+                  f"GPU write with a timeout of 1 ms keeps its copy: {str(e)[:120]} (kept {len(kept) - n1})")
+        del os.environ['CPPTIFF_GPU_TIMEOUT']
+        import time
+        time.sleep(3)
+        check(np.array_equal(cupy.asnumpy(cpptiff.read_tiff(big_p, gpu=True)), big_a), "GPU read after a timed-out read")
+        os.remove(big_p)
         # The nvCOMP in use: (version, '') or (None, why); CPPTIFF_TEST_NVCOMP_VERSION, when set, says which to expect
         # ('none', or a version such as 6.1.0)
         nv, nv_why = cpptiff.gpu_nvcomp_version()
