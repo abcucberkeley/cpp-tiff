@@ -10,7 +10,6 @@
 // Python, Java or C++, which pass UTF-8. A path whose bytes are not valid UTF-8 is read in the ANSI code
 // page, as callers that passed such paths before had them read (MATLAB's mxArrayToString, a narrow argv).
 TIFF* tiffOpenPath(const char* path, const char* mode);
-FILE* fopenPath(const char* path, const char* mode);
 bool folderExistsPath(const char* path);
 int mkdirPath(const char* path);
 
