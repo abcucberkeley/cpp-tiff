@@ -293,14 +293,17 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
 // size when it is there), every block's type and size and a compressed block's layout
 // (zstdBlockOk), and that the blocks end where the stream does. (Damage inside entropy-coded data
-// can still get through: what only decoding finds.) A stream that fails is decoded on the host,
-// which reports the damage.
+// can still get through: what only decoding finds.) A stream that fails is read by the CPU reader,
+// which reports the damage. In cpp-tiff a frame with a content checksum (XXH64) fails too: nvCOMP
+// does not check it and libtiff's zstd decoder does, so such frames are read on the CPU, which
+// finds damage the checksum shows (libtiff, cpp-tiff's writer and nvCOMP write frames without one).
 bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
     const int fcsFlag = fhd >> 6, single = (fhd >> 5) & 1, checksum = (fhd >> 2) & 1, did = fhd & 3;
     if(did) return false;                                      // (a dictionary)
+    if(checksum) return false;                                 // (a content checksum: the CPU checks it)
     uint64_t q = 5;
     uint64_t window = 0;
     if(!single){
@@ -399,6 +402,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         if(!tif || !TIFFGetField(tif, TIFFTAG_STRIPOFFSETS, &offsets) || !offsets) return false;
         const bool swap = es > 1 && TIFFIsByteSwapped(tif);
         const uint64_t data = offsets[0];
+        // (rows of more elements than a unit holds in 32 bits: the CPU reader's)
+        if(rowElems > 0xFFFFFFFFull) return false;
         // (a stack cut short, or an offset past its end: the CPU reader's error, here without its sum overflowing,
         // which an offset near 2^64 made wrap to a place inside the file)
         const uint64_t fileSize = fileSizeOf(tif), endSlice = rs.start + rs.z;
@@ -498,6 +503,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
                 cols = x;
                 pitch = x*unitSpp;
                 decoded = rows*pitch*es;
+                // (rows of more elements than a unit holds in 32 bits: the CPU reader's)
+                if(pitch > 0xFFFFFFFFull){ bad = 1; break; }
             }
             p.at = TIFFGetStrileOffset(tif, (uint32_t)i);
             p.stored = TIFFGetStrileByteCount(tif, (uint32_t)i);
@@ -506,6 +513,12 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
             // to more than the GPU's LZW decoder takes, see kernels.cu, is decoded on the host)
             if(!p.stored || (how == Raw && p.stored < decoded) || (how == GpuDeflate && p.stored < 7) || (how == GpuLzw && p.stored < 2) ||
                (how == GpuLzw && decoded > 0xFFFE0000ull)) how = Host;
+            // (a compressed strip claiming more stored bytes than any encoder makes of it: decoded on the host, as libtiff
+            // decodes it, so that the claim, which a damaged byte count can make up to the file's size, sizes no part or
+            // staging; a valid strip is at most 1.5 times its size and a few bytes: LZW's 12-bit codes of a byte each,
+            // zstd's raw blocks (ZSTD_compressBound: 1/256 more and 64 bytes), deflate's stored blocks and fixed codes of
+            // 9 bits (1/8 more))
+            if((how == GpuZstd || how == GpuDeflate || how == GpuLzw) && p.stored > 2*decoded + ((uint64_t)64 << 10)) how = Host;
             if(how == Raw) p.stored = decoded;
             // (stored bytes that are not all in the file, as a damaged or crafted byte count or offset claims: the read
             // goes to the CPU reader, which reports it, before any staging is sized for them)

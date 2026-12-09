@@ -9,9 +9,15 @@
 // nvCOMP, LZW, which nvCOMP does not have, with cpp-tiff's own decoder; the other codecs are decoded on
 // the host, into the same copy), and the GPU undoes the horizontal predictor, swaps the bytes of
 // big-endian files and puts each strip in its place: what readTiffParallelInfo gives, in GPU memory, for
-// when the data is needed on the GPU anyway. Damaged files fail as readTiffParallelInfo fails: zstd frames
-// are checked on the host before nvCOMP is given them, deflate strips' Adler-32 on the GPU, and a strip
-// that is not all inside the file sends the read to the CPU reader.
+// when the data is needed on the GPU anyway. Damaged files fail as readTiffParallelInfo fails, as far as
+// these checks find the damage: a zstd frame's structure (headers, block sizes and layouts) is checked on
+// the host before nvCOMP is given it, a frame with a content checksum is read on the CPU (which checks it;
+// nvCOMP does not), deflate strips' Adler-32 is checked on the GPU, a strip that is not all inside the file,
+// or that claims more stored bytes than any encoder makes of it, goes to the CPU reader or the host decoder.
+// Without a content checksum (libtiff's and cpp-tiff's zstd strips have none), damage inside a frame's
+// entropy-coded data can decode to wrong values without an error: on the CPU too, when the damaged data
+// still decodes, and on the GPU possibly also where zstd's own decoder would stop at it, since nvCOMP checks
+// less of the data as it decodes.
 //
 // Needs, at run time only, an NVIDIA driver, which cpp-tiff loads on the first GPU read, and for zstd and
 // deflate strips nvCOMP 5 or 6 (pip install "nvidia-libnvcomp-cu12>=5,<7", or set CPPTIFF_NVCOMP_LIBRARY to
