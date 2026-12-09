@@ -20,8 +20,11 @@ project(
 # Set the RPATH to $ORIGIN when installing if applicable, and only that: entries the toolchain itself adds when
 # linking (a Spack-built GCC adds its own lib64) are left out of installed libraries (CMake 3.16 and later), which
 # find the GCC runtime next to them, as the release folders ship it, or as the system has it (libcppTiff needs
-# nothing newer than GCC 4.5's libgomp)
-set(CMAKE_INSTALL_RPATH $ORIGIN)
+# nothing newer than GCC 4.5's libgomp). $ORIGIN only on ELF systems (Linux): macOS's dyld does not know it (its
+# own is @loader_path), so there it was an LC_RPATH entry that found nothing.
+if(UNIX AND NOT APPLE)
+    set(CMAKE_INSTALL_RPATH $ORIGIN)
+endif()
 set(CMAKE_INSTALL_REMOVE_ENVIRONMENT_RPATH TRUE)
 
 # No absolute path of the machine that builds it in the library: __FILE__ (libtiff's tif_dir.c uses it) and debug
