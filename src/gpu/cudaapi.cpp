@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -309,7 +310,14 @@ bool nvcomp(const Api* a, std::string* why){
         if(!st && a == &loaded){
             // (into a copy, then into `loaded` field by field: the driver's pointers, which other threads read, stay put)
             Api n = loaded;
-            if(loadNvcomp(n, nvFailure)){
+            // (CPPTIFF_NVCOMP=0: nvCOMP is not loaded, even where it is installed, as cpp-zarr's CPPZARR_NVCOMP=0; read
+            // once, at the first load; any other value means on)
+            const char* off = std::getenv("CPPTIFF_NVCOMP");
+            if(off && !std::strcmp(off, "0")){
+                nvFailure = "turned off by CPPTIFF_NVCOMP=0";
+                st = 2;
+            }
+            else if(loadNvcomp(n, nvFailure)){
                 for(int c = 0; c < NCodecs; c++){
                     loaded.decompressAsync[c] = n.decompressAsync[c];
                     loaded.tempSize6[c] = n.tempSize6[c];

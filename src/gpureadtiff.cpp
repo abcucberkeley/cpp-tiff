@@ -687,10 +687,12 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
     const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
-    // (CPPTIFF_GPU_STRICT=1, for tests: a read that would be read on the CPU, or whose zstd or deflate strips would be
-    // decoded on the host for want of nvCOMP, fails instead, so that a GPU path that does not work cannot pass for one
-    // that does)
+    // (CPPTIFF_GPU_STRICT=1: a read whose zstd or deflate strips would be decoded on the host for want of nvCOMP (not
+    // found, refused, or turned off) fails instead; every other route to the CPU stays. CPPTIFF_GPU_TEST_NO_CPU=1, for
+    // the tests only: a read that would be read on the CPU fails instead, so that a GPU path that does not work cannot
+    // pass for one that does)
     const bool strict = std::getenv("CPPTIFF_GPU_STRICT") && std::atoi(std::getenv("CPPTIFF_GPU_STRICT")) == 1;
+    const bool noCpu = std::getenv("CPPTIFF_GPU_TEST_NO_CPU") && std::atoi(std::getenv("CPPTIFF_GPU_TEST_NO_CPU")) == 1;
     const auto tStart = std::chrono::steady_clock::now();
     double tInfo = 0, tPlan = 0, tFill = 0, tWait = 0, tCpu = 0;
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
@@ -1085,7 +1087,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         t0 = std::chrono::steady_clock::now();
         for(auto &q : rs){
             if(!q.cpu) continue;
-            if(strict) throw Fail("\""+q.r->fileName+"\" would have been read on the CPU (CPPTIFF_GPU_STRICT)");
+            if(noCpu) throw Fail("\""+q.r->fileName+"\" would have been read on the CPU (CPPTIFF_GPU_TEST_NO_CPU)");
             nCpu++;
             std::vector<uint8_t> buf(q.bytes);
             std::vector<uint64_t> zr;

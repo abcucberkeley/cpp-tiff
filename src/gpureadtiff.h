@@ -33,14 +33,18 @@
 // stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
-// strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (for tests: a read that would be read on
-// the CPU, or whose zstd or deflate strips would be decoded on the host for want of nvCOMP, fails instead).
+// strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
+// decoded on the host for want of nvCOMP, not found, refused or turned off, fails instead; reads that go to the
+// CPU for other reasons, such as damaged data, still do); CPPTIFF_NVCOMP=0 (nvCOMP is not loaded even where it is
+// installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
+// value means on).
 
 // Whether GPU reads (and writes) can run here: an NVIDIA GPU and a driver that works, which this starts (a child
 // made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above): without it
 // (or with a version other than 5 or 6) zstd and deflate are decoded, and zstd compressed, on the host, which the
 // first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not available (why), ..."), and
-// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuTiffNvcompVersion tells whether it is in use.
+// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuTiffNvcompVersion tells whether it is in use
+// ("turned off by CPPTIFF_NVCOMP=0" when that turned it off).
 bool gpuReadTiffAvailable(std::string &why);
 
 // The nvCOMP GPU reads and writes use: true with its version ("major.minor.patch", from nvcompGetProperties) in

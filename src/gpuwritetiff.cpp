@@ -186,7 +186,10 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     const CUstream s = (CUstream)stream;
     const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
-    const bool strict = envOn("CPPTIFF_GPU_STRICT");
+    // (CPPTIFF_GPU_STRICT=1: a zstd write that would be compressed on the host for want of nvCOMP fails instead;
+    // CPPTIFF_GPU_TEST_NO_CPU=1, for the tests only: also one that would be compressed on the host for another reason,
+    // but CPPTIFF_GPU_WRITE_HOST, or copied to the host whole for the CPU writer)
+    const bool strict = envOn("CPPTIFF_GPU_STRICT"), noCpu = envOn("CPPTIFF_GPU_TEST_NO_CPU");
     const auto tStart = std::chrono::steady_clock::now();
     double tGpu = 0, tWriter = 0, tEncode = 0;
     const uint64_t es = bits/8;
@@ -257,7 +260,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
 
         // A tiled write: copied to the host whole and written by the CPU writer
         if(tileSize){
-            if(strict) throw Fail("CPPTIFF_GPU_STRICT is set, and a tiled write is written from a copy in host memory");
+            if(noCpu) throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and a tiled write is written from a copy in host memory");
             std::unique_ptr<uint8_t, decltype(&std::free)> host((uint8_t*)std::malloc(totalBytes), &std::free);
             if(!host) throw Fail("out of host memory for a copy of the data ("+std::to_string(totalBytes >> 20)+" MiB)");
             ck(a, a->cuMemcpyDtoHAsync(host.get(), (CUdeviceptr)(uintptr_t)data, totalBytes, s), "cuMemcpyDtoHAsync");
@@ -272,17 +275,20 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         g.rows = preparedStripRows(x, y, z, samples*es);
         how = comp == "zstd" ? OnGpu : comp == "lzw" ? OnHost : AsTheyAre;
         std::string hostWhy, nvWhy;
+        bool forWantOfNvcomp = false;
         if(how == OnGpu){
             // (nvCOMP loaded only now, when a write would compress zstd strips with it: without it they are compressed
             // on the host)
             if(envOn("CPPTIFF_GPU_WRITE_HOST")) hostWhy = "CPPTIFF_GPU_WRITE_HOST is set";
-            else if(!nvcomp(a, &nvWhy)) hostWhy = nvWhy;
-            else if(!a->compressAsync[Zstd]) hostWhy = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd";
+            else if(!nvcomp(a, &nvWhy)){ hostWhy = nvWhy; forWantOfNvcomp = true; }
+            else if(!a->compressAsync[Zstd]){ hostWhy = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd"; forWantOfNvcomp = true; }
             else if(g.rowBytes > zstdMaxStream) hostWhy = "a row is more than nvCOMP compresses in one zstd frame";
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
             if(!hostWhy.empty()){
-                if(strict && !envOn("CPPTIFF_GPU_WRITE_HOST"))
+                if(strict && forWantOfNvcomp)
                     throw Fail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: "+hostWhy);
+                if(noCpu && !envOn("CPPTIFF_GPU_WRITE_HOST"))
+                    throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: "+hostWhy);
                 if(!nvWhy.empty()) noteNoNvcomp(nvWhy);
                 how = OnHost;
             }

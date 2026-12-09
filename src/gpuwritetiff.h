@@ -19,9 +19,9 @@
 // and the write's own buffers stay small; by default 256, and for zstd about 6 strips for each of the GPU's
 // multiprocessors, up to 2 GB, so that nvCOMP has enough of them at once); CPPTIFF_GPU_PROFILE (each write
 // prints where its time went to stderr); CPPTIFF_GPU_TIMEOUT (as for reads); CPPTIFF_GPU_WRITE_HOST=1 (for
-// tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (for tests: a write that would be
-// copied to the host whole and written by the CPU writer, or whose zstd strips would be compressed on the host
-// for want of nvCOMP, fails instead).
+// tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (a write whose zstd strips would be
+// compressed on the host for want of nvCOMP fails instead; writes on the host for other reasons, such as tiles,
+// still go); CPPTIFF_NVCOMP=0 (as for reads).
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

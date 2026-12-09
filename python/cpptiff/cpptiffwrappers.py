@@ -521,13 +521,15 @@ def gpu_available():
 def gpu_nvcomp_version():
     """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version as
     'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is none, with why saying
-    which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, or a child made by
-    fork() after the parent used CUDA. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
+    which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, turned off by
+    CPPTIFF_NVCOMP=0 (read once, at the first load: nvCOMP is then not loaded even where it is installed), or a child
+    made by fork() after the parent used CUDA. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
     nvidia-libnvcomp-cu12 package, or CPPTIFF_NVCOMP_LIBRARY), and starts CUDA (see gpu_available()); the load is
     tried once, so the answer stays the same for the process. With None, zstd and deflate strips are decoded, and zstd
     strips compressed, on the CPU (GPU reads and writes still work, often much more slowly), and the first read or
     write in the process that does so prints one line saying so to stderr ("cpp-tiff: nvCOMP is not available
-    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead."""
+    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead (and only those: reads and writes that
+    go to the CPU for other reasons, such as damaged data, still do)."""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 
