@@ -1729,7 +1729,7 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     }
     // (fits in 64 bits, as checked above; a constant, as before the check, which the parallel region below reads
     // from its own copy: computed into a variable the check wrote, the region's machine code changed and the
-    // MATLAB layout's reads of byte-swapped stacks took 1.12-1.15 times as long with 1 thread on 48-core nodes)
+    // MATLAB layout's reads of byte-swapped stacks took 1.12-1.16 times as long with 1 thread on 48-core nodes)
     const uint64_t sliceBytes = y*rowBytes;
 
     // Each slice is cut into blocks of equal numbers of rows (the last may have

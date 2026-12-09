@@ -2517,14 +2517,19 @@ int main(int argc, char** argv){
             const uint64_t cx = 32, cy = 64, cz = 6, slice = cx*cy*2;
             std::vector<uint16_t> cd(cx*cy*cz);
             for(uint64_t i = 0; i < cd.size(); i++) cd[i] = (uint16_t)((i*37 + 3) % 65000 + 1);
-            struct Crafted { const char* name; bool big; const char* images; uint64_t offset; uint64_t pad; };
+            // (count: the images= count getTiffInfo and imageJImGetZ must parse, as an unsigned 64-bit number on every
+            // platform: with strtol, whose long is 32 bits on Windows, 2^52 + 1 and 2^40 were held to 2^31 - 1 there,
+            // and 2^64 - 1 is held to LONG_MAX/LLONG_MAX by strtol or strtoll on every platform (2^63 - 1, or 2^31 - 1
+            // for strtol on Windows))
+            struct Crafted { const char* name; bool big; const char* images; uint64_t offset; uint64_t pad; uint64_t count; };
             const Crafted crafted[] = {
-                {"ij-big-2^64", true, "6", 0ull - 2*slice + 16, 0},
-                {"ij-at-4GB", false, "6", 0xFFFFF000ull, 0},
-                {"ij-start-wrap", false, "6", 0, 2*slice},
-                {"ij-images-wrap", false, "4503599627370497", 0, 0},
-                {"ij-images-neg", false, "-1", 0, 0},
-                {"ij-images-big", false, "1099511627776", 0, 0},
+                {"ij-big-2^64", true, "6", 0ull - 2*slice + 16, 0, 6},
+                {"ij-at-4GB", false, "6", 0xFFFFF000ull, 0, 6},
+                {"ij-start-wrap", false, "6", 0, 2*slice, 6},
+                {"ij-images-wrap", false, "4503599627370497", 0, 0, 4503599627370497ull},
+                {"ij-images-neg", false, "-1", 0, 0, ~0ull},
+                {"ij-images-big", false, "1099511627776", 0, 0, 1099511627776ull},
+                {"ij-images-max", false, "18446744073709551615", 0, 0, 18446744073709551615ull},
             };
             const std::string want = "ends before its image data does";
             for(const Crafted& c : crafted){
@@ -2560,6 +2565,9 @@ int main(int argc, char** argv){
                         return r != nullptr;
                     };
                 };
+                step(c.name, "damaged", "images= count");
+                if(ij && (info.imageJImages != c.count || info.z != c.count || imageJImGetZ(cp.c_str()) != c.count))
+                    bad += " count:" + std::to_string(info.imageJImages) + "/" + std::to_string(imageJImGetZ(cp.c_str()));
                 step(c.name, "damaged", "reads");
                 bool inFile = true;
                 if(!ij) bad += " setup";
@@ -2606,6 +2614,58 @@ int main(int argc, char** argv){
                 std::remove(cp.c_str());
                 if(bad.empty()) std::printf("PASS  %-14s damaged\n", c.name);
                 else { std::printf("FAIL  %-14s damaged  (%s)\n", c.name, bad.c_str() + 1); failures++; }
+            }
+        }
+
+        // An ImageJ stack replaced, between the read of its size (getTiffInfo) and the read itself, by one of the same
+        // size with another number of samples per pixel: the ImageJ reader checks the file's samples against those the
+        // output was sized for, so each read fails, says so (not checked on Windows) and leaves its output as it was
+        // (3 samples where the output had room for 1 were read 3 times past it), both ways, in both layouts; the
+        // stack it was replaced by still reads with its own size
+        {
+            const uint64_t sx = 24, sy = 40, sz = 5;
+            for(const uint64_t from : {(uint64_t)1, (uint64_t)3}){
+                total++;
+                const uint64_t to = from == 1 ? 3 : 1;
+                const std::string name = "ij-samples-" + std::to_string(from) + "to" + std::to_string(to);
+                const std::string sp = dir + "/crafted_samples.tif";
+                step(name.c_str(), "damaged", "write, size, replace");
+                std::vector<uint16_t> a(sx*sy*sz*from), b(sx*sy*sz*to);
+                for(uint64_t i = 0; i < a.size(); i++) a[i] = (uint16_t)(i*7 + 1);
+                for(uint64_t i = 0; i < b.size(); i++) b[i] = (uint16_t)(i*11 + 2);
+                TiffInfo before, after;
+                const bool setup = writeImageJTiff(sp, (const uint8_t*)a.data(), sx, sy, sz, from, 16, false) &&
+                                   !getTiffInfo(sp.c_str(), before) && before.imageJ && before.samples == from &&
+                                   writeImageJTiff(sp, (const uint8_t*)b.data(), sx, sy, sz, to, 16, true) &&
+                                   !getTiffInfo(sp.c_str(), after) && after.imageJ && after.samples == to;
+                std::string bad = setup ? "" : " setup";
+                const std::string want = "has " + std::to_string(to) + " samples per pixel, not the " + std::to_string(from) +
+                                         " it had when its size was read";
+                // (room for the larger of the two stacks, all of it checked)
+                const uint64_t room = sx*sy*sz*3*2;
+                for(uint8_t flip = 0; setup && flip < 2; flip++)
+                    for(const std::vector<uint64_t>& zr : {std::vector<uint64_t>{}, std::vector<uint64_t>{1, 3}}){
+                        std::vector<uint8_t> out(room, 0xAB);
+                        bool read = false;
+                        const std::string said = printedBy(dir + "/crafted_said.txt", [&]{
+                            read = readTiffParallelInfo(sp.c_str(), before, out.data(), flip, zr) != nullptr; });
+#ifndef _WIN32
+                        const bool told = said.find(want) != std::string::npos;
+#else
+                        const bool told = true;
+#endif
+                        const bool kept = std::all_of(out.begin(), out.end(), [](uint8_t v){ return v == 0xAB; });
+                        if(read || !told || !kept)
+                            bad += std::string(" ") + (flip ? "flip" : "C") + (zr.empty() ? "/all" : "/range") +
+                                   (read ? ":read" : !told ? ":unsaid" : ":written");
+                    }
+                if(setup){
+                    std::vector<uint16_t> back(b.size());
+                    if(!readTiffParallelInfo(sp.c_str(), after, back.data(), 0, {}) || back != b) bad += " own-size";
+                }
+                std::remove(sp.c_str());
+                if(bad.empty()) std::printf("PASS  %-14s damaged\n", name.c_str());
+                else { std::printf("FAIL  %-14s damaged  (%s)\n", name.c_str(), bad.c_str() + 1); failures++; }
             }
         }
 
