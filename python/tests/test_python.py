@@ -1079,16 +1079,18 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
             cpptiff.read_tiff(big_p, gpu=True)
             check(False, "GPU read with a timeout of 1 ms: did not fail")
         except RuntimeError as e:
-            check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray),
-                  f"GPU read with a timeout of 1 ms keeps its array: {str(e)[:120]} (kept {len(kept) - n0})")
+            check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray) and
+                  isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
+                  f"GPU read with a timeout of 1 ms keeps its array: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n0})")
         g_big = cupy.zeros((8, 2048, 4096), dtype=cupy.uint16)[:, :, ::2]
         n1 = len(kept)
         try:
             cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd')
             check(False, "GPU write with a timeout of 1 ms: did not fail")
         except RuntimeError as e:
-            check('its work may still read the data' in str(e) and len(kept) == n1 + 1 and kept[-1] is not g_big,
-                  f"GPU write with a timeout of 1 ms keeps its copy: {str(e)[:120]} (kept {len(kept) - n1})")
+            check('its work may still read the data' in str(e) and len(kept) >= n1 + 1 and any(k is not g_big for k in kept[n1:]) and
+                  isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
+                  f"GPU write with a timeout of 1 ms keeps its copy: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n1})")
         del os.environ['CPPTIFF_GPU_TIMEOUT']
         import time
         time.sleep(3)
@@ -1104,11 +1106,74 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
             check(nv == (None if expect_nv == 'none' else expect_nv), f"gpu_nvcomp_version() = {(nv, nv_why)}, expected {expect_nv}")
         check(cpptiff.gpu_nvcomp_version() == (nv, nv_why), "gpu_nvcomp_version() the same the second time")
         print(f"GPU nvCOMP: {nv if nv else 'none: ' + nv_why}")
+        # Errors of the GPU path itself are cpptiff.GpuError (above: timeouts); without nvCOMP, a strict read and write
+        # of zstd strips; a damaged file stays a plain RuntimeError, as on the CPU; CuPy's own failure (an array too big
+        # for any GPU, gpu=True) is a GpuError too
+        kinds = []
+        za = (np.arange(4*64*64) % 999).astype(np.uint16).reshape(4, 64, 64)
+        zp = os.path.join(tmp, "gpu_kinds.tif")
+        if nv is None:
+            cpptiff.write_tiff(zp, za, 'zstd')
+            os.environ['CPPTIFF_GPU_STRICT'] = '1'
+            try:
+                for f in (lambda: cpptiff.read_tiff(zp, gpu=True), lambda: cpptiff.write_tiff(zp + 'w.tif', cupy.asarray(za), 'zstd')):
+                    try:
+                        f()
+                        kinds.append('no error')
+                    except Exception as e:
+                        kinds.append('strict ' + ('GpuError' if isinstance(e, cpptiff.GpuError) and not e.work_may_still_run else
+                                                  f'{type(e).__name__} {e}'))
+            finally:
+                del os.environ['CPPTIFF_GPU_STRICT']
+        cpptiff.write_tiff(zp, za, 'lzw')
+        with open(zp, 'r+b') as f:
+            f.truncate(os.path.getsize(zp)//2)
+        try:
+            cpptiff.read_tiff(zp, gpu=True)
+            kinds.append('damaged: no error')
+        except Exception as e:
+            kinds.append('damaged ' + ('RuntimeError' if type(e) is RuntimeError else type(e).__name__))
+        huge = os.path.join(tmp, "gpu_huge.tif")
+        # (a file of 2^20 x 2^20 16-bit pixels, one LZW strip of 8 bytes: read_tiff(gpu=True) makes a CuPy array of 2 TiB
+        # for it first, which CuPy cannot)
+        n_e, x_e = 8, 1 << 20
+        ents = [(256, 4, 1, x_e), (257, 4, 1, x_e), (258, 3, 1, 16), (259, 3, 1, 5), (262, 3, 1, 1),
+                (273, 4, 1, 8 + 2 + n_e * 12 + 4), (278, 4, 1, x_e), (279, 4, 1, 8)]
+        with open(huge, 'wb') as f:
+            f.write(b'II' + struct.pack('<HI', 42, 8) + struct.pack('<H', n_e) +
+                    b''.join(struct.pack('<HHII', t, ty, c, v) if ty == 4 else struct.pack('<HHIHH', t, ty, c, v, 0) for t, ty, c, v in ents) +
+                    struct.pack('<I', 0) + b'\x80\x00\x20\x40\x00\x00\x00\x00')
+        try:
+            cpptiff.read_tiff(huge, gpu=True)
+            kinds.append('huge: no error')
+        except Exception as e:
+            kinds.append('huge ' + ('GpuError' if isinstance(e, cpptiff.GpuError) and not e.work_may_still_run else type(e).__name__))
+        os.remove(zp)
+        os.remove(huge)
+        want_kinds = (['strict GpuError', 'strict GpuError'] if nv is None else []) + ['damaged RuntimeError', 'huge GpuError']
+        check(kinds == want_kinds, f"GPU error kinds: {kinds}")
+        print(f"GPU errors (cpptiff.GpuError: timeouts{', strict' if nv is None else ''}, CuPy's out of memory; a damaged file not) OK")
     else:
         # (nothing kept: freeing is nothing)
         if not gpu_ok:
             nv, nv_why = cpptiff.gpu_nvcomp_version()
             check(nv is None and nv_why != '', f"gpu_nvcomp_version() without a GPU = {(nv, nv_why)}")
+            # (a read into and a write from an object that says it is GPU memory: a cpptiff.GpuError, nothing of whose
+            # work may run)
+            class FakeGpu:
+                __cuda_array_interface__ = {'shape': (2, 3, 4), 'typestr': '<u2', 'data': (1 << 40, False), 'version': 3, 'strides': None}
+            fp = os.path.join(tmp, "nogpu.tif")
+            cpptiff.write_tiff(fp, np.zeros((2, 3, 4), np.uint16))
+            got = []
+            for f in (lambda: cpptiff.read_tiff(fp, out=FakeGpu()), lambda: cpptiff.write_tiff(fp + 'w.tif', FakeGpu())):
+                try:
+                    f()
+                    got.append('no error')
+                except Exception as e:
+                    got.append('GpuError' if isinstance(e, cpptiff.GpuError) and not e.work_may_still_run and str(e).startswith('GPU: ')
+                               else f'{type(e).__name__}: {e}')
+            check(got == ['GpuError', 'GpuError'], f"GPU read and write without a GPU: {got}")
+            os.remove(fp)
         cpptiff.gpu_release_buffers()
         print(f"GPU reads and writes skipped: {gpu_why}")
 

@@ -53,13 +53,16 @@ def attempt(f):
     except RuntimeError as e:
         return time.perf_counter() - t, str(e)
 
-LOST = 'the GPU is still running the work of an earlier call that timed out'
+LOST = 'GPU: the GPU is still running the work of an earlier call that timed out'
+def refused(m):
+    # (a read's error is LOST; a write's says which file first: 'GPU: GPU write of "<file>": the GPU is still ...')
+    return m.startswith(LOST) or (m.startswith('GPU: GPU write of ') and LOST[5:] in m)
 def until_free(f):
     # (retried while the lost work runs, at most 2 minutes)
     t = time.perf_counter()
     while True:
         dt, m = attempt(f)
-        if LOST not in m or time.perf_counter() - t > 120:
+        if not refused(m) or time.perf_counter() - t > 120:
             return dt, m
         time.sleep(0.5)
 
@@ -119,7 +122,7 @@ with S:
     del os.environ['CPPTIFF_GPU_TIMEOUT']
     check(2.5 < dt < 8 and 'may still read the data' in m, f"(ii) write 1, timeout 3 s: {dt:.2f} s, {m[:100]}")
     dt, m = attempt(lambda: write_f(os.path.join(d, 'w2.tif'), g_smallF, stream=S))
-    check(dt < 0.1 and LOST in m and 'may still' not in m, f"(ii) write 2 right after: {dt:.3f} s, {m[:120]}")
+    check(dt < 0.1 and refused(m) and 'may still' not in m, f"(ii) write 2 right after: {dt:.3f} s, {m[:120]}")
     dt, m = attempt(lambda: cpptiff.read_tiff(ps, out=o2, stream=S))
     check(dt < 0.1 and m.startswith(LOST), f"(ii) a read right after: {dt:.3f} s, {m[:100]}")
     t = time.perf_counter(); cpptiff.gpu_release_buffers(); dt = time.perf_counter() - t
@@ -176,7 +179,7 @@ for name, st in (('stream S', S), ('stream 0', 0)):
         phrase = 'its work may still write into out' if kind == 'read' else 'its work may still read the data'
         (dt1, m1), (dt2, m2) = res
         check(2.5 < dt1 < 8 and phrase in m1, f"(iv) {name}, {kind} 1: {dt1:.2f} s, {m1[:90]}")
-        check(dt2 < 8 and m2 != '' and (phrase in m2 or m2.startswith(LOST)),
+        check(dt2 < 8 and m2 != '' and (phrase in m2 or refused(m2)),
               f"(iv) {name}, {kind} 2, under way when {kind} 1 timed out: ended on its own clock, {dt2:.2f} s, {m2[:90]}")
         spin_stream.synchronize()
         if kind == 'read':

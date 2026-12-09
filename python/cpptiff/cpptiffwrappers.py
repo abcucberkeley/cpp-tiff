@@ -134,7 +134,9 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     CPPTIFF_GPU_TIMEOUT", seconds of the read's own GPU work, by default 30 plus
     1 per 50 MB, or after "could not confirm that the GPU finished this read" and
     a CUDA error) means that its GPU work may still write into out: keep out alive
-    and do not reuse it. cpp-tiff keeps a reference to such outs itself (gpu=True's
+    and do not reuse it. Failures of the GPU path itself (these, no GPU, CUDA and
+    nvCOMP errors, and others: see GpuError) raise cpptiff.GpuError, whose
+    work_may_still_run says whether out may still be written. cpp-tiff keeps a reference to such outs itself (gpu=True's
     too), for the life of the process. That work runs on cpp-tiff's own streams
     (the read queues nothing on stream but an event). Until it ends, GPU reads
     and writes begun after the read returned fail at once with "the GPU is still
@@ -205,7 +207,8 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     as for read_tiff; later GPU calls then fail at once until that work ends)
     means that its GPU work may still read the data: keep it
     alive and unchanged (a copy cpp-tiff made of it is kept for the life of the
-    process).
+    process). Failures of the GPU path itself raise cpptiff.GpuError (see
+    read_tiff).
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -573,18 +576,22 @@ def _read_gpu(requests, order, num_threads, stream):
                 raise ImportError('gpu=True makes CuPy arrays, and CuPy is not installed (pip install cupy-cuda12x); or '
                                   'pass GPU memory to read into as out= (a PyTorch tensor on a CUDA device, for one)') from None
             shape, dtype = pybind11_read_shape(file_name, z_range or [], order)
-            out = cupy.empty(tuple(shape), dtype=dtype, order=order)
+            out = _gpu_library_call('the CuPy array to read into could not be made',
+                                    lambda: cupy.empty(tuple(shape), dtype=dtype, order=order))
         elif _cuda_array(out) is None:
             raise TypeError('out must be GPU memory for a read into GPU memory (a CuPy array, a PyTorch CUDA tensor, ...)')
         outs.append(out)
     if stream is None:
         # (the first out's stream, or CuPy's current stream for a new array; the others' work waited for first)
-        stream = _stream_of(outs[0])
-        h = _stream_handle(stream)
-        for out in outs[1:]:
-            other = _stream_of(out)
-            if other is not None and not _same_stream(_stream_handle(other), h):
-                _wait_stream(out, other)
+        def streams():
+            first = _stream_of(outs[0])
+            h = _stream_handle(first)
+            for out in outs[1:]:
+                other = _stream_of(out)
+                if other is not None and not _same_stream(_stream_handle(other), h):
+                    _wait_stream(out, other)
+            return first
+        stream = _gpu_library_call('the stream to read on could not be found', streams)
     reqs = []
     for (file_name, z_range, _), out in zip(requests, outs):
         ptr, typestr, shape, c, f = _cuda_array(out)
@@ -600,6 +607,7 @@ def _read_gpu(requests, order, num_threads, stream):
         # their memory on, the arrays made here for gpu=True included)
         if _WORK_MAY_RUN[0] in str(e):
             _kept_after_lost_work.extend(outs)
+        _raise_gpu_error(e)
         raise
     return outs
 
@@ -629,10 +637,67 @@ def _gpu_copy(a, order):
     return b
 
 
+def _gpu_copy_call(a, order):
+    # _gpu_copy, its failures of CuPy or PyTorch raised as GpuError
+    return _gpu_library_call('the data could not be copied on the GPU', lambda: _gpu_copy(a, order))
+
+
 # The phrases of an error after which a GPU read's or write's work may still run (a timeout, or a CUDA error while
 # waiting for it), and the memory that work may still use, kept for the life of the process
 _WORK_MAY_RUN = ('its work may still write into out', 'its work may still read the data')
 _kept_after_lost_work = []
+
+# The start of the library's errors of a GPU read or write that failed because the GPU path could not run
+# (CPPTIFF_GPU_ERROR_PREFIX in gpureadtiff.h)
+_GPU_ERROR_PREFIX = 'GPU: '
+
+
+class GpuError(RuntimeError):
+    """A GPU read or write (read_tiff, read_tiff_batch or write_tiff with GPU memory) that failed because the GPU path
+    could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the
+    parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not
+    finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
+    timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
+    driver among them), or CuPy's or PyTorch's own failures in the wrapper (making the CuPy array for gpu=True, finding
+    the stream, copying the data of a write). The same file read or written on the CPU may well work. Errors about the
+    data (a damaged strip, a file that cannot be read) and the arguments stay plain RuntimeErrors or other exceptions,
+    but damaged data that makes nvCOMP fail with a CUDA error or hang comes back as a GpuError. The message starts with
+    'GPU: '.
+    work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work may
+    still write into out" or "its work may still read the data"): that work may still write into out (a read) or read
+    the data (a write), which cpptiff then keeps alive for the life of the process; a caller must not reuse that out or
+    change that data, so that a retry on the CPU needs a new output. False otherwise."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.work_may_still_run = any(p in message for p in _WORK_MAY_RUN)
+
+
+def _from_gpu_library(e):
+    # Whether an exception came from CuPy or PyTorch (or the CUDA they use): no GPU, out of GPU memory, a child made by
+    # fork() after the parent used CUDA, ...
+    return (type(e).__module__.split('.')[0] in ('cupy', 'cupy_backends', 'torch') or
+            (isinstance(e, RuntimeError) and 'CUDA' in str(e)))
+
+
+def _gpu_library_call(what, call):
+    # call() (CuPy's or PyTorch's work before or around a GPU read or write), its failures from the GPU library raised
+    # as GpuError (nothing of cpptiff's ran: work_may_still_run False), others as they are
+    try:
+        return call()
+    except GpuError:
+        raise
+    except Exception as e:
+        if _from_gpu_library(e):
+            raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e})') from e
+        raise
+
+
+def _raise_gpu_error(e):
+    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run
+    message = str(e)
+    if message.startswith(_GPU_ERROR_PREFIX):
+        raise GpuError(message) from None
 
 
 def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stream):
@@ -640,10 +705,11 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
     given = data
     _find_nvcomp()
     if stream is None:
-        stream = _stream_of(data)
+        stream = _gpu_library_call('the stream to write on could not be found', lambda: _stream_of(data))
     _, typestr, shape, c, f = _cuda_array(data, 'data')
     if typestr[0] == '>' and type(data).__module__.split('.')[0] == 'cupy':
-        data = data.astype(data.dtype.newbyteorder('='))
+        data = _gpu_library_call('the data could not be put in this machine\'s byte order on the GPU',
+                                 lambda: data.astype(data.dtype.newbyteorder('=')))
         _, typestr, shape, c, f = _cuda_array(data, 'data')
     if typestr[1] not in 'uif' or typestr[2:] not in ('1', '2', '4', '8') or typestr[1:] == 'f1':
         raise TypeError(f'data type {typestr} cannot be written: use integers of 8, 16, 32 or 64 bits, '
@@ -669,7 +735,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
     if any(n == 0 for n in shape):
         raise ValueError(f'cannot write an empty array of shape {shape}: a TIFF image has at least one pixel')
     if not (c if order == 'C' else f):
-        data = _gpu_copy(data, order)
+        data = _gpu_copy_call(data, order)
     ptr, typestr, shape, c, f = _cuda_array(data, 'data')
     if order == 'F':
         y, x = shape[0], shape[1]
@@ -686,4 +752,5 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         # (the write's GPU work may still read the copy made here: kept for the life of the process)
         if _WORK_MAY_RUN[1] in str(e) and data is not given:
             _kept_after_lost_work.append(data)
+        _raise_gpu_error(e)
         raise

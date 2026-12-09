@@ -151,7 +151,8 @@ int main(int argc, char** argv){
         const bool told = runs && mode == "device" ? known && v2 == version : !known && !w2.empty() && all.find(w2) != std::string::npos;
         const int notesWant = runs && mode == "device" ? 0 : 1;
         // (in strict mode a zstd read fails exactly where nvCOMP is not used)
-        const bool strictRight = runs && mode == "device" ? !r4 : r4 && e4.find("(CPPTIFF_GPU_STRICT)") != std::string::npos;
+        const bool strictRight = runs && mode == "device" ? !r4 : r4 && e4.find("(CPPTIFF_GPU_STRICT)") != std::string::npos &&
+                                 e4.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) == 0;
         // (and a zstd write from GPU memory reads back right either way)
         bool wrote = true;
         if(mode == "device"){

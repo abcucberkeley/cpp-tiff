@@ -46,6 +46,17 @@
 // installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
 // value means on).
 
+// The start of the error of a GPU read or write (gpuwritetiff.h) that failed because the GPU path could not run, where
+// the same file read or written on the CPU may well work: no NVIDIA driver or GPU, a GPU older than compute capability
+// 7.0, a child made by fork() after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, the
+// kernels not loading, nvCOMP failing to run, the call's GPU work not finished within CPPTIFF_GPU_TIMEOUT or a wait for
+// it that ended in a CUDA error ("its work may still write into out"; a write's "... read the data"), the work of an
+// earlier call that timed out still running, and CPPTIFF_GPU_STRICT=1 without a usable nvCOMP. The rest of the message
+// is as before. Errors about the data (a damaged strip, a file that cannot be read) and the arguments do not have it,
+// but damaged data that makes nvCOMP fail with a CUDA error or hang comes back as such a failure. Python raises
+// cpptiff.GpuError for these, MATLAB's GPU functions the error tiff:gpuError.
+#define CPPTIFF_GPU_ERROR_PREFIX "GPU: "
+
 // Whether GPU reads (and writes) can run here: an NVIDIA GPU of compute capability 7.0 (Volta) or newer among those
 // CUDA shows the process and a driver that works, which this starts (a child made by fork() after it cannot use CUDA;
 // a read or write whose memory is on an older GPU fails saying so); if not, why. nvCOMP is not needed for this (see above): without it

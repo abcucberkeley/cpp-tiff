@@ -166,7 +166,12 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             }
         }
         catch(const std::exception &e){
-            errString = "GPU write of \""+name+"\": "+e.what();
+            // (a failure of the GPU path, as CUDA unusable in this child, keeps CPPTIFF_GPU_ERROR_PREFIX in front)
+            std::string m = e.what();
+            const bool gpu = isGpuText(m);
+            if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+            errString = "GPU write of \""+name+"\": "+m;
+            if(gpu) errString = gpuText(errString);
             return 1;
         }
         return r;
@@ -174,7 +179,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     std::string why;
     const Api* a = api(&why);
     if(!a){
-        errString = "GPU writes cannot run here: "+why;
+        errString = gpuText("GPU writes cannot run here: "+why);
         return 1;
     }
     // (under way until it returns: see freeOrKeep and releaseBuffers)
@@ -304,7 +309,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
             if(!hostWhy.empty()){
                 if(strict && forWantOfNvcomp)
-                    throw Fail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: "+hostWhy);
+                    throw GpuFail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: "+hostWhy);
                 if(noCpu && !envOn("CPPTIFF_GPU_WRITE_HOST"))
                     throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: "+hostWhy);
                 if(!nvWhy.empty()) noteNoNvcomp(nvWhy);
@@ -324,7 +329,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             inAlign = std::max<uint64_t>(16, al.input);
             size_t maxOut = 0;
             const int r = a->compMaxOutput[Zstd](maxStrip, opts, &maxOut);
-            if(r) throw Fail("nvCOMP could not size its compressed strips (status "+std::to_string(r)+")");
+            if(r) throw GpuFail("nvCOMP could not size its compressed strips (status "+std::to_string(r)+")");
             outSlot = alignUp(maxOut, std::max<uint64_t>(16, al.output));
         }
 
@@ -409,7 +414,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 ensureDevice(a, sh.out, sh.outBytes, maxN*outSlot + 16, laterDev);
                 const int r = a->compTempSize6[Zstd] ? a->compTempSize6[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes, sh.stream)
                                                      : a->compTempSize5[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes);
-                if(r) throw Fail("nvCOMP could not size its temporary memory (status "+std::to_string(r)+")");
+                if(r) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(r)+")");
                 ensureDevice(a, sh.temp, sh.tempBytes, tempNeed + 16, laterDev);
             }
         }
@@ -498,7 +503,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                                                       maxStrip, n, (void*)(uintptr_t)sh.temp, tempNeed,
                                                       (void* const*)(uintptr_t)(w + 8*t.outPtr), (size_t*)(uintptr_t)(w + 8*t.outLen), opts,
                                                       (int*)(uintptr_t)(w + 8*t.status), (void*)sl.stream);
-                if(cr) throw Fail("nvCOMP could not compress (status "+std::to_string(cr)+")");
+                if(cr) throw GpuFail("nvCOMP could not compress (status "+std::to_string(cr)+")");
                 CUdeviceptr pl = w + 8*t.outLen, po = w + 8*t.off, pt = w + 8*t.total;
                 void* args[] = {&pl, &po, &nn, &pt};
                 launch(a, c.scan, 1, 1, 1024, 1, sl.stream, args);
@@ -518,6 +523,8 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+            // (for tests: a failure once part pi's GPU work is queued, CPPTIFF_GPU_TEST_FAIL=writepart:pi)
+            testFailure("writepart", pi);
         };
         // The compressed strips packed together and copied back, once their sizes are known; returns the bytes
         auto queueB = [&](size_t pi){
@@ -530,7 +537,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             for(uint64_t k = 0; k < n; k++){
                 const uint64_t len = res[t.outLen - t.hostWords + k];
                 if(status[k] || !len || len > outSlot)
-                    throw Fail("nvCOMP could not compress strip "+std::to_string((p.begin + k) % g.perSlice)+" of slice "+
+                    throw GpuFail("nvCOMP could not compress strip "+std::to_string((p.begin + k) % g.perSlice)+" of slice "+
                                std::to_string((p.begin + k)/g.perSlice)+" (status "+std::to_string(status[k])+")");
             }
             const uint64_t total = res[t.total - t.hostWords];
@@ -618,15 +625,15 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                             for(;;){
                                 const CUresult r = a->cuEventQuery(sl.done);
                                 if(r == 0) break;
-                                if(r != 600 /* CUDA_ERROR_NOT_READY */){ lostW[pi % 2] = true; throw Fail(unconfirmedText("write", errorText(a, r))); }
+                                if(r != 600 /* CUDA_ERROR_NOT_READY */){ lostW[pi % 2] = true; throw GpuFail(unconfirmedText("write", errorText(a, r))); }
                                 if(!started){
                                     const CUresult q = a->cuEventQuery(callerDone);
                                     if(q == 0){ started = true; tg = std::chrono::steady_clock::now(); }
-                                    else if(q != 600){ lostW[pi % 2] = true; throw Fail(unconfirmedText("write", errorText(a, q))); }
+                                    else if(q != 600){ lostW[pi % 2] = true; throw GpuFail(unconfirmedText("write", errorText(a, q))); }
                                 }
                                 else if(timeout > 0 && secondsSince(tg) > timeout){
                                     lostW[pi % 2] = true;
-                                    throw Fail(timeoutText("write", timeout));
+                                    throw GpuFail(timeoutText("write", timeout));
                                 }
                                 if(failed.load()) throw WriterFailed();
                                 idle();
@@ -680,7 +687,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 queueA(pi + 1);
             }
             // (for tests: part pi's GPU work timing out, CPPTIFF_GPU_TEST_FAIL=writetimeout:pi)
-            if(how == OnGpu && testHook("writetimeout", pi)){ lostW[pi % 2] = true; throw Fail(timeoutText("write", timeout)); }
+            if(how == OnGpu && testHook("writetimeout", pi)){ lostW[pi % 2] = true; throw GpuFail(timeoutText("write", timeout)); }
             if(how == OnGpu) waitGpu(sl);
             if(failed.load()) throw WriterFailed();
             publish(pi);
@@ -701,13 +708,15 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         // (the writer's message, once its thread has ended: it may have been setting it when this thread saw it fail)
         const bool writers = dynamic_cast<const WriterFailed*>(&e) != nullptr;
         std::string m = writers && !writerWhy.empty() ? writerWhy : std::string(e.what());
-        // (GPU work that may still read the data: said first, whatever the error was)
-        if(setAsideN && !saysWorkMayRun(m)){
-            try{ m = (lostWhy.empty() ? unconfirmedText("write", "unknown error") : lostWhy)+": "+m; }
-            catch(...){ m = "could not confirm that the GPU finished this write; its work may still read the data"; }
-        }
+        // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
+        // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
+        try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }
+        catch(...){ m = gpuText("could not confirm that the GPU finished this write; its work may still read the data"); }
+        const bool gpu = isGpuText(m);
+        if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
         errString = saysWorkMayRun(m) ? m+" (writing \""+name+"\"; "+std::to_string(setAsideN)+" of its 2 sets of GPU buffers set aside)"
                                       : std::string("GPU write of \"")+name+"\": "+m;
+        if(gpu) errString = gpuText(errString);
         return 1;
     }
     if(profile){

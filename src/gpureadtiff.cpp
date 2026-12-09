@@ -698,7 +698,12 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             }
         }
         catch(const std::exception &e){
-            errString = std::string("GPU read: ")+e.what();
+            // (a failure of the GPU path, as CUDA unusable in this child, keeps CPPTIFF_GPU_ERROR_PREFIX in front)
+            std::string m = e.what();
+            const bool gpu = isGpuText(m);
+            if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+            errString = "GPU read: "+m;
+            if(gpu) errString = gpuText(errString);
             return 1;
         }
         return r;
@@ -709,7 +714,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     std::string why;
     const Api* a = api(&why);
     if(!a){
-        errString = "GPU reads cannot run here: "+why;
+        errString = gpuText("GPU reads cannot run here: "+why);
         return 1;
     }
     // (under way until it returns: see freeOrKeep and releaseBuffers)
@@ -791,7 +796,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             // (strict mode fails a read the GPU path takes; one that goes to the CPU reader for another reason, such as a
             // layout the GPU path does not take, goes there whichever of its directories were planned before that was
             // found, so that the answer does not depend on the threads' order)
-            else if(!rs[i].strictWhy.empty()) throw Fail(rs[i].strictWhy);
+            else if(!rs[i].strictWhy.empty()) throw GpuFail(rs[i].strictWhy);
         }
         // (each read's last unit, after which its handles are closed)
         std::vector<size_t> lastUnit(rs.size(), 0);
@@ -1088,7 +1093,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                 size_t temp = 0;
                 const int tr = a->tempSize6[codec] ? a->tempSize6[codec](n, p.maxChunk[codec], o, &temp, p.total[codec], ss)
                                                    : a->tempSize5[codec](n, p.maxChunk[codec], o, &temp, p.total[codec]);
-                if(tr) throw Fail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
+                if(tr) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
                 growDeviceLater(a, sl.temp, sl.tempBytes, std::max<size_t>(temp, 16), laterDev);
                 const CUdeviceptr arrays = sl.comp + p.arraysAt;
                 const int dr = a->decompressAsync[codec](
@@ -1099,7 +1104,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                     reinterpret_cast<void*>(sl.temp), sl.tempBytes,
                     reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
                     reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
-                if(dr) throw Fail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
+                if(dr) throw GpuFail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
                 // (deflate: each stream's Adler-32 checked, which nvCOMP does not check; see kernels.cu's ct_adler)
                 if(codec == Deflate){
                     CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
@@ -1185,10 +1190,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     catch(const std::exception &e){
         errString = std::string("GPU read: ")+e.what();
     }
-    // (GPU work that may still write into the outputs: said first, whatever the error was)
-    if(lostAny && !saysWorkMayRun(errString)){
-        try{ errString = (lostWhy.empty() ? unconfirmedText("read", "unknown error") : lostWhy)+": "+errString; }
-        catch(...){ errString = "could not confirm that the GPU finished this read; its work may still write into out"; }
-    }
+    // (GPU work that may still write into the outputs: said first, whatever the error was; a failure of the GPU path
+    // starts with CPPTIFF_GPU_ERROR_PREFIX)
+    try{ errString = gpuCallError(errString, lostWhy, lostAny, "read"); }
+    catch(...){ errString = gpuText("could not confirm that the GPU finished this read; its work may still write into out"); }
     return 1;
 }

@@ -45,7 +45,7 @@ struct UnlockInChild {
 }  // namespace
 
 void ck(const Api* a, CUresult r, const char* what){
-    if(r) throw Fail(std::string(what)+": "+errorText(a, r));
+    if(r) throw GpuFail(std::string(what)+": "+errorText(a, r));
 }
 
 // Whether the context's kernels and buffers are still its own: not after it was reset or destroyed (its handle can
@@ -90,7 +90,7 @@ Ctx& context(const Api* a, CUcontext c){
     std::lock_guard<std::mutex> g(ctxMutex);
     // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
     // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
-    if(lostWorkAnywhere(a)) throw Fail(lostWorkText);
+    if(lostWorkAnywhere(a)) throw GpuFail(lostWorkText);
     for(auto &x : ctxs){
         if(x->ctx != c || x->stale) continue;
         if(stillValid(a, *x)) return *x;
@@ -102,7 +102,7 @@ Ctx& context(const Api* a, CUcontext c){
     {
         CUdevice d = 0;
         if(!a->cuCtxGetDevice(&d)) x->cc = computeCapability(a, d);
-        if(x->cc > 0 && x->cc < 70) throw Fail(oldGpuText(x->cc));
+        if(x->cc > 0 && x->cc < 70) throw GpuFail(oldGpuText(x->cc));
     }
     if(!a->cuMemAlloc(&x->sentinel, 256) &&
        a->cuPointerGetAttribute(&x->sentinelId, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x->sentinel)){
@@ -115,7 +115,7 @@ Ctx& context(const Api* a, CUcontext c){
     int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
     void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
     const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
-    if(r) throw Fail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
+    if(r) throw GpuFail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
                      "): the NVIDIA driver may be too old");
     const char* names[4] = {"8", "16", "32", "64"};
     for(int i = 0; i < 4; i++){
@@ -370,6 +370,19 @@ std::string unconfirmedText(const char* what, const std::string &cudaError){
            what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends)";
 }
 
+std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost, const char* what){
+    bool gpu = lost;
+    if(isGpuText(err)){
+        gpu = true;
+        err.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+    }
+    // (lostWhy is a failure's text, which may have the prefix itself: kept once, in front)
+    std::string why = lostWhy.empty() ? unconfirmedText(what, "unknown error") : lostWhy;
+    if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+    if(lost && !saysWorkMayRun(err)) err = why+": "+err;
+    return gpu ? gpuText(err) : err;
+}
+
 bool saysWorkMayRun(const std::string &message){
     return message.find("its work may still write into out") != std::string::npos ||
            message.find("its work may still read the data") != std::string::npos;
@@ -386,7 +399,7 @@ void waitForAll(const Api* a, const CUevent* ev, size_t n, double timeout, const
             const CUresult r = a->cuEventQuery(ev[done]);
             if(r == 0){ done++; continue; }
             // (a CUDA error, not the clock: whether the work has ended is not known)
-            if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
+            if(r != 600 /* CUDA_ERROR_NOT_READY */) throw GpuFail(unconfirmedText(what, errorText(a, r)));
             break;
         }
         if(done == n) return;
@@ -394,10 +407,10 @@ void waitForAll(const Api* a, const CUevent* ev, size_t n, double timeout, const
         if(!started){
             const CUresult q = a->cuEventQuery(after);
             if(q == 0){ started = true; t0 = std::chrono::steady_clock::now(); }
-            else if(q != 600) throw Fail(unconfirmedText(what, errorText(a, q)));
+            else if(q != 600) throw GpuFail(unconfirmedText(what, errorText(a, q)));
         }
         else if(timeout > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout)
-            throw Fail(timeoutText(what, timeout));
+            throw GpuFail(timeoutText(what, timeout));
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
@@ -442,7 +455,7 @@ void* streamForHandOff(void* stream){
     if(stream != (void*)2) return stream;
     std::string why;
     const Api* a = api(&why);
-    if(!a) throw Fail("GPU work cannot run here: "+why);
+    if(!a) throw GpuFail("GPU work cannot run here: "+why);
     CUcontext cur = nullptr;
     if(!a->cuCtxGetCurrent(&cur) && cur) ck(a, a->cuStreamSynchronize((CUstream)2), "cuStreamSynchronize (the per-thread default stream)");
     return nullptr;
@@ -543,7 +556,7 @@ void requireGpuMemory(const Api* a, const void* p, const std::string &what){
     unsigned int mt = 0;
     const CUresult r = p ? a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p) : 0;
     // (CUDA_ERROR_NOT_INITIALIZED, CUDA_ERROR_DEINITIALIZED: as in a child made by fork() after the parent used CUDA)
-    if(r == 3 || r == 4) throw Fail(cudaUnusable(a, r));
+    if(r == 3 || r == 4) throw GpuFail(cudaUnusable(a, r));
     if(!p || r || (mt != 2 /* DEVICE */ && mt != 4 /* UNIFIED */)) throw Fail(what+" is not GPU memory");
 }
 

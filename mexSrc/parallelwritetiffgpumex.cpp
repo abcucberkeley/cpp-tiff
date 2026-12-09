@@ -133,6 +133,6 @@ void mexFunction(int nlhs, mxArray *plhs[],
         mexLock();
     }
     else mxGPUDestroyGPUArray(g);
-    if(r) mexErrMsgIdAndTxt("tiff:tiffError","%s",err.c_str());
+    if(r) mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",err.c_str());
     mexWarnNoNvcompOnce();
 }

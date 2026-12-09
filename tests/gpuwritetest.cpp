@@ -233,7 +233,8 @@ int main(int argc, char** argv){
         setEnv("CPPTIFF_GPU_STRICT", nullptr);
         A->cuMemFree(d);
         if(!r) fail("no nvCOMP, strict", "the zstd write did not fail");
-        else if(err.find("nvCOMP") == std::string::npos) fail("no nvCOMP, strict", "the error does not name nvCOMP: "+err);
+        else if(err.find("nvCOMP") == std::string::npos || err.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) != 0)
+            fail("no nvCOMP, strict", "the error does not name nvCOMP, or is not a failure of the GPU path: "+err);
         else std::printf("ok    no nvCOMP, strict: %s\n", err.c_str());
     }
     // (every zstd write here must be compressed on the GPU, unless a case says otherwise; without nvCOMP, on the host)
@@ -446,7 +447,8 @@ int main(int argc, char** argv){
                                        nullptr, 4, err);
         setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
         if(!r) fail("a write timing out in part 1", "the write did not fail");
-        else if(err.find("its work may still read the data") == std::string::npos || err.find("2 of its 2 sets of GPU buffers set aside") == std::string::npos)
+        else if(err.find("its work may still read the data") == std::string::npos || err.find("2 of its 2 sets of GPU buffers set aside") == std::string::npos ||
+                err.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) != 0)
             fail("a write timing out in part 1", "the error is not the timeout's, with both slots set aside: "+err);
         else std::printf("ok    a write timing out in part 1: %s\n", err.c_str());
         // (the lost work has ended by now: it was only waited for no longer)
@@ -455,6 +457,34 @@ int main(int argc, char** argv){
         for(bool flip : {false, true})
             check(c, "zstd", flip, dir, std::string("the write after a write timing out in part 1") + (flip ? " flip" : ""), false);
         setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
+    }
+
+    // A failure once a write's first part's GPU work is queued (CPPTIFF_GPU_TEST_FAIL=writepart:0), while the wait for
+    // that work, with a limit of 1 us, times out after it (a part of 256 MB, whose copy back takes milliseconds): the
+    // error is a failure of the GPU path, its prefix once in front, then the timeout's words, then the failure's
+    {
+        total++;
+        const Case c{8192, 8192, 4, 1, 16, SAMPLEFORMAT_UINT};
+        const std::vector<uint8_t> data = make(c);
+        const CUdeviceptr d = toGpu(data);
+        const std::string pg = dir + "/gw_gpu.tif";
+        std::string err;
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", "256");
+        setEnv("CPPTIFF_GPU_TEST_FAIL", "writepart:0");
+        setEnv("CPPTIFF_GPU_TIMEOUT", "0.000001");
+        const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, c.x, c.y, c.z, 16, 1, SAMPLEFORMAT_UINT, "none", "w", true, 0,
+                                       nullptr, 4, err);
+        setEnv("CPPTIFF_GPU_TIMEOUT", nullptr);
+        setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
+        const std::string p = CPPTIFF_GPU_ERROR_PREFIX;
+        if(!r) fail("a failure at writepart:0 whose wait then times out", "the write did not fail");
+        else if(err.rfind(p, 0) != 0 || err.find(p, p.size()) != std::string::npos || err.find("its work may still read the data") == std::string::npos ||
+                err.find("CPPTIFF_GPU_TEST_FAIL") == std::string::npos)
+            fail("a failure at writepart:0 whose wait then times out", "the error: "+err);
+        else std::printf("ok    a failure at writepart:0 whose wait then times out: %s\n", err.substr(0, 140).c_str());
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        A->cuMemFree(d);
     }
 
     // Errors: host memory, an unknown compression or mode, a file that cannot be made

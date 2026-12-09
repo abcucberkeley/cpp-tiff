@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include "cudaapi.h"
+#include "../gpureadtiff.h"
 
 // (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -20,7 +21,12 @@ namespace ctcuda {
 
 struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
 
-// Throws Fail (what: the driver's error) unless r is 0
+// A failure of the GPU path itself (see CPPTIFF_GPU_ERROR_PREFIX): its message starts with the prefix
+inline std::string gpuText(const std::string &m){ return CPPTIFF_GPU_ERROR_PREFIX+m; }
+inline bool isGpuText(const std::string &m){ return m.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) == 0; }
+struct GpuFail : Fail { explicit GpuFail(const std::string &m) : Fail(gpuText(m)){} };
+
+// Throws GpuFail (what: the driver's error) unless r is 0
 void ck(const Api* a, CUresult r, const char* what);
 
 // A part of a GPU read's reusable buffers
@@ -176,6 +182,10 @@ std::string unconfirmedText(const char* what, const std::string &cudaError);
 
 // Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
 bool saysWorkMayRun(const std::string &message);
+
+// The error a GPU read or write ("read", "write") returns: err, after "<lostWhy>: " when the call's GPU work may still
+// run (lost) and err does not say so already, with CPPTIFF_GPU_ERROR_PREFIX in front when err had it or lost is set
+std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost, const char* what);
 
 // The seconds a GPU read or write waits for its own GPU work before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt
 // when it is unset or empty, and also when it is not a number of seconds of 0 or more (said once in a process on

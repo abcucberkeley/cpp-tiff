@@ -1030,7 +1030,7 @@ int main(int argc, char** argv){
             total++;
             const uint8_t rt = gpuReadTiff({GpuTiffRead{pb, {}, (void*)(uintptr_t)db}}, false, nullptr, 4, err);
             setEnv("CPPTIFF_GPU_TIMEOUT", nullptr);
-            const std::string want = "the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (0.001 s); its work may still write into out";
+            const std::string want = CPPTIFF_GPU_ERROR_PREFIX "the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (0.001 s); its work may still write into out";
             if(!rt || err.compare(0, want.size(), want) || err.find("set aside") == std::string::npos){
                 std::printf("FAIL  read whose own GPU work outlasts a timeout of 1 ms: %s\n", rt ? err.c_str() : "did not fail"); failures++;
             }
@@ -1070,11 +1070,15 @@ int main(int argc, char** argv){
             auto mayRun = [](const std::string &e){
                 return e.find("its work may still write into out") != std::string::npos || e.find("its work may still read the data") != std::string::npos;
             };
-            const std::string lostText = "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes cannot run until it ends";
-            // (a read's error is the text; a write's says which file first: "GPU write of "<file>": ...")
+            // (a failure of the GPU path: CPPTIFF_GPU_ERROR_PREFIX first)
+            const std::string lostText = CPPTIFF_GPU_ERROR_PREFIX "the GPU is still running the work of an earlier call that timed out, so GPU reads and "
+                                         "writes cannot run until it ends";
+            const std::string writePrefix = CPPTIFF_GPU_ERROR_PREFIX "GPU write of \"";
+            // (a read's error is the text; a write's says which file first: "GPU: GPU write of "<file>": the GPU is ...")
             auto failsAtOnce = [&](uint8_t r, const std::string &e, double sec){
-                const size_t at = e.find(lostText);
-                return r && (at == 0 || (at != std::string::npos && e.rfind("GPU write of \"", 0) == 0)) && !mayRun(e) && sec < 0.1;
+                const bool said = e.find(lostText) == 0 ||
+                                  (e.rfind(writePrefix, 0) == 0 && e.find(lostText.substr(std::strlen(CPPTIFF_GPU_ERROR_PREFIX))) != std::string::npos);
+                return r && said && !mayRun(e) && sec < 0.1;
             };
             auto syncAll = [&](){ for(CUstream x : {hog, sa, sb, bl, st, (CUstream)nullptr}) ck(A->cuStreamSynchronize(x), "cuStreamSynchronize"); };
             auto readInto = [&](CUdeviceptr out, CUstream on, std::string &e){
@@ -1099,6 +1103,34 @@ int main(int argc, char** argv){
             std::vector<CUdeviceptr> keptOuts;
             auto newOut = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); keptOuts.push_back(p); return p; };
             std::vector<uint8_t> hostBytes(4096, 7);
+            // (a failure after part 1's GPU work was queued, CPPTIFF_GPU_TEST_FAIL=part:1 with parts of 1 MB, while the
+            // kernel holds the GPU, so that the wait for the parts' work, with a limit of 1 s, then times out: the error
+            // is a failure of the GPU path, its prefix once in front, then the timeout's words, then the failure's)
+            {
+                total++;
+                const CUdeviceptr pd = newOut(bytes);
+                syncAll();
+                hogFor(4);
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                setEnv("CPPTIFF_GPU_PART_MAX_MB", "1");
+                setEnv("CPPTIFF_GPU_TEST_FAIL", "part:1");
+                setEnv("CPPTIFF_GPU_TIMEOUT", "1");
+                std::string err;
+                const uint8_t r = readInto(pd, sa, err);
+                setEnv("CPPTIFF_GPU_TIMEOUT", nullptr);
+                setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+                setEnv("CPPTIFF_GPU_PART_MAX_MB", nullptr);
+                const std::string p = CPPTIFF_GPU_ERROR_PREFIX;
+                const bool ok = r && err.rfind(p + "the GPU did not finish this read", 0) == 0 && err.find(p, p.size()) == std::string::npos &&
+                                err.find("CPPTIFF_GPU_TEST_FAIL") != std::string::npos;
+                if(!ok){ std::printf("FAIL  a failure at part:1 whose wait then times out: %s\n", r ? err.c_str() : "it worked"); failures++; }
+                else std::printf("ok    a failure at part:1 whose wait then times out: %s\n", err.substr(0, 140).c_str());
+                syncAll();
+                std::string e;
+                const auto t1 = std::chrono::steady_clock::now();
+                while(readInto(pd, sa, e) && e.find(lostText) == 0 && since(t1) < 60) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                syncAll();
+            }
             // (two reads at once timed out together, the second on slots made while the kernel fills the GPU, and then
             // the caller's copy on the legacy default stream: cpp-zarr measured it waiting for the kernel with nvCOMP,
             // on an A100. Reported here, not checked: zstd reads, with nvCOMP)

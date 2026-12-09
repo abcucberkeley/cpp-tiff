@@ -90,7 +90,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     else mexErrMsgIdAndTxt("tiff:dataTypeError","Data type not suppported");
 
     mxGPUArray* out = mxGPUCreateGPUArray((mwSize)dim.size(), dim.data(), classID, mxREAL, MX_GPU_DO_NOT_INITIALIZE);
-    if(!out) mexErrMsgIdAndTxt("tiff:readError","Out of GPU memory");
+    if(!out) mexErrMsgIdAndTxt(CPPTIFF_MEX_GPU_ERROR_ID, "%s", CPPTIFF_GPU_ERROR_PREFIX "Out of GPU memory");
     // (on MATLAB's device, with the GPU work on the default stream, done when gpuReadTiff returns)
     std::string err;
     if(gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err)){
@@ -99,7 +99,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
             mexLock();
         }
         else mxGPUDestroyGPUArray(out);
-        mexErrMsgIdAndTxt("tiff:tiffError","%s",err.c_str());
+        mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",err.c_str());
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);

@@ -388,6 +388,32 @@ function test_matlab(mexDir)
             assert(warned, 'gpu: no tiff:noNvcomp warning with CPPTIFF_NVCOMP=0');
         end
         fprintf('GPU reads: tiff:noNvcomp warning given: %d\n', warned);
+        % (a failure of the GPU path, a strict read with nvCOMP turned off, is tiff:gpuError, its text starting with
+        % "GPU: "; a damaged file's is not)
+        fz = fullfile(tmp, 'gpu_kinds.tif');
+        if strcmp(getenv('CPPTIFF_NVCOMP'), '0')
+            parallelWriteTiff(fz, makeData([16 16 2], 'uint16'), 'w', 'zstd');
+            setenv('CPPTIFF_GPU_STRICT', '1');
+            id = ''; msg = '';
+            try
+                parallelReadTiffGPU(fz);
+            catch me
+                id = me.identifier; msg = me.message;
+            end
+            setenv('CPPTIFF_GPU_STRICT', '');
+            assert(strcmp(id, 'tiff:gpuError') && strncmp(msg, 'GPU: ', 5), 'gpu: a strict read without nvCOMP gave %s: %s', id, msg);
+        end
+        parallelWriteTiff(fz, makeData([64 64 4], 'uint16'), 'w', 'lzw');
+        b = bytesOf(fz);
+        fid = fopen(fz, 'w'); fwrite(fid, b(1:floor(end/2)), 'uint8'); fclose(fid);
+        id = '';
+        try
+            parallelReadTiffGPU(fz);
+        catch me
+            id = me.identifier;
+        end
+        assert(~isempty(id) && ~strcmp(id, 'tiff:gpuError'), 'gpu: a damaged file gave %s', id);
+        delete(fz);
         nchecked = nchecked + 3;
         fprintf('PASS  GPU reads\n');
     else

@@ -209,6 +209,18 @@ int main(int argc, char** argv){
             }
         }
         if(!cudaOk){
+            // (a read and a write of 4 threads given the per-thread default stream, handed to another thread here: CUDA
+            // cannot be used, a failure of the GPU path, CPPTIFF_GPU_ERROR_PREFIX in front)
+            for(int k = 0; k < 2; k++){
+                std::string err;
+                const uint8_t r = k == 0 ? gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)d}}, false, (void*)2, 4, err)
+                                         : gpuWriteTiff((dir + "/fk_pts.tif").c_str(), (void*)(uintptr_t)d, x, y, z, 16, 1, 1, "lzw", "w", false, 0,
+                                                        (void*)2, 4, err);
+                const bool ok = r && err.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) == 0 && err.find("child made by fork()") != std::string::npos;
+                if(!ok) bad++;
+                say(std::string("child: ") + (k == 0 ? "gpuReadTiff" : "gpuWriteTiff lzw") + " threads 4 on the per-thread default stream: " +
+                    (r ? "error: " + err : "returned 0") + (ok ? "" : "  <- WRONG"));
+            }
             std::string w;
             const bool avail = gpuReadTiffAvailable(w);
             if(avail || w.find("child made by fork()") == std::string::npos) bad++;
