@@ -169,6 +169,50 @@ extern "C" __global__ void ct_check(const int* __restrict__ status, const u64* _
     }
 }
 
+// Adler-32 of each deflate stream's decoded bytes against the one its zlib stream ends with (4 bytes, big-endian, right
+// after the deflate data nvCOMP was given, in the copy of the staging): nvCOMP checks no checksum, so damaged data that
+// still decodes to the right number of bytes read as data where the CPU reader, through zlib, fails. A block of 256
+// threads a stream, each summing every 256th 4-byte word: Adler-32 over N bytes b_i is s1 = 1 + A and s2 = N + N A - C
+// (mod 65521), where A is the sum of the bytes and C the sum of i b_i. A stream whose checksum differs counts in bad.
+#define ADLER_MOD 65521ull
+extern "C" __global__ void __launch_bounds__(256) ct_adler(const u64* __restrict__ inPtr, const u64* __restrict__ inBytes,
+                                                           const u64* __restrict__ outBytes, const u64* __restrict__ outPtr,
+                                                           u32 n, u32* bad){
+    __shared__ u64 sa[256], sc[256];
+    for(u32 si = blockIdx.x; si < n; si += gridDim.x){
+        const u8* out = (const u8*)outPtr[si];
+        const u64 N = outBytes[si], words = N >> 2;
+        const u32* w = (const u32*)out;          // (nvCOMP's outputs are aligned to 16 bytes)
+        u64 a = 0, c = 0;
+        u32 k = 0;
+        for(u64 i = threadIdx.x; i < words; i += blockDim.x){
+            const u32 v = __ldg(w + i);
+            const u32 b1 = (v >> 8) & 255u, b2 = (v >> 16) & 255u, b3 = v >> 24, s = (v & 255u) + b1 + b2 + b3;
+            a += s;
+            c += (i << 2)*s + b1 + 2u*b2 + 3u*b3;
+            // (each term is below 2^42: reduced every 4096 words, the sums stay far below 2^64)
+            if(++k == 4096u){ a %= ADLER_MOD; c %= ADLER_MOD; k = 0; }
+        }
+        if(threadIdx.x == 0)
+            for(u64 i = words << 2; i < N; i++){ a += out[i]; c += i*out[i]; }
+        sa[threadIdx.x] = a % ADLER_MOD;
+        sc[threadIdx.x] = c % ADLER_MOD;
+        __syncthreads();
+        for(u32 h = 128; h > 0; h >>= 1){
+            if(threadIdx.x < h){ sa[threadIdx.x] += sa[threadIdx.x + h]; sc[threadIdx.x] += sc[threadIdx.x + h]; }
+            __syncthreads();
+        }
+        if(threadIdx.x == 0){
+            const u64 A = sa[0] % ADLER_MOD, C = sc[0] % ADLER_MOD, Nm = N % ADLER_MOD;
+            const u64 s1 = (1 + A) % ADLER_MOD, s2 = (Nm + Nm*A % ADLER_MOD + ADLER_MOD - C) % ADLER_MOD;
+            const u8* t = (const u8*)(inPtr[si] + inBytes[si]);
+            const u32 want = ((u32)t[0] << 24) | ((u32)t[1] << 16) | ((u32)t[2] << 8) | (u32)t[3];
+            if((u32)((s2 << 16) | s1) != want) atomicAdd(bad, 1u);
+        }
+        __syncthreads();
+    }
+}
+
 #define LZW_CLEAR 256u
 #define LZW_EOI 257u
 #define LZW_FIRST 258u
@@ -223,7 +267,9 @@ extern "C" __global__ void __launch_bounds__(32) ct_lzw(const u64* __restrict__ 
         u8* out = (u8*)outPtr[si];
         const u32 occ = (u32)occ64;
         int state = 0;                     // 0 reading, 1 done, 2 refused
-        if(inN < 2 || (in[0] == 0 && (in[1] & 1)) || occ64 == 0 || occ64 > 0xFFFFFFFFull) state = 2;
+        // (a strip that decodes to more than 4 GB less 128 KB is refused: the bytes written so far, P and base, are 32-bit,
+        // and a round of 32 codes adds at most 32 x 3840 bytes to them; gpureadtiff.cpp decodes such strips on the host)
+        if(inN < 2 || (in[0] == 0 && (in[1] & 1)) || occ64 == 0 || occ64 > 0xFFFE0000ull) state = 2;
         u64 S = 0;                         // the bit the next code starts at
         u32 P = 0;                         // the bytes written
         if(!state){
