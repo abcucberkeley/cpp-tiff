@@ -390,7 +390,8 @@ bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, int cc, 
         std::lock_guard<std::mutex> g(m);
         if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since nvCOMP is not available ("+why+") (CPPTIFF_GPU_STRICT)";
     }
-    else noteNoNvcomp(why);
+    // (an nvCOMP loaded that lacks this codec's decompression: only its strips go to the CPU)
+    else noteNoNvcomp(why, nvcompLoaded() && !a->decompressAsync[codec] ? (codec == Zstd ? "GPU reads decode zstd strips" : "GPU reads decode deflate strips") : nullptr);
     return false;
 }
 
@@ -724,7 +725,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
     const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
     // (CPPTIFF_GPU_STRICT=1: a read whose zstd or deflate strips would be decoded on the host for want of nvCOMP (not
-    // found, refused, or turned off) fails instead; every other route to the CPU stays. CPPTIFF_GPU_TEST_NO_CPU=1, for
+    // found, refused, turned off, lacking that codec's decompression, or not running on this GPU or driver) fails instead; every other route to the CPU stays. CPPTIFF_GPU_TEST_NO_CPU=1, for
     // the tests only: a read that would be read on the CPU fails instead, so that a GPU path that does not work cannot
     // pass for one that does)
     const bool strict = std::getenv("CPPTIFF_GPU_STRICT") && std::atoi(std::getenv("CPPTIFF_GPU_STRICT")) == 1;
@@ -835,6 +836,14 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         {
             Part p;
             uint64_t st = 0, de = 0;
+            // (a read that decodes strips on the host: its parts stage at most 3/8 of CPPTIFF_GPU_KEEP_MB's cap, a little
+            // under cap/2.5, for the tables, so that with the quarter growPinnedLater adds a slot's pinned buffer stays
+            // under half of the cap and a read that ends alone keeps it: letting go of 1 GB parts' buffers and pinning
+            // them again took a mixed batch 1.09 times as long a call; parts of a third of the cap made it 0.92 times as
+            // long as 1.8.2's, its host decoding overlapping the GPU's work more)
+            bool anyHost = false;
+            for(const Planned &q : units) anyHost = anyHost || q.how == Host;
+            if(anyHost) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>((uint64_t)1 << 20, keptPinnedCap()/8*3));
             for(size_t i = 0; i < units.size(); i++){
                 const Planned &q = units[i];
                 const bool onGpu = q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw;

@@ -106,8 +106,16 @@ static bool lostWorkAnywhere(const Api* a){
     return pending;
 }
 
+// Whether a failure to load the kernels will recur: the driver cannot take their PTX (too old for its version, no
+// JIT compiler, an invalid image) or a kernel is missing; others, such as too little memory on a full GPU, may not
+static bool permanentLoadError(CUresult r){
+    return r == 200 /* INVALID_IMAGE */ || r == 209 /* NO_BINARY_FOR_GPU */ || r == 218 /* INVALID_PTX */ ||
+           r == 221 /* JIT_COMPILER_NOT_FOUND */ || r == 222 /* UNSUPPORTED_PTX_VERSION */ || r == 223 /* JIT_COMPILATION_DISABLED */ ||
+           r == 500 /* NOT_FOUND */;
+}
+
 Ctx& context(const Api* a, CUcontext c){
-    std::lock_guard<std::mutex> g(ctxMutex);
+    std::unique_lock<std::mutex> g(ctxMutex);
     // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
     // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
     if(lostWorkAnywhere(a)) throw GpuFail(lostWorkText);
@@ -130,42 +138,61 @@ Ctx& context(const Api* a, CUcontext c){
         a->cuMemFree(x->sentinel);
         x->sentinel = 0;
     }
-    // (the kernels: where they cannot be loaded, the sentinel and the module are let go, and the reason kept for the
-    // calls after, which fail with it at once)
+    // (the kernels: where they cannot be loaded, the module and the sentinel are let go, after the contexts' lock, as a
+    // free can wait for the GPU's work; a failure that will recur is kept for the calls after, which fail with it at
+    // once, others are tried again by the next call)
+    CUresult code = 0;
+    std::string why;
     try{
+        auto fn = [&](CUfunction &f, const std::string &name){
+            const CUresult r = a->cuModuleGetFunction(&f, x->mod, name.c_str());
+            if(r){
+                code = r;
+                throw GpuFail("cuModuleGetFunction ("+name+"): "+errorText(a, r));
+            }
+        };
         std::string ptx;
         for(const char* p : cpptiffKernelsPtx) ptx += p;
         char log[4096] = {0};
         int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
         void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
         const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
-        if(r) throw GpuFail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
-                         "): the NVIDIA driver may be too old");
+        if(r){
+            x->mod = nullptr;
+            code = r;
+            throw GpuFail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
+                          "): the NVIDIA driver may be too old");
+        }
         const char* names[4] = {"8", "16", "32", "64"};
         for(int i = 0; i < 4; i++){
-            ck(a, a->cuModuleGetFunction(&x->placeC[i], x->mod, (std::string("ct_place_c")+names[i]).c_str()), "cuModuleGetFunction");
-            ck(a, a->cuModuleGetFunction(&x->placeF[i], x->mod, (std::string("ct_place_f")+names[i]).c_str()), "cuModuleGetFunction");
+            fn(x->placeC[i], std::string("ct_place_c")+names[i]);
+            fn(x->placeF[i], std::string("ct_place_f")+names[i]);
         }
-        ck(a, a->cuModuleGetFunction(&x->unpredict, x->mod, "ct_unpredict"), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->check, x->mod, "ct_check"), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->adler, x->mod, "ct_adler"), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->lzw, x->mod, "ct_lzw"), "cuModuleGetFunction");
-        for(int i = 0; i < 4; i++)
-            ck(a, a->cuModuleGetFunction(&x->gatherF[i], x->mod, (std::string("ct_gather_f")+names[i]).c_str()), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->scan, x->mod, "ct_scan"), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->pack, x->mod, "ct_pack"), "cuModuleGetFunction");
+        fn(x->unpredict, "ct_unpredict");
+        fn(x->check, "ct_check");
+        fn(x->adler, "ct_adler");
+        fn(x->lzw, "ct_lzw");
+        for(int i = 0; i < 4; i++) fn(x->gatherF[i], std::string("ct_gather_f")+names[i]);
+        fn(x->scan, "ct_scan");
+        fn(x->pack, "ct_pack");
+        CUdevice dev = 0;
+        ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
     }
     catch(const std::exception &e){
+        try{ why = e.what(); } catch(...){}
+    }
+    catch(...){
+        why = "The GPU kernels could not be loaded (unknown error)";
+    }
+    if(!why.empty() || code){
+        if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+        if(permanentLoadError(code)) failedCtxs.push_back({c, why});
+        g.unlock();
         if(x->mod && a->cuModuleUnload) a->cuModuleUnload(x->mod);
         if(x->sentinel) a->cuMemFree(x->sentinel);
-        std::string why = e.what();
-        if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
-        failedCtxs.push_back({c, why});
         throw GpuFail(why);
     }
-    CUdevice dev = 0;
-    ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
-    a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
     for(int k = 0; k < NCodecs; k++) x->align[k] = {1, 1, 1};
     ctxs.push_back(std::move(x));
     return *ctxs.back();
@@ -371,8 +398,9 @@ bool firstNumber(const std::string &file, double &v){
     return end != w;
 }
 #endif
-// The memory the process may use: the machine's, its cgroup's limit and its address-space limit, the least of them (as
-// cpp-zarr's processMemoryBudget)
+}  // namespace
+
+// (as cpp-zarr's processMemoryBudget)
 uint64_t memoryBudget(){
     uint64_t b = std::numeric_limits<uint64_t>::max();
 #if defined(__linux__)
@@ -397,22 +425,38 @@ uint64_t memoryBudget(){
 #endif
     return b;
 }
-}  // namespace
+
+uint64_t keptPinnedCapFrom(const char* e){
+    // (a number of MB, fractions taken and below 0 meaning 0; by default 1024 MB or an eighth of the memory the process
+    // may use, whichever is less: cpp-zarr's CPPZARR_KEEP_MB's rule)
+    if(e && *e) return (uint64_t)std::min(1e18, std::max(0.0, std::atof(e))*(1 << 20));
+    return std::min<uint64_t>(uint64_t(1024) << 20, memoryBudget()/8);
+}
 
 uint64_t keptPinnedCap(){
-    // (CPPTIFF_GPU_KEEP_MB, a number of MB, fractions taken and below 0 meaning 0; by default 1024 MB or an eighth of
-    // the memory the process may use, whichever is less: cpp-zarr's CPPZARR_KEEP_MB's rule)
-    static const uint64_t cap = [](){
-        const char* e = std::getenv("CPPTIFF_GPU_KEEP_MB");
-        if(e && *e) return (uint64_t)std::min(1e18, std::max(0.0, std::atof(e))*(1 << 20));
-        return std::min<uint64_t>(uint64_t(1024) << 20, memoryBudget()/8);
-    }();
+    static const uint64_t cap = keptPinnedCapFrom(std::getenv("CPPTIFF_GPU_KEEP_MB"));
     return cap;
 }
 
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned){
+    // (the cap read before any lock: its first read asks the system)
+    const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
-    std::lock_guard<std::mutex> gc(c.m);
+    // (c's lock while holding the contexts' lock only if it is free: another call's frees may hold it, waiting for c's
+    // GPU work, and every call takes the contexts' lock first. Else that lock is let go, c's waited for, and the
+    // buffers kept for later, freed by a call that ends alone.)
+    std::unique_lock<std::mutex> gc(c.m, std::try_to_lock);
+    if(!gc.owns_lock()){
+        g.unlock();
+        gc.lock();
+        if(!c.stale){
+            c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
+            c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
+        }
+        dev.clear();
+        host.clear();
+        return;
+    }
     // (a context found reset: its buffers went with it, and their addresses may be new allocations')
     if(c.stale){
         dev.clear();
@@ -432,7 +476,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     c.laterHost.clear();
     if(trimPinned){
         for(auto &s : c.slots){
-            if(s->busy || s->lost || s->dead || !s->host || s->hostBytes <= keptPinnedCap()/2) continue;
+            if(s->busy || s->lost || s->dead || !s->host || s->hostBytes <= cap/2) continue;
             host.push_back((uint64_t)(uintptr_t)s->host);
             s->host = nullptr;
             s->hostBytes = 0;
@@ -440,6 +484,8 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     }
     // (the frees under c's lock alone: they wait for c's GPU work, and calls on other GPUs go on)
     g.unlock();
+    // (for tests, CPPTIFF_GPU_TEST_FAIL=freedelay:0: frees that take 4 s, as behind other GPU work)
+    if(testHook("freedelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(4));
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
@@ -588,7 +634,7 @@ long thisProcess(){
 }
 }  // namespace
 
-void noteNoNvcomp(const std::string &why){
+void noteNoNvcomp(const std::string &why, const char* what){
     // (once a process: by the process's id, so that a child made by fork() after its parent printed it prints it too)
     const long me = thisProcess();
     long was = printedBy.load();
@@ -596,8 +642,8 @@ void noteNoNvcomp(const std::string &why){
     notedWhy = why;
     notedBy.store(me, std::memory_order_release);
     // (the reason says how to get an nvCOMP that works, but when nvCOMP was turned off)
-    std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so GPU reads and writes decode and encode zstd and deflate "
-                 "strips on the CPU, which can be much slower; CPPTIFF_GPU_STRICT=1 makes them fail instead\n", why.c_str());
+    std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so %s on the CPU, which can be much slower; CPPTIFF_GPU_STRICT=1 "
+                 "makes them fail instead\n", why.c_str(), what ? what : "GPU reads and writes decode and encode zstd and deflate strips");
 }
 
 bool nvcompNoted(std::string* why){

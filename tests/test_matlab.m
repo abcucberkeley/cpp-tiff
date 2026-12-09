@@ -382,6 +382,17 @@ function test_matlab(mexDir)
             assert(isequal(gather(parallelReadTiffGPU(f, [2 3])), parallelReadTiff(f, [2 3])), 'gpu: imagej %s range', bo{1});
         end
         assert(throws(@() parallelReadTiffGPU(f, [1 9])), 'gpu: a range past the end was accepted');
+        % (an ImageJ stack claiming 2^40 slices: the reader's error, before a gpuArray of that size is made)
+        fj = fullfile(tmp, 'gpu_ij_claims.tif');
+        writeImageJTiff(fj, makeData([24 40 2], 'uint16'), 'l', 2^40);
+        id = ''; msg = '';
+        try
+            parallelReadTiffGPU(fj);
+        catch me
+            id = me.identifier; msg = me.message;
+        end
+        assert(strcmp(id, 'tiff:tiffError') && contains(msg, 'ends before its image data does'), 'gpu: an ImageJ stack claiming 2^40 slices gave %s: %s', id, msg);
+        delete(fj);
         % (with nvCOMP turned off, the zstd and deflate reads above gave the warning tiff:noNvcomp, once in the session)
         warned = isappdata(0, 'cpptiffNoNvcompWarned');
         if strcmp(getenv('CPPTIFF_NVCOMP'), '0')
@@ -486,7 +497,7 @@ function test_matlab(mexDir)
 end
 
 
-function writeImageJTiff(f, arr, byteorder)
+function writeImageJTiff(f, arr, byteorder, images)
 %WRITEIMAGEJTIFF Minimal single-IFD ImageJ-format TIFF (test fixture).
 %   One IFD describes slice 1; every slice's raw data sits contiguous after it
 %   and the ImageJ description carries images=Z -- the layout ImageJ's fast
@@ -502,7 +513,9 @@ function writeImageJTiff(f, arr, byteorder)
     end
     bits = 8 * numel(typecast(cast(0, class(arr)), 'uint8'));
     es = bits / 8;
-    desc = [sprintf('ImageJ=1.11a\nimages=%d\nslices=%d\n', z, z) char(0)];
+    % (images: the count the description claims, by default the slices written)
+    if nargin < 4, images = z; end
+    desc = [sprintf('ImageJ=1.11a\nimages=%d\nslices=%d\n', images, images) char(0)];
     if mod(numel(desc), 2), desc(end+1) = char(0); end
 
     n = 11;

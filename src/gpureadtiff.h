@@ -36,8 +36,9 @@
 // waits has a limit of its own, the host's work between them is not timed, and after an error the read waits for its
 // GPU work once more, up to the limit); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
 // two pinned staging buffers for the next read only up to half of this many MB, fractions taken, by default 1024 or an
-// eighth of the memory the process may use, whichever is less, as cpp-zarr's CPPZARR_KEEP_MB; bigger ones are let go
-// when it ends with no other GPU call under way and no slot set aside, and kept otherwise); CPPTIFF_GPU_PART_MAX_MB (a
+// eighth of the memory the process may use, whichever is less, as cpp-zarr's CPPZARR_KEEP_MB; such a read's parts stage
+// at most 3/8 of it, so that its own buffers stay under half of it; bigger ones, as reads of other files leave, are let
+// go when it ends with no other GPU call under way and no slot set aside, and kept otherwise); CPPTIFF_GPU_PART_MAX_MB (a
 // read goes to the GPU in parts of at most this many MB of
 // stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the

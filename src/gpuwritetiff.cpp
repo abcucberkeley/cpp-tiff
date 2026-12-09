@@ -225,6 +225,9 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         if(writer.valid()) writer.wait();
         if(!cx) return;
         CtxScope sc(a, cx->ctx);
+        // (a write that took no slot, a tiled one or one that failed before, and outgrew nothing: nothing to free, nor
+        // the contexts' lock to take)
+        const bool tookSlots = slots[0] || slots[1];
         CUevent wait[2] = {nullptr, nullptr};
         for(int k = 0; k < 2; k++){
             WriteSlot* sl = slots[k];
@@ -265,8 +268,10 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             catch(...){}
         }
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
-        try{ freeOrKeep(a, *cx, laterDev, laterHost); }
-        catch(...){}
+        if(tookSlots || !laterDev.empty() || !laterHost.empty()){
+            try{ freeOrKeep(a, *cx, laterDev, laterHost); }
+            catch(...){}
+        }
     };
     size_t nParts = 0;
     uint64_t gpuBytes = 0, pinnedBytes = 0;   // (the slots' buffers, for CPPTIFF_GPU_PROFILE)
@@ -317,7 +322,8 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                     throw GpuFail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: "+hostWhy);
                 if(noCpu && !envOn("CPPTIFF_GPU_WRITE_HOST"))
                     throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: "+hostWhy);
-                if(!nvWhy.empty()) noteNoNvcomp(nvWhy);
+                // (an nvCOMP that only lacks zstd compression: GPU reads still decompress with it)
+                if(!nvWhy.empty()) noteNoNvcomp(nvWhy, a->compressAsync[Zstd] || !nvcompLoaded() ? nullptr : "GPU writes compress zstd strips");
                 how = OnHost;
             }
         }

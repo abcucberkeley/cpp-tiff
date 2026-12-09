@@ -97,7 +97,7 @@ struct Ctx {
 };
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset); c
-// must be current. First, under the contexts' lock, fails (Fail(lostWorkText)) while the work of a slot set aside may
+// must be current. First, under the contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside may
 // still run in any context of the process (lostWorkAnywhere): every GPU read and write calls it before any allocation,
 // free or queued work, since a free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that
 // work may never end.
@@ -165,8 +165,13 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false);
 
 // The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
-// it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once), 1024 by default.
+// it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024
+// MB or an eighth of the memory the process may use, whichever is less (cpp-zarr's CPPZARR_KEEP_MB's rule).
+// keptPinnedCapFrom: the cap for the variable's text e (nullptr or empty: the default), read anew.
 uint64_t keptPinnedCap();
+uint64_t keptPinnedCapFrom(const char* e);
+// The memory the process may use: the machine's, its cgroup's limit and its address-space limit, the least of them
+uint64_t memoryBudget();
 
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText; with after, the
 // clock starts once after has completed (the caller's work queued before the call: only the call's own work is timed).
@@ -221,7 +226,8 @@ void* streamForHandOff(void* stream);
 
 // Prints, once in a process, that nvCOMP is not available (why) and that GPU reads and writes decode and encode zstd and
 // deflate strips on the CPU instead: called when a read or write does so for that reason only
-void noteNoNvcomp(const std::string &why);
+// (what: what goes to the CPU, by default "GPU reads and writes decode and encode zstd and deflate strips")
+void noteNoNvcomp(const std::string &why, const char* what = nullptr);
 
 // Whether a GPU read or write of the process has gone to the CPU for want of nvCOMP (noteNoNvcomp), and why
 bool nvcompNoted(std::string* why);

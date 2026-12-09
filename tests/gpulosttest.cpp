@@ -7,6 +7,11 @@
 //          free would wait for the kernel), and that read reads the file right.
 // context: a read in a second context of the same GPU (cuCtxCreate), while a read's set-aside work may still run in the
 //          device's primary context, fails at once.
+// frees:   while a read's frees at its end hold its context's lock (4 s, a test hook: as behind other GPU work), a
+//          small tiled write in that context ends, and then another context's read times out behind the kernel: a read
+//          then fails at once, held up neither by the write (which took the contexts' lock to free nothing, and then
+//          waited for that context's lock under it) nor by the context whose frees run (it has nothing set aside, and
+//          is not asked).
 // The checks look for the words of the messages only, so that the test runs against any version of the library.
 #include <chrono>
 #include <cstdio>
@@ -18,6 +23,7 @@
 #include <dlfcn.h>
 #include "gpu/cudaapi.h"
 #include "gpureadtiff.h"
+#include "gpuwritetiff.h"
 #include "parallelwritetiff.h"
 
 using namespace ctcuda;
@@ -176,6 +182,93 @@ int main(int argc, char** argv){
             A->cuMemFree(o2);
             destroy(second);
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+        }
+    }
+    // frees
+    {
+        syncAll();
+        void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
+        auto destroy = lib ? (CUresult (*)(CUcontext))dlsym(lib, "cuCtxDestroy_v2") : nullptr;
+        if(!create || !destroy){ std::printf("FAIL frees: no cuCtxCreate\n"); failures++; }
+        else{
+            // (context Y, with the kernel of its own, its stream and an output)
+            CUcontext Y = nullptr;
+            ck(create(&Y, 0, dev), "cuCtxCreate");
+            CUmodule modY = nullptr;
+            CUfunction spinY = nullptr;
+            CUstream hogY = nullptr;
+            ck(A->cuModuleLoadDataEx(&modY, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+            ck(A->cuModuleGetFunction(&spinY, modY, "spin"), "cuModuleGetFunction");
+            ck(A->cuStreamCreate(&hogY, 1), "cuStreamCreate");
+            const CUdeviceptr oY = alloc(d64.size()*2);
+            std::string e0;
+            if(read(p64, oY, nullptr, e0)){ std::printf("FAIL frees: a read in Y: %s\n", e0.c_str()); failures++; }
+            // (X, the primary context: the data of a tiled write)
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            const CUdeviceptr wsrc = alloc(d64.size()*2);
+            ck(A->cuMemcpyHtoDAsync(wsrc, d64.data(), d64.size()*2, nullptr), "cuMemcpyHtoDAsync");
+            syncAll();
+            // T1: a read in X whose frees at its end take 4 s
+            setenv("CPPTIFF_GPU_TEST_FAIL", "freedelay:0", 1);
+            std::thread t1([&](){ std::string e; read(p64, o64, sa, e); });
+            // (the hook left set until T4 has been timed: the calls between keep their buffers, and do not reach it)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            // T3: a small tiled write in X, which ends (and would free) while T1's frees run
+            const std::string pw = dir + "/gl_tiled.tif";
+            double sec3 = 0;
+            std::thread t3([&](){
+                const auto u0 = std::chrono::steady_clock::now();
+                std::string e;
+                gpuWriteTiff(pw.c_str(), (void*)(uintptr_t)wsrc, 256, 256, 1, 16, 1, 1, "lzw", "w", false, 16, sa, 4, e);
+                sec3 = since(u0);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            // T2: a read in Y behind Y's kernel, limit 1 s, which times out and sets its slots aside
+            ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
+            {
+                unsigned long long ns = 8000000000ull;
+                void* args[] = {&ns};
+                ck(A->cuLaunchKernel(spinY, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hogY, args, nullptr), "cuLaunchKernel");
+            }
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            setTimeout("1");
+            uint8_t r2 = 0;
+            std::string e2;
+            double sec2 = 0;
+            std::thread t2([&](){
+                const auto u0 = std::chrono::steady_clock::now();
+                r2 = read(p64, oY, nullptr, e2);
+                sec2 = since(u0);
+            });
+            t2.join();
+            setTimeout(nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            // T4: a read in X, while Y's work is set aside and T1's frees still run
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string e4;
+            const uint8_t r4 = read(p64, o64b, sb, e4);
+            const double sec = since(t0);
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            check(r2 && mayRun(e2) && sec2 < 3, "frees: the read in Y behind its kernel times out on its own clock (" + std::to_string(sec2).substr(0, 5) + " s)" +
+                  (r2 ? std::string() : std::string(": it worked")));
+            check(r4 && e4.find(lostWords) != std::string::npos && sec < 0.1,
+                  "frees: a read while another context's frees run and Y's work is set aside fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e4.substr(0, 80));
+            t1.join();
+            t3.join();
+            check(sec3 < 1, "frees: the tiled write ends at once, waiting for no other call's frees (" + std::to_string(sec3).substr(0, 5) + " s)");
+            ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
+            ck(A->cuStreamSynchronize(hogY), "cuStreamSynchronize");
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            readWhenFree(p64, o64, err);
+            syncAll();
+            A->cuMemFree(wsrc);
+            ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
+            A->cuMemFree(oY);
+            destroy(Y);
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            std::remove(pw.c_str());
         }
     }
     std::remove(p64.c_str());
