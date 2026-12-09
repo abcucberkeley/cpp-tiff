@@ -2,6 +2,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -44,6 +46,22 @@ static pybind11::array wrapBuffer(void* data, const pybind11::dtype& dt, const u
         strides = {e, X*e, X*Y*e};
     }
     return pybind11::array(dt, shape, strides, data, owner);
+}
+
+// Raises a RuntimeError of text err, which may hold a file name that is not UTF-8 (a bytes path on Linux or macOS):
+// decoded with surrogateescape, as os.fsdecode decodes such names, so that its words are kept (thrown as a
+// std::runtime_error, pybind11 failed to decode it, and the error became a UnicodeDecodeError without them: a GPU
+// write's "its work may still read the data" was lost, and the wrapper did not keep the data)
+[[noreturn]] static void raiseRuntimeError(const std::string &err){
+    PyObject* m = PyUnicode_DecodeUTF8(err.data(), (Py_ssize_t)err.size(), "surrogateescape");
+    if(!m){
+        PyErr_Clear();
+        m = PyUnicode_DecodeLatin1(err.data(), (Py_ssize_t)err.size(), nullptr);
+    }
+    if(!m) throw pybind11::error_already_set();
+    PyErr_SetObject(PyExc_RuntimeError, m);
+    Py_DECREF(m);
+    throw pybind11::error_already_set();
 }
 
 static std::string shapeText(const std::vector<uint64_t>& shape){
@@ -90,7 +108,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
         pybind11::gil_scoped_release release;
         bad = getTiffInfo(fileName.c_str(), tinfo);
     }
-    if(bad) throw std::runtime_error("Could not open \"" + fileName + "\" as a TIFF");
+    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
 
     // The slices: all of them, one (zRange {s}), or [start, end). Slices past
     // the end failed with "the file is damaged" and printed the readers' errors.
@@ -109,7 +127,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
     }
     const uint64_t y = tinfo.y, x = tinfo.x, bits = tinfo.bits, samples = tinfo.samples, fmt = tinfo.sampleFormat;
     const std::string readError = "Failed to read \"" + fileName + "\": the file is damaged or uses an unsupported layout, such as samples that are not 8, 16, 32 or 64 bits";
-    if(bits != 8 && bits != 16 && bits != 32 && bits != 64) throw std::runtime_error(readError);
+    if(bits != 8 && bits != 16 && bits != 32 && bits != 64) raiseRuntimeError(readError);
     const pybind11::dtype dt = numpyDtype(bits, fmt);
 
     // Into the caller's array (out): the shape read_tiff returns, with or
@@ -153,7 +171,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
             pybind11::gil_scoped_release release;
             data = readTiffParallelInfo(fileName.c_str(), tinfo, ptr, fortran ? 1 : 0, zRange);
         }
-        if(!data) throw std::runtime_error(readError);
+        if(!data) raiseRuntimeError(readError);
         return a;
     }
 
@@ -162,7 +180,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
         pybind11::gil_scoped_release release;
         data = readTiffParallelInfo(fileName.c_str(), tinfo, NULL, fortran ? 1 : 0, zRange);
     }
-    if(!data) throw std::runtime_error(readError);
+    if(!data) raiseRuntimeError(readError);
     return wrapBuffer(data, dt, y, x, z, samples, fortran);
 }
 
@@ -170,7 +188,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
 // meanwhile.
 void pybind11_write_tiff(const std::string &fileName, const pybind11::array &data, const bool transpose = false, const std::string &compression = "lzw", const uint64_t tile = 0,
                          const int64_t numThreads = 0) {
-    if(numThreads < 0) throw std::runtime_error("num_threads must be at least 1");
+    if(numThreads < 0) raiseRuntimeError("num_threads must be at least 1");
     const CallThreads threads(numThreads);
     // Determine the dtype based on the NumPy array type
     pybind11::buffer_info info = data.request();
@@ -196,13 +214,13 @@ void pybind11_write_tiff(const std::string &fileName, const pybind11::array &dat
     // so reading shape[2] unconditionally is out of bounds -- it fed a garbage z
     // to the writer (seen producing a 247 MB file for a 24x40 image).
     if (info.ndim < 2 || info.ndim > 4)
-        throw std::runtime_error("data must be 2D, 3D, or 4D color data");
+        raiseRuntimeError("data must be 2D, 3D, or 4D color data");
     uint64_t dims[4] = {static_cast<uint64_t>(info.shape[0]),
                         static_cast<uint64_t>(info.shape[1]),
                         info.ndim > 2 ? static_cast<uint64_t>(info.shape[2]) : 1,
                         info.ndim > 3 ? static_cast<uint64_t>(info.shape[3]) : 1};
     if (dims[3] != 1 && dims[3] != 3 && dims[3] != 4)
-        throw std::runtime_error("color data must have 3 (RGB) or 4 (RGBA) samples");
+        raiseRuntimeError("color data must have 3 (RGB) or 4 (RGBA) samples");
     // An empty array was written as one slice read from past its end (the
     // library turns z = 0 into one slice).
     for (ssize_t d = 0; d < info.ndim; d++)
@@ -226,7 +244,7 @@ void pybind11_write_tiff(const std::string &fileName, const pybind11::array &dat
         pybind11::gil_scoped_release release;
         err = writeTiffParallelHelper(fileName.c_str(), info.ptr, dtype, "w", dims[0], dims[1], dims[2], 0, transpose, compression, sampleFormat, tile, dims[3]);
     }
-    if(err) throw std::runtime_error("Failed to write \"" + fileName + "\"");
+    if(err) raiseRuntimeError("Failed to write \"" + fileName + "\"");
 }
 
 // The shape read_tiff returns for the whole file, (z, y, x[, c]). z is an ImageJ
@@ -238,7 +256,7 @@ pybind11::tuple pybind11_get_image_shape(const std::string& fileName){
         pybind11::gil_scoped_release release;
         bad = getTiffInfo(fileName.c_str(), tinfo);
     }
-    if(bad) throw std::runtime_error("Could not open \"" + fileName + "\" as a TIFF");
+    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
     const uint64_t samples = tinfo.samples, z = tinfo.z, y = tinfo.y, x = tinfo.x;
 	if(samples > 1) return pybind11::make_tuple(z, y, x, samples);
 	return pybind11::make_tuple(z, y, x);
@@ -269,10 +287,30 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
         pybind11::gil_scoped_release release;
         bad = getTiffInfo(fileName.c_str(), tinfo);
     }
-    if(bad) throw std::runtime_error("Could not open \"" + fileName + "\" as a TIFF");
+    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
     const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
     if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
-        throw std::runtime_error("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
+        raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
+    // (an ImageJ stack whose slices cannot all be in the file, as a damaged images= count claims: the reader's error,
+    // before an array of that size is made for it, which failed for want of GPU memory instead)
+    if(tinfo.imageJ){
+        const uint64_t end = sliceRange(fileName, tinfo, zRange).first + z;
+        auto times = [](uint64_t a, uint64_t b, uint64_t &r){
+            if(a && b > ~uint64_t(0)/a) return false;
+            r = a*b;
+            return true;
+        };
+        uint64_t need = 0;
+        std::error_code ec;
+#ifdef _WIN32
+        const uint64_t size = std::filesystem::file_size(std::filesystem::u8path(fileName), ec);
+#else
+        const uint64_t size = std::filesystem::file_size(std::filesystem::path(fileName), ec);
+#endif
+        if(!times(tinfo.x, tinfo.y, need) || !times(need, tinfo.samples*(tinfo.bits/8), need) || !times(need, end, need) ||
+           (!ec && need > size))
+            raiseRuntimeError("File \"" + fileName + "\" ends before its image data does");
+    }
     std::vector<uint64_t> shape;
     if(order == "F"){
         shape = {tinfo.y, tinfo.x};
@@ -306,10 +344,10 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
             pybind11::gil_scoped_release release;
             bad = getTiffInfo(fileName.c_str(), tinfo);
         }
-        if(bad) throw std::runtime_error("Could not open \"" + fileName + "\" as a TIFF");
+        if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
         const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
         if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
-            throw std::runtime_error("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
+            raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
         const std::string want = pybind11::str(numpyDtype(tinfo.bits, tinfo.sampleFormat).attr("str")).cast<std::string>();
         const std::string &have = std::get<3>(r);
         // (one-byte types: NumPy's "|u1" and "<u1" are the same)
@@ -331,7 +369,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         pybind11::gil_scoped_release release;
         bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err);
     }
-    if(bad) throw std::runtime_error(err);
+    if(bad) raiseRuntimeError(err);
 }
 
 // Writes GPU memory: x by y pixels of samples samples, z slices, at ptr, of NumPy type string typestr, row-major
@@ -357,7 +395,7 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
         bad = gpuWriteTiff(fileName.c_str(), (const void*)(uintptr_t)ptr, x, y, z, bytes*8, samples, sampleFormat, compression, "w",
                            fortran, tile, (void*)(uintptr_t)stream, (int)numThreads, err);
     }
-    if(bad) throw std::runtime_error(err);
+    if(bad) raiseRuntimeError(err);
 }
 
 pybind11::tuple pybind11_gpu_available(){

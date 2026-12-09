@@ -70,7 +70,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
         mexCallMATLAB(1, &range, 1, &given, "double");
         const double first = mxGetPr(range)[0], last = mxGetPr(range)[1];
         mxDestroyArray(range);
-        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z)
+        // (last below 2^64 as well: (double)info.z rounds up to 2^64 for a z near it, and converting 2^64 to uint64_t
+        // is undefined)
+        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z ||
+           last >= 18446744073709551616.0)
             mexErrMsgIdAndTxt("tiff:rangeOutOfBound","Range is out of bounds");
         startSlice = (uint64_t)first - 1;
         z = (uint64_t)last - startSlice;

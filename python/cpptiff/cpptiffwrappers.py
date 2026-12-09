@@ -206,8 +206,8 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     "its work may still read the data" (a timeout, or a CUDA error while waiting,
     as for read_tiff; later GPU calls then fail at once until that work ends)
     means that its GPU work may still read the data: keep it
-    alive and unchanged (a copy cpp-tiff made of it is kept for the life of the
-    process). Failures of the GPU path itself raise cpptiff.GpuError (see
+    alive and unchanged (cpp-tiff keeps a reference to it, and to a copy it made
+    of it, for the life of the process). Failures of the GPU path itself raise cpptiff.GpuError (see
     read_tiff).
     """
     file_name = _file_name(file_name)
@@ -749,8 +749,9 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile,
                                 _threads(num_threads), _stream_handle(stream))
     except RuntimeError as e:
-        # (the write's GPU work may still read the copy made here: kept for the life of the process)
-        if _WORK_MAY_RUN[1] in str(e) and data is not given:
-            _kept_after_lost_work.append(data)
+        # (the write's GPU work may still read the data: the data given and any copy made of it here kept for the life
+        # of the process, so that no pool hands their memory on)
+        if _WORK_MAY_RUN[1] in str(e):
+            _kept_after_lost_work.extend([given] if data is given else [given, data])
         _raise_gpu_error(e)
         raise

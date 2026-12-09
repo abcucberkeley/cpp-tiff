@@ -15,6 +15,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import zlib
 
 import numpy as np
@@ -1002,6 +1003,16 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         raises(ValueError, lambda: cpptiff.read_tiff(gpu_files[2], out=cupy.empty((5, 37, 50), dtype=np.float32)), "GPU out of the wrong type")
         raises(ValueError, lambda: cpptiff.read_tiff(gpu_files[2], out=cupy.empty((5, 37, 51), dtype=np.uint16)), "GPU out of the wrong shape")
         raises(ValueError, lambda: cpptiff.read_tiff(gpu_files[2], out=cupy.empty((5, 37, 50), dtype=np.uint16, order="F")), "GPU out not C-contiguous")
+        # An ImageJ stack claiming 2^40 slices: gpu=True gives the reader's error before it makes an array of 4 PB for it
+        # (it failed for want of GPU memory)
+        ijp = os.path.join(tmp, "gpu_ij_claims.tif")
+        write_imagej_crafted(ijp, (np.arange(2 * 64 * 32) % 999).astype(np.uint16).reshape(2, 64, 32), False, str(1 << 40))
+        try:
+            cpptiff.read_tiff(ijp, gpu=True)
+            check(False, "GPU read of an ImageJ stack claiming 2^40 slices: no error")
+        except Exception as e:
+            check('ends before its image data does' in str(e), f"GPU read of an ImageJ stack claiming 2^40 slices: {type(e).__name__}: {str(e)[:100]}")
+        os.remove(ijp)
         print(f"GPU reads checked{' (and into PyTorch tensors)' if torch is not None else ''}")
 
         # GPU writes: CuPy arrays (and PyTorch tensors) written from the GPU, every data type, gray and color, one
@@ -1074,25 +1085,39 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         cpptiff.write_tiff(big_p, big_a, 'lzw')
         kept = cpptiffwrappers._kept_after_lost_work
         n0 = len(kept)
+        # (the limit restored however the calls end)
         os.environ['CPPTIFF_GPU_TIMEOUT'] = '0.001'
         try:
-            cpptiff.read_tiff(big_p, gpu=True)
-            check(False, "GPU read with a timeout of 1 ms: did not fail")
-        except RuntimeError as e:
-            check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray) and
-                  isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
-                  f"GPU read with a timeout of 1 ms keeps its array: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n0})")
-        g_big = cupy.zeros((8, 2048, 4096), dtype=cupy.uint16)[:, :, ::2]
-        n1 = len(kept)
-        try:
-            cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd')
-            check(False, "GPU write with a timeout of 1 ms: did not fail")
-        except RuntimeError as e:
-            check('its work may still read the data' in str(e) and len(kept) >= n1 + 1 and any(k is not g_big for k in kept[n1:]) and
-                  isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
-                  f"GPU write with a timeout of 1 ms keeps its copy: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n1})")
-        del os.environ['CPPTIFF_GPU_TIMEOUT']
-        import time
+            try:
+                cpptiff.read_tiff(big_p, gpu=True)
+                check(False, "GPU read with a timeout of 1 ms: did not fail")
+            except RuntimeError as e:
+                check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray) and
+                      isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
+                      f"GPU read with a timeout of 1 ms keeps its array: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n0})")
+            g_big = cupy.zeros((8, 2048, 4096), dtype=cupy.uint16)[:, :, ::2]
+            n1 = len(kept)
+            try:
+                cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd')
+                check(False, "GPU write with a timeout of 1 ms: did not fail")
+            except RuntimeError as e:
+                check('its work may still read the data' in str(e) and len(kept) == n1 + 2 and kept[n1] is g_big and kept[n1 + 1] is not g_big and
+                      isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
+                      f"GPU write with a timeout of 1 ms keeps the data and its copy: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n1})")
+            # (the data given, written as it is, kept too: here to a path of bytes that are not UTF-8, which the error
+            # names, and whose words then came back as a UnicodeDecodeError)
+            if os.name != 'nt':
+                g_c = cupy.zeros((8, 2048, 2048), dtype=cupy.uint16)
+                time.sleep(3)
+                n2 = len(kept)
+                try:
+                    cpptiff.write_tiff(os.fsencode(tmp) + b'/gw_\xff\xfe.tif', g_c, 'zstd')
+                    check(False, "GPU write to a bytes path with a timeout of 1 ms: did not fail")
+                except RuntimeError as e:
+                    check('its work may still read the data' in str(e) and '\udcff\udcfe' in str(e) and len(kept) == n2 + 1 and kept[-1] is g_c,
+                          f"GPU write to a path that is not UTF-8, with a timeout of 1 ms, keeps the data: {type(e).__name__} (kept {len(kept) - n2})")
+        finally:
+            del os.environ['CPPTIFF_GPU_TIMEOUT']
         time.sleep(3)
         check(np.array_equal(cupy.asnumpy(cpptiff.read_tiff(big_p, gpu=True)), big_a), "GPU read after a timed-out read")
         os.remove(big_p)
