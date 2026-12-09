@@ -22,9 +22,12 @@
 #include <csignal>
 #include <dirent.h>
 #include <pwd.h>
+#include <atomic>
+#include <fcntl.h>
 #include <spawn.h>
 #include <thread>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 extern char** environ;
@@ -2700,6 +2703,50 @@ int main(int argc, char** argv){
     }
 
 #ifndef _WIN32
+    // ---- The file a write is writing is open close-on-exec, so that a program another thread starts (fork and exec,
+    // posix_spawn, subprocess) does not inherit it, holding it open (and on NFS its data unsent) after the write.
+    // A thread watches every descriptor of the process while 64 MB are written with LZW on one thread, finds the
+    // one open on the file (same device and inode) and reads its flags; the write is repeated, up to 5 times,
+    // until the file has been seen open.
+    {
+        total++;
+        step("cloexec", "write", "watch the writer's descriptor");
+        const uint64_t cx = 1024, cy = 1024, cz = 32;
+        std::vector<uint16_t> src(cx*cy*cz);
+        uint64_t st = 0xC10E5EC;
+        for(uint16_t& v : src){ st = st*6364136223846793005ull + 1442695040888963407ull; v = (uint16_t)(st >> 52); }
+        const std::string path = dir + "/cloexec.tif";
+        const int prevThreads = omp_get_max_threads();
+        omp_set_num_threads(1);
+        int seen = 0, inherited = 0, wrote = 0;
+        for(int attempt = 0; attempt < 5 && !seen; attempt++){
+            std::remove(path.c_str());
+            std::atomic<bool> done{false};
+            std::thread watch([&]{
+                while(!done.load()){
+                    struct stat f;
+                    if(stat(path.c_str(), &f) != 0) continue;
+                    for(int fd = 3; fd < 1024; fd++){
+                        struct stat d, again;
+                        if(fstat(fd, &d) != 0 || d.st_dev != f.st_dev || d.st_ino != f.st_ino) continue;
+                        const int flags = fcntl(fd, F_GETFD);
+                        // (still that file: the descriptor was not closed and reused in between)
+                        if(flags < 0 || fstat(fd, &again) != 0 || again.st_dev != f.st_dev || again.st_ino != f.st_ino) continue;
+                        seen++;
+                        if(!(flags & FD_CLOEXEC)) inherited++;
+                    }
+                }
+            });
+            wrote += !writeTiffParallelWrapper(cx, cy, cz, path.c_str(), src.data(), 16, 0, 0, "w", false, "lzw", 1, 0);
+            done = true;
+            watch.join();
+        }
+        omp_set_num_threads(prevThreads);
+        std::remove(path.c_str());
+        if(seen && !inherited && wrote) std::printf("PASS  %-14s close-on-exec\n", "cloexec");
+        else { std::printf("FAIL  %-14s close-on-exec  (seen=%d without=%d writes=%d)\n", "cloexec", seen, inherited, wrote); failures++; }
+    }
+
     // ---- A child made by fork() reads and writes on the thread that forked, with the threads set for that
     // thread (omp_set_num_threads, as the bindings' num_threads does). This thread reads with 4 threads first, so
     // that GCC's OpenMP keeps a team for it, whose threads the child does not have: there a parallel region of
