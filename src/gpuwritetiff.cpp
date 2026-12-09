@@ -48,6 +48,9 @@ void ensureDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need)
     have = n;
 }
 
+// The writer failed: its message (writerWhy, which the writer's thread sets) is read once that thread has ended
+struct WriterFailed : Fail { WriterFailed() : Fail("the writer failed"){} };
+
 bool envOn(const char* name){
     const char* e = std::getenv(name);
     return e && *e && std::atoi(e) == 1;
@@ -357,7 +360,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         auto waitWritten = [&](uint64_t end){
             const auto t0 = std::chrono::steady_clock::now();
             while(writerChunk.load(std::memory_order_acquire) < (int64_t)end){
-                if(failed.load()) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+                if(failed.load()) throw WriterFailed();
                 std::this_thread::sleep_for(std::chrono::microseconds(20));
             }
             tWriter += secondsSince(t0);
@@ -547,7 +550,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                                     sl.lost = true;
                                     throw Fail("the GPU did not finish within "+std::to_string((long long)timeout)+" s (CPPTIFF_GPU_TIMEOUT sets the limit)");
                                 }
-                                if(failed.load()) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+                                if(failed.load()) throw WriterFailed();
                                 idle();
                             }
                             tGpu += secondsSince(tg);
@@ -556,7 +559,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                                 // (the other slot's last part written first: its buffers are the next part's)
                                 const auto tw = std::chrono::steady_clock::now();
                                 while(pi >= 1 && writerChunk.load(std::memory_order_acquire) < (int64_t)parts[pi - 1].end){
-                                    if(failed.load()) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+                                    if(failed.load()) throw WriterFailed();
                                     idle();
                                 }
                                 tWriter += secondsSince(tw);
@@ -584,7 +587,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             tEncode = secondsSince(t0);
             if(makerError) std::rethrow_exception(makerError);
             if(bad) throw Fail("a strip could not be compressed on the host");
-            if(failed.load()) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+            if(failed.load()) throw WriterFailed();
         };
 
         if(how == OnHost) hostLoop();
@@ -599,13 +602,13 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 queueA(pi + 1);
             }
             if(how == OnGpu) waitGpu(sl);
-            if(failed.load()) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+            if(failed.load()) throw WriterFailed();
             publish(pi);
         }
         const auto tw = std::chrono::steady_clock::now();
         const uint8_t werr = writer.get();
         tWriter += secondsSince(tw);
-        if(werr) throw Fail(writerWhy.empty() ? "the writer failed" : writerWhy);
+        if(werr) throw WriterFailed();
         for(const WriteSlot* sl : slots){
             gpuBytes += sl->inBytes + sl->outBytes + sl->tempBytes + sl->workBytes + sl->packedBytes;
             pinnedBytes += sl->hostBytes + sl->tabBytes + sl->resBytes;
@@ -615,7 +618,9 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
     catch(const std::exception &e){
         failed = true;
         finish(true);
-        errString = std::string("GPU write of \"")+name+"\": "+e.what();
+        // (the writer's message, once its thread has ended: it may have been setting it when this thread saw it fail)
+        const bool writers = dynamic_cast<const WriterFailed*>(&e) != nullptr;
+        errString = std::string("GPU write of \"")+name+"\": "+(writers && !writerWhy.empty() ? writerWhy : std::string(e.what()));
         return 1;
     }
     if(profile){
