@@ -24,6 +24,7 @@
 #endif
 #include "gpu/cudaapi.h"
 #include "gpureadtiff.h"
+#include "gpuwritetiff.h"
 #include "helperfunctions.h"
 #include "parallelreadtiff.h"
 #include "tiffio.h"
@@ -795,12 +796,64 @@ int main(int argc, char** argv){
             strict(false);
             mustFail(big, {2, 3}, slice, "ends before its image data does", "BigTIFF ImageJ stack with its data at 2^64 - 2 slices");
             strict(true);
-            // (the CPU reader's own check overflows the same way: reported, not tested, as that reader is left as it is here)
-            std::vector<uint8_t> cpuOut(slice);
+            // (the CPU reader must refuse it too, writing nothing: checked with CPPTIFF_TEST_CPU_IMAGEJ=1, as the CPU
+            // reader's own check overflowed the same way until its fix, on another branch; reported otherwise)
+            std::vector<uint8_t> cpuOut(slice, 0xab);
             const bool cpuRead = readTiffParallelInfo(big.c_str(), info, cpuOut.data(), 0, {2, 3}) != nullptr;
-            std::printf("note  the CPU reader %s that BigTIFF ImageJ stack's slice 2\n", cpuRead ? "READ" : "refused");
+            bool untouched = true;
+            for(uint8_t v : cpuOut) untouched = untouched && v == 0xab;
+            const char* cpuCheck = std::getenv("CPPTIFF_TEST_CPU_IMAGEJ");
+            if(cpuCheck && std::atoi(cpuCheck) == 1){
+                total++;
+                if(cpuRead || !untouched){
+                    std::printf("FAIL  BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read %s\n",
+                                cpuRead ? "read it" : "failed but wrote into its output");
+                    failures++;
+                }
+                else std::printf("ok    BigTIFF ImageJ stack with its data at 2^64 - 2 slices: the CPU read refuses it too, writing nothing\n");
+            }
+            else std::printf("note  the CPU reader %s that BigTIFF ImageJ stack's slice 2%s\n", cpuRead ? "READ" : "refused",
+                             untouched ? "" : ", writing into its output");
         }
         std::remove(big.c_str());
+    }
+
+    // Sizes that do not fit in 64 bits, with the CPU reader's messages: an ImageJ stack claiming 2^60 slices (its data
+    // cannot fit in the file), and a file of 4294967295 x 4294967295 16-bit pixels
+    {
+        const uint64_t x = 48, y = 32;
+        const Spec s{x, y, 1, 1, 16, 1, COMPRESSION_NONE, PREDICTOR_NONE, (uint32_t)y, 0, false, false};
+        const std::string ij = dir + "/gpu_ij_many_" + std::to_string(fileNo++) + ".tif";
+        TIFF* tif = TIFFOpen(ij.c_str(), "w8l");
+        bool made = tif != nullptr;
+        if(made){
+            const std::string desc = "ImageJ=1.11a\nimages=1152921504606846976\nslices=1152921504606846976\n";
+            TIFFSetField(tif, TIFFTAG_IMAGEDESCRIPTION, desc.c_str());
+            made = writeDir(tif, s, make(s).data());
+            TIFFClose(tif);
+        }
+        TiffInfo info;
+        if(!made || getTiffInfo(ij.c_str(), info) || !info.imageJ){ std::printf("FAIL  could not make the ImageJ stack of 2^60 slices\n"); failures++; }
+        else{
+            strict(false);
+            mustFail(ij, {}, 64, "File \"" + ij + "\" ends before its image data does", "ImageJ stack of 2^60 slices");
+            strict(true);
+        }
+        std::remove(ij.c_str());
+        const std::string wide = fileFor(s);
+        TiffInfo wi;
+        if(wide.empty() || !patchTag(wide, 0, TIFFTAG_IMAGEWIDTH, 0, 0xFFFFFFFFull) || !patchTag(wide, 0, TIFFTAG_IMAGELENGTH, 0, 0xFFFFFFFFull) ||
+           !patchTag(wide, 0, TIFFTAG_ROWSPERSTRIP, 0, 0xFFFFFFFFull)){
+            std::printf("FAIL  could not make the file of 4294967295 x 4294967295 pixels\n"); failures++;
+        }
+        else if(getTiffInfo(wide.c_str(), wi)) std::printf("note  the file of 4294967295 x 4294967295 pixels does not open (getTiffInfo refuses it): its message is not reached\n");
+        else{
+            strict(false);
+            mustFail(wide, {}, 64, "File \"" + wide + "\" is 4294967295 x 4294967295 x 1 pixels, more bytes than memory can hold",
+                     "a file of 4294967295 x 4294967295 16-bit pixels");
+            strict(true);
+        }
+        std::remove(wide.c_str());
     }
 
     // A failure after part n's GPU work was queued (CPPTIFF_GPU_TEST_FAIL=part:n; parts of 1 MB): the read returns once
@@ -880,6 +933,91 @@ int main(int argc, char** argv){
                                   " strip claiming 3 times its size and 1 MB";
         if(!made){ std::printf("FAIL  could not make %s\n", label.c_str()); failures++; }
         else for(bool flip : {false, true}) compare({path}, {{}}, flip, label + (flip ? " flip" : ""));
+        std::remove(path.c_str());
+    }
+
+    // CPPTIFF_GPU_TIMEOUT times the call's own GPU work only: a read and a write on a stream where a kernel spins for 4 s
+    // first, with a timeout of 1 s, succeed (the clock started at the call: the read failed after 1 s, its buffers were
+    // set aside while its work still ran, and that work then wrote into memory the caller had handed on); and a read
+    // whose own work takes longer than the timeout fails with the fixed text, its buffers set aside
+    if(!onlyDamaged){
+        static const char* spinPtx =
+            ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry ct_test_spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n"
+            " ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream st = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, spinPtx, 0, nullptr, nullptr), "cuModuleLoadDataEx (spin)");
+        ck(A->cuModuleGetFunction(&spin, mod, "ct_test_spin"), "cuModuleGetFunction (spin)");
+        ck(A->cuStreamCreate(&st, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+        auto spinFor = [&](double seconds){
+            unsigned long long ns = (unsigned long long)(seconds*1e9);
+            void* args[] = {&ns};
+            ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st, args, nullptr), "cuLaunchKernel (spin)");
+        };
+        const Spec s{512, 512, 8, 1, 16, 1, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 16, 0, false, false};
+        const std::vector<uint8_t> data = make(s);
+        const std::string path = dir + "/gpu_spin_" + std::to_string(fileNo++) + ".tif";
+        const uint64_t bytes = data.size();
+        if(!writeStack(path, s, data)){ std::printf("FAIL  could not write the spin test's file\n"); failures++; }
+        else{
+            setEnv("CPPTIFF_GPU_TIMEOUT", "1");
+            total++;
+            CUdeviceptr d = 0;
+            ck(A->cuMemAlloc(&d, bytes), "cuMemAlloc");
+            ck(A->cuMemsetD8Async(d, 0xab, bytes, nullptr), "cuMemsetD8Async");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            spinFor(4);
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint8_t r = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)d}}, false, st, 4, err);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::vector<uint8_t> back(bytes);
+            ck(A->cuMemcpyDtoHAsync(back.data(), d, bytes, st), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+            if(r || back != data){ std::printf("FAIL  read after a 4 s kernel on its stream, timeout 1 s: %s\n", r ? err.c_str() : "different data"); failures++; }
+            else std::printf("ok    read after a 4 s kernel on its stream, timeout 1 s: %.2f s, the data\n", sec);
+            // (the write: the data made, by a copy, after a 4 s kernel on the stream)
+            total++;
+            ck(A->cuMemsetD8Async(d, 0, bytes, st), "cuMemsetD8Async");
+            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+            spinFor(4);
+            ck(A->cuMemcpyHtoDAsync(d, data.data(), bytes, st), "cuMemcpyHtoDAsync");
+            const std::string pw = dir + "/gpu_spin_w.tif";
+            const uint8_t rw = gpuWriteTiff(pw.c_str(), (void*)(uintptr_t)d, s.x, s.y, s.z, 16, 1, SAMPLEFORMAT_UINT, "zstd", "w", false, 0, st, 4, err);
+            ck(A->cuStreamSynchronize(st), "cuStreamSynchronize");
+            TiffInfo wi;
+            std::vector<uint8_t> wb(bytes);
+            const bool wgood = !rw && !getTiffInfo(pw.c_str(), wi) && readTiffParallelInfo(pw.c_str(), wi, wb.data(), 0, {}) && wb == data;
+            if(!wgood){ std::printf("FAIL  write after a 4 s kernel on its stream, timeout 1 s: %s\n", rw ? err.c_str() : "different data"); failures++; }
+            else std::printf("ok    write after a 4 s kernel on its stream, timeout 1 s: the data\n");
+            std::remove(pw.c_str());
+            // (the read's own work longer than the timeout: one part of 64 MB, a timeout of 1 ms)
+            const Spec b{2048, 2048, 8, 1, 16, 1, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 16, 0, false, false};
+            const std::string pb = fileFor(b);
+            const uint64_t bb = b.x*b.y*b.z*2;
+            CUdeviceptr db = 0;
+            ck(A->cuMemAlloc(&db, bb), "cuMemAlloc");
+            setEnv("CPPTIFF_GPU_TIMEOUT", "0.001");
+            total++;
+            const uint8_t rt = gpuReadTiff({GpuTiffRead{pb, {}, (void*)(uintptr_t)db}}, false, nullptr, 4, err);
+            setEnv("CPPTIFF_GPU_TIMEOUT", nullptr);
+            const std::string want = "the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (0.001 s); its work may still write into out";
+            if(!rt || err.compare(0, want.size(), want) || err.find("set aside") == std::string::npos){
+                std::printf("FAIL  read whose own GPU work outlasts a timeout of 1 ms: %s\n", rt ? err.c_str() : "did not fail"); failures++;
+            }
+            else std::printf("ok    read whose own GPU work outlasts a timeout of 1 ms: %s\n", err.c_str());
+            // (its work may still be running: the memory kept until it must have ended)
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            A->cuMemFree(db);
+            compare({pb}, {{}}, false, "the read after a timed-out read");
+            std::remove(pb.c_str());
+            setEnv("CPPTIFF_GPU_TIMEOUT", nullptr);
+            A->cuMemFree(d);
+        }
         std::remove(path.c_str());
     }
 
