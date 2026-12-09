@@ -708,6 +708,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             if(memoryContext(a, r.out) != ctx) throw Fail("the reads' outputs are on more than one GPU (CUDA context)");
         CtxScope scope(a, ctx);
         Ctx &c = context(a, ctx);
+        // (an earlier call's work that timed out still running: this call fails at once, before it allocates, frees or
+        // queues anything, which could wait for that work; it queued nothing, so its outputs are untouched)
+        if(lostWorkPending(a, c)) throw Fail(lostWorkText);
 
         // What each file is, and its slices
         auto t0 = std::chrono::steady_clock::now();

@@ -29,7 +29,9 @@
 // Environment variables: CPPTIFF_NVCOMP_LIBRARY (nvCOMP's library file); CPPTIFF_GPU_TIMEOUT (seconds a
 // read waits for each part's GPU work before it fails, counted from when the work the caller queued on its
 // stream before the call is done, 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
-// nvCOMP can hang on damaged data); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
+// nvCOMP can hang on damaged data; it bounds the read's own GPU work, not CUDA's setup on a process's first GPU
+// read or write (loading the kernels, first allocations) nor freeing buffers a read outgrows, which can wait while
+// other work fills the GPU); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
 // stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
@@ -59,6 +61,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritetiff.h) keep for the next call: a
 // read's or a write's buffers for two of its parts (after a write of zstd strips, several GB of GPU memory; parts are
 // sized to the GPU). The next call makes new ones. Buffers of reads and writes running at the time are left to them.
+// While the work of an earlier call that timed out is still running, it frees nothing and returns at once (a free can
+// wait for that work).
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
 void gpuReleaseTiffBuffers();
@@ -80,7 +84,10 @@ struct GpuTiffRead {
 // waiting behind the work the caller queued on stream before the call) or ended in a CUDA error: then errString says
 // "its work may still write into out" (match on that), after "the GPU did not finish this read within
 // CPPTIFF_GPU_TIMEOUT (<n> s)" or "could not confirm that the GPU finished this read (<CUDA error>)", and the
-// outputs must be kept alive and not reused (the read's buffers are set aside for good). threads: the host
+// outputs must be kept alive and not reused (the read's buffers are set aside).
+// After such an error, later GPU reads and writes fail at once with "the GPU is still running the work of an earlier
+// call that timed out, so GPU reads and writes cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)", touching no GPU memory,
+// until that work ends; then they work again (the set-aside buffers are used again). threads: the host
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.

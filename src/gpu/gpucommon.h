@@ -26,7 +26,7 @@ void ck(const Api* a, CUresult r, const char* what);
 // A part of a GPU read's reusable buffers
 struct Slot {
     bool busy = false;
-    bool lost = false;               // (its GPU work never finished: its buffers are never reused)
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPending sees it ended)
     uint8_t* host = nullptr;         // pinned staging: stored bytes, units decoded on the host, tables
     size_t hostBytes = 0;
     uint8_t* small = nullptr;        // pinned: the decompression check's results
@@ -39,7 +39,8 @@ struct Slot {
 // A part of a GPU write's reusable buffers
 struct WriteSlot {
     bool busy = false;
-    bool lost = false;               // (its GPU work never finished: its buffers are never reused)
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPending sees it ended)
+    CUstream lostAlsoOn = nullptr;   // (set aside for another slot's work, on that slot's stream, which uses its buffers)
     CUdeviceptr in = 0, out = 0, temp = 0, work = 0, packed = 0;   // gathered strips, nvCOMP's output and temporary
     size_t inBytes = 0, outBytes = 0, tempBytes = 0, workBytes = 0, packedBytes = 0;   // memory, tables, packed output
     uint8_t* host = nullptr;         // pinned: the part's strips as they go to the file (compressed or not)
@@ -84,8 +85,16 @@ Ctx& context(const Api* a, CUcontext c);
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
 void setAlignments(const Api* a, Ctx &c);
 
-// Frees the buffers of every context's slots that no read or write is using (gpuReleaseTiffBuffers)
+// Frees the buffers of every context's slots that no read or write is using (gpuReleaseTiffBuffers); frees nothing, and
+// returns at once, while the work of a slot set aside is still running in any context (a free could wait for it)
 void releaseBuffers(const Api* a);
+
+// Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or running in c: such a call's
+// slots whose work has ended (their streams idle) are put back to use first. Waits for nothing (cuStreamQuery).
+bool lostWorkPending(const Api* a, Ctx &c);
+
+// The error of a call made while lostWorkPending
+extern const char* const lostWorkText;
 
 // A slot of the context, free until given back
 Slot& takeSlot(Ctx &c);

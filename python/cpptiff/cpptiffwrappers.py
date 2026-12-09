@@ -135,7 +135,13 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     1 per 50 MB, or after "could not confirm that the GPU finished this read" and
     a CUDA error) means that its GPU work may still write into out: keep out alive
     and do not reuse it. cpp-tiff keeps a reference to such outs itself (gpu=True's
-    too), for the life of the process.
+    too), for the life of the process. Until that work ends, later GPU reads and
+    writes fail at once with "the GPU is still running the work of an earlier
+    call that timed out, ..." (they touch no GPU memory), and then work again.
+    CPPTIFF_GPU_TIMEOUT bounds a read's own GPU work, not CUDA's setup on the
+    process's first GPU read or write (loading the kernels, first allocations)
+    nor freeing buffers a read outgrows, which can wait while other work fills
+    the GPU.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -192,7 +198,8 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     the stream its __cuda_array_interface__ names, as for read_tiff), after the
     work queued there before, and is done when this returns. An error that says
     "its work may still read the data" (a timeout, or a CUDA error while waiting,
-    as for read_tiff) means that its GPU work may still read the data: keep it
+    as for read_tiff; later GPU calls then fail at once until that work ends)
+    means that its GPU work may still read the data: keep it
     alive and unchanged (a copy cpp-tiff made of it is kept for the life of the
     process).
     """
@@ -539,8 +546,9 @@ def gpu_release_buffers():
     call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory.
     The next GPU read or write makes new ones. Buffers of reads and writes running in other threads are left to them.
     Buffers set aside after a read or write whose GPU work may still run (an error saying "its work may still write
-    into out" or "its work may still read the data") are not freed: they stay allocated for the life of the process,
-    as do the arrays cpp-tiff made for such a call (gpu=True's, and the copies a write makes)."""
+    into out" or "its work may still read the data") are not freed but used again once that work ends; while it runs,
+    this frees nothing and returns at once (a free could wait for it). The arrays cpp-tiff made for such a call
+    (gpu=True's, and the copies a write makes) stay allocated for the life of the process."""
     pybind11_gpu_release_buffers()
 
 

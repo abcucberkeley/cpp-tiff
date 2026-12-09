@@ -35,7 +35,7 @@ bool gpuWriteTiffAvailable(std::string &why);
 // written: 0, or 1 with the reason in errString. When its GPU work may still run as it returns, errString says "its work
 // may still read the data" (match on that): after "the GPU did not finish this write within CPPTIFF_GPU_TIMEOUT (<n>
 // s)" (as for reads), or "could not confirm that the GPU finished this write (<CUDA error>)"; keep the data alive and
-// unchanged then. threads: the host threads that compress strips nvCOMP does
+// unchanged then, and later GPU reads and writes fail at once until that work ends (see gpureadtiff.h). threads: the host threads that compress strips nvCOMP does
 // not (0: the call's threads, as for writeTiffParallelWrapper). A tiled write is copied to the host whole and
 // written by the CPU writer.
 uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,

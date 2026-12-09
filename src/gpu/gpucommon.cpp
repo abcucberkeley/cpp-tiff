@@ -138,8 +138,53 @@ void giveWriteSlot(Ctx &c, WriteSlot &s){
     s.busy = false;
 }
 
+namespace {
+// (under slotMutex) Whether a set-aside slot's work may still run: its stream, and for a write slot set aside for the
+// other slot's work that stream, not idle; a slot whose work has ended goes back to use
+template <typename S>
+bool stillLost(const Api* a, S &s, CUstream also){
+    if(!s.lost) return false;
+    for(CUstream st : {s.stream, also}){
+        if(!st) continue;
+        const CUresult r = a->cuStreamQuery(st);
+        // (an error: the context is unusable, and every call fails anyway; the slot stays set aside, waiting for nothing)
+        if(r == 600 /* CUDA_ERROR_NOT_READY */) return true;
+        if(r) return false;
+    }
+    s.lost = false;
+    return false;
+}
+bool pendingIn(const Api* a, Ctx &c){
+    bool pending = false;
+    for(auto &s : c.slots) if(!s->busy && s->lost && stillLost(a, *s, nullptr)) pending = true;
+    for(auto &s : c.writeSlots) if(!s->busy && s->lost){
+        if(stillLost(a, *s, s->lostAlsoOn)) pending = true;
+        else if(!s->lost) s->lostAlsoOn = nullptr;
+    }
+    // (an error left a slot set aside: never reused, but not waited for)
+    return pending;
+}
+}  // namespace
+
+const char* const lostWorkText = "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes "
+                                 "cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)";
+
+bool lostWorkPending(const Api* a, Ctx &c){
+    std::lock_guard<std::mutex> g(slotMutex);
+    return pendingIn(a, c);
+}
+
 void releaseBuffers(const Api* a){
     std::lock_guard<std::mutex> g(ctxMutex);
+    // (nothing freed while set-aside work may still run anywhere: a free can wait for the GPU's work)
+    {
+        std::lock_guard<std::mutex> gs(slotMutex);
+        for(auto &x : ctxs){
+            if(x->stale || !stillValid(a, *x)) continue;
+            CtxScope scope(a, x->ctx);
+            if(pendingIn(a, *x)) return;
+        }
+    }
     for(auto &x : ctxs){
         if(x->stale || !stillValid(a, *x)) continue;
         CtxScope scope(a, x->ctx);
@@ -169,14 +214,15 @@ std::string timeoutText(const char* what, double timeout){
     const bool read = !std::strcmp(what, "read");
     return std::string("the GPU did not finish this ")+what+" within CPPTIFF_GPU_TIMEOUT ("+t+" s); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
-           what+"'s GPU buffers are set aside, never to be used again; damaged data can make nvCOMP hang)";
+           what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends; damaged data can make "
+           "nvCOMP hang)";
 }
 
 std::string unconfirmedText(const char* what, const std::string &cudaError){
     const bool read = !std::strcmp(what, "read");
     return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
-           what+"'s GPU buffers are set aside, never to be used again)";
+           what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends)";
 }
 
 bool saysWorkMayRun(const std::string &message){

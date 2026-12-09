@@ -132,6 +132,7 @@ bool loadDriver(Api &a, std::string &why){
               get(lib, a.cuMemFreeHost, "cuMemFreeHost") && get(lib, a.cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2") &&
               get(lib, a.cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") &&
               get(lib, a.cuMemsetD8Async, "cuMemsetD8Async") && get(lib, a.cuStreamSynchronize, "cuStreamSynchronize") &&
+              get(lib, a.cuStreamQuery, "cuStreamQuery") &&
               get(lib, a.cuStreamCreate, "cuStreamCreate") &&
               get(lib, a.cuStreamWaitEvent, "cuStreamWaitEvent") && get(lib, a.cuEventCreate, "cuEventCreate") &&
               get(lib, a.cuEventRecord, "cuEventRecord") && get(lib, a.cuEventSynchronize, "cuEventSynchronize") &&

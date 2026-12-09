@@ -239,7 +239,10 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                 if(r){ sl->lost = true; lostWhy = unconfirmedText("write", errorText(a, r)); }
             }
         }
-        if(slots[0] && slots[1] && slots[1]->lost) slots[0]->lost = true;
+        if(slots[0] && slots[1] && slots[1]->lost && !slots[0]->lost){
+            slots[0]->lost = true;
+            slots[0]->lostAlsoOn = slots[1]->stream;
+        }
         for(WriteSlot* &sl : slots){
             if(!sl) continue;
             setAside += sl->lost ? 1 : 0;
@@ -256,6 +259,9 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
         const CUcontext ctx = memoryContext(a, data);
         CtxScope scope(a, ctx);
         Ctx &c = context(a, ctx);
+        // (an earlier call's work that timed out still running: this call fails at once, before it allocates, frees or
+        // queues anything, which could wait for that work; it queued nothing, so its outputs are untouched)
+        if(lostWorkPending(a, c)) throw Fail(lostWorkText);
         cx = &c;
 
         // A tiled write: copied to the host whole and written by the CPU writer
