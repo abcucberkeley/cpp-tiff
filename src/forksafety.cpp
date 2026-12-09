@@ -2,6 +2,7 @@
 #include "forksafety.h"
 #if !defined(_WIN32)
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -183,7 +184,7 @@ bool forkerNeedsRegionThreadFor(int team){
     return !(direct() && team <= 1);
 }
 
-void onRegionThread(const std::function<void()> &f){
+bool onRegionThread(const std::function<void()> &f, std::string* why){
     State &s = State::get();
     const Caller caller;
     RegionThread* r = s.regions.load(std::memory_order_acquire);
@@ -191,11 +192,24 @@ void onRegionThread(const std::function<void()> &f){
         std::lock_guard<std::mutex> g(s.regionMutex);
         r = s.regions.load(std::memory_order_acquire);
         if(!r){
-            r = new RegionThread();
+            // (no thread to be had: the call fails, as a read or write does when it cannot get what it needs)
+            try{
+                r = new RegionThread();
+            }
+            catch(const std::exception &e){
+                if(why) *why = std::string("could not start a thread for the call in this child made by fork() (")+e.what()+")";
+                return false;
+            }
             s.regions.store(r, std::memory_order_release);
         }
     }
     r->run(f, caller);
+    return true;
+}
+
+void onRegionThread(const std::function<void()> &f){
+    std::string why;
+    if(!onRegionThread(f, &why)) printf("Error: %s\n", why.c_str());
 }
 
 void guardAcrossFork(std::mutex &m){

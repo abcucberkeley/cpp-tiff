@@ -26,6 +26,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <string>
 
 #if defined(_WIN32)
 // (no fork())
@@ -33,6 +34,7 @@ namespace cpptiff_fork {
 inline bool needRegionThread(){ return false; }
 inline bool needRegionThreadFor(int){ return false; }
 inline void onRegionThread(const std::function<void()> &f){ f(); }
+inline bool onRegionThread(const std::function<void()> &f, std::string*){ f(); return true; }
 inline void guardAcrossFork(std::mutex &){}
 }
 #else
@@ -57,8 +59,11 @@ inline bool needRegionThreadFor(int team){
 }
 // Run f on the child's thread for the parallel regions of the thread that forked (made on first use),
 // with the threads this thread's regions would run with, and wait for it; an exception f throws is
-// thrown here
+// thrown here. When that thread cannot be started (out of threads or memory), f is not run: the second
+// form returns false with the reason in why, the first prints it (the callers' results then stay the
+// failure they start as).
 void onRegionThread(const std::function<void()> &f);
+bool onRegionThread(const std::function<void()> &f, std::string* why);
 // Hold m around fork() (m must never be held while taking another lock given here; called while the
 // library loads, by the constructors of its static objects)
 void guardAcrossFork(std::mutex &m);
