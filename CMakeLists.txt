@@ -313,6 +313,13 @@ if(BUILD_TESTS)
     target_include_directories(gpuWriteTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
     target_link_libraries(gpuWriteTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpuwrite COMMAND gpuWriteTest ${CMAKE_CURRENT_BINARY_DIR})
+    # The bookkeeping of slots set aside after a GPU timeout (tests/gpuslots.cpp: src/gpu/gpucommon.cpp built in, with a
+    # stand-in driver table; needs no GPU)
+    add_executable(gpuSlotTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuslots.cpp ${SRC_DIR}/gpu/gpucommon.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
+    set_target_properties(gpuSlotTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(gpuSlotTest PRIVATE ${SRC_DIR})
+    target_link_libraries(gpuSlotTest PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+    add_test(NAME gpuslots COMMAND gpuSlotTest)
     # Linux and macOS: a program that loaded the library and unloaded it again forks cleanly, three times over
     # (tests/forkunload.cpp): the handlers the library runs around fork() (src/forksafety.h) go with it
     if(NOT WIN32)

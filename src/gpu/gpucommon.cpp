@@ -15,10 +15,13 @@
 
 namespace ctcuda {
 namespace {
+// (the contexts' list, taken by every GPU read and write in context(), by the frees at a call's end and by
+// releaseBuffers; a context's own lock (Ctx::m) is taken under it, never it under one)
 std::mutex ctxMutex;
 std::vector<std::unique_ptr<Ctx>> ctxs;
-// (the contexts' slots: taken and given back under it)
-std::mutex slotMutex;
+// (the slots set aside in every context, changed under their context's lock; the GPU reads and writes under way)
+std::atomic<int> lostSlots{0};
+std::atomic<int> callsInFlight{0};
 // (each device's primary context, retained once)
 std::mutex primaryMutex;
 std::map<int, CUcontext> primary;
@@ -33,7 +36,7 @@ struct UnlockInChild {
     UnlockInChild(){
         pthread_atfork(nullptr, nullptr, [](){
             new (&ctxMutex) std::mutex();
-            new (&slotMutex) std::mutex();
+            for(auto &x : ctxs) new (&x->m) std::mutex();
             new (&primaryMutex) std::mutex();
         });
     }
@@ -53,13 +56,45 @@ static bool stillValid(const Api* a, const Ctx &x){
     return !a->cuPointerGetAttribute(&id, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x.sentinel) && id == x.sentinelId;
 }
 
+// A context found reset: kept, not freed, in case a call still holds it (its kernels and buffers went with the reset,
+// and are never used again); its set-aside slots' work went with the reset too, and holds nothing up (dead), and the
+// buffers kept for later are gone. (Under ctxMutex.)
+static void markStale(Ctx &x){
+    std::lock_guard<std::mutex> g(x.m);
+    x.stale = true;
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; lostSlots--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; lostSlots--; }
+    x.laterDev.clear();
+    x.laterHost.clear();
+}
+
+// (under ctxMutex) Whether a slot set aside in any context may still be running (lostWorkPendingLocked, each context
+// current for its queries); contexts found reset are marked stale. Nothing to ask while none is set aside.
+static bool lostWorkAnywhere(const Api* a){
+    if(lostSlots.load() <= 0) return false;
+    bool pending = false;
+    for(auto &x : ctxs){
+        if(x->stale) continue;
+        if(!stillValid(a, *x)){
+            markStale(*x);
+            continue;
+        }
+        CtxScope scope(a, x->ctx);
+        std::lock_guard<std::mutex> gs(x->m);
+        if(lostWorkPendingLocked(a, *x)) pending = true;
+    }
+    return pending;
+}
+
 Ctx& context(const Api* a, CUcontext c){
     std::lock_guard<std::mutex> g(ctxMutex);
+    // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
+    // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
+    if(lostWorkAnywhere(a)) throw Fail(lostWorkText);
     for(auto &x : ctxs){
         if(x->ctx != c || x->stale) continue;
         if(stillValid(a, *x)) return *x;
-        // (reset: its kernels and buffers went with it; kept, not freed, in case a call still holds it)
-        x->stale = true;
+        markStale(*x);
     }
     std::unique_ptr<Ctx> x(new Ctx());
     x->ctx = c;
@@ -111,101 +146,205 @@ void setAlignments(const Api* a, Ctx &c){
 }
 
 Slot& takeSlot(Ctx &c){
-    std::lock_guard<std::mutex> g(slotMutex);
-    for(auto &s : c.slots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
+    std::lock_guard<std::mutex> g(c.m);
+    for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
     c.slots.emplace_back(new Slot());
     c.slots.back()->busy = true;
     return *c.slots.back();
 }
 
 void giveSlot(Ctx &c, Slot &s){
-    (void)c;
-    std::lock_guard<std::mutex> g(slotMutex);
+    std::lock_guard<std::mutex> g(c.m);
     s.busy = false;
 }
 
 WriteSlot& takeWriteSlot(Ctx &c){
-    std::lock_guard<std::mutex> g(slotMutex);
-    for(auto &s : c.writeSlots) if(!s->busy && !s->lost){ s->busy = true; return *s; }
+    std::lock_guard<std::mutex> g(c.m);
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
     c.writeSlots.emplace_back(new WriteSlot());
     c.writeSlots.back()->busy = true;
     return *c.writeSlots.back();
 }
 
 void giveWriteSlot(Ctx &c, WriteSlot &s){
-    (void)c;
-    std::lock_guard<std::mutex> g(slotMutex);
+    std::lock_guard<std::mutex> g(c.m);
     s.busy = false;
 }
 
 namespace {
-// (under slotMutex) Whether a set-aside slot's work may still run: its stream, and for a write slot set aside for the
-// other slot's work that stream, not idle; a slot whose work has ended goes back to use
+template <typename S>
+void setAsideLocked(Ctx &c, S &s){
+    // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
+    if(c.stale) s.dead = true;
+    else if(!s.lost){
+        s.lost = true;
+        lostSlots++;
+    }
+    s.busy = false;
+}
+
+// (under the slot's context's lock) Whether a set-aside slot's work may still run: its stream, and for a write slot
+// set aside for the other slot's work that stream, not idle; a slot whose work has ended goes back to use, its buffers
+// kept, and one whose stream cannot be queried is dead
 template <typename S>
 bool stillLost(const Api* a, S &s, CUstream also){
     if(!s.lost) return false;
     for(CUstream st : {s.stream, also}){
         if(!st) continue;
         const CUresult r = a->cuStreamQuery(st);
-        // (an error: the context is unusable, and every call fails anyway; the slot stays set aside, waiting for nothing)
         if(r == 600 /* CUDA_ERROR_NOT_READY */) return true;
-        if(r) return false;
+        // (an error of a stream capture in another thread, 900-907: the work may still run, and the stream answers
+        // once the capture has ended)
+        if(r >= 900 && r <= 907) return true;
+        // (any other error, a sticky error of the context: every call there fails anyway; the slot holds up nothing
+        // elsewhere, and is never used again)
+        if(r){ s.dead = true; break; }
     }
     s.lost = false;
+    lostSlots--;
     return false;
 }
-bool pendingIn(const Api* a, Ctx &c){
+}  // namespace
+
+void setAside(const Api* a, Ctx &c, Slot &s){
+    (void)a;
+    std::lock_guard<std::mutex> g(c.m);
+    setAsideLocked(c, s);
+}
+
+void setAside(const Api* a, Ctx &c, WriteSlot &s, CUstream alsoOn){
+    (void)a;
+    std::lock_guard<std::mutex> g(c.m);
+    if(alsoOn && !c.stale) s.lostAlsoOn = alsoOn;
+    setAsideLocked(c, s);
+}
+
+bool lostWorkPendingLocked(const Api* a, Ctx &c){
     bool pending = false;
-    for(auto &s : c.slots) if(!s->busy && s->lost && stillLost(a, *s, nullptr)) pending = true;
-    for(auto &s : c.writeSlots) if(!s->busy && s->lost){
+    for(auto &s : c.slots) if(stillLost(a, *s, nullptr)) pending = true;
+    for(auto &s : c.writeSlots){
         if(stillLost(a, *s, s->lostAlsoOn)) pending = true;
-        else if(!s->lost) s->lostAlsoOn = nullptr;
+        else s->lostAlsoOn = nullptr;
     }
-    // (an error left a slot set aside: never reused, but not waited for)
     return pending;
 }
-}  // namespace
 
 const char* const lostWorkText = "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes "
                                  "cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)";
 
-bool lostWorkPending(const Api* a, Ctx &c){
-    std::lock_guard<std::mutex> g(slotMutex);
-    return pendingIn(a, c);
+int lostSlotCount(){ return lostSlots.load(); }
+int callsInFlightCount(){ return callsInFlight.load(); }
+CallInFlight::CallInFlight(){ callsInFlight++; }
+CallInFlight::~CallInFlight(){ callsInFlight--; }
+
+namespace {
+// The idle slots' buffers of a context (c current, c.m held), and those kept for later, freed
+void freeIdle(const Api* a, Ctx &x){
+    for(const uint64_t d : x.laterDev) a->cuMemFree((CUdeviceptr)d);
+    for(const uint64_t h : x.laterHost) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+    x.laterDev.clear();
+    x.laterHost.clear();
+    // (a slot no call holds has finished its GPU work: slots are given back once it has, or set aside)
+    for(auto &s : x.slots){
+        if(s->busy || s->lost || s->dead) continue;
+        for(CUdeviceptr* p : {&s->comp, &s->dec, &s->temp, &s->work}) if(*p){ a->cuMemFree(*p); *p = 0; }
+        if(s->host){ a->cuMemFreeHost(s->host); s->host = nullptr; }
+        s->compBytes = s->decBytes = s->tempBytes = s->workBytes = s->hostBytes = 0;
+    }
+    for(auto &s : x.writeSlots){
+        if(s->busy || s->lost || s->dead) continue;
+        for(CUdeviceptr* p : {&s->in, &s->out, &s->temp, &s->work, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }
+        for(uint8_t** p : {&s->host, &s->tab, &s->res}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
+        std::free(s->enc);
+        s->enc = nullptr;
+        s->inBytes = s->outBytes = s->tempBytes = s->workBytes = s->packedBytes = 0;
+        s->hostBytes = s->tabBytes = s->resBytes = s->encBytes = 0;
+    }
 }
+}  // namespace
 
 void releaseBuffers(const Api* a){
+    // (back at once while another GPU read or write is under way, before taking any lock: it may hold the lock of a
+    // context whose frees wait for its GPU work)
+    if(callsInFlight.load() > 0) return;
     std::lock_guard<std::mutex> g(ctxMutex);
-    // (nothing freed while set-aside work may still run anywhere: a free can wait for the GPU's work)
-    {
-        std::lock_guard<std::mutex> gs(slotMutex);
-        for(auto &x : ctxs){
-            if(x->stale || !stillValid(a, *x)) continue;
-            CtxScope scope(a, x->ctx);
-            if(pendingIn(a, *x)) return;
-        }
-    }
+    // (nothing freed, and back at once, while the work of a set-aside slot may still run in any context, or a GPU read
+    // or write has started meanwhile: a free waits for the GPU's work, theirs too, which may be stuck. A call that
+    // starts now waits for ctxMutex in context(); every context's lock is held to the end, released on every path, so
+    // that no call takes or sets aside a slot in between: a call takes one context's lock at a time, and never
+    // ctxMutex under it.)
+    if(callsInFlight.load() > 0 || lostWorkAnywhere(a)) return;
+    struct AllLocked {
+        AllLocked(){ for(auto &x : ctxs) x->m.lock(); }
+        ~AllLocked(){ for(auto &x : ctxs) x->m.unlock(); }
+    } locked;
     for(auto &x : ctxs){
-        if(x->stale || !stillValid(a, *x)) continue;
+        if(x->stale || !stillValid(a, *x) || lostSlots.load() > 0) continue;
         CtxScope scope(a, x->ctx);
-        std::lock_guard<std::mutex> gs(slotMutex);
-        // (a slot no call holds has finished its GPU work: slots are given back once it has, or marked lost)
-        for(auto &s : x->slots){
-            if(s->busy || s->lost) continue;
-            for(CUdeviceptr* p : {&s->comp, &s->dec, &s->temp, &s->work}) if(*p){ a->cuMemFree(*p); *p = 0; }
-            if(s->host){ a->cuMemFreeHost(s->host); s->host = nullptr; }
-            s->compBytes = s->decBytes = s->tempBytes = s->workBytes = s->hostBytes = 0;
-        }
-        for(auto &s : x->writeSlots){
-            if(s->busy || s->lost) continue;
-            for(CUdeviceptr* p : {&s->in, &s->out, &s->temp, &s->work, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }
-            for(uint8_t** p : {&s->host, &s->tab, &s->res}) if(*p){ a->cuMemFreeHost(*p); *p = nullptr; }
-            std::free(s->enc);
-            s->enc = nullptr;
-            s->inBytes = s->outBytes = s->tempBytes = s->workBytes = s->packedBytes = 0;
-            s->hostBytes = s->tabBytes = s->resBytes = s->encBytes = 0;
+        freeIdle(a, *x);
+    }
+}
+
+uint64_t keptPinnedCap(){
+    static const uint64_t cap = envNumber("CPPTIFF_GPU_KEEP_MB", 1024, (uint64_t)1 << 30) << 20;
+    return cap;
+}
+
+void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned){
+    std::unique_lock<std::mutex> g(ctxMutex);
+    std::lock_guard<std::mutex> gc(c.m);
+    // (a context found reset: its buffers went with it, and their addresses may be new allocations')
+    if(c.stale){
+        dev.clear();
+        host.clear();
+        return;
+    }
+    if(lostSlots.load() > 0 || callsInFlight.load() > 1){
+        c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
+        c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
+        dev.clear();
+        host.clear();
+        return;
+    }
+    dev.insert(dev.end(), c.laterDev.begin(), c.laterDev.end());
+    host.insert(host.end(), c.laterHost.begin(), c.laterHost.end());
+    c.laterDev.clear();
+    c.laterHost.clear();
+    if(trimPinned){
+        for(auto &s : c.slots){
+            if(s->busy || s->lost || s->dead || !s->host || s->hostBytes <= keptPinnedCap()/2) continue;
+            host.push_back((uint64_t)(uintptr_t)s->host);
+            s->host = nullptr;
+            s->hostBytes = 0;
         }
     }
+    // (the frees under c's lock alone: they wait for c's GPU work, and calls on other GPUs go on)
+    g.unlock();
+    for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+    for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+    dev.clear();
+    host.clear();
+}
+
+void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later){
+    if(need <= have) return;
+    if(p) later.push_back((uint64_t)p);
+    p = 0;
+    have = 0;
+    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
+    ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
+    have = n;
+}
+
+void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep){
+    if(need <= have) return;
+    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
+    void* q = nullptr;
+    ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
+    if(keep && p) std::memcpy(q, p, std::min(keep, have));
+    if(p) later.push_back((uint64_t)(uintptr_t)p);
+    p = static_cast<uint8_t*>(q);
+    have = n;
 }
 
 std::string timeoutText(const char* what, double timeout){
@@ -230,14 +369,21 @@ bool saysWorkMayRun(const std::string &message){
            message.find("its work may still read the data") != std::string::npos;
 }
 
-void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after){
+void waitForAll(const Api* a, const CUevent* ev, size_t n, double timeout, const char* what, CUevent after){
     auto t0 = std::chrono::steady_clock::now();
     bool started = after == nullptr;
+    size_t done = 0;
     for(;;){
-        const CUresult r = a->cuEventQuery(ev);
-        if(r == 0) return;
-        // (a CUDA error, not the clock: whether the work has ended is not known)
-        if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
+        // (the events in order: each one's work is waited for once those before it are done)
+        while(done < n){
+            if(!ev[done]){ done++; continue; }
+            const CUresult r = a->cuEventQuery(ev[done]);
+            if(r == 0){ done++; continue; }
+            // (a CUDA error, not the clock: whether the work has ended is not known)
+            if(r != 600 /* CUDA_ERROR_NOT_READY */) throw Fail(unconfirmedText(what, errorText(a, r)));
+            break;
+        }
+        if(done == n) return;
         // (the clock starts once the caller's work before the call is done: only the call's own work is timed)
         if(!started){
             const CUresult q = a->cuEventQuery(after);
@@ -248,6 +394,10 @@ void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent
             throw Fail(timeoutText(what, timeout));
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+}
+
+void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after){
+    waitForAll(a, &ev, 1, timeout, what, after);
 }
 
 void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, unsigned by, CUstream s, void** args){
@@ -274,7 +424,9 @@ double gpuTimeout(double dflt){
     char* end = nullptr;
     const double v = std::strtod(e, &end);
     if(end == e || *end || !(v >= 0) || v > 1e9){
-        std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
+        // (once a process: a call reads it each time)
+        static std::atomic<bool> warned{false};
+        if(!warned.exchange(true)) std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
         return dflt;
     }
     return v;
@@ -317,28 +469,6 @@ void testFailure(const char* where, uint64_t n){
     const size_t k = std::strlen(where);
     if(std::strncmp(e, where, k) || e[k] != ':') return;
     if(std::strtoull(e + k + 1, nullptr, 10) == n) throw Fail(std::string("a failure for tests (CPPTIFF_GPU_TEST_FAIL=")+e+")");
-}
-
-void growDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need){
-    if(need <= have) return;
-    if(p) a->cuMemFree(p);
-    p = 0;
-    have = 0;
-    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
-    ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
-    have = n;
-}
-
-void growPinned(const Api* a, uint8_t* &p, size_t &have, const size_t need){
-    if(need <= have) return;
-    if(p) a->cuMemFreeHost(p);
-    p = nullptr;
-    have = 0;
-    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
-    void* q = nullptr;
-    ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
-    p = static_cast<uint8_t*>(q);
-    have = n;
 }
 
 CUcontext memoryContext(const Api* a, const void* p){

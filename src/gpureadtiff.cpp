@@ -683,6 +683,8 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         errString = "GPU reads cannot run here: "+why;
         return 1;
     }
+    // (under way until it returns: see freeOrKeep and releaseBuffers)
+    const CallInFlight inFlight;
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
@@ -697,9 +699,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
     double tInfo = 0, tPlan = 0, tFill = 0, tWait = 0, tCpu = 0;
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
     size_t nParts = 0;
-    // (set when GPU work of the call's may still be running as it returns: its error then says so first)
-    // (why GPU work of the call's may still run as it returns, when it may: its error then says so first)
+    // (why GPU work of the call's may still run as it returns, when it may: its error then says so first; lostAny says
+    // so even where the text could not be made, as for want of host memory)
     std::string lostWhy;
+    bool lostAny = false;
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -707,10 +710,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         for(const auto &r : reads)
             if(memoryContext(a, r.out) != ctx) throw Fail("the reads' outputs are on more than one GPU (CUDA context)");
         CtxScope scope(a, ctx);
+        // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
+        // allocates, frees or queues anything, which could wait for that work; it queued nothing, so its outputs are
+        // untouched)
         Ctx &c = context(a, ctx);
-        // (an earlier call's work that timed out still running: this call fails at once, before it allocates, frees or
-        // queues anything, which could wait for that work; it queued nothing, so its outputs are untouched)
-        if(lostWorkPending(a, c)) throw Fail(lostWorkText);
 
         // What each file is, and its slices
         auto t0 = std::chrono::steady_clock::now();
@@ -824,33 +827,58 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         ck(a, a->cuEventCreate(&callerDone, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         struct EventGone { const Api* a; CUevent e; ~EventGone(){ a->cuEventDestroy(e); } } callerGone{a, callerDone};
         Slot* slots[2] = {&takeSlot(c), &takeSlot(c)};
+        // (whether part work went on each slot's stream in this call, and whether that work timed out or its wait failed;
+        // the buffers the slots outgrew, GPU and pinned host memory, freed as the call ends: see freeOrKeep; whether a
+        // unit is decoded on the host, whose slots' pinned buffers are then kept only up to a cap)
+        bool queuedOn[2] = {false, false}, lostK[2] = {false, false};
+        std::vector<uint64_t> laterDev, laterHost;
+        bool hostRoute = false;
         // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
         // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
-        // on each stream now is waited for (as long as a read waits for the GPU); a slot whose work does not finish then,
-        // or that already timed out, is never reused, and the call's error says so (lostWhy).
+        // on each stream that has part work of the call is waited for (as long as a read waits for the GPU, one limit
+        // for both; a slot with none waits for nothing: its stream holds only the wait for the caller's work); slots
+        // whose work does not finish then, or that already timed out, are set aside (until that work ends, see context)
+        // and the call's error says so (lostWhy). Then the buffers the call outgrew are freed, or kept for later.
         bool ended = false;
         struct Give {
-            const Api* a; Ctx &c; Slot** s; const bool &ended; double timeout; CUevent after; std::string &lostWhy;
+            const Api* a; Ctx &c; Slot** s; const bool &ended; bool* queuedOn; bool* lostK; double timeout; CUevent after;
+            std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute;
             ~Give(){
+                CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++){
                     Slot &sl = *s[k];
-                    if(!ended && !sl.lost && sl.stream && sl.done){
-                        const CUresult r = a->cuEventRecord(sl.done, sl.stream);
-                        if(r){ sl.lost = true; lostWhy = unconfirmedText("read", errorText(a, r)); }
-                        else{
-                            try{ waitFor(a, sl.done, timeout, "read", after); }
-                            catch(const std::exception &e){ sl.lost = true; lostWhy = e.what(); }
-                            catch(...){ sl.lost = true; lostWhy = unconfirmedText("read", "unknown error"); }
-                        }
+                    if(lostK[k] || !sl.done) continue;
+                    if(!ended && queuedOn[k] && sl.stream){
+                        if(a->cuEventRecord(sl.done, sl.stream)) lostK[k] = true;
+                        else wait[k] = sl.done;
                     }
-                    else if(sl.done){
-                        const CUresult r = a->cuEventQuery(sl.done);
-                        if(r){ sl.lost = true; lostWhy = unconfirmedText("read", errorText(a, r)); }
-                    }
-                    giveSlot(c, sl);
+                    else if(a->cuEventQuery(sl.done)) lostK[k] = true;
                 }
+                bool waitFailed = false;
+                std::string waitWhy;
+                if(wait[0] || wait[1]){
+                    try{ waitForAll(a, wait, 2, timeout, "read", after); }
+                    catch(const std::exception &e){
+                        waitFailed = true;
+                        try{ waitWhy = e.what(); } catch(...){}
+                    }
+                    for(int k = 0; k < 2; k++) if(wait[k] && (waitFailed || a->cuEventQuery(wait[k]))) lostK[k] = true;
+                }
+                for(int k = 0; k < 2; k++){
+                    if(lostK[k]){
+                        lostAny = true;
+                        setAside(a, c, *s[k]);
+                    }
+                    else giveSlot(c, *s[k]);
+                }
+                if(lostAny && lostWhy.empty()){
+                    try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error"); }
+                    catch(...){}
+                }
+                try{ freeOrKeep(a, c, dev, host, hostRoute); }
+                catch(...){}
             }
-        } give{a, c, slots, ended, timeout, callerDone, lostWhy};
+        } give{a, c, slots, ended, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
@@ -872,7 +900,12 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             Slot &sl = *slots[k];
             const auto tw = std::chrono::steady_clock::now();
             try{ waitFor(a, sl.done, timeout, "read", callerDone); }
-            catch(...){ sl.lost = true; throw; }
+            catch(const std::exception &e){
+                lostK[k] = true;
+                lostAny = true;
+                lostWhy = e.what();
+                throw;
+            }
             tWait += secondsSince(tw);
             const uint32_t bad = reinterpret_cast<const uint32_t*>(sl.small)[0];
             if(bad){
@@ -890,7 +923,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             Slot &sl = *slots[k];
             Part &p = parts[pi];
             layOut(units, p, c);
-            growPinned(a, sl.host, sl.hostBytes, p.staging);
+            growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
             uint8_t* host = sl.host;
 
             // The stored bytes read, and the units the GPU does not decode decoded, by the host's threads, a thread a
@@ -923,6 +956,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             }
             bool decodes = false;
             for(size_t i = p.begin; i < p.end && !decodes; i++) decodes = units[i].how == Host;
+            hostRoute = hostRoute || decodes;
             const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)tasks.size()/(4*(int64_t)threads));
             #pragma omp parallel for num_threads(threads) schedule(dynamic, run)
             for(int64_t ti = 0; ti < (int64_t)tasks.size(); ti++){
@@ -960,8 +994,8 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             tFill += secondsSince(tf);
 
             // The tables: the units (by element size), the predictor's list, nvCOMP's arrays
-            growDevice(a, sl.comp, sl.compBytes, p.staging);
-            growDevice(a, sl.dec, sl.decBytes, std::max<uint64_t>(p.decoded, 16));
+            growDeviceLater(a, sl.comp, sl.compBytes, p.staging, laterDev);
+            growDeviceLater(a, sl.dec, sl.decBytes, std::max<uint64_t>(p.decoded, 16), laterDev);
             // (streams of reads read on the CPU instead left out of nvCOMP's arrays)
             uint32_t nActive[NKinds] = {0, 0, 0};
             for(size_t i = p.begin; i < p.end; i++){
@@ -973,7 +1007,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             }
             const uint32_t nCodecStreams = nActive[Zstd] + nActive[Deflate] + nActive[LzwKind];
             const uint64_t workNeed = 64 + alignUp((uint64_t)nCodecStreams*8, 64) + alignUp((uint64_t)nCodecStreams*4, 64);
-            growDevice(a, sl.work, sl.workBytes, workNeed);
+            growDeviceLater(a, sl.work, sl.workBytes, workNeed, laterDev);
             Unit* table = reinterpret_cast<Unit*>(host + p.unitsAt);
             uint32_t* list = reinterpret_cast<uint32_t*>(host + p.listAt);
             uint64_t* arr = reinterpret_cast<uint64_t*>(host + p.arraysAt);
@@ -1009,6 +1043,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 
             // The GPU's work: the copy, the decompression and its check, the predictor, the placing (on the slot's stream)
             const CUstream ss = sl.stream;
+            queuedOn[k] = true;
             ck(a, a->cuMemcpyHtoDAsync(sl.comp, host, p.staging, ss), "cuMemcpyHtoDAsync");
             const CUdeviceptr checkAt = sl.work, gotAt = sl.work + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
             ck(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
@@ -1022,7 +1057,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                 const int tr = a->tempSize6[codec] ? a->tempSize6[codec](n, p.maxChunk[codec], o, &temp, p.total[codec], ss)
                                                    : a->tempSize5[codec](n, p.maxChunk[codec], o, &temp, p.total[codec]);
                 if(tr) throw Fail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
-                growDevice(a, sl.temp, sl.tempBytes, std::max<size_t>(temp, 16));
+                growDeviceLater(a, sl.temp, sl.tempBytes, std::max<size_t>(temp, 16), laterDev);
                 const CUdeviceptr arrays = sl.comp + p.arraysAt;
                 const int dr = a->decompressAsync[codec](
                     reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
@@ -1119,6 +1154,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         errString = std::string("GPU read: ")+e.what();
     }
     // (GPU work that may still write into the outputs: said first, whatever the error was)
-    if(!lostWhy.empty() && !saysWorkMayRun(errString)) errString = lostWhy+": "+errString;
+    if(lostAny && !saysWorkMayRun(errString)){
+        try{ errString = (lostWhy.empty() ? unconfirmedText("read", "unknown error") : lostWhy)+": "+errString; }
+        catch(...){ errString = "could not confirm that the GPU finished this read; its work may still write into out"; }
+    }
     return 1;
 }

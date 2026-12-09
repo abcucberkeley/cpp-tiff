@@ -26,7 +26,8 @@ void ck(const Api* a, CUresult r, const char* what);
 // A part of a GPU read's reusable buffers
 struct Slot {
     bool busy = false;
-    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPending sees it ended)
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
+    bool dead = false;               // (its stream could not be queried, or its context was reset: never used again)
     uint8_t* host = nullptr;         // pinned staging: stored bytes, units decoded on the host, tables
     size_t hostBytes = 0;
     uint8_t* small = nullptr;        // pinned: the decompression check's results
@@ -39,7 +40,8 @@ struct Slot {
 // A part of a GPU write's reusable buffers
 struct WriteSlot {
     bool busy = false;
-    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPending sees it ended)
+    bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
+    bool dead = false;               // (as Slot's)
     CUstream lostAlsoOn = nullptr;   // (set aside for another slot's work, on that slot's stream, which uses its buffers)
     CUdeviceptr in = 0, out = 0, temp = 0, work = 0, packed = 0;   // gathered strips, nvCOMP's output and temporary
     size_t inBytes = 0, outBytes = 0, tempBytes = 0, workBytes = 0, packedBytes = 0;   // memory, tables, packed output
@@ -74,38 +76,92 @@ struct Ctx {
     int sms = 1;
     NvcompAlignments align[NCodecs];   // (nvCOMP's, set once nvCOMP is loaded: alignsSet)
     bool alignsSet = false;
+    // (its slots, taken, given back and set aside under it; held by the frees at a call's end, see freeOrKeep)
+    std::mutex m;
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
+    // (buffers calls outgrew while a slot was set aside somewhere or another call was under way, GPU and pinned host
+    // memory: freed once neither is so, see freeOrKeep)
+    std::vector<uint64_t> laterDev, laterHost;
 };
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset); c
-// must be current
+// must be current. First, under the contexts' lock, fails (Fail(lostWorkText)) while the work of a slot set aside may
+// still run in any context of the process (lostWorkAnywhere): every GPU read and write calls it before any allocation,
+// free or queued work, since a free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that
+// work may never end.
 Ctx& context(const Api* a, CUcontext c);
 
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
 void setAlignments(const Api* a, Ctx &c);
 
-// Frees the buffers of every context's slots that no read or write is using (gpuReleaseTiffBuffers); frees nothing, and
-// returns at once, while the work of a slot set aside is still running in any context (a free could wait for it)
+// Frees the buffers of every context's slots that no read or write is using, and those calls outgrew
+// (gpuReleaseTiffBuffers); frees nothing, and returns at once, while another GPU read or write is under way (before
+// taking any lock) or the work of a slot set aside may still run in any context (a free could wait for it). Holds
+// every context's lock from its check to its last free, so that no call takes or sets aside a slot in between.
 void releaseBuffers(const Api* a);
 
-// Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or running in c: such a call's
-// slots whose work has ended (their streams idle) are put back to use first. Waits for nothing (cuStreamQuery).
-bool lostWorkPending(const Api* a, Ctx &c);
-
-// The error of a call made while lostWorkPending
+// The error of a call made while set-aside work may still run
 extern const char* const lostWorkText;
 
-// A slot of the context, free until given back
+// A slot of the context, free until given back or set aside (under c.m): never one set aside or dead
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
 WriteSlot& takeWriteSlot(Ctx &c);
 void giveWriteSlot(Ctx &c, WriteSlot &s);
 
+// Sets a slot aside whose GPU work, on its stream (a write slot's also on alsoOn, the other slot's stream, whose work
+// uses its buffers), may still run, and gives it back, both under c.m: no call takes it, and every GPU read and write
+// fails at once until that work has ended (see context), however long it runs. A slot of a context found reset is dead
+// instead: its work went with the reset.
+void setAside(const Api* a, Ctx &c, Slot &s);
+void setAside(const Api* a, Ctx &c, WriteSlot &s, CUstream alsoOn = nullptr);
+
+// (under c.m, c current) Whether GPU work of an earlier call that timed out (a slot set aside) is still queued or
+// running in c: its slots whose work has ended (their streams idle) are put back to use first, their buffers kept. A
+// slot whose stream query fails with an error of a stream capture (900-907) counts as running; with any other error (a
+// sticky error of the context) it is dead: no longer counted, so that it holds up nothing, and never used again.
+// Waits for nothing (cuStreamQuery).
+bool lostWorkPendingLocked(const Api* a, Ctx &c);
+
+// The slots set aside in every context (whose work may still run), and the GPU reads and writes under way
+int lostSlotCount();
+int callsInFlightCount();
+
+// A GPU read or write under way, from its start to its end (see freeOrKeep, releaseBuffers)
+struct CallInFlight {
+    CallInFlight();
+    ~CallInFlight();
+    CallInFlight(const CallInFlight&) = delete;
+    CallInFlight& operator=(const CallInFlight&) = delete;
+};
+
+// A buffer of a call's slot grown to at least need bytes (GPU memory, pinned host memory; the pinned one keeping its
+// first keep bytes): the one it outgrew is not freed now but put in later, which freeOrKeep frees once the call's GPU
+// work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end
+void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later);
+void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
+                     const size_t keep = 0);
+
+// At a call's end (c current), once its GPU work has ended or its slots are set aside: the buffers it let go (dev,
+// host) freed, with those c kept before, unless a slot is set aside anywhere or another call is under way (a free waits
+// for the GPU's work, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends
+// alone with none set aside, or by releaseBuffers). The check is made under the contexts' lock, which every call takes
+// in context() before any of its GPU work, and c's lock, which is held through the frees, so that a call in c that
+// starts meanwhile waits for a slot until they are done, while calls on other GPUs go on (the contexts' lock is let go
+// before the frees). trimPinned (a read decoded on the host): also the pinned buffers above half of keptPinnedCap() of
+// every idle slot of c, its own and those overlapping reads left, when the frees are made now.
+void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false);
+
+// The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
+// it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once), 1024 by default.
+uint64_t keptPinnedCap();
+
 // Waits for the GPU's work up to ev, failing after timeout seconds (0: no limit) with timeoutText; with after, the
 // clock starts once after has completed (the caller's work queued before the call: only the call's own work is timed).
-// what: "read" or "write".
+// what: "read" or "write". waitForAll: every one of ev[0..n) (null ones left out), with one clock for all of them.
 void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent after = nullptr);
+void waitForAll(const Api* a, const CUevent* ev, size_t n, double timeout, const char* what, CUevent after = nullptr);
 
 // The error of a read or write ("read", "write") whose GPU work did not finish within timeout seconds: it starts with
 // "the GPU did not finish this <what> within CPPTIFF_GPU_TIMEOUT (<timeout> s); its work may still write into out" (a
@@ -120,8 +176,9 @@ std::string unconfirmedText(const char* what, const std::string &cudaError);
 // Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
 bool saysWorkMayRun(const std::string &message);
 
-// The seconds a GPU read or write waits for the GPU before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt when it
-// is unset or empty, and also, with a warning, when it is not a number of seconds of 0 or more
+// The seconds a GPU read or write waits for its own GPU work before it fails: CPPTIFF_GPU_TIMEOUT (0: no limit), or dflt
+// when it is unset or empty, and also when it is not a number of seconds of 0 or more (said once in a process on
+// stderr)
 double gpuTimeout(double dflt);
 
 // Launches f on a grid of gx x gy blocks of bx x by threads on stream s
@@ -130,12 +187,6 @@ void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, u
 // The environment variable name as a whole number of at most most (dflt when unset or empty, and also, with a warning,
 // when it is not a whole number of 0 or more; most when it is more)
 uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most = ~0ull);
-
-// GPU memory of at least need bytes in p (have of them), its contents not kept
-void growDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need);
-
-// Pinned host memory of at least need bytes in p (have of them), its contents not kept
-void growPinned(const Api* a, uint8_t* &p, size_t &have, const size_t need);
 
 // The CUDA context GPU memory belongs to: the one it was allocated in, or for memory that belongs to none
 // (CUDA's virtual memory API or a stream-ordered pool, as PyTorch's expandable segments and CuPy's async pool
