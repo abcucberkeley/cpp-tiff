@@ -18,6 +18,9 @@ static inline const char* mexErrorId(const std::string &err, const char* other){
 }
 
 static inline void mexWarnNoNvcompOnce(){
+    // (once warned, or found warned, in this load of the MEX file: not asked again)
+    static bool done = false;
+    if(done) return;
     std::string version, why;
     if(gpuTiffNvcompVersion(version, why, false) || why.empty()) return;
     static const char* const key = "cpptiffNoNvcompWarned";
@@ -32,6 +35,7 @@ static inline void mexWarnNoNvcompOnce(){
     }
     mxDestroyArray(in[0]);
     mxDestroyArray(in[1]);
+    done = true;
     if(warned) return;
     mexWarnMsgIdAndTxt("tiff:noNvcomp", "nvCOMP is not available (%s), so GPU reads and writes of zstd and deflate files "
                        "decode and encode them on the CPU, which can be much slower", why.c_str());

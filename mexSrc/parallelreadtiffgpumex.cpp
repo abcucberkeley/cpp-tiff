@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 #include "mex.h"
 #include "gpu/mxGPUArray.h"
 #include "../src/gpureadtiff.h"
@@ -78,6 +79,16 @@ void mexFunction(int nlhs, mxArray *plhs[],
         startSlice = (uint64_t)first - 1;
         z = (uint64_t)last - startSlice;
         zRange = {startSlice, startSlice + z};
+    }
+
+    // (an ImageJ stack whose slices cannot all be in the file, as a damaged images= count claims: the reader's error,
+    // before a gpuArray of that size is made for it, which failed for want of GPU memory instead)
+    if(info.imageJ){
+        uint64_t need = 0;
+        struct stat st;
+        if(__builtin_mul_overflow(info.x, info.y, &need) || __builtin_mul_overflow(need, info.samples*(info.bits/8), &need) ||
+           __builtin_mul_overflow(need, startSlice + z, &need) || (stat(fileName, &st) == 0 && need > (uint64_t)st.st_size))
+            mexErrMsgIdAndTxt("tiff:tiffError","File \"%s\" ends before its image data does",fileName);
     }
 
     // MATLAB's layout: (y, x, z), or (y, x, c, z) for color

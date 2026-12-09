@@ -304,7 +304,12 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             if(envOn("CPPTIFF_GPU_WRITE_HOST")) hostWhy = "CPPTIFF_GPU_WRITE_HOST is set";
             // (and that it runs on this GPU: a CUDA 13 build does not on a Volta one)
             else if(!nvcomp(a, &nvWhy) || !nvcompRunsOn(a, c.cc, nvWhy)){ hostWhy = "nvCOMP is not available ("+nvWhy+")"; forWantOfNvcomp = true; }
-            else if(!a->compressAsync[Zstd]){ hostWhy = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd"; forWantOfNvcomp = true; }
+            else if(!a->compressAsync[Zstd]){
+                // (said once on stderr, and to MATLAB, as for an nvCOMP not found)
+                nvWhy = "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not compress zstd";
+                hostWhy = "nvCOMP is not available ("+nvWhy+")";
+                forWantOfNvcomp = true;
+            }
             else if(g.rowBytes > zstdMaxStream) hostWhy = "a row is more than nvCOMP compresses in one zstd frame";
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
             if(!hostWhy.empty()){

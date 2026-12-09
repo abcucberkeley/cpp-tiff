@@ -4,6 +4,7 @@
 #ifndef CPPTIFF_GPUCOMMON_H
 #define CPPTIFF_GPUCOMMON_H
 #include <cstdint>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -85,6 +86,9 @@ struct Ctx {
     bool alignsSet = false;
     // (its slots, taken, given back and set aside under it; held by the frees at a call's end, see freeOrKeep)
     std::mutex m;
+    // (its slots set aside, changed under m: a context with none is not asked, nor its lock taken, by the check every
+    // call makes first, which another call's frees under m would otherwise hold up)
+    std::atomic<int> lostCount{0};
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
     // (buffers calls outgrew while a slot was set aside somewhere or another call was under way, GPU and pinned host

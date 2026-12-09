@@ -643,7 +643,7 @@ bool gpuReadTiffAvailable(std::string &why){
         if(a->cuDeviceGet(&dev, i)) continue;
         const int cc = computeCapability(a, dev);
         if(cc == 0 || cc >= 70) return true;
-        oldest = cc;
+        oldest = oldest ? std::min(oldest, cc) : cc;
     }
     why = oldGpuText(oldest);
     return false;
@@ -863,7 +863,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         CUevent callerDone = nullptr;
         ck(a, a->cuEventCreate(&callerDone, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         struct EventGone { const Api* a; CUevent e; ~EventGone(){ a->cuEventDestroy(e); } } callerGone{a, callerDone};
-        Slot* slots[2] = {&takeSlot(c), &takeSlot(c)};
+        Slot* slots[2] = {&takeSlot(c), nullptr};
+        // (the first given back if taking the second fails)
+        try{ slots[1] = &takeSlot(c); }
+        catch(...){ giveSlot(c, *slots[0]); throw; }
         // (whether part work went on each slot's stream in this call, and whether that work timed out or its wait failed;
         // the buffers the slots outgrew, GPU and pinned host memory, freed as the call ends: see freeOrKeep; whether a
         // unit is decoded on the host, whose slots' pinned buffers are then kept only up to a cap)

@@ -2,8 +2,17 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <cstdlib>
-#include <filesystem>
-#include <system_error>
+#include <sys/stat.h>
+#include <sys/types.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <string>
 #include <tuple>
 #include <utility>
@@ -300,15 +309,22 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
             r = a*b;
             return true;
         };
-        uint64_t need = 0;
-        std::error_code ec;
+        uint64_t need = 0, size = 0;
+        bool sized = false;
 #ifdef _WIN32
-        const uint64_t size = std::filesystem::file_size(std::filesystem::u8path(fileName), ec);
+        // (the name is UTF-8: as wide characters for the file system)
+        const int n = MultiByteToWideChar(CP_UTF8, 0, fileName.c_str(), -1, nullptr, 0);
+        if(n > 0){
+            std::wstring w((size_t)n, L'\0');
+            struct _stat64 st;
+            if(MultiByteToWideChar(CP_UTF8, 0, fileName.c_str(), -1, &w[0], n) > 0 && !_wstat64(w.c_str(), &st)){ size = (uint64_t)st.st_size; sized = true; }
+        }
 #else
-        const uint64_t size = std::filesystem::file_size(std::filesystem::path(fileName), ec);
+        struct stat st;
+        if(!stat(fileName.c_str(), &st)){ size = (uint64_t)st.st_size; sized = true; }
 #endif
         if(!times(tinfo.x, tinfo.y, need) || !times(need, tinfo.samples*(tinfo.bits/8), need) || !times(need, end, need) ||
-           (!ec && need > size))
+           (sized && need > size))
             raiseRuntimeError("File \"" + fileName + "\" ends before its image data does");
     }
     std::vector<uint64_t> shape;

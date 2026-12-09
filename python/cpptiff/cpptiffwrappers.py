@@ -138,7 +138,8 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     nvCOMP errors, and others: see GpuError) raise cpptiff.GpuError, whose
     work_may_still_run says whether out may still be written. cpp-tiff keeps a reference to such outs itself (gpu=True's
     too), for the life of the process. That work runs on cpp-tiff's own streams
-    (the read queues nothing on stream but an event). Until it ends, GPU reads
+    (the read queues nothing on stream but an event, and for a file read on the
+    CPU instead, its copy, which the read waits for with no limit). Until it ends, GPU reads
     and writes begun after the read returned fail at once with "the GPU is still
     running the work of an earlier call that timed out, ..." (they touch no GPU
     memory), and then work again; reads and writes already under way in other
@@ -554,12 +555,12 @@ def gpu_nvcomp_version():
 def gpu_release_buffers():
     """Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it keep for the next
     call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory.
-    The next GPU read or write makes new ones. Buffers of reads and writes running in other threads are left to them.
-    Buffers set aside after a read or write whose GPU work may still run (an error saying "its work may still write
-    into out" or "its work may still read the data") are not freed but used again once that work ends; while it runs,
-    or while another GPU read or write is under way in another thread, this frees nothing and returns at once (a free
-    could wait for that work); a GPU call that starts while it frees waits for it. The arrays cpp-tiff made for such a call
-    (gpu=True's, and the copies a write makes) stay allocated for the life of the process."""
+    The next GPU read or write makes new ones. While another GPU read or write is under way in another thread, this
+    frees nothing and returns at once (a free could wait for that call's GPU work). Buffers set aside after a read or
+    write whose GPU work may still run (an error saying "its work may still write into out" or "its work may still read
+    the data") are not freed but used again once that work ends; while it runs, this frees nothing and returns at once
+    too. A GPU call that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs,
+    the data of a write and the copies a write makes) stay allocated for the life of the process."""
     pybind11_gpu_release_buffers()
 
 

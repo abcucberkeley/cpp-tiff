@@ -35,13 +35,16 @@
 // call is under way or the work of a call that timed out may run (they are kept for later then); each of a read's
 // waits has a limit of its own, the host's work between them is not timed, and after an error the read waits for its
 // GPU work once more, up to the limit); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
-// two pinned staging buffers for the next read only up to half of this many MB, 1024 by default; bigger ones are
-// let go when it ends with no other GPU call under way); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
+// two pinned staging buffers for the next read only up to half of this many MB, fractions taken, by default 1024 or an
+// eighth of the memory the process may use, whichever is less, as cpp-zarr's CPPZARR_KEEP_MB; bigger ones are let go
+// when it ends with no other GPU call under way and no slot set aside, and kept otherwise); CPPTIFF_GPU_PART_MAX_MB (a
+// read goes to the GPU in parts of at most this many MB of
 // stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
-// decoded on the host for want of nvCOMP, not found, refused or turned off, fails instead; reads that go to the
+// decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression or not running
+// on this GPU or under this driver (a CUDA 13 build), fails instead; reads that go to the
 // CPU for other reasons, such as damaged data, still do); CPPTIFF_NVCOMP=0 (nvCOMP is not loaded even where it is
 // installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
 // value means on).
@@ -110,7 +113,8 @@ struct GpuTiffRead {
 // "its work may still write into out" (match on that), after "the GPU did not finish this read within
 // CPPTIFF_GPU_TIMEOUT (<n> s)" or "could not confirm that the GPU finished this read (<CUDA error>)", and the
 // outputs must be kept alive and not reused (the read's buffers are set aside).
-// The read's GPU work runs on the library's own streams: it queues nothing on stream but an event, so the caller's
+// The read's GPU work runs on the library's own streams: it queues nothing on stream but an event (and the copy of a
+// file the GPU path does not take, read on the CPU, which the read then waits for, without a time limit), so the caller's
 // other work there goes on. After such an error, GPU reads and writes on any GPU of the process begun after it returned
 // fail at once with "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes
 // cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)", touching no GPU memory, until that work ends; then they work

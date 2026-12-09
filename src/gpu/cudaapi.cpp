@@ -140,6 +140,7 @@ bool loadDriver(Api &a, std::string &why){
               get(lib, a.cuEventElapsedTime, "cuEventElapsedTime");
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
     if(ok && !get(lib, a.cuDeviceGetCount, "cuDeviceGetCount")) a.cuDeviceGetCount = nullptr;
+    if(ok && !get(lib, a.cuModuleUnload, "cuModuleUnload")) a.cuModuleUnload = nullptr;
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-tiff needs: it may be too old";
         return false;

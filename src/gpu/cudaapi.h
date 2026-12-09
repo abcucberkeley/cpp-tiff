@@ -72,6 +72,7 @@ struct Api {
     CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent);
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
     CUresult (*cuDeviceGetCount)(int*);              // (null when the driver lacks it)
+    CUresult (*cuModuleUnload)(CUmodule);            // (null when the driver lacks it)
     // nvCOMP, per codec (null for one the loaded nvCOMP does not have)
     int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
                                     void* const*, NvcompOpts, int*, void*);

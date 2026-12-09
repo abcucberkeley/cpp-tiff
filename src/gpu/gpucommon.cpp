@@ -8,9 +8,25 @@
 #include "kernels_ptx.h"
 #include <atomic>
 #include <new>
+#include <limits>
+#include <string>
+#include <vector>
 #if !defined(_WIN32)
 #include <pthread.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/resource.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace ctcuda {
@@ -21,6 +37,8 @@ std::mutex ctxMutex;
 std::vector<std::unique_ptr<Ctx>> ctxs;
 // (the slots set aside in every context, changed under their context's lock; the GPU reads and writes under way)
 std::atomic<int> lostSlots{0};
+// (the contexts whose kernels could not be loaded, and why: not tried again, under ctxMutex)
+std::vector<std::pair<CUcontext, std::string>> failedCtxs;
 std::atomic<int> callsInFlight{0};
 // (each device's primary context, retained once)
 std::mutex primaryMutex;
@@ -30,13 +48,13 @@ std::map<int, CUcontext> primary;
 // as cuInit, which nvidia-modprobe runs from where the device files are missing, while a lock here is held around the
 // call, and the fork handler would wait for it forever). Their tables are left as they were: in a child of a parent
 // that loaded the driver, CUDA cannot be used and api() refuses every GPU call before they are reached; in a child of
-// one that did not, they were never taken.
+// one that did not, they were never taken. (The contexts' own locks are left alone: a child that can use CUDA has no
+// context in the table, and walking the table could meet it half grown by another thread of the parent.)
 #if !defined(_WIN32)
 struct UnlockInChild {
     UnlockInChild(){
         pthread_atfork(nullptr, nullptr, [](){
             new (&ctxMutex) std::mutex();
-            for(auto &x : ctxs) new (&x->m) std::mutex();
             new (&primaryMutex) std::mutex();
         });
     }
@@ -62,8 +80,8 @@ static bool stillValid(const Api* a, const Ctx &x){
 static void markStale(Ctx &x){
     std::lock_guard<std::mutex> g(x.m);
     x.stale = true;
-    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; lostSlots--; }
-    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; lostSlots--; }
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; lostSlots--; x.lostCount--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; lostSlots--; x.lostCount--; }
     x.laterDev.clear();
     x.laterHost.clear();
 }
@@ -74,7 +92,9 @@ static bool lostWorkAnywhere(const Api* a){
     if(lostSlots.load() <= 0) return false;
     bool pending = false;
     for(auto &x : ctxs){
-        if(x->stale) continue;
+        // (a context with no slot set aside: neither asked nor locked, as a call's frees at its end hold its lock while
+        // they wait for its GPU work)
+        if(x->stale || x->lostCount.load() <= 0) continue;
         if(!stillValid(a, *x)){
             markStale(*x);
             continue;
@@ -96,6 +116,7 @@ Ctx& context(const Api* a, CUcontext c){
         if(stillValid(a, *x)) return *x;
         markStale(*x);
     }
+    for(const auto &f : failedCtxs) if(f.first == c) throw GpuFail(f.second);
     std::unique_ptr<Ctx> x(new Ctx());
     x->ctx = c;
     // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
@@ -109,27 +130,39 @@ Ctx& context(const Api* a, CUcontext c){
         a->cuMemFree(x->sentinel);
         x->sentinel = 0;
     }
-    std::string ptx;
-    for(const char* p : cpptiffKernelsPtx) ptx += p;
-    char log[4096] = {0};
-    int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
-    void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
-    const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
-    if(r) throw GpuFail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
-                     "): the NVIDIA driver may be too old");
-    const char* names[4] = {"8", "16", "32", "64"};
-    for(int i = 0; i < 4; i++){
-        ck(a, a->cuModuleGetFunction(&x->placeC[i], x->mod, (std::string("ct_place_c")+names[i]).c_str()), "cuModuleGetFunction");
-        ck(a, a->cuModuleGetFunction(&x->placeF[i], x->mod, (std::string("ct_place_f")+names[i]).c_str()), "cuModuleGetFunction");
+    // (the kernels: where they cannot be loaded, the sentinel and the module are let go, and the reason kept for the
+    // calls after, which fail with it at once)
+    try{
+        std::string ptx;
+        for(const char* p : cpptiffKernelsPtx) ptx += p;
+        char log[4096] = {0};
+        int opts[2] = {5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES */};
+        void* vals[2] = {log, (void*)(uintptr_t)sizeof(log)};
+        const CUresult r = a->cuModuleLoadDataEx(&x->mod, ptx.c_str(), 2, opts, vals);
+        if(r) throw GpuFail("The GPU kernels could not be loaded ("+errorText(a, r)+(log[0] ? ": "+std::string(log) : "")+
+                         "): the NVIDIA driver may be too old");
+        const char* names[4] = {"8", "16", "32", "64"};
+        for(int i = 0; i < 4; i++){
+            ck(a, a->cuModuleGetFunction(&x->placeC[i], x->mod, (std::string("ct_place_c")+names[i]).c_str()), "cuModuleGetFunction");
+            ck(a, a->cuModuleGetFunction(&x->placeF[i], x->mod, (std::string("ct_place_f")+names[i]).c_str()), "cuModuleGetFunction");
+        }
+        ck(a, a->cuModuleGetFunction(&x->unpredict, x->mod, "ct_unpredict"), "cuModuleGetFunction");
+        ck(a, a->cuModuleGetFunction(&x->check, x->mod, "ct_check"), "cuModuleGetFunction");
+        ck(a, a->cuModuleGetFunction(&x->adler, x->mod, "ct_adler"), "cuModuleGetFunction");
+        ck(a, a->cuModuleGetFunction(&x->lzw, x->mod, "ct_lzw"), "cuModuleGetFunction");
+        for(int i = 0; i < 4; i++)
+            ck(a, a->cuModuleGetFunction(&x->gatherF[i], x->mod, (std::string("ct_gather_f")+names[i]).c_str()), "cuModuleGetFunction");
+        ck(a, a->cuModuleGetFunction(&x->scan, x->mod, "ct_scan"), "cuModuleGetFunction");
+        ck(a, a->cuModuleGetFunction(&x->pack, x->mod, "ct_pack"), "cuModuleGetFunction");
     }
-    ck(a, a->cuModuleGetFunction(&x->unpredict, x->mod, "ct_unpredict"), "cuModuleGetFunction");
-    ck(a, a->cuModuleGetFunction(&x->check, x->mod, "ct_check"), "cuModuleGetFunction");
-    ck(a, a->cuModuleGetFunction(&x->adler, x->mod, "ct_adler"), "cuModuleGetFunction");
-    ck(a, a->cuModuleGetFunction(&x->lzw, x->mod, "ct_lzw"), "cuModuleGetFunction");
-    for(int i = 0; i < 4; i++)
-        ck(a, a->cuModuleGetFunction(&x->gatherF[i], x->mod, (std::string("ct_gather_f")+names[i]).c_str()), "cuModuleGetFunction");
-    ck(a, a->cuModuleGetFunction(&x->scan, x->mod, "ct_scan"), "cuModuleGetFunction");
-    ck(a, a->cuModuleGetFunction(&x->pack, x->mod, "ct_pack"), "cuModuleGetFunction");
+    catch(const std::exception &e){
+        if(x->mod && a->cuModuleUnload) a->cuModuleUnload(x->mod);
+        if(x->sentinel) a->cuMemFree(x->sentinel);
+        std::string why = e.what();
+        if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+        failedCtxs.push_back({c, why});
+        throw GpuFail(why);
+    }
     CUdevice dev = 0;
     ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
     a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
@@ -185,6 +218,7 @@ void setAsideLocked(Ctx &c, S &s){
     else if(!s.lost){
         s.lost = true;
         lostSlots++;
+        c.lostCount++;
     }
     s.busy = false;
 }
@@ -193,7 +227,7 @@ void setAsideLocked(Ctx &c, S &s){
 // set aside for the other slot's work that stream, not idle; a slot whose work has ended goes back to use, its buffers
 // kept, and one whose stream cannot be queried is dead
 template <typename S>
-bool stillLost(const Api* a, S &s, CUstream also){
+bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
     if(!s.lost) return false;
     for(CUstream st : {s.stream, also}){
         if(!st) continue;
@@ -208,6 +242,7 @@ bool stillLost(const Api* a, S &s, CUstream also){
     }
     s.lost = false;
     lostSlots--;
+    c.lostCount--;
     return false;
 }
 }  // namespace
@@ -227,9 +262,9 @@ void setAside(const Api* a, Ctx &c, WriteSlot &s, CUstream alsoOn){
 
 bool lostWorkPendingLocked(const Api* a, Ctx &c){
     bool pending = false;
-    for(auto &s : c.slots) if(stillLost(a, *s, nullptr)) pending = true;
+    for(auto &s : c.slots) if(stillLost(a, c, *s, nullptr)) pending = true;
     for(auto &s : c.writeSlots){
-        if(stillLost(a, *s, s->lostAlsoOn)) pending = true;
+        if(stillLost(a, c, *s, s->lostAlsoOn)) pending = true;
         else s->lostAlsoOn = nullptr;
     }
     return pending;
@@ -291,8 +326,87 @@ void releaseBuffers(const Api* a){
     }
 }
 
+namespace {
+#if defined(__linux__)
+// The folders of the process's cgroups for a controller, innermost first (cgroup v1 and v2), as cpp-zarr finds them
+// (read with C's stdio: iostreams would pull much of the C++ runtime's locale code into the library, which links it
+// statically)
+std::vector<std::string> cgroupFolders(const std::string &controller){
+    std::vector<std::string> out;
+    FILE* f = std::fopen("/proc/self/cgroup", "r");
+    if(!f) return out;
+    char buf[4096];
+    while(std::fgets(buf, sizeof buf, f)){
+        std::string line(buf);
+        while(!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        // (hierarchy:controllers:path; v2's controllers are empty)
+        const size_t a = line.find(':');
+        const size_t b = a == std::string::npos ? a : line.find(':', a+1);
+        if(b == std::string::npos) continue;
+        const std::string ctl = line.substr(a+1, b-a-1);
+        std::string base;
+        if(ctl.empty()) base = "/sys/fs/cgroup";
+        else if((","+ctl+",").find(","+controller+",") != std::string::npos) base = "/sys/fs/cgroup/"+controller;
+        else continue;
+        for(std::string path = line.substr(b+1); ; ){
+            out.push_back(base+path);
+            if(path.empty() || path == "/") break;
+            const size_t k = path.find_last_of('/');
+            path = k == 0 || k == std::string::npos ? "/" : path.substr(0, k);
+        }
+    }
+    std::fclose(f);
+    return out;
+}
+// The first number in a file (false for none, or "max")
+bool firstNumber(const std::string &file, double &v){
+    FILE* f = std::fopen(file.c_str(), "r");
+    if(!f) return false;
+    char w[64] = {0};
+    const bool got = std::fscanf(f, "%63s", w) == 1;
+    std::fclose(f);
+    if(!got || !std::strcmp(w, "max")) return false;
+    char* end = nullptr;
+    v = std::strtod(w, &end);
+    return end != w;
+}
+#endif
+// The memory the process may use: the machine's, its cgroup's limit and its address-space limit, the least of them (as
+// cpp-zarr's processMemoryBudget)
+uint64_t memoryBudget(){
+    uint64_t b = std::numeric_limits<uint64_t>::max();
+#if defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    if(pages > 0 && page > 0) b = (uint64_t)pages*(uint64_t)page;
+    double v;
+    for(const std::string &d : cgroupFolders("memory")){
+        // (v2's memory.max; v1's memory.limit_in_bytes, a huge number for no limit)
+        if(firstNumber(d+"/memory.max", v) && v > 0) b = std::min(b, (uint64_t)v);
+        if(firstNumber(d+"/memory.limit_in_bytes", v) && v > 0 && v < 1e18) b = std::min(b, (uint64_t)v);
+    }
+    struct rlimit r;
+    if(getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY) b = std::min(b, (uint64_t)r.rlim_cur);
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if(sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && mem > 0) b = mem;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if(GlobalMemoryStatusEx(&st)) b = (uint64_t)st.ullTotalPhys;
+#endif
+    return b;
+}
+}  // namespace
+
 uint64_t keptPinnedCap(){
-    static const uint64_t cap = envNumber("CPPTIFF_GPU_KEEP_MB", 1024, (uint64_t)1 << 30) << 20;
+    // (CPPTIFF_GPU_KEEP_MB, a number of MB, fractions taken and below 0 meaning 0; by default 1024 MB or an eighth of
+    // the memory the process may use, whichever is less: cpp-zarr's CPPZARR_KEEP_MB's rule)
+    static const uint64_t cap = [](){
+        const char* e = std::getenv("CPPTIFF_GPU_KEEP_MB");
+        if(e && *e) return (uint64_t)std::min(1e18, std::max(0.0, std::atof(e))*(1 << 20));
+        return std::min<uint64_t>(uint64_t(1024) << 20, memoryBudget()/8);
+    }();
     return cap;
 }
 
