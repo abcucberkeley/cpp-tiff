@@ -25,6 +25,10 @@ using namespace ctcuda;
 static const Api* A = nullptr;
 static int total = 0, failures = 0;
 
+static bool haveNv = false;
+static void setEnv(const char* name, const char* value);
+// CPPTIFF_GPU_STRICT=1 (on), or unset; never on without nvCOMP, where zstd writes are compressed on the host
+static void strict(bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); }
 static void setEnv(const char* name, const char* value){
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -193,9 +197,29 @@ int main(int argc, char** argv){
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-    std::printf("GPU writes with %s (nvCOMP %d)\n", A->nvcompPath.c_str(), A->nvcompMajor);
-    // (every zstd write here must be compressed on the GPU, unless a case says otherwise)
-    setEnv("CPPTIFF_GPU_STRICT", "1");
+    haveNv = nvcomp(A, &why);
+    if(haveNv) std::printf("GPU writes with %s (nvCOMP %s)\n", A->nvcompPath.c_str(), A->nvcompVersion.c_str());
+    else{
+        // Without nvCOMP: zstd strips are compressed on the host (the CPU writer's files, byte for byte), but not in
+        // strict mode, where such a write fails and says why
+        std::printf("GPU writes without nvCOMP (%s): zstd compressed on the host\n", why.c_str());
+        total++;
+        const Case c{64, 48, 2, 1, 16, SAMPLEFORMAT_UINT};
+        const std::vector<uint8_t> data = make(c);
+        const CUdeviceptr d = toGpu(data);
+        const std::string pg = dir + "/gw_gpu.tif";
+        std::string err;
+        setEnv("CPPTIFF_GPU_STRICT", "1");
+        const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, c.x, c.y, c.z, 16, 1, SAMPLEFORMAT_UINT, "zstd", "w", false, 0,
+                                       nullptr, 4, err);
+        setEnv("CPPTIFF_GPU_STRICT", nullptr);
+        A->cuMemFree(d);
+        if(!r) fail("no nvCOMP, strict", "the zstd write did not fail");
+        else if(err.find("nvCOMP") == std::string::npos) fail("no nvCOMP, strict", "the error does not name nvCOMP: "+err);
+        else std::printf("ok    no nvCOMP, strict: %s\n", err.c_str());
+    }
+    // (every zstd write here must be compressed on the GPU, unless a case says otherwise; without nvCOMP, on the host)
+    strict(true);
 
     const Case shapes[] = {
         {50, 37, 5, 1, 0, 0}, {33, 20, 3, 1, 0, 0}, {1, 1, 1, 1, 0, 0}, {1, 77, 2, 1, 0, 0}, {77, 1, 3, 1, 0, 0},
@@ -210,10 +234,10 @@ int main(int argc, char** argv){
                     const std::string label = std::string(comp)+" "+std::to_string(c.x)+"x"+std::to_string(c.y)+"x"+
                                               std::to_string(c.z)+" spp "+std::to_string(c.spp)+" "+std::to_string(bits)+"-bit"+
                                               (flip ? " flip" : "");
-                    check(c, comp, flip, dir, label, std::string(comp) != "zstd");
+                    check(c, comp, flip, dir, label, std::string(comp) != "zstd" || !haveNv);
                 }
     // Signed integers
-    for(const char* comp : {"none", "zstd"}) check({64, 40, 3, 1, 16, SAMPLEFORMAT_INT}, comp, false, dir, std::string(comp)+" int16", std::string(comp) != "zstd");
+    for(const char* comp : {"none", "zstd"}) check({64, 40, 3, 1, 16, SAMPLEFORMAT_INT}, comp, false, dir, std::string(comp)+" int16", std::string(comp) != "zstd" || !haveNv);
 
     // zstd compressed on the host (CPPTIFF_GPU_WRITE_HOST=1): the CPU writer's file
     setEnv("CPPTIFF_GPU_WRITE_HOST", "1");
@@ -224,9 +248,9 @@ int main(int argc, char** argv){
     setEnv("CPPTIFF_GPU_WRITE_HOST", nullptr);
 
     // Rows longer than nvCOMP compresses in one frame (19 MB): compressed on the host, as the CPU writer does
-    setEnv("CPPTIFF_GPU_STRICT", nullptr);
+    strict(false);
     check({600000, 2, 1, 4, 64, SAMPLEFORMAT_IEEEFP}, "zstd", false, dir, "zstd rows of 19 MB", true);
-    setEnv("CPPTIFF_GPU_STRICT", "1");
+    strict(true);
 
     // Many parts (CPPTIFF_GPU_WRITE_PART_MB=1: 1 MB each), with the profile printed
     setEnv("CPPTIFF_GPU_WRITE_PART_MB", "1");
@@ -234,7 +258,7 @@ int main(int argc, char** argv){
     for(const char* comp : {"none", "lzw", "zstd"})
         for(bool flip : {false, true})
             check({512, 512, 12, 1, 16, SAMPLEFORMAT_UINT}, comp, flip, dir, std::string("parts ")+comp+(flip ? " flip" : ""),
-                  std::string(comp) != "zstd");
+                  std::string(comp) != "zstd" || !haveNv);
     setEnv("CPPTIFF_GPU_PROFILE", nullptr);
     setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
 
@@ -349,12 +373,12 @@ int main(int argc, char** argv){
         std::string err;
         const uint8_t refused = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, 70, 45, 3, 16, 1, SAMPLEFORMAT_UINT, "lzw", "w", flip, 32,
                                              nullptr, 4, err);
-        setEnv("CPPTIFF_GPU_STRICT", nullptr);
+        strict(false);
         const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, 70, 45, 3, 16, 1, SAMPLEFORMAT_UINT, "lzw", "w", flip, 32,
                                        nullptr, 4, err);
-        setEnv("CPPTIFF_GPU_STRICT", "1");
+        strict(true);
         A->cuMemFree(d);
-        if(!refused){ fail(label, "strict mode did not refuse it"); continue; }
+        if(haveNv && !refused){ fail(label, "strict mode did not refuse it"); continue; }
         if(r){ fail(label, "the GPU write failed: "+err); continue; }
         if(writeTiffParallelHelper(pc.c_str(), in.data(), 16, "w", 70, 45, 3, 0, flip, "lzw", SAMPLEFORMAT_UINT, 32, 1)){
             fail(label, "the CPU write failed");
@@ -370,7 +394,7 @@ int main(int argc, char** argv){
         const Case z{512, 512, 8, 1, 16, SAMPLEFORMAT_UINT}, w{300, 200, 4, 3, 8, SAMPLEFORMAT_UINT};
         auto both = [&](const std::string &label){
             for(bool flip : {false, true}){
-                check(z, "zstd", flip, dir, label + " zstd" + (flip ? " flip" : ""), false);
+                check(z, "zstd", flip, dir, label + " zstd" + (flip ? " flip" : ""), !haveNv);
                 check(w, "lzw", flip, dir, label + " lzw rgb" + (flip ? " flip" : ""), true);
             }
         };

@@ -1,16 +1,27 @@
 // GPU reads (gpureadtiff.h) against the CPU reader (readTiffParallelInfo), byte for byte: every sample size, in
 // both byte orders; uncompressed, LZW, zstd and deflate strips, with the horizontal predictor and without; strips
 // of one, seven and all rows; tiles, ragged ones too; chunky and planar color; ImageJ stacks; slice ranges and
-// single slices; both layouts; batches of reads of several files in one call; and a damaged deflate strip, which
-// must fail as the CPU read fails. Exits 0 with a message when this machine has no NVIDIA GPU, driver or nvCOMP.
-// Usage: gpuTest <scratch folder>
+// single slices; both layouts; batches of reads of several files in one call; and damaged and crafted files: deflate
+// strips (their data, their Adler-32), zstd strips (their frames' structure, checked before nvCOMP is given them), byte
+// counts and offsets past the end of the file (a BigTIFF's near 2^64, a classic TIFF's of 4 GB), an ImageJ stack's
+// offset near 2^64, each failing as the CPU read fails (or read as the CPU reads it) and writing nothing it should
+// not; a failure in a later part of a read (nothing written into the output after the call returns); a batch of 1,100
+// files with 16 threads under a limit of 512 open files. Without nvCOMP, zstd and deflate strips are decoded on the host
+// (in strict mode such a read fails). Exits 0 with a message when this machine has no NVIDIA GPU or driver.
+// Usage: gpuTest <scratch folder> [damaged | big]   (damaged: only the damaged and crafted files; big: also a strip
+// that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory)
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #include "gpu/cudaapi.h"
 #include "gpureadtiff.h"
 #include "helperfunctions.h"
@@ -201,10 +212,122 @@ static bool unchanged(std::vector<CUdeviceptr> &bufs, uint64_t each){
     return same;
 }
 
+// ---- Damaged and crafted files
+
+static std::vector<uint8_t> readFile(const std::string &path){
+    std::vector<uint8_t> v;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if(!fp) return v;
+    std::fseek(fp, 0, SEEK_END);
+    const long n = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    v.resize(n > 0 ? (size_t)n : 0);
+    if(n > 0 && std::fread(v.data(), 1, v.size(), fp) != v.size()) v.clear();
+    std::fclose(fp);
+    return v;
+}
+static bool writeFile(const std::string &path, const std::vector<uint8_t> &v){
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if(!fp) return false;
+    const bool ok = std::fwrite(v.data(), 1, v.size(), fp) == v.size();
+    return std::fclose(fp) == 0 && ok;
+}
+static uint64_t getLE(const std::vector<uint8_t> &v, uint64_t at, int n){
+    uint64_t r = 0;
+    for(int i = 0; i < n; i++) r |= (uint64_t)v[at + i] << (8*i);
+    return r;
+}
+static void putLE(std::vector<uint8_t> &v, uint64_t at, uint64_t x, int n){
+    for(int i = 0; i < n; i++) v[at + i] = (uint8_t)(x >> (8*i));
+}
+// Value idx of tag in directory dir of a little-endian TIFF or BigTIFF set to value: in place when its type holds it,
+// otherwise the tag's values written again at the end of the file as LONG8 (BigTIFF) or LONG (classic)
+static bool patchTag(const std::string &path, uint64_t dir, uint16_t tag, uint64_t idx, uint64_t value){
+    std::vector<uint8_t> v = readFile(path);
+    if(v.size() < 16 || v[0] != 'I' || v[1] != 'I') return false;
+    const bool big = getLE(v, 2, 2) == 43;
+    const int cw = big ? 8 : 2, ew = big ? 20 : 12, ow = big ? 8 : 4;
+    uint64_t ifd = getLE(v, big ? 8 : 4, ow);
+    for(uint64_t d = 0; d < dir; d++){
+        const uint64_t n = getLE(v, ifd, cw);
+        ifd = getLE(v, ifd + cw + n*ew, ow);
+        if(!ifd) return false;
+    }
+    const uint64_t n = getLE(v, ifd, cw);
+    for(uint64_t e = 0; e < n; e++){
+        const uint64_t at = ifd + cw + e*ew;
+        if(getLE(v, at, 2) != tag) continue;
+        const uint16_t type = (uint16_t)getLE(v, at + 2, 2);
+        const uint64_t count = getLE(v, at + 4, big ? 8 : 4);
+        const int tw = type == 3 ? 2 : type == 4 ? 4 : type == 16 ? 8 : 0;
+        if(!tw || idx >= count) return false;
+        const uint64_t valAt = at + 4 + (big ? 8 : 4);
+        const bool inl = count*tw <= (uint64_t)ow;
+        const uint64_t data = inl ? valAt : getLE(v, valAt, ow);
+        if(tw == 8 || value >> (8*tw) == 0){
+            putLE(v, data + idx*tw, value, tw);
+            return writeFile(path, v);
+        }
+        const int nw = big ? 8 : 4;
+        if(!big && value >> 32) return false;
+        std::vector<uint64_t> vals(count);
+        for(uint64_t i = 0; i < count; i++) vals[i] = getLE(v, data + i*tw, tw);
+        vals[idx] = value;
+        putLE(v, at + 2, big ? 16 : 4, 2);
+        if(count*nw <= (uint64_t)ow){
+            for(uint64_t i = 0; i < count; i++) putLE(v, valAt + i*nw, vals[i], nw);
+        }
+        else{
+            while(v.size() % 8) v.push_back(0);
+            const uint64_t end = v.size();
+            v.resize(end + count*nw);
+            for(uint64_t i = 0; i < count; i++) putLE(v, end + i*nw, vals[i], nw);
+            putLE(v, valAt, end, ow);
+        }
+        return writeFile(path, v);
+    }
+    return false;
+}
+
+// A GPU read that must fail (CPPTIFF_GPU_STRICT unset: a read that goes to the CPU reader fails with its error), whose
+// message must hold want, and that writes nothing into its output after it returns (the output is compared with itself
+// half a second later)
+static void mustFail(const std::string &path, const std::vector<uint64_t> &range, uint64_t bytes, const std::string &want,
+                     const std::string &label){
+    total++;
+    CUdeviceptr d = 0;
+    ck(A->cuMemAlloc(&d, std::max<uint64_t>(bytes, 1)), "cuMemAlloc");
+    ck(A->cuMemsetD8Async(d, 0xab, std::max<uint64_t>(bytes, 1), nullptr), "cuMemsetD8Async");
+    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    std::string err;
+    const uint8_t r = gpuReadTiff({GpuTiffRead{path, range, (void*)(uintptr_t)d}}, false, nullptr, 4, err);
+    std::vector<uint8_t> h1(bytes), h2(bytes);
+    ck(A->cuMemcpyDtoHAsync(h1.data(), d, bytes, nullptr), "cuMemcpyDtoHAsync");
+    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    ck(A->cuMemcpyDtoHAsync(h2.data(), d, bytes, nullptr), "cuMemcpyDtoHAsync");
+    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    A->cuMemFree(d);
+    if(!r){ std::printf("FAIL  %s: the GPU read did not fail\n", label.c_str()); failures++; }
+    else if(err.find(want) == std::string::npos){ std::printf("FAIL  %s: the error is \"%s\", not \"%s\"\n", label.c_str(), err.c_str(), want.c_str()); failures++; }
+    else if(h1 != h2){ std::printf("FAIL  %s: the output changed after the read returned\n", label.c_str()); failures++; }
+    else std::printf("ok    %s: %s\n", label.c_str(), err.c_str());
+}
+
+// Where the first block header of a zstd frame is (after its frame header), or 0
+static uint64_t zstdFirstBlock(const std::vector<uint8_t> &f, uint64_t at, uint64_t n){
+    if(n < 6 || getLE(f, at, 4) != 0xFD2FB528u) return 0;
+    const uint8_t fhd = f[at + 4];
+    const int fcs = fhd >> 6, single = (fhd >> 5) & 1, did = fhd & 3;
+    uint64_t q = 5 + (single ? 0 : 1) + (did == 0 ? 0 : did == 1 ? 1 : did == 2 ? 2 : 4);
+    q += fcs == 0 ? (single ? 1 : 0) : fcs == 1 ? 2 : fcs == 2 ? 4 : 8;
+    return q + 3 <= n ? at + q : 0;
+}
+
 // The reads read on the CPU (the reference) and on the GPU in one call, compared; prints a FAIL line. expectFail:
 // the CPU read fails, and the GPU read must too.
 static bool compare(const std::vector<std::string> &paths, const std::vector<std::vector<uint64_t>> &ranges, bool flip,
-                    const std::string &label, bool expectFail = false){
+                    const std::string &label, bool expectFail = false, int threads = 4){
     total++;
     std::vector<std::vector<uint8_t>> cpu(paths.size());
     std::vector<uint64_t> bytes(paths.size());
@@ -231,7 +354,7 @@ static bool compare(const std::vector<std::string> &paths, const std::vector<std
         reads.push_back(GpuTiffRead{paths[i], ranges[i], (void*)(uintptr_t)d[i]});
     }
     std::string err;
-    const uint8_t r = gpuReadTiff(reads, flip, nullptr, 4, err);
+    const uint8_t r = gpuReadTiff(reads, flip, nullptr, threads, err);
     bool ok = expectFail ? r != 0 : r == 0;
     if(!ok) std::printf("FAIL  %s: the GPU read %s%s\n", label.c_str(), r ? "failed: " : "did not fail", err.c_str());
     for(size_t i = 0; ok && !expectFail && i < paths.size(); i++){
@@ -264,11 +387,17 @@ int main(int argc, char** argv){
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-    std::printf("GPU reads with %s (nvCOMP %d)%s\n", A->nvcompPath.c_str(), A->nvcompMajor,
+    const std::string mode = argc > 2 ? argv[2] : "";
+    const bool onlyDamaged = mode == "damaged";
+    std::string nvWhy;
+    const bool haveNv = nvcomp(A, &nvWhy);
+    std::printf("GPU reads with %s%s\n", haveNv ? (A->nvcompPath+" (nvCOMP "+A->nvcompVersion+")").c_str() : ("no nvCOMP ("+nvWhy+")").c_str(),
                 !std::getenv("CPPTIFF_GPU_LZW") ? "" : std::atoi(std::getenv("CPPTIFF_GPU_LZW")) == 0 ? ", LZW decoded on the host" : ", LZW decoded on the GPU");
     // (every read here must be read on the GPU: none passes by being read on the CPU, as a file the GPU path does
-    // not take would be)
-    setEnv("CPPTIFF_GPU_STRICT", "1");
+    // not take would be; without nvCOMP, where zstd and deflate strips are decoded on the host, which strict mode
+    // refuses, not strict)
+    auto strict = [&](bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); };
+    strict(true);
     std::mt19937 rng(91);
     // (smooth data, so that the predictor and the codecs have something to do, with noise in the low bits)
     auto make = [&](const Spec &s){
@@ -287,6 +416,7 @@ int main(int argc, char** argv){
         return path;
     };
 
+    if(!onlyDamaged){
     // Codecs, predictors, sample sizes, byte orders, strips and tiles, color, both layouts, slice ranges
     const uint16_t codecs[] = {COMPRESSION_NONE, COMPRESSION_LZW, COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE};
     const char* codecNames[] = {"none", "lzw", "zstd", "deflate"};
@@ -422,6 +552,8 @@ int main(int argc, char** argv){
         std::remove(pl.c_str());
     }
 
+    }  // (!onlyDamaged)
+
     // A damaged deflate strip (its zlib header intact): the CPU read fails, and so must the GPU read
     {
         const Spec s{64, 64, 3, 1, 16, 1, COMPRESSION_ADOBE_DEFLATE, PREDICTOR_NONE, 16, 0, false, false};
@@ -441,6 +573,304 @@ int main(int argc, char** argv){
         }
         if(made) compare({path}, {{}}, false, "damaged deflate strip", true);
         else { std::printf("FAIL  could not damage the deflate file\n"); failures++; }
+        std::remove(path.c_str());
+    }
+
+    // Damaged deflate strips that inflate to the strip's size: a byte of stored (incompressible) data changed, and the
+    // Adler-32 changed. zlib, and so the CPU reader, fails on their checksums, and so must the GPU read: nvCOMP checks
+    // none, so the GPU checks it (kernels.cu's ct_adler)
+    for(int k = 0; k < 2; k++){
+        const Spec s{256, 64, 3, 1, 8, 1, COMPRESSION_ADOBE_DEFLATE, PREDICTOR_NONE, 64, 0, false, false};
+        const std::string path = dir + "/gpu_adler_" + std::to_string(fileNo++) + ".tif";
+        std::vector<uint8_t> noise(s.x*s.y*s.z);
+        for(auto &b : noise) b = (uint8_t)rng();
+        bool made = writeStack(path, s, noise);
+        TIFF* tif = made ? TIFFOpen(path.c_str(), "r") : nullptr;
+        made = false;
+        if(tif){
+            TIFFSetDirectory(tif, 1);
+            const uint64_t at = TIFFGetStrileOffset(tif, 0), n = TIFFGetStrileByteCount(tif, 0);
+            TIFFClose(tif);
+            std::vector<uint8_t> f = readFile(path);
+            if(n > 100 && at + n <= f.size()){
+                if(k == 0) f[at + n/2] ^= 0x10;                  // (a byte of the data)
+                else f[at + n - 1] ^= 0x01;                      // (the checksum's last byte)
+                made = writeFile(path, f);
+            }
+        }
+        const std::string label = k == 0 ? "deflate strip with a data byte changed" : "deflate strip with its Adler-32 changed";
+        if(!made){ std::printf("FAIL  could not make the %s\n", label.c_str()); failures++; continue; }
+        compare({path}, {{}}, false, label + " (strict)", true);
+        strict(false);
+        compare({path}, {{}}, false, label, true);
+        mustFail(path, {}, s.x*s.y*s.z, "could not be read", label);
+        strict(true);
+        std::remove(path.c_str());
+    }
+
+    // zstd strips: a frame whose first block claims more bytes than a block holds (the CPU read fails, and the GPU read
+    // goes to it, its frames checked before nvCOMP is given them: on damaged frames nvCOMP wrote outside its buffers or
+    // hung); a frame followed by 4 bytes more (the CPU reader reads it, and the GPU read reads it on the CPU)
+    {
+        const Spec s{200, 120, 3, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 40, 0, false, false};
+        const std::vector<uint8_t> data = make(s);
+        const std::string path = dir + "/gpu_zstd_bad_" + std::to_string(fileNo++) + ".tif";
+        bool made = writeStack(path, s, data);
+        TIFF* tif = made ? TIFFOpen(path.c_str(), "r") : nullptr;
+        made = false;
+        if(tif){
+            TIFFSetDirectory(tif, 1);
+            const uint64_t at = TIFFGetStrileOffset(tif, 1), n = TIFFGetStrileByteCount(tif, 1);
+            TIFFClose(tif);
+            std::vector<uint8_t> f = readFile(path);
+            const uint64_t b = at + n <= f.size() ? zstdFirstBlock(f, at, n) : 0;
+            if(b){
+                // (a compressed block, the last one, of 2^21 - 1 bytes: more than a block holds and than the strip has)
+                putLE(f, b, (uint64_t)0x1FFFFF << 3 | 2u << 1 | 1u, 3);
+                made = writeFile(path, f);
+            }
+        }
+        if(!made){ std::printf("FAIL  could not damage the zstd file\n"); failures++; }
+        else{
+            compare({path}, {{}}, false, "zstd block bigger than a block (strict)", true);
+            strict(false);
+            compare({path}, {{}}, false, "zstd block bigger than a block", true);
+            mustFail(path, {}, s.x*s.y*s.z*2, "could not be read", "zstd block bigger than a block");
+            strict(true);
+        }
+        std::remove(path.c_str());
+        // the same strips, each with 4 bytes after its frame
+        const std::string good = dir + "/gpu_zstd_good_" + std::to_string(fileNo++) + ".tif", padded = dir + "/gpu_zstd_pad_" + std::to_string(fileNo++) + ".tif";
+        made = writeStack(good, s, data);
+        TIFF* in = made ? TIFFOpen(good.c_str(), "r") : nullptr;
+        TIFF* out = in ? TIFFOpen(padded.c_str(), "w8l") : nullptr;
+        made = in && out;
+        for(uint64_t k = 0; made && k < s.z; k++){
+            TIFFSetDirectory(in, (tdir_t)k);
+            TIFFSetField(out, TIFFTAG_IMAGEWIDTH, (uint32_t)s.x);
+            TIFFSetField(out, TIFFTAG_IMAGELENGTH, (uint32_t)s.y);
+            TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+            TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
+            TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD);
+            TIFFSetField(out, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+            TIFFSetField(out, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+            TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, s.rps);
+            for(uint32_t i = 0; made && i < TIFFNumberOfStrips(in); i++){
+                std::vector<uint8_t> raw((size_t)TIFFGetStrileByteCount(in, i) + 4, 0x5a);
+                made = TIFFReadRawStrip(in, i, raw.data(), (tmsize_t)raw.size() - 4) == (tmsize_t)raw.size() - 4 &&
+                       TIFFWriteRawStrip(out, i, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size();
+            }
+            made = made && TIFFWriteDirectory(out);
+        }
+        if(in) TIFFClose(in);
+        if(out) TIFFClose(out);
+        if(!made){ std::printf("FAIL  could not write the padded zstd file\n"); failures++; }
+        else{
+            // (in strict mode the read fails, as it goes to the CPU reader; without nvCOMP the host decodes it)
+            if(haveNv) mustFail(padded, {}, s.x*s.y*s.z*2, "would have been read on the CPU", "zstd frames with bytes after them (strict)");
+            strict(false);
+            compare({padded}, {{}}, false, "zstd frames with bytes after them (read on the CPU)");
+            strict(true);
+        }
+        std::remove(good.c_str());
+        std::remove(padded.c_str());
+    }
+
+    // Byte counts and offsets past the end of the file, as damaged or crafted files have them: a BigTIFF's zstd strip
+    // of 2^64 - 64 bytes (its staging, sized for it, wrapped to 1 MB, and the host read passed libtiff -64 bytes, which
+    // read to the end of the file into it), an uncompressed strip at 2^64 - 4096, LZW and zstd strips of a classic TIFF
+    // claiming 4 GB; the GPU read goes to the CPU reader, which fails, before it sizes or writes any staging
+    {
+        struct C { const char* label; bool big; uint16_t comp; uint16_t tag; uint64_t value; };
+        const C cs[] = {
+            {"BigTIFF zstd strip of 2^64 - 64 bytes", true, COMPRESSION_ZSTD, TIFFTAG_STRIPBYTECOUNTS, 0xFFFFFFFFFFFFFFC0ull},
+            {"BigTIFF deflate strip of 2^64 - 64 bytes", true, COMPRESSION_ADOBE_DEFLATE, TIFFTAG_STRIPBYTECOUNTS, 0xFFFFFFFFFFFFFFC0ull},
+            {"BigTIFF LZW strip of 2^63 bytes", true, COMPRESSION_LZW, TIFFTAG_STRIPBYTECOUNTS, 0x8000000000000000ull},
+            {"BigTIFF uncompressed strip at 2^64 - 4096", true, COMPRESSION_NONE, TIFFTAG_STRIPOFFSETS, 0xFFFFFFFFFFFFF000ull},
+            {"classic TIFF zstd strip of 4 GB", false, COMPRESSION_ZSTD, TIFFTAG_STRIPBYTECOUNTS, 0xFFFFFF00ull},
+            {"classic TIFF LZW strip of 4 GB", false, COMPRESSION_LZW, TIFFTAG_STRIPBYTECOUNTS, 0xFFFFFF00ull},
+            {"classic TIFF uncompressed strip at 4 GB", false, COMPRESSION_NONE, TIFFTAG_STRIPOFFSETS, 0xFFFFF000ull},
+        };
+        for(const C &c : cs){
+            const Spec s{96, 64, 3, 1, 16, 1, c.comp, PREDICTOR_NONE, 16, 0, false, false};
+            const std::string path = dir + "/gpu_crafted_" + std::to_string(fileNo++) + ".tif";
+            TIFF* tif = TIFFOpen(path.c_str(), c.big ? "w8l" : "wl");
+            bool made = tif != nullptr;
+            const std::vector<uint8_t> data = make(s);
+            for(uint64_t k = 0; made && k < s.z; k++) made = writeDir(tif, s, data.data() + k*s.x*s.y*2);
+            if(tif) TIFFClose(tif);
+            made = made && patchTag(path, 1, c.tag, 2, c.value);
+            if(!made){ std::printf("FAIL  could not make the %s\n", c.label); failures++; continue; }
+            compare({path}, {{}}, false, std::string(c.label) + " (strict)", true);
+            strict(false);
+            compare({path}, {{}}, false, c.label, true);
+            mustFail(path, {}, s.x*s.y*s.z*2, "could not be read", c.label);
+            strict(true);
+            std::remove(path.c_str());
+        }
+    }
+
+    // ImageJ stacks whose data offset is past the end: classic (an offset of 4 GB), and a BigTIFF one near 2^64, where
+    // offset + 2 slices wrapped to the start of the file and the GPU read read the header's bytes as slice 2 (the
+    // check, as the CPU reader's, made without overflowing)
+    {
+        const uint64_t x = 48, y = 32, z = 6;
+        const Spec s{x, y, z, 1, 16, 1, COMPRESSION_NONE, PREDICTOR_NONE, (uint32_t)y, 0, false, false};
+        const std::string classic = dir + "/gpu_ij_far_" + std::to_string(fileNo++) + ".tif";
+        if(!writeImageJ(classic, make(s), x, y, z, 1, 16, false) || !patchTag(classic, 0, TIFFTAG_STRIPOFFSETS, 0, 0xFFFFF000ull)){
+            std::printf("FAIL  could not make the ImageJ file\n"); failures++;
+        }
+        else{
+            strict(false);
+            mustFail(classic, {2, 3}, x*y*2, "ends before its image data does", "ImageJ stack with its data at 4 GB");
+            strict(true);
+        }
+        std::remove(classic.c_str());
+        const std::string big = dir + "/gpu_ij_big_" + std::to_string(fileNo++) + ".tif";
+        TIFF* tif = TIFFOpen(big.c_str(), "w8l");
+        bool made = tif != nullptr;
+        if(made){
+            const std::string desc = "ImageJ=1.11a\nimages=" + std::to_string(z) + "\nslices=" + std::to_string(z) + "\n";
+            Spec one = s;
+            one.z = 1;
+            TIFFSetField(tif, TIFFTAG_IMAGEDESCRIPTION, desc.c_str());
+            made = writeDir(tif, one, make(one).data());
+            TIFFClose(tif);
+        }
+        // (2 slices before the end of the 64-bit offsets: slice 2 at offset 16)
+        const uint64_t slice = x*y*2;
+        made = made && patchTag(big, 0, TIFFTAG_STRIPOFFSETS, 0, 0ull - 2*slice + 16);
+        TiffInfo info;
+        if(!made || getTiffInfo(big.c_str(), info) || !info.imageJ){ std::printf("FAIL  could not make the BigTIFF ImageJ file\n"); failures++; }
+        else{
+            strict(false);
+            mustFail(big, {2, 3}, slice, "ends before its image data does", "BigTIFF ImageJ stack with its data at 2^64 - 2 slices");
+            strict(true);
+            // (the CPU reader's own check overflows the same way: reported, not tested, as that reader is left as it is here)
+            std::vector<uint8_t> cpuOut(slice);
+            const bool cpuRead = readTiffParallelInfo(big.c_str(), info, cpuOut.data(), 0, {2, 3}) != nullptr;
+            std::printf("note  the CPU reader %s that BigTIFF ImageJ stack's slice 2\n", cpuRead ? "READ" : "refused");
+        }
+        std::remove(big.c_str());
+    }
+
+    // A failure after part n's GPU work was queued (CPPTIFF_GPU_TEST_FAIL=part:n; parts of 1 MB): the read returns once
+    // the work queued on both slots has finished, and writes nothing into its output after (that work, still running
+    // when the call returned, wrote there), and the slots are used again by the reads after
+    {
+        const Spec s{512, 512, 16, 1, 16, 1, COMPRESSION_LZW, PREDICTOR_HORIZONTAL, 16, 0, false, false};
+        const std::string path = fileFor(s);
+        setEnv("CPPTIFF_GPU_PART_MAX_MB", "1");
+        for(const char* f : {"part:1", "part:2", "part:5"}){
+            setEnv("CPPTIFF_GPU_TEST_FAIL", f);
+            mustFail(path, {}, s.x*s.y*s.z*2, "CPPTIFF_GPU_TEST_FAIL", std::string("a failure at ") + f);
+            setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+            compare({path}, {{}}, false, std::string("the read after a failure at ") + f);
+        }
+        setEnv("CPPTIFF_GPU_PART_MAX_MB", nullptr);
+        std::remove(path.c_str());
+    }
+
+    // Without nvCOMP: zstd and deflate strips decoded on the host, but in strict mode such a read fails and says why;
+    // LZW and uncompressed strips need no nvCOMP
+    if(!haveNv){
+        setEnv("CPPTIFF_GPU_STRICT", "1");
+        for(uint16_t comp : {(uint16_t)COMPRESSION_ZSTD, (uint16_t)COMPRESSION_ADOBE_DEFLATE}){
+            const Spec s{64, 48, 2, 1, 16, 1, comp, PREDICTOR_NONE, 16, 0, false, false};
+            const std::string path = fileFor(s);
+            mustFail(path, {}, s.x*s.y*s.z*2, "nvCOMP", std::string("no nvCOMP, strict, ") + (comp == COMPRESSION_ZSTD ? "zstd" : "deflate"));
+            std::remove(path.c_str());
+        }
+        for(uint16_t comp : {(uint16_t)COMPRESSION_LZW, (uint16_t)COMPRESSION_NONE}){
+            const Spec s{64, 48, 2, 1, 16, 1, comp, PREDICTOR_NONE, 16, 0, false, false};
+            const std::string path = fileFor(s);
+            compare({path}, {{}}, false, std::string("no nvCOMP, strict, ") + (comp == COMPRESSION_LZW ? "LZW" : "uncompressed"));
+            std::remove(path.c_str());
+        }
+        setEnv("CPPTIFF_GPU_STRICT", nullptr);
+    }
+
+#ifndef _WIN32
+    // A batch of 1,100 small files read by 16 threads with at most 512 files open: the read keeps few open (one a file
+    // and thread until the call ended took more than the limit, and then the reads on the CPU failed too); one file,
+    // whose zstd frames have bytes after them, is read on the CPU, which must open it
+    if(!onlyDamaged){
+        struct rlimit was{};
+        getrlimit(RLIMIT_NOFILE, &was);
+        std::vector<std::string> paths;
+        std::vector<std::vector<uint64_t>> ranges;
+        bool made = true;
+        for(int i = 0; i < 1100 && made; i++){
+            const uint16_t comp = i % 3 == 0 ? COMPRESSION_ZSTD : i % 3 == 1 ? COMPRESSION_LZW : COMPRESSION_NONE;
+            const Spec s{24 + (uint64_t)(i % 5), 16, 4, 1, 16, 1, comp, PREDICTOR_NONE, 4, 0, false, false};
+            const std::string p = dir + "/gpu_many_" + std::to_string(i) + ".tif";
+            made = writeStack(p, s, make(s));
+            paths.push_back(p);
+            ranges.push_back(i % 7 == 0 ? std::vector<uint64_t>{1, 3} : std::vector<uint64_t>{});
+        }
+        // (file 500 rewritten with bytes after each zstd frame: see above)
+        if(made){
+            const Spec s{24, 16, 4, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 4, 0, false, false};
+            const std::vector<uint8_t> d = make(s);
+            const std::string tmp = dir + "/gpu_many_tmp.tif";
+            made = writeStack(tmp, s, d);
+            TIFF* in = made ? TIFFOpen(tmp.c_str(), "r") : nullptr;
+            TIFF* out = in ? TIFFOpen(paths[500].c_str(), "w8l") : nullptr;
+            made = in && out;
+            for(uint64_t k = 0; made && k < s.z; k++){
+                TIFFSetDirectory(in, (tdir_t)k);
+                TIFFSetField(out, TIFFTAG_IMAGEWIDTH, (uint32_t)s.x);
+                TIFFSetField(out, TIFFTAG_IMAGELENGTH, (uint32_t)s.y);
+                TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+                TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
+                TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD);
+                TIFFSetField(out, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+                TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, s.rps);
+                for(uint32_t i = 0; made && i < TIFFNumberOfStrips(in); i++){
+                    std::vector<uint8_t> raw((size_t)TIFFGetStrileByteCount(in, i) + 4, 0x5a);
+                    made = TIFFReadRawStrip(in, i, raw.data(), (tmsize_t)raw.size() - 4) == (tmsize_t)raw.size() - 4 &&
+                           TIFFWriteRawStrip(out, i, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size();
+                }
+                made = made && TIFFWriteDirectory(out);
+            }
+            if(in) TIFFClose(in);
+            if(out) TIFFClose(out);
+            std::remove(tmp.c_str());
+        }
+        if(!made){ std::printf("FAIL  could not write the 1,100 files\n"); failures++; }
+        else{
+            struct rlimit lim = was;
+            lim.rlim_cur = std::min<rlim_t>(was.rlim_max, 512);
+            if(setrlimit(RLIMIT_NOFILE, &lim)){ std::printf("FAIL  could not limit the open files to 512\n"); failures++; }
+            else{
+                strict(false);
+                compare(paths, ranges, false, "1,100 files, 16 threads, 512 open files at most", false, 16);
+                strict(true);
+                // (all on the GPU: the file read on the CPU left out)
+                std::vector<std::string> p2 = paths;
+                std::vector<std::vector<uint64_t>> r2 = ranges;
+                p2.erase(p2.begin() + 500);
+                r2.erase(r2.begin() + 500);
+                compare(p2, r2, true, "1,099 files, 16 threads, 512 open files at most, flip", false, 16);
+                setrlimit(RLIMIT_NOFILE, &was);
+            }
+        }
+        for(const std::string &p : paths) std::remove(p.c_str());
+    }
+#endif
+
+    // A strip that decodes to almost 4 GB (65536 x 65535 bytes, LZW), more than the GPU's LZW decoder takes (its byte
+    // counts are 32-bit): decoded on the host, as the CPU reads it
+    if(mode == "big"){
+        const Spec s{65536, 65535, 1, 1, 8, 1, COMPRESSION_LZW, PREDICTOR_NONE, 65535, 0, false, false};
+        std::vector<uint8_t> d(s.x*s.y);
+        for(uint64_t i = 0; i < d.size(); i++) d[i] = (uint8_t)((i >> 16)*7 + (i & 0xFF)/64);
+        const std::string path = dir + "/gpu_big_lzw.tif";
+        if(!writeStack(path, s, d)){ std::printf("FAIL  could not write the 4 GB strip\n"); failures++; }
+        else{
+            std::vector<uint8_t>().swap(d);
+            compare({path}, {{}}, false, "a strip of 4 GB less 64 KB, LZW");
+        }
         std::remove(path.c_str());
     }
 

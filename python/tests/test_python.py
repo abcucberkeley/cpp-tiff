@@ -829,6 +829,65 @@ def main():
                 cpptiff.read_tiff(gpu_files[2], out=tt.view(torch.uint16) if hasattr(torch, "uint16") else tt, stream=side)
             side.synchronize()
             check(np.array_equal(tt.cpu().numpy().view(np.uint16), want), "GPU read into PyTorch on a side stream")
+        # The read's GPU work after the work queued for its out, with no stream given: on the current stream of out's
+        # library (here: a kernel on it that spins for about 0.1 s, then fills out with 7s; read on another stream, the
+        # read's data was overwritten by the 7s), and on the stream out's __cuda_array_interface__ names
+        want = cpptiff.read_tiff(gpu_files[2])
+        if torch is not None:
+            s_ = torch.cuda.Stream()
+            tt = torch.empty(want.shape, dtype=torch.int16, device="cuda")
+            with torch.cuda.stream(s_):
+                torch.cuda._sleep(200_000_000)
+                tt.fill_(7)
+                cpptiff.read_tiff(gpu_files[2], out=tt.view(torch.uint16) if hasattr(torch, "uint16") else tt)
+                got_t = tt.clone()
+            s_.synchronize()
+            check(np.array_equal(got_t.cpu().numpy().view(np.uint16), want), "GPU read into PyTorch inside torch.cuda.stream(), after the work there")
+        spin = cupy.RawKernel(r"""
+extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long cycles){
+    const long long t0 = clock64();
+    while(clock64() - t0 < cycles){}
+    for(long long i = blockIdx.x*(long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x*blockDim.x) p[i] = 7;
+}""", "spin_fill")
+        def spin_fill(arr):
+            spin((64,), (256,), (arr, np.int64(arr.size), np.int64(200_000_000)))
+        cs = cupy.cuda.Stream(non_blocking=True)
+        with cs:
+            into = cupy.empty(want.shape, dtype=want.dtype)
+            spin_fill(into)
+            cpptiff.read_tiff(gpu_files[2], out=into)
+            got_c = into.copy()
+            got_g = cpptiff.read_tiff(gpu_files[2], gpu=True)
+        cs.synchronize()
+        check(np.array_equal(cupy.asnumpy(got_c), want), "GPU read into CuPy under a non-default CuPy stream, after the work there")
+        check(np.array_equal(cupy.asnumpy(got_g), want), "GPU read with gpu=True under a non-default CuPy stream")
+
+        class CAI:
+            # GPU memory known only by its __cuda_array_interface__, naming stream st
+            def __init__(self, arr, st):
+                self.arr = arr
+                self.__cuda_array_interface__ = dict(arr.__cuda_array_interface__, version=3, stream=st)
+        into = cupy.empty(want.shape, dtype=want.dtype)
+        with cs:
+            spin_fill(into)
+        cpptiff.read_tiff(gpu_files[2], out=CAI(into, cs.ptr))
+        check(np.array_equal(cupy.asnumpy(into), want), "GPU read into memory whose __cuda_array_interface__ names a stream, after the work there")
+        for st in (1, 2, None):
+            into = cupy.zeros(want.shape, dtype=want.dtype)
+            cupy.cuda.Device().synchronize()
+            cpptiff.read_tiff(gpu_files[2], out=CAI(into, st))
+            check(np.array_equal(cupy.asnumpy(into), want), f"GPU read into memory whose __cuda_array_interface__ names stream {st}")
+        raises(ValueError, lambda: cpptiff.read_tiff(gpu_files[2], out=CAI(cupy.empty(want.shape, dtype=want.dtype), 0)),
+               "GPU out whose __cuda_array_interface__ names stream 0")
+        # (a write: its data made by the work on the stream the data's __cuda_array_interface__ names)
+        src = cupy.zeros(want.shape, dtype=want.dtype)
+        cupy.cuda.Device().synchronize()
+        with cs:
+            spin_fill(src)
+        pw_ = os.path.join(tmp, "gw_cai.tif")
+        cpptiff.write_tiff(pw_, CAI(src, cs.ptr), "zstd")
+        check(np.array_equal(cpptiff.read_tiff(pw_), np.full(want.shape, 7, want.dtype)), "GPU write of data whose __cuda_array_interface__ names a stream, after the work there")
+        os.remove(pw_)
         # A batch: several files, ranges and outs, in one GPU call
         # (gpu_files[2]: LZW uint16 (5, 37, 50); gpu_files[3]: LZW uint16 RGB (3, 20, 30, 3))
         reqs = [gpu_files[3], (gpu_files[2], [1, 4]), (gpu_files[-1], None, cupy.empty(ij_g16.shape, dtype=ij_g16.dtype))]

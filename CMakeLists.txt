@@ -299,7 +299,8 @@ if(BUILD_TESTS)
     target_include_directories(roundtripTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
     target_link_libraries(roundtripTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
-    # GPU reads against the CPU reader (skipped without an NVIDIA GPU, driver and nvCOMP); the tests load the driver
+    # GPU reads against the CPU reader (skipped without an NVIDIA GPU and driver; without nvCOMP, zstd and deflate are
+    # decoded on the host); the tests load the driver
     # with a copy of their own of src/gpu/cudaapi.cpp, since the library exports nothing of its GPU internals
     add_executable(gpuTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gputest.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
     set_target_properties(gpuTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
@@ -318,6 +319,19 @@ if(BUILD_TESTS)
         target_link_libraries(forkUnloadTest PRIVATE ${CMAKE_DL_LIBS})
         add_dependencies(forkUnloadTest cppTiff_shared)
         add_test(NAME forkunload COMMAND forkUnloadTest $<TARGET_FILE:cppTiff_shared>)
+    endif()
+    # Linux: GPU reads and writes in a child made by fork() (tests/gpufork.cpp): after a parent that never used CUDA
+    # they work, after one that did they fail and say why (both skipped without a GPU), and in a child that can start
+    # no thread the calls of several threads fail rather than throw
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(gpuForkTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpufork.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
+        set_target_properties(gpuForkTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(gpuForkTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+        target_link_libraries(gpuForkTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+        foreach(m clean cudaparent nothreads)
+            file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpufork_${m})
+            add_test(NAME gpufork_${m} COMMAND gpuForkTest ${CMAKE_CURRENT_BINARY_DIR}/gpufork_${m} ${m})
+        endforeach()
     endif()
     # Windows: a thread that wrote and read through a DLL that loads the library, as MATLAB calls a mex file, exits
     # cleanly after that DLL is unloaded, three times over, with the library and libgomp kept loaded each time
