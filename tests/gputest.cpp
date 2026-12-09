@@ -292,7 +292,7 @@ static bool patchTag(const std::string &path, uint64_t dir, uint16_t tag, uint64
     return false;
 }
 
-// A GPU read that must fail (CPPTIFF_GPU_STRICT unset: a read that goes to the CPU reader fails with its error), whose
+// A GPU read that must fail (CPPTIFF_GPU_TEST_NO_CPU unset: a read that goes to the CPU reader fails with its error), whose
 // message must hold want, and that writes nothing into its output after it returns (the output is compared with itself
 // half a second later)
 static void mustFail(const std::string &path, const std::vector<uint64_t> &range, uint64_t bytes, const std::string &want,
@@ -434,8 +434,22 @@ int main(int argc, char** argv){
     // (every read here must be read on the GPU: none passes by being read on the CPU, as a file the GPU path does
     // not take would be; without nvCOMP, where zstd and deflate strips are decoded on the host, which strict mode
     // refuses, not strict)
-    auto strict = [&](bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); };
+    // (CPPTIFF_GPU_TEST_NO_CPU=1, a setting for the tests only: a read that would be read on the CPU fails instead;
+    // CPPTIFF_GPU_STRICT=1: a read whose zstd or deflate strips would be decoded on the host for want of nvCOMP fails)
+    auto strict = [&](bool on){
+        setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr);
+        setEnv("CPPTIFF_GPU_TEST_NO_CPU", on && haveNv ? "1" : nullptr);
+    };
     strict(true);
+    // A damaged or unusual file read with CPPTIFF_GPU_STRICT=1 alone (nvCOMP there): read as the CPU reads it, failing
+    // where the CPU read fails and only there, since strict mode refuses only what nvCOMP's absence sends to the host
+    auto strictAlone = [&](const std::string &path, bool cpuFails, const std::string &label){
+        if(!haveNv) return;
+        setEnv("CPPTIFF_GPU_TEST_NO_CPU", nullptr);
+        setEnv("CPPTIFF_GPU_STRICT", "1");
+        compare({path}, {{}}, false, label + " (CPPTIFF_GPU_STRICT=1 alone)", cpuFails);
+        strict(true);
+    };
     // The library's answer to which nvCOMP it uses (gpuTiffNvcompVersion): this test's own load's
     {
         total++;
@@ -655,6 +669,7 @@ int main(int argc, char** argv){
         compare({path}, {{}}, false, label, true);
         mustFail(path, {}, s.x*s.y*s.z, "could not be read", label);
         strict(true);
+        strictAlone(path, true, label);
         std::remove(path.c_str());
     }
 
@@ -717,10 +732,11 @@ int main(int argc, char** argv){
         if(!made){ std::printf("FAIL  could not write the padded zstd file\n"); failures++; }
         else{
             // (in strict mode the read fails, as it goes to the CPU reader; without nvCOMP the host decodes it)
-            if(haveNv) mustFail(padded, {}, s.x*s.y*s.z*2, "would have been read on the CPU", "zstd frames with bytes after them (strict)");
+            if(haveNv) mustFail(padded, {}, s.x*s.y*s.z*2, "would have been read on the CPU (CPPTIFF_GPU_TEST_NO_CPU)", "zstd frames with bytes after them (strict)");
             strict(false);
             compare({padded}, {{}}, false, "zstd frames with bytes after them (read on the CPU)");
             strict(true);
+            strictAlone(padded, false, "zstd frames with bytes after them");
         }
         std::remove(good.c_str());
         std::remove(padded.c_str());
@@ -756,6 +772,7 @@ int main(int argc, char** argv){
             compare({path}, {{}}, false, c.label, true);
             mustFail(path, {}, s.x*s.y*s.z*2, "could not be read", c.label);
             strict(true);
+            strictAlone(path, true, c.label);
             std::remove(path.c_str());
         }
     }
@@ -903,12 +920,14 @@ int main(int argc, char** argv){
         if(!made){ std::printf("FAIL  could not write the checksummed zstd files\n"); failures++; }
         else{
             // (in strict mode the read fails, as it goes to the CPU reader; without nvCOMP the host decodes it)
-            if(haveNv) mustFail(good, {}, s.x*s.y*s.z*2, "would have been read on the CPU", "zstd frames with a checksum (strict)");
+            if(haveNv) mustFail(good, {}, s.x*s.y*s.z*2, "would have been read on the CPU (CPPTIFF_GPU_TEST_NO_CPU)", "zstd frames with a checksum (strict)");
             strict(false);
             compare({good}, {{}}, false, "zstd frames with a checksum");
             compare({bad}, {{}}, false, "zstd frame with a checksum, damaged where it still decodes", true);
             mustFail(bad, {}, s.x*s.y*s.z*2, "could not be read", "zstd frame with a checksum, damaged where it still decodes");
             strict(true);
+            strictAlone(good, false, "zstd frames with a checksum");
+            strictAlone(bad, true, "zstd frame with a checksum, damaged where it still decodes");
         }
         std::remove(good.c_str());
         std::remove(bad.c_str());

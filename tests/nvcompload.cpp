@@ -4,6 +4,9 @@
 //           closed, and the second used.
 // note:     no nvCOMP (CPPTIFF_NVCOMP_LIBRARY names no file): an LZW GPU read prints nothing, and two zstd GPU reads
 //           print, once, that nvCOMP is not available and zstd is decoded on the CPU.
+// off:      CPPTIFF_NVCOMP=0 with nvCOMP there (CPPTIFF_NVCOMP_LIBRARY): gpuTiffNvcompVersion says it is turned off,
+//           zstd GPU reads decode on the host, as the CPU reads, and print the note once with that reason; with
+//           CPPTIFF_GPU_STRICT=1 a zstd read fails and an LZW read does not.
 // Skipped (exit 0) without a GPU, or when a mode needs CPPTIFF_NVCOMP_LIBRARY and it is not set, or when the system
 // has an nvCOMP of its own.
 #include <cstdio>
@@ -42,9 +45,20 @@ int main(int argc, char** argv){
         std::printf("%s  fallback: %s\n", good ? "ok  " : "FAIL", ok ? version.c_str() : why.c_str());
         return good ? 0 : 1;
     }
-    if(mode == "note"){
-        setenv("CPPTIFF_NVCOMP_LIBRARY", (dir + "/no_such_libnvcomp.so.6").c_str(), 1);
-        if(gpuTiffNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
+    if(mode == "note" || mode == "off"){
+        if(mode == "off"){
+            if(realPath.empty()){ std::printf("nvCOMP load test off skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
+            setenv("CPPTIFF_NVCOMP", "0", 1);
+            const bool ok = gpuTiffNvcompVersion(version, why);
+            if(ok || why != "turned off by CPPTIFF_NVCOMP=0"){
+                std::printf("FAIL  off: gpuTiffNvcompVersion %s \"%s\"\n", ok ? "true" : "false", ok ? version.c_str() : why.c_str());
+                return 1;
+            }
+        }
+        else{
+            setenv("CPPTIFF_NVCOMP_LIBRARY", (dir + "/no_such_libnvcomp.so.6").c_str(), 1);
+            if(gpuTiffNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
+        }
         const Api* A = api(&why);
         CUdevice dev = 0; CUcontext ctx = nullptr; CUdeviceptr d = 0;
         const uint64_t x = 300, y = 200, z = 3;
@@ -82,8 +96,27 @@ int main(int argc, char** argv){
         const int n3 = notes();
         dup2(saved, 2);
         std::fclose(f);
-        const bool good = !r1 && !r2 && !r3 && n1 == 0 && n3 == 1;
-        std::printf("%s  note: LZW read %d (%d notes), two zstd reads %d %d (%d notes in all)\n", good ? "ok  " : "FAIL", r1, n1, r2, r3, n3);
+        // (the zstd read's data, as the CPU reads it; and strict mode: a zstd read fails, an LZW read does not)
+        std::vector<uint16_t> h(a.size());
+        const bool same = !A->cuMemcpyDtoHAsync(h.data(), d, h.size()*2, nullptr) && !A->cuStreamSynchronize(nullptr) && h == a;
+        setenv("CPPTIFF_GPU_STRICT", "1", 1);
+        std::string e4, e5;
+        const int r4 = gpuReadTiff({GpuTiffRead{zst, {}, (void*)(uintptr_t)d}}, false, nullptr, 4, e4);
+        const int r5 = gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)d}}, false, nullptr, 4, e5);
+        unsetenv("CPPTIFF_GPU_STRICT");
+        std::string all;
+        {
+            char buf[4096];
+            std::FILE* r = std::fopen(log.c_str(), "r");
+            size_t n;
+            while(r && (n = std::fread(buf, 1, sizeof buf, r)) > 0) all.append(buf, n);
+            if(r) std::fclose(r);
+        }
+        const bool reason = mode != "off" || all.find("nvCOMP is not available (turned off by CPPTIFF_NVCOMP=0)") != std::string::npos;
+        const bool good = !r1 && !r2 && !r3 && n1 == 0 && n3 == 1 && same && reason && r4 && e4.find("(CPPTIFF_GPU_STRICT)") != std::string::npos && !r5;
+        std::printf("%s  %s: LZW read %d (%d notes), two zstd reads %d %d (%d notes in all, %s), data %s; strict: zstd %s, LZW %d\n",
+                    good ? "ok  " : "FAIL", mode.c_str(), r1, n1, r2, r3, n3, reason ? "the reason given" : "NOT the reason", same ? "right" : "WRONG",
+                    r4 ? e4.c_str() : "did not fail", r5);
         return good ? 0 : 1;
     }
     return 2;

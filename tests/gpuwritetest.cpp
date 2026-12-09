@@ -28,8 +28,13 @@ static int total = 0, failures = 0;
 
 static bool haveNv = false;
 static void setEnv(const char* name, const char* value);
-// CPPTIFF_GPU_STRICT=1 (on), or unset; never on without nvCOMP, where zstd writes are compressed on the host
-static void strict(bool on){ setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr); }
+// CPPTIFF_GPU_STRICT=1 and CPPTIFF_GPU_TEST_NO_CPU=1 (a setting for the tests only: a write that would be compressed
+// on the host or written from a copy in host memory fails instead), or both unset; never on without nvCOMP, where zstd
+// writes are compressed on the host
+static void strict(bool on){
+    setEnv("CPPTIFF_GPU_STRICT", on && haveNv ? "1" : nullptr);
+    setEnv("CPPTIFF_GPU_TEST_NO_CPU", on && haveNv ? "1" : nullptr);
+}
 static void setEnv(const char* name, const char* value){
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
