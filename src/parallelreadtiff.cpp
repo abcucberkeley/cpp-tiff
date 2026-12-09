@@ -1712,19 +1712,25 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     tif.reset();
     // (x < 2^32, samples < 2^16 and bytes <= 8, so a row's bytes fit in 64 bits; a slice's may not)
     const uint64_t rowBytes = x*samples*bytes;
-    uint64_t sliceBytes = 0, need = 0;
-    const bool sized = mulFits(y, rowBytes, sliceBytes);
-    if(sized && (!sliceBytes || !z)) return 0;
-    // A stack cut short, as an interrupted copy leaves it, is an error rather
-    // than the rest of the output left unread; so is data that starts past the
-    // end, or whose end is past 2^64 (an offset near 2^64, or an images= count
-    // or slices asked for whose bytes do not fit in 64 bits), checked without
-    // the sum overflowing, which made such data wrap to a place inside the file.
-    if(!sized || dataOffset > fileSize || startSlice + z < z || !mulFits(startSlice + z, sliceBytes, need) ||
-       need > fileSize - dataOffset){
-        printf("File \"%s\" ends before its image data does\n", fileName);
-        return 1;
+    {
+        uint64_t slice = 0, need = 0;
+        const bool sized = mulFits(y, rowBytes, slice);
+        if(sized && (!slice || !z)) return 0;
+        // A stack cut short, as an interrupted copy leaves it, is an error rather
+        // than the rest of the output left unread; so is data that starts past the
+        // end, or whose end is past 2^64 (an offset near 2^64, or an images= count
+        // or slices asked for whose bytes do not fit in 64 bits), checked without
+        // the sum overflowing, which made such data wrap to a place inside the file.
+        if(!sized || dataOffset > fileSize || startSlice + z < z || !mulFits(startSlice + z, slice, need) ||
+           need > fileSize - dataOffset){
+            printf("File \"%s\" ends before its image data does\n", fileName);
+            return 1;
+        }
     }
+    // (fits in 64 bits, as checked above; a constant, as before the check, which the parallel region below reads
+    // from its own copy: computed into a variable the check wrote, the region's machine code changed and the
+    // MATLAB layout's reads of byte-swapped stacks took 1.12-1.15 times as long with 1 thread on 48-core nodes)
+    const uint64_t sliceBytes = y*rowBytes;
 
     // Each slice is cut into blocks of equal numbers of rows (the last may have
     // fewer), and thread w reads blocks [blocks*w/team, blocks*(w+1)/team) in
