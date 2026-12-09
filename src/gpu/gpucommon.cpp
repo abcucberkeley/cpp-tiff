@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <thread>
 #include "kernels_ptx.h"
+#include <atomic>
 #include <new>
 #if !defined(_WIN32)
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 namespace ctcuda {
@@ -212,6 +214,20 @@ void* streamForHandOff(void* stream){
     CUcontext cur = nullptr;
     if(!a->cuCtxGetCurrent(&cur) && cur) ck(a, a->cuStreamSynchronize((CUstream)2), "cuStreamSynchronize (the per-thread default stream)");
     return nullptr;
+}
+
+void noteNoNvcomp(const std::string &why){
+    // (once a process: by the process's id, so that a child made by fork() after its parent printed it prints it too)
+#if defined(_WIN32)
+    const long me = 1;
+#else
+    const long me = (long)getpid();
+#endif
+    static std::atomic<long> printedBy{0};
+    long was = printedBy.load();
+    if(was == me || !printedBy.compare_exchange_strong(was, me)) return;
+    std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so GPU reads and writes decode and encode zstd and deflate "
+                 "strips on the CPU, which can be much slower; install it with pip install \"cpp-tiff[gpu]\"\n", why.c_str());
 }
 
 void testFailure(const char* where, uint64_t n){

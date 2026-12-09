@@ -265,6 +265,7 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             if(!hostWhy.empty()){
                 if(strict && !envOn("CPPTIFF_GPU_WRITE_HOST"))
                     throw Fail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: "+hostWhy);
+                if(!nvWhy.empty()) noteNoNvcomp(nvWhy);
                 how = OnHost;
             }
         }

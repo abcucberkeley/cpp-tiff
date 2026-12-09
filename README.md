@@ -134,10 +134,15 @@ cpptiff.read_tiff('filename.tif', out=out)
 # A batch goes to the GPU together (one decompression for all of its strips, which is what GPUs do best)
 ims = cpptiff.read_tiff_batch(['a.tif', ('b.tif', [0, 10])], gpu=True)
 
-# Whether GPU reads and writes can run here (a GPU and a driver that works), and if not, why
+# Whether GPU reads and writes can run here (a GPU and a driver that works: nvCOMP is not needed), and if not, why
 ok, why = cpptiff.gpu_available()
+# The nvCOMP they use, e.g. ('6.1.0', ''), or (None, why): without it zstd and deflate are decoded (and zstd compressed)
+# on the CPU, which the first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not
+# available (why), so GPU reads and writes decode and encode zstd and deflate strips on the CPU ..."), and
+# CPPTIFF_GPU_PROFILE=1 shows (CPPTIFF_GPU_STRICT=1 makes them fail instead)
+version, why = cpptiff.gpu_nvcomp_version()
 ````
-CPPTIFF_GPU_PROFILE=1 prints where each GPU read's time went; CPPTIFF_GPU_PART_MAX_MB sets the most a read sends to the GPU at once (a bigger read goes in parts, the next one read while the GPU works on the one before; by default sized to the GPU and the file's strips, 256 MB to 1 GB), CPPTIFF_GPU_TIMEOUT the seconds a read waits for the GPU (nvCOMP can hang on damaged data; by default 30 plus 1 per 50 MB; 0: no limit; text that is not a number is warned about and the default used), and CPPTIFF_GPU_LZW=0 decodes LZW on the CPU instead of the GPU
+CPPTIFF_GPU_PROFILE=1 prints where each GPU read's time went; CPPTIFF_GPU_PART_MAX_MB sets the most a read sends to the GPU at once (a bigger read goes in parts, the next one read while the GPU works on the one before; by default sized to the GPU and the file's strips, 256 MB to 1 GB), CPPTIFF_GPU_TIMEOUT the seconds a read waits for the GPU, including the work queued before it on its stream (nvCOMP can hang on damaged data; by default 30 plus 1 per 50 MB; 0: no limit; text that is not a number is warned about and the default used; a read that fails returns once its GPU work has ended, unless that wait times out too), and CPPTIFF_GPU_LZW=0 decodes LZW on the CPU instead of the GPU
 
 #### Write from GPU memory
 write_tiff writes GPU data (a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__) from the GPU, which puts MATLAB's layout in the file's order and compresses zstd strips with nvCOMP (without nvCOMP they are copied back and compressed here, as write_tiff does), at nvCOMP's one level: the file reads as write_tiff's of the same data does, with other compressed bytes. LZW (which nvCOMP does not have) and uncompressed strips are copied back a part at a time and compressed here as write_tiff compresses them, so those files are write_tiff's, byte for byte. The file is written here while the GPU works on the next part. Tiled writes are copied back whole and written by the CPU writer. Linux only for now

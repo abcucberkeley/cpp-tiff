@@ -386,6 +386,7 @@ bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m){
         std::lock_guard<std::mutex> g(m);
         if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "+why+" (CPPTIFF_GPU_STRICT)";
     }
+    else noteNoNvcomp(why);
     return false;
 }
 
@@ -631,6 +632,16 @@ bool gpuReadTiffAvailable(std::string &why){
         why = "no NVIDIA GPU was found";
         return false;
     }
+    return true;
+}
+
+bool gpuNvcompVersion(std::string &version, std::string &why){
+    version.clear();
+    why.clear();
+    const Api* a = api(&why);
+    if(!a) return false;
+    if(!nvcomp(a, &why)) return false;
+    version = a->nvcompVersion;
     return true;
 }
 

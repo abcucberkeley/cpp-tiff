@@ -79,7 +79,7 @@ if [ "$(uname -s)" != Darwin ]; then
     if [ "$nu" -gt 0 ]; then printf '%s\n' "$unique" | demangle | head -10; bad=1; fi
 fi
 # (cpp-tiff's own functions, found by their demangled names)
-for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper(' 'gpuReadTiff(' 'gpuWriteTiff('; do
+for api in 'getTiffInfo(' 'readTiffParallel(' 'writeTiffParallelWrapper(' 'gpuReadTiff(' 'gpuWriteTiff(' 'gpuNvcompVersion('; do
     printf '%s\n' "$names" | grep -q "^$api" || { echo "$lib does not export $api...)"; bad=1; }
 done
 if [ -n "$mod" ]; then

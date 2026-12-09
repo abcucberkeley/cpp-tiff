@@ -366,6 +366,17 @@ pybind11::tuple pybind11_gpu_available(){
     return pybind11::make_tuple(ok, why);
 }
 
+pybind11::tuple pybind11_gpu_nvcomp_version(){
+    std::string version, why;
+    bool ok;
+    {
+        pybind11::gil_scoped_release release;
+        ok = gpuNvcompVersion(version, why);
+    }
+    if(ok) return pybind11::make_tuple(version, std::string());
+    return pybind11::make_tuple(pybind11::none(), why);
+}
+
 PYBIND11_MODULE(cpptiff, m) {
 	pybind11::module::import("numpy");
 
@@ -385,6 +396,7 @@ PYBIND11_MODULE(cpptiff, m) {
 	      pybind11::arg("numThreads") = 0, pybind11::arg("stream") = 0, "Read tiff files into GPU memory");
 
 	m.def("pybind11_gpu_available", &pybind11_gpu_available, "Whether GPU reads can run here, and if not, why");
+	m.def("pybind11_gpu_nvcomp_version", &pybind11_gpu_nvcomp_version, "The nvCOMP GPU reads and writes use, and if none, why");
 	m.def("pybind11_write_tiff_gpu", &pybind11_write_tiff_gpu, pybind11::arg("fileName"), pybind11::arg("ptr"), pybind11::arg("typestr"),
 	      pybind11::arg("x"), pybind11::arg("y"), pybind11::arg("z"), pybind11::arg("samples"), pybind11::arg("compression"),
 	      pybind11::arg("fortran"), pybind11::arg("tile"), pybind11::arg("numThreads"), pybind11::arg("stream"),

@@ -36,8 +36,17 @@
 // the CPU, or whose zstd or deflate strips would be decoded on the host for want of nvCOMP, fails instead).
 
 // Whether GPU reads (and writes) can run here: an NVIDIA GPU and a driver that works, which this starts (a child
-// made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above).
+// made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above): without it
+// (or with a version other than 5 or 6) zstd and deflate are decoded, and zstd compressed, on the host, which the
+// first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not available (why), ..."), and
+// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuNvcompVersion tells whether it is in use.
 bool gpuReadTiffAvailable(std::string &why);
+
+// The nvCOMP GPU reads and writes use: true with its version ("major.minor.patch", from nvcompGetProperties) in
+// version, after loading it as a read with zstd strips would (and the driver: see gpuReadTiffAvailable), or false
+// with why (no usable driver, nvCOMP not found, a version other than 5 or 6, functions missing, a child made by
+// fork() after the parent used CUDA). The load is tried once: the answer stays the same for the process.
+bool gpuNvcompVersion(std::string &version, std::string &why);
 
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);
@@ -61,8 +70,9 @@ struct GpuTiffRead {
 // Reads the files' slices into their GPU memory, row-major (z, y, x[, c]), or with flipXY column-major
 // (y, x[, c], z) as MATLAB has it, with the GPU work on stream (a CUstream / cudaStream_t, nullptr for the
 // default stream, CU_STREAM_PER_THREAD for the calling thread's) after the work queued on it before, and returns
-// once it is done (an error included: none of its work writes into the outputs after it returns): 0, or 1 with the
-// reason in errString. threads: the host
+// once it is done: 0, or 1 with the reason in errString. After an error too none of its GPU work writes into the
+// outputs once it has returned, unless waiting for that work timed out (CPPTIFF_GPU_TIMEOUT; its buffers are then
+// never reused): the time includes waiting behind the work the caller queued on stream before the call. threads: the host
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.

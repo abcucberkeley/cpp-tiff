@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image_shape, pybind11_default_threads
 from .cpptiff import pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
-from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers
+from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
 
 
 def _threads(num_threads):
@@ -498,9 +498,26 @@ def gpu_available():
     """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU and a driver
     that works (it is started, so a child made by fork() after this call cannot use the GPU); (False, why) when not.
     nvCOMP (pip install "cpp-tiff[gpu]") is not needed for this: GPU reads and writes load it when they first have
-    zstd or deflate strips to decompress, or zstd strips to compress, and without it do those on the CPU."""
+    zstd or deflate strips to decompress, or zstd strips to compress, and without it (or with a version other than 5
+    or 6) do those on the CPU, which the first such read or write in a process says once on stderr
+    (CPPTIFF_GPU_STRICT=1 makes them fail instead, CPPTIFF_GPU_PROFILE=1 shows it); gpu_nvcomp_version() tells whether
+    it is in use."""
     _find_nvcomp()
     return pybind11_gpu_available()
+
+
+def gpu_nvcomp_version():
+    """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version as
+    'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is none, with why saying
+    which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, or a child made by
+    fork() after the parent used CUDA. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
+    nvidia-libnvcomp-cu12 package, or CPPTIFF_NVCOMP_LIBRARY), and starts CUDA (see gpu_available()); the load is
+    tried once, so the answer stays the same for the process. With None, zstd and deflate strips are decoded, and zstd
+    strips compressed, on the CPU (GPU reads and writes still work, often much more slowly), and the first read or
+    write in the process that does so prints one line saying so to stderr ("cpp-tiff: nvCOMP is not available
+    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead."""
+    _find_nvcomp()
+    return pybind11_gpu_nvcomp_version()
 
 
 def gpu_release_buffers():
@@ -550,15 +567,7 @@ def _read_gpu(requests, order, num_threads, stream):
 def _current_stream(a):
     # The current stream of GPU data's library (PyTorch's on the tensor's device, or CuPy's on the array's), which the
     # work that made the data most likely went on; None (the default stream) for other data
-    module = type(a).__module__.split('.')[0]
-    if module == 'torch':
-        import torch
-        return torch.cuda.current_stream(a.device)
-    if module == 'cupy':
-        import cupy
-        with a.device:
-            return cupy.cuda.get_current_stream()
-    return None
+    return _stream_of(a) if type(a).__module__.split('.')[0] in ('torch', 'cupy') else None
 
 
 def _gpu_copy(a, order):

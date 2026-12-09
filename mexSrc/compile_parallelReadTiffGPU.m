@@ -2,8 +2,8 @@
 % --install into jenkinsBuild/install), and is run from this folder (mexSrc): -outdir and the other paths below
 % are relative to it.
 % parallelReadTiffGPU needs the Parallel Computing Toolbox (its GPU MEX API: gpu/mxGPUArray.h and the mwgpu
-% library) and no CUDA toolkit: cpp-tiff loads the CUDA driver and nvCOMP when it first reads on the GPU. Linux
-% only for now.
+% library) and no CUDA toolkit: cpp-tiff loads the CUDA driver when it first reads on the GPU, and nvCOMP when a read
+% first has zstd or deflate strips (without it, those are decoded on the CPU). Linux only for now.
 gpuInclude = ['-I' fullfile(matlabroot, 'toolbox', 'parallel', 'gpu', 'extern', 'include')];
 if isunix && ~ismac
     releaseFolder = '../linux';

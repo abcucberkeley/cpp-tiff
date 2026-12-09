@@ -129,6 +129,10 @@ void requireGpuMemory(const Api* a, const void* p, const std::string &what);
 // stays after it.
 void* streamForHandOff(void* stream);
 
+// Prints, once in a process, that nvCOMP is not available (why) and that GPU reads and writes decode and encode zstd and
+// deflate strips on the CPU instead: called when a read or write does so for that reason only
+void noteNoNvcomp(const std::string &why);
+
 // For tests (CPPTIFF_GPU_TEST_FAIL=<where>:<n>): throws Fail at the nth time (from 0) a read or write passes where
 // (a GPU read's "part": after queuing part n's GPU work, before its event)
 void testFailure(const char* where, uint64_t n);
