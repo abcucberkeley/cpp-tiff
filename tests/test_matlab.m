@@ -382,6 +382,12 @@ function test_matlab(mexDir)
             assert(isequal(gather(parallelReadTiffGPU(f, [2 3])), parallelReadTiff(f, [2 3])), 'gpu: imagej %s range', bo{1});
         end
         assert(throws(@() parallelReadTiffGPU(f, [1 9])), 'gpu: a range past the end was accepted');
+        % (with nvCOMP turned off, the zstd and deflate reads above gave the warning tiff:noNvcomp, once in the session)
+        warned = isappdata(0, 'cpptiffNoNvcompWarned');
+        if strcmp(getenv('CPPTIFF_NVCOMP'), '0')
+            assert(warned, 'gpu: no tiff:noNvcomp warning with CPPTIFF_NVCOMP=0');
+        end
+        fprintf('GPU reads: tiff:noNvcomp warning given: %d\n', warned);
         nchecked = nchecked + 3;
         fprintf('PASS  GPU reads\n');
     else

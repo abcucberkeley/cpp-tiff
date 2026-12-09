@@ -98,6 +98,12 @@ Ctx& context(const Api* a, CUcontext c){
     }
     std::unique_ptr<Ctx> x(new Ctx());
     x->ctx = c;
+    // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
+    {
+        CUdevice d = 0;
+        if(!a->cuCtxGetDevice(&d)) x->cc = computeCapability(a, d);
+        if(x->cc > 0 && x->cc < 70) throw Fail(oldGpuText(x->cc));
+    }
     if(!a->cuMemAlloc(&x->sentinel, 256) &&
        a->cuPointerGetAttribute(&x->sentinelId, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x->sentinel)){
         a->cuMemFree(x->sentinel);
@@ -442,18 +448,62 @@ void* streamForHandOff(void* stream){
     return nullptr;
 }
 
+namespace {
+// (the reason of the note, written once by the thread that prints it, before notedBy says so)
+std::atomic<long> notedBy{0}, printedBy{0};
+std::string notedWhy;
+long thisProcess(){
+#if defined(_WIN32)
+    return 1;
+#else
+    return (long)getpid();
+#endif
+}
+}  // namespace
+
 void noteNoNvcomp(const std::string &why){
     // (once a process: by the process's id, so that a child made by fork() after its parent printed it prints it too)
-#if defined(_WIN32)
-    const long me = 1;
-#else
-    const long me = (long)getpid();
-#endif
-    static std::atomic<long> printedBy{0};
+    const long me = thisProcess();
     long was = printedBy.load();
     if(was == me || !printedBy.compare_exchange_strong(was, me)) return;
+    notedWhy = why;
+    notedBy.store(me, std::memory_order_release);
+    // (the reason says how to get an nvCOMP that works, but when nvCOMP was turned off)
     std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so GPU reads and writes decode and encode zstd and deflate "
-                 "strips on the CPU, which can be much slower; install it with pip install \"cpp-tiff[gpu]\"\n", why.c_str());
+                 "strips on the CPU, which can be much slower; CPPTIFF_GPU_STRICT=1 makes them fail instead\n", why.c_str());
+}
+
+bool nvcompNoted(std::string* why){
+    if(notedBy.load(std::memory_order_acquire) != thisProcess()) return false;
+    if(why) *why = notedWhy;
+    return true;
+}
+
+bool nvcompRunsOn(const Api* a, int cc, std::string &why){
+    if(a->nvcompCudaVersion < 13000) return true;
+    const int built = (int)(a->nvcompCudaVersion/1000);
+    const char* const hint = ": install the CUDA 12 build (pip install \"cpp-tiff[gpu]\", or set CPPTIFF_NVCOMP_LIBRARY to a CUDA 12 build)";
+    if(a->driverVersion > 0 && a->driverVersion/1000 < built){
+        why = "nvCOMP "+a->nvcompVersion+" (a CUDA "+std::to_string(built)+" build) needs an NVIDIA driver for CUDA "+std::to_string(built)+
+              " or newer, and this one is for CUDA "+std::to_string(a->driverVersion/1000)+"."+std::to_string(a->driverVersion % 1000/10)+hint;
+        return false;
+    }
+    if(cc <= 0 || cc >= 75) return true;
+    why = "nvCOMP "+a->nvcompVersion+" (a CUDA "+std::to_string(built)+" build) does not run on this GPU (compute capability "+
+          std::to_string(cc/10)+"."+std::to_string(cc % 10)+"; it needs 7.5 or newer)"+hint;
+    return false;
+}
+
+int computeCapability(const Api* a, CUdevice dev){
+    int major = 0, minor = 0;
+    if(a->cuDeviceGetAttribute(&major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev) ||
+       a->cuDeviceGetAttribute(&minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev)) return 0;
+    return major*10 + minor;
+}
+
+std::string oldGpuText(int cc){
+    return "the NVIDIA GPU (compute capability "+std::to_string(cc/10)+"."+std::to_string(cc % 10)+") is older than cpp-tiff's GPU "
+           "code needs (compute capability 7.0, Volta, or newer)";
 }
 
 bool testHook(const char* where, uint64_t n){

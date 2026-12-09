@@ -74,6 +74,7 @@ struct Ctx {
     CUfunction gatherF[4] = {nullptr, nullptr, nullptr, nullptr};   // (GPU writes)
     CUfunction scan = nullptr, pack = nullptr;
     int sms = 1;
+    int cc = 0;                      // (its device's compute capability, major * 10 + minor; 0 when not known)
     NvcompAlignments align[NCodecs];   // (nvCOMP's, set once nvCOMP is loaded: alignsSet)
     bool alignsSet = false;
     // (its slots, taken, given back and set aside under it; held by the frees at a call's end, see freeOrKeep)
@@ -207,6 +208,24 @@ void* streamForHandOff(void* stream);
 // Prints, once in a process, that nvCOMP is not available (why) and that GPU reads and writes decode and encode zstd and
 // deflate strips on the CPU instead: called when a read or write does so for that reason only
 void noteNoNvcomp(const std::string &why);
+
+// Whether a GPU read or write of the process has gone to the CPU for want of nvCOMP (noteNoNvcomp), and why
+bool nvcompNoted(std::string* why);
+
+// Whether the loaded nvCOMP runs on a GPU of compute capability cc (major * 10 + minor; 0 when not known) under this
+// driver: a build of it for CUDA 13 or later (nvcompGetProperties' CUDA version) needs 7.5 (Turing) or newer, the oldest
+// CUDA 13 supports (on a Volta GPU, TITAN V or V100, it failed at its first call), and a driver for that CUDA version or
+// a later one; why says so when not, and how to get one that runs. (Where it does not run, GPU reads and writes on that
+// GPU do without nvCOMP. A later CUDA version that drops Turing too would pass this check and fail at its first call, as
+// an error: its floor is not known yet.)
+bool nvcompRunsOn(const Api* a, int cc, std::string &why);
+
+// The compute capability of device ordinal dev (major * 10 + minor), 0 when the driver does not say
+int computeCapability(const Api* a, CUdevice dev);
+
+// Why a GPU of compute capability cc cannot run cpp-tiff's GPU code: its kernels are PTX for compute capability 7.0
+// (Volta), which an older GPU cannot load
+std::string oldGpuText(int cc);
 
 // For tests (CPPTIFF_GPU_TEST_FAIL=<where>:<n>): throws Fail at the nth time (from 0) a read or write passes where
 // (a GPU read's "part": after queuing part n's GPU work, before its event)

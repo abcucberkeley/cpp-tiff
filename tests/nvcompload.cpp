@@ -3,10 +3,14 @@
 // fallback: that library first (gpuReadTiffSetNvcompLibrary), then CPPTIFF_NVCOMP_LIBRARY's: the first is refused and
 //           closed, and the second used.
 // note:     no nvCOMP (CPPTIFF_NVCOMP_LIBRARY names no file): an LZW GPU read prints nothing, and two zstd GPU reads
-//           print, once, that nvCOMP is not available and zstd is decoded on the CPU.
+//           print, once, that nvCOMP is not available and zstd is decoded on the CPU, with how to install it (the gpu
+//           extra, or CPPTIFF_NVCOMP_LIBRARY); gpuTiffNvcompVersion without loading then gives that reason.
 // off:      CPPTIFF_NVCOMP=0 with nvCOMP there (CPPTIFF_NVCOMP_LIBRARY): gpuTiffNvcompVersion says it is turned off,
-//           zstd GPU reads decode on the host, as the CPU reads, and print the note once with that reason; with
-//           CPPTIFF_GPU_STRICT=1 a zstd read fails and an LZW read does not.
+//           zstd GPU reads decode on the host, as the CPU reads, and print the note once with that reason and no
+//           install hint; with CPPTIFF_GPU_STRICT=1 a zstd read fails and an LZW read does not.
+// device:   the nvCOMP CPPTIFF_NVCOMP_LIBRARY names, on the GPU at hand: gpuTiffNvcompVersion, a strict zstd read, a zstd
+//           read and write, and the note agree with whether that nvCOMP runs there (a CUDA 13 build does not on a GPU
+//           older than compute capability 7.5, nor under a driver for an older CUDA).
 // Skipped (exit 0) without a GPU, or when a mode needs CPPTIFF_NVCOMP_LIBRARY and it is not set, or when the system
 // has an nvCOMP of its own.
 #include <cstdio>
@@ -17,6 +21,9 @@
 #include <unistd.h>
 #include "gpu/cudaapi.h"
 #include "gpureadtiff.h"
+#include "gpuwritetiff.h"
+#include "helperfunctions.h"
+#include "parallelreadtiff.h"
 #include "parallelwritetiff.h"
 using namespace ctcuda;
 
@@ -45,8 +52,29 @@ int main(int argc, char** argv){
         std::printf("%s  fallback: %s\n", good ? "ok  " : "FAIL", ok ? version.c_str() : why.c_str());
         return good ? 0 : 1;
     }
-    if(mode == "note" || mode == "off"){
-        if(mode == "off"){
+    if(mode == "note" || mode == "off" || mode == "device"){
+        bool runs = true;
+        if(mode == "device"){
+            if(realPath.empty()){ std::printf("nvCOMP load test device skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
+            // (whether it runs here, by this test's own load of it: a CUDA 13 build needs compute capability 7.5 and a
+            // driver for CUDA 13)
+            const Api* A0 = api(&why);
+            std::string w;
+            if(!A0 || !nvcomp(A0, &w)){ std::printf("FAIL  device: this test could not load %s: %s\n", realPath.c_str(), w.c_str()); return 1; }
+            CUdevice dv = 0;
+            int major = 0, minor = 0;
+            A0->cuDeviceGet(&dv, 0);
+            A0->cuDeviceGetAttribute(&major, 75, dv);
+            A0->cuDeviceGetAttribute(&minor, 76, dv);
+            runs = A0->nvcompCudaVersion < 13000 || (major*10 + minor >= 75 && (A0->driverVersion <= 0 || A0->driverVersion/1000 >= (int)(A0->nvcompCudaVersion/1000)));
+            const bool ok = gpuTiffNvcompVersion(version, why);
+            const bool good = ok == runs && (ok || why.find("CUDA 12 build") != std::string::npos);
+            std::printf("%s  device: nvCOMP %s built for CUDA %u, GPU %d.%d, driver %d: %s; gpuTiffNvcompVersion %s\n", good ? "ok  " : "FAIL",
+                        A0->nvcompVersion.c_str(), A0->nvcompCudaVersion, major, minor, A0->driverVersion, runs ? "runs" : "does not run",
+                        ok ? version.c_str() : why.c_str());
+            if(!good) return 1;
+        }
+        else if(mode == "off"){
             if(realPath.empty()){ std::printf("nvCOMP load test off skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
             setenv("CPPTIFF_NVCOMP", "0", 1);
             const bool ok = gpuTiffNvcompVersion(version, why);
@@ -112,11 +140,36 @@ int main(int argc, char** argv){
             while(r && (n = std::fread(buf, 1, sizeof buf, r)) > 0) all.append(buf, n);
             if(r) std::fclose(r);
         }
-        const bool reason = mode != "off" || all.find("nvCOMP is not available (turned off by CPPTIFF_NVCOMP=0)") != std::string::npos;
-        const bool good = !r1 && !r2 && !r3 && n1 == 0 && n3 == 1 && same && reason && r4 && e4.find("(CPPTIFF_GPU_STRICT)") != std::string::npos && !r5;
-        std::printf("%s  %s: LZW read %d (%d notes), two zstd reads %d %d (%d notes in all, %s), data %s; strict: zstd %s, LZW %d\n",
+        // (the note's reason: turned off, with no install hint; not found, with one; a CUDA 13 build that does not run
+        // here, with how to get the CUDA 12 one)
+        const bool hint = all.find("pip install \"cpp-tiff[gpu]\"") != std::string::npos && all.find("CPPTIFF_NVCOMP_LIBRARY") != std::string::npos;
+        const bool reason = mode == "off" ? all.find("nvCOMP is not available (turned off by CPPTIFF_NVCOMP=0)") != std::string::npos && !hint :
+                            mode == "note" ? hint : runs || (hint && all.find("CUDA 12 build") != std::string::npos);
+        // (gpuTiffNvcompVersion without loading: the note's reason)
+        std::string v2, w2;
+        const bool known = gpuTiffNvcompVersion(v2, w2, false);
+        const bool told = runs && mode == "device" ? known && v2 == version : !known && !w2.empty() && all.find(w2) != std::string::npos;
+        const int notesWant = runs && mode == "device" ? 0 : 1;
+        // (in strict mode a zstd read fails exactly where nvCOMP is not used)
+        const bool strictRight = runs && mode == "device" ? !r4 : r4 && e4.find("(CPPTIFF_GPU_STRICT)") != std::string::npos;
+        // (and a zstd write from GPU memory reads back right either way)
+        bool wrote = true;
+        if(mode == "device"){
+            std::string we;
+            const std::string pw = dir + "/nl_w.tif";
+            TiffInfo wi;
+            std::vector<uint16_t> back(a.size());
+            wrote = !A->cuMemcpyHtoDAsync(d, a.data(), a.size()*2, nullptr) && !A->cuStreamSynchronize(nullptr) &&
+                    !gpuWriteTiff(pw.c_str(), (void*)(uintptr_t)d, x, y, z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4, we) &&
+                    !getTiffInfo(pw.c_str(), wi) && readTiffParallelInfo(pw.c_str(), wi, back.data(), 0, {}) && back == a;
+            std::remove(pw.c_str());
+        }
+        const bool good = !r1 && !r2 && !r3 && n1 == 0 && n3 == notesWant && same && reason && told && strictRight && !r5 && wrote;
+        std::printf("%s  %s: LZW read %d (%d notes), two zstd reads %d %d (%d notes in all, %s), data %s; strict: zstd %s, LZW %d; "
+                    "without loading: %s \"%s\"; zstd write %s\n",
                     good ? "ok  " : "FAIL", mode.c_str(), r1, n1, r2, r3, n3, reason ? "the reason given" : "NOT the reason", same ? "right" : "WRONG",
-                    r4 ? e4.c_str() : "did not fail", r5);
+                    r4 ? e4.c_str() : "did not fail", r5, known ? "true" : "false", known ? v2.c_str() : w2.c_str(), wrote ? "right" : "WRONG");
+        if(!good) std::printf("stderr: %s\n", all.c_str());
         return good ? 0 : 1;
     }
     return 2;

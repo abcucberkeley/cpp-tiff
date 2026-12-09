@@ -190,6 +190,18 @@ static bool check(const Case &c, const std::string &comp, bool flip, const std::
     return true;
 }
 
+// Whether the nvCOMP loaded runs on device 0 under this driver, as the library decides (a build for CUDA 13 needs
+// compute capability 7.5 and a driver for CUDA 13): where it does not, the library reads and writes without it
+static bool nvcompRunsHere(const Api* a){
+    if(a->nvcompCudaVersion < 13000) return true;
+    CUdevice d = 0;
+    int major = 0, minor = 0;
+    a->cuDeviceGet(&d, 0);
+    a->cuDeviceGetAttribute(&major, 75, d);
+    a->cuDeviceGetAttribute(&minor, 76, d);
+    return major*10 + minor >= 75 && (a->driverVersion <= 0 || a->driverVersion/1000 >= (int)(a->nvcompCudaVersion/1000));
+}
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
@@ -203,7 +215,7 @@ int main(int argc, char** argv){
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-    haveNv = nvcomp(A, &why);
+    haveNv = nvcomp(A, &why) && nvcompRunsHere(A);
     if(haveNv) std::printf("GPU writes with %s (nvCOMP %s)\n", A->nvcompPath.c_str(), A->nvcompVersion.c_str());
     else{
         // Without nvCOMP: zstd strips are compressed on the host (the CPU writer's files, byte for byte), but not in

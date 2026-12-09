@@ -139,11 +139,13 @@ bool loadDriver(Api &a, std::string &why){
               get(lib, a.cuEventQuery, "cuEventQuery") && get(lib, a.cuEventDestroy, "cuEventDestroy_v2") &&
               get(lib, a.cuEventElapsedTime, "cuEventElapsedTime");
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
+    if(ok && !get(lib, a.cuDeviceGetCount, "cuDeviceGetCount")) a.cuDeviceGetCount = nullptr;
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-tiff needs: it may be too old";
         return false;
     }
     const CUresult r = a.cuInit(0);
+    if(!r && a.cuDriverGetVersion(&a.driverVersion)) a.driverVersion = 0;
     if(r){
         if((r == 3 || r == 4) && forkChild.load(std::memory_order_relaxed)){
             why = forkMessage;
@@ -152,6 +154,10 @@ bool loadDriver(Api &a, std::string &why){
         const char* s = nullptr;
         a.cuGetErrorString(r, &s);
         why = std::string("the NVIDIA driver could not start (") + (s ? s : "error "+std::to_string(r)) + ")";
+        // (CUDA_ERROR_NOT_INITIALIZED where this library was loaded after the fork, so that its handler did not see it:
+        // most likely the same cause)
+        if(r == 3) why += ": if this process is a child made by fork() after its parent used CUDA, CUDA cannot be used in it "
+                          "(start such processes with the spawn or forkserver method)";
         return false;
     }
     return true;
@@ -202,8 +208,10 @@ bool loadNvcomp(Api &a, std::string &why){
         closeLibrary(lib);
         refused += (refused.empty() ? "" : "; ")+w;
     }
-    why = !refused.empty() ? refused :
-          "nvCOMP was not found (pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp)";
+    // (how to get one, whether none was found or those found were refused)
+    const char* const hint = "pip install \"cpp-tiff[gpu]\", or without pip set CPPTIFF_NVCOMP_LIBRARY to the libnvcomp file of "
+                             "nvCOMP 5 or 6";
+    why = !refused.empty() ? refused+" ("+hint+")" : std::string("nvCOMP was not found (")+hint+")";
     return false;
 }
 
@@ -214,15 +222,14 @@ bool useNvcomp(Api &a, void* lib, std::string &why){
     int (*getProperties)(NvcompProperties*) = nullptr;
     NvcompProperties props{};
     if(!get(lib, getProperties, "nvcompGetProperties") || getProperties(&props) || !props.version){
-        why = "the nvCOMP found ("+a.nvcompPath+") does not report its version: cpp-tiff needs nvCOMP 5 or 6 "
-              "(pip install \"nvidia-libnvcomp-cu12>=5,<7\")";
+        why = "the nvCOMP found ("+a.nvcompPath+") does not report its version: cpp-tiff needs nvCOMP 5 or 6";
         return false;
     }
     const uint32_t major = props.version/1000;
     a.nvcompVersion = std::to_string(major)+"."+std::to_string(props.version/100 % 10)+"."+std::to_string(props.version % 100);
+    a.nvcompCudaVersion = props.cudartVersion;
     if(major != 5 && major != 6){
-        why = "the nvCOMP found ("+a.nvcompPath+") is version "+a.nvcompVersion+", and cpp-tiff needs nvCOMP 5 or 6 "
-              "(pip install \"nvidia-libnvcomp-cu12>=5,<7\", or set CPPTIFF_NVCOMP_LIBRARY to such a libnvcomp)";
+        why = "the nvCOMP found ("+a.nvcompPath+") is version "+a.nvcompVersion+", and cpp-tiff needs nvCOMP 5 or 6";
         return false;
     }
     // Decompression: each codec's temporary memory size as the version asks for it (nvCOMP 6: ...GetTempSize, which
@@ -331,6 +338,7 @@ bool nvcomp(const Api* a, std::string* why){
                     loaded.compAlignments[c] = n.compAlignments[c];
                 }
                 loaded.nvcompMajor = n.nvcompMajor;
+                loaded.nvcompCudaVersion = n.nvcompCudaVersion;
                 loaded.nvcompPath = n.nvcompPath;
                 loaded.nvcompVersion = n.nvcompVersion;
                 st = 1;
@@ -348,6 +356,10 @@ bool nvcomp(const Api* a, std::string* why){
         *why = nvFailure;
     }
     return st == 1;
+}
+
+bool nvcompLoaded(){
+    return nvState.load(std::memory_order_acquire) == 1;
 }
 
 bool inForkChild(){

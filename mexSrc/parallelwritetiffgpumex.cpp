@@ -16,6 +16,7 @@
 #include "../src/gpuwritetiff.h"
 #include "../src/gpureadtiff.h"
 #include "../src/helperfunctions.h"
+#include "tiffmexgpu.h"
 
 // A char array or string argument as UTF-8
 static std::string textArg(const mxArray* a, const char* what){
@@ -133,4 +134,5 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
     else mxGPUDestroyGPUArray(g);
     if(r) mexErrMsgIdAndTxt("tiff:tiffError","%s",err.c_str());
+    mexWarnNoNvcompOnce();
 }

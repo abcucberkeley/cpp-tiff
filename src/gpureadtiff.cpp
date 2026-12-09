@@ -377,20 +377,24 @@ uint64_t fileSizeOf(TIFF* tif){
     return (uint64_t)TIFFGetSizeProc(tif)(TIFFClientdata(tif));
 }
 
-// Whether nvCOMP can decompress for this read: loaded (the first time it is needed), or, with CPPTIFF_GPU_STRICT, a
-// note in rs of why not, which fails the read
-bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m){
+// Whether nvCOMP can decompress codec for this read on a GPU of compute capability cc: loaded (the first time it is
+// needed), with that codec, and able to run there (nvcompRunsOn); if not, the note on stderr, or with
+// CPPTIFF_GPU_STRICT a note in rs of why not, which fails the read if the GPU path takes it
+bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, int cc, Codec codec){
     std::string why;
-    if(nvcomp(a, &why)) return true;
+    if(nvcomp(a, &why) && nvcompRunsOn(a, cc, why)){
+        if(a->decompressAsync[codec]) return true;
+        why = "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not decompress "+(codec == Zstd ? "zstd" : "deflate");
+    }
     if(strict){
         std::lock_guard<std::mutex> g(m);
-        if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "+why+" (CPPTIFF_GPU_STRICT)";
+        if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since nvCOMP is not available ("+why+") (CPPTIFF_GPU_STRICT)";
     }
     else noteNoNvcomp(why);
     return false;
 }
 
-bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
+bool planRead(ReadState &rs, uint32_t ri, const Api* a, int cc, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
     const TiffInfo &info = rs.info;
     const uint64_t x = info.x, y = info.y, spp = info.samples, es = rs.es, bits = info.bits;
     const uint64_t rowElems = x*spp, sliceBytes = y*rowElems*es;   // (rs.bytes, of which these are factors, fits in 64 bits)
@@ -457,9 +461,9 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Handles &hs, int threads
         if(kernelsTake){
             if(comp == COMPRESSION_NONE) gpuHow = Raw;
             // (zstd and deflate: by nvCOMP, loaded when first needed; without it decoded on the host)
-            else if(comp == COMPRESSION_ZSTD && nvcompFor(a, rs, strict, strictM) && a->decompressAsync[Zstd]) gpuHow = GpuZstd;
-            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && nvcompFor(a, rs, strict, strictM) &&
-                    a->decompressAsync[Deflate]) gpuHow = GpuDeflate;
+            else if(comp == COMPRESSION_ZSTD && nvcompFor(a, rs, strict, strictM, cc, Zstd)) gpuHow = GpuZstd;
+            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && nvcompFor(a, rs, strict, strictM, cc, Deflate))
+                gpuHow = GpuDeflate;
         }
         const uint64_t planes = planar ? spp : 1, unitSpp = planar ? 1 : spp;
         uint32_t tw = 0, th = 0, rps32 = 0;
@@ -632,15 +636,40 @@ bool gpuReadTiffAvailable(std::string &why){
         why = "no NVIDIA GPU was found";
         return false;
     }
-    return true;
+    // (a GPU of compute capability 7.0 or newer among those CUDA shows the process: the kernels are PTX for 7.0)
+    int count = 1, oldest = 0;
+    if(a->cuDeviceGetCount && a->cuDeviceGetCount(&count)) count = 1;
+    for(int i = 0; i < count; i++){
+        if(a->cuDeviceGet(&dev, i)) continue;
+        const int cc = computeCapability(a, dev);
+        if(cc == 0 || cc >= 70) return true;
+        oldest = cc;
+    }
+    why = oldGpuText(oldest);
+    return false;
 }
 
 bool gpuTiffNvcompVersion(std::string &version, std::string &why){
+    return gpuTiffNvcompVersion(version, why, true);
+}
+
+bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load){
     version.clear();
     why.clear();
+    if(!load){
+        // (what the process's reads and writes found, loading nothing)
+        const Api* a = apiIfLoaded();
+        if(!a || nvcompNoted(&why)) return false;
+        if(!nvcompLoaded()) return false;
+        version = a->nvcompVersion;
+        return true;
+    }
     const Api* a = api(&why);
     if(!a) return false;
     if(!nvcomp(a, &why)) return false;
+    // (and that it runs on device 0, CUDA's first device of those the process sees)
+    CUdevice dev = 0;
+    if(!a->cuDeviceGet(&dev, 0) && !nvcompRunsOn(a, computeCapability(a, dev), why)) return false;
     version = a->nvcompVersion;
     return true;
 }
@@ -754,12 +783,15 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         std::vector<Planned> units;
         for(size_t i = 0; i < rs.size(); i++){
             const size_t before = units.size();
-            if(!planRead(rs[i], (uint32_t)i, a, hs, threads, strict, units)){
+            if(!planRead(rs[i], (uint32_t)i, a, c.cc, hs, threads, strict, units)){
                 units.resize(before);
                 rs[i].cpu = true;
                 hs.close((uint32_t)i);
             }
-            if(!rs[i].strictWhy.empty()) throw Fail(rs[i].strictWhy);
+            // (strict mode fails a read the GPU path takes; one that goes to the CPU reader for another reason, such as a
+            // layout the GPU path does not take, goes there whichever of its directories were planned before that was
+            // found, so that the answer does not depend on the threads' order)
+            else if(!rs[i].strictWhy.empty()) throw Fail(rs[i].strictWhy);
         }
         // (each read's last unit, after which its handles are closed)
         std::vector<size_t> lastUnit(rs.size(), 0);

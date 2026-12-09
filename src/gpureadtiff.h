@@ -46,8 +46,9 @@
 // installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
 // value means on).
 
-// Whether GPU reads (and writes) can run here: an NVIDIA GPU and a driver that works, which this starts (a child
-// made by fork() after it cannot use CUDA); if not, why. nvCOMP is not needed for this (see above): without it
+// Whether GPU reads (and writes) can run here: an NVIDIA GPU of compute capability 7.0 (Volta) or newer among those
+// CUDA shows the process and a driver that works, which this starts (a child made by fork() after it cannot use CUDA;
+// a read or write whose memory is on an older GPU fails saying so); if not, why. nvCOMP is not needed for this (see above): without it
 // (or with a version other than 5 or 6) zstd and deflate are decoded, and zstd compressed, on the host, which the
 // first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not available (why), ..."), and
 // CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuTiffNvcompVersion tells whether it is in use
@@ -57,8 +58,16 @@ bool gpuReadTiffAvailable(std::string &why);
 // The nvCOMP GPU reads and writes use: true with its version ("major.minor.patch", from nvcompGetProperties) in
 // version, after loading it as a read with zstd strips would (and the driver: see gpuReadTiffAvailable), or false
 // with why (no usable driver, nvCOMP not found, a version other than 5 or 6, functions missing, a child made by
-// fork() after the parent used CUDA). The load is tried once: the answer stays the same for the process.
+// fork() after the parent used CUDA, or a build for CUDA 13 that does not run on device 0, CUDA's first device of those
+// the process sees, or under this driver: a GPU older than Turing, compute capability 7.5, or a driver for an older
+// CUDA, where GPU reads and writes on that GPU do without it). The load is tried once: the answer stays the same for
+// the process.
 bool gpuTiffNvcompVersion(std::string &version, std::string &why);
+// The same, and with load false what the process's GPU reads and writes have found, loading nothing and checking no
+// device: false with why once one has decoded or encoded zstd or deflate strips on the CPU for want of nvCOMP (the note's
+// reason), true with the version when nvCOMP is loaded and none has, false with why empty otherwise (for callers such as
+// the MATLAB GPU functions, which warn after a call that went to the CPU)
+bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load);
 
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);

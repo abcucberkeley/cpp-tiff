@@ -71,6 +71,7 @@ struct Api {
     CUresult (*cuEventDestroy)(CUevent);
     CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent);
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
+    CUresult (*cuDeviceGetCount)(int*);              // (null when the driver lacks it)
     // nvCOMP, per codec (null for one the loaded nvCOMP does not have)
     int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
                                     void* const*, NvcompOpts, int*, void*);
@@ -87,6 +88,11 @@ struct Api {
     int (*compMaxOutput[NCodecs])(size_t, NvcompOpts, size_t*);
     int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
     int nvcompMajor = 0;
+    // (the CUDA runtime version nvCOMP was built for, nvcompGetProperties': 12090 for 12.9, 13040 for 13.4; 0 when it
+    // did not say)
+    uint32_t nvcompCudaVersion = 0;
+    // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 when it did not say)
+    int driverVersion = 0;
     std::string nvcompPath, nvcompVersion;
 };
 
@@ -103,6 +109,9 @@ const Api* apiIfLoaded();
 // has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.
 // Only after it has returned true are a's nvCOMP functions set.
 bool nvcomp(const Api* a, std::string* why);
+
+// Whether nvCOMP is loaded, loading nothing
+bool nvcompLoaded();
 
 // Where to load nvCOMP from (a libnvcomp file), before it is first loaded: bindings that know where a
 // pip-installed nvCOMP is (the nvidia-libnvcomp-cu12 package) set it. Otherwise CPPTIFF_NVCOMP_LIBRARY,

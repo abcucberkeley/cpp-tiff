@@ -412,6 +412,18 @@ static bool compare(const std::vector<std::string> &paths, const std::vector<std
     return true;
 }
 
+// Whether the nvCOMP loaded runs on device 0 under this driver, as the library decides (a build for CUDA 13 needs
+// compute capability 7.5 and a driver for CUDA 13): where it does not, the library reads and writes without it
+static bool nvcompRunsHere(const Api* a){
+    if(a->nvcompCudaVersion < 13000) return true;
+    CUdevice d = 0;
+    int major = 0, minor = 0;
+    a->cuDeviceGet(&d, 0);
+    a->cuDeviceGetAttribute(&major, 75, d);
+    a->cuDeviceGetAttribute(&minor, 76, d);
+    return major*10 + minor >= 75 && (a->driverVersion <= 0 || a->driverVersion/1000 >= (int)(a->nvcompCudaVersion/1000));
+}
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
@@ -428,7 +440,7 @@ int main(int argc, char** argv){
     const std::string mode = argc > 2 ? argv[2] : "";
     const bool onlyDamaged = mode == "damaged";
     std::string nvWhy;
-    const bool haveNv = nvcomp(A, &nvWhy);
+    const bool haveNv = nvcomp(A, &nvWhy) && nvcompRunsHere(A);
     std::printf("GPU reads with %s%s\n", haveNv ? (A->nvcompPath+" (nvCOMP "+A->nvcompVersion+")").c_str() : ("no nvCOMP ("+nvWhy+")").c_str(),
                 !std::getenv("CPPTIFF_GPU_LZW") ? "" : std::atoi(std::getenv("CPPTIFF_GPU_LZW")) == 0 ? ", LZW decoded on the host" : ", LZW decoded on the GPU");
     // (every read here must be read on the GPU: none passes by being read on the CPU, as a file the GPU path does

@@ -15,6 +15,7 @@
 #include "gpu/mxGPUArray.h"
 #include "../src/gpureadtiff.h"
 #include "../src/helperfunctions.h"
+#include "tiffmexgpu.h"
 
 // At clear (of this MEX file, or clear mex) and when MATLAB exits, the GPU memory GPU reads and writes keep for the next
 // call is freed (gpuReleaseTiffBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
@@ -102,4 +103,5 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);
+    mexWarnNoNvcompOnce();
 }

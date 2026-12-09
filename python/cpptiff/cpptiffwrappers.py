@@ -518,8 +518,9 @@ def _find_nvcomp():
 
 
 def gpu_available():
-    """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU and a driver
-    that works (it is started, so a child made by fork() after this call cannot use the GPU); (False, why) when not.
+    """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU of compute
+    capability 7.0 (Volta) or newer and a driver that works (it is started, so a child made by fork() after this call
+    cannot use the GPU); (False, why) when not (a read or write whose memory is on an older GPU fails saying so).
     nvCOMP (pip install "cpp-tiff[gpu]") is not needed for this: GPU reads and writes load it when they first have
     zstd or deflate strips to decompress, or zstd strips to compress, and without it (or with a version other than 5
     or 6) do those on the CPU, which the first such read or write in a process says once on stderr
@@ -533,8 +534,10 @@ def gpu_nvcomp_version():
     """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version as
     'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is none, with why saying
     which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, turned off by
-    CPPTIFF_NVCOMP=0 (read once, at the first load: nvCOMP is then not loaded even where it is installed), or a child
-    made by fork() after the parent used CUDA. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
+    CPPTIFF_NVCOMP=0 (read once, at the first load: nvCOMP is then not loaded even where it is installed), a child
+    made by fork() after the parent used CUDA, or a build for CUDA 13 (nvidia-libnvcomp-cu13) that does not run on
+    device 0 (CUDA's first device of those the process sees: a GPU older than Turing, compute capability 7.5) or under
+    the driver (one for an older CUDA), where reads and writes on that GPU do without it. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
     nvidia-libnvcomp-cu12 package, or CPPTIFF_NVCOMP_LIBRARY), and starts CUDA (see gpu_available()); the load is
     tried once, so the answer stays the same for the process. With None, zstd and deflate strips are decoded, and zstd
     strips compressed, on the CPU (GPU reads and writes still work, often much more slowly), and the first read or

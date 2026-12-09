@@ -19,6 +19,7 @@
 #include "forksafety.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#include "gpureadtiff.h"
 
 using namespace ctcuda;
 
@@ -98,14 +99,7 @@ struct Tables {
 }  // namespace
 
 bool gpuWriteTiffAvailable(std::string &why){
-    const Api* a = api(&why);
-    if(!a) return false;
-    CUdevice dev = 0;
-    if(a->cuDeviceGet(&dev, 0)){
-        why = "no NVIDIA GPU was found";
-        return false;
-    }
-    return true;
+    return gpuReadTiffAvailable(why);
 }
 
 uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
@@ -303,7 +297,8 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
             // (nvCOMP loaded only now, when a write would compress zstd strips with it: without it they are compressed
             // on the host)
             if(envOn("CPPTIFF_GPU_WRITE_HOST")) hostWhy = "CPPTIFF_GPU_WRITE_HOST is set";
-            else if(!nvcomp(a, &nvWhy)){ hostWhy = nvWhy; forWantOfNvcomp = true; }
+            // (and that it runs on this GPU: a CUDA 13 build does not on a Volta one)
+            else if(!nvcomp(a, &nvWhy) || !nvcompRunsOn(a, c.cc, nvWhy)){ hostWhy = "nvCOMP is not available ("+nvWhy+")"; forWantOfNvcomp = true; }
             else if(!a->compressAsync[Zstd]){ hostWhy = "the nvCOMP loaded ("+a->nvcompPath+") does not compress zstd"; forWantOfNvcomp = true; }
             else if(g.rowBytes > zstdMaxStream) hostWhy = "a row is more than nvCOMP compresses in one zstd frame";
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
