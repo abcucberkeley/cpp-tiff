@@ -384,14 +384,15 @@ bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, int cc, 
     std::string why;
     if(nvcomp(a, &why) && nvcompRunsOn(a, cc, why)){
         if(a->decompressAsync[codec]) return true;
-        why = "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not decompress "+(codec == Zstd ? "zstd" : "deflate");
+        // (only deflate's can be missing: an nvCOMP without zstd's decompression is not loaded)
+        why = "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not decompress deflate";
     }
     if(strict){
         std::lock_guard<std::mutex> g(m);
         if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since nvCOMP is not available ("+why+") (CPPTIFF_GPU_STRICT)";
     }
-    // (an nvCOMP loaded that lacks this codec's decompression: only its strips go to the CPU)
-    else noteNoNvcomp(why, nvcompLoaded() && !a->decompressAsync[codec] ? (codec == Zstd ? "GPU reads decode zstd strips" : "GPU reads decode deflate strips") : nullptr);
+    // (an nvCOMP loaded that lacks deflate's decompression: only deflate strips go to the CPU)
+    else noteNoNvcomp(why, nvcompLoaded() && !a->decompressAsync[codec] ? "GPU reads decode deflate strips" : nullptr);
     return false;
 }
 
@@ -836,20 +837,23 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         {
             Part p;
             uint64_t st = 0, de = 0;
-            // (a read that decodes strips on the host: its parts stage at most 3/8 of CPPTIFF_GPU_KEEP_MB's cap, a little
-            // under cap/2.5, for the tables, so that with the quarter growPinnedLater adds a slot's pinned buffer stays
-            // under half of the cap and a read that ends alone keeps it: letting go of 1 GB parts' buffers and pinning
-            // them again took a mixed batch 1.09 times as long a call; parts of a third of the cap made it 0.92 times as
-            // long as 1.8.2's, its host decoding overlapping the GPU's work more)
+            // (a read that decodes strips on the host: its parts stage at most 3/8 of CPPTIFF_GPU_KEEP_MB's cap (their
+            // pinned staging; the bytes decoded on the GPU keep partMax), so that with the quarter growPinnedLater adds
+            // a slot's pinned buffer stays under half of the cap and a read that ends alone keeps it: letting go of 1 GB
+            // parts' buffers and pinning them again took a mixed batch 1.09 times as long a call; parts of 3/8 of the
+            // cap made it 0.92 times as long as 1.8.2's, its host decoding overlapping the GPU's work more. Not below
+            // 64 MB (a cap under about 171 MB, as CPPTIFF_GPU_KEEP_MB=0): parts of a strip or two would decode on one
+            // thread; their buffers are then let go as such a read ends alone)
             bool anyHost = false;
             for(const Planned &q : units) anyHost = anyHost || q.how == Host;
-            if(anyHost) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>((uint64_t)1 << 20, keptPinnedCap()/8*3));
+            uint64_t stagingMax = partMax;
+            if(anyHost && keptPinnedCap()/8*3 >= ((uint64_t)64 << 20)) stagingMax = std::min<uint64_t>(partMax, keptPinnedCap()/8*3);
             for(size_t i = 0; i < units.size(); i++){
                 const Planned &q = units[i];
                 const bool onGpu = q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw;
                 const uint64_t sb = (onGpu ? q.stored : q.decoded) + 64;
                 const uint64_t db = onGpu ? q.decoded + 64 : 0;
-                if(i > p.begin && (st + sb > partMax || de + db > partMax)){
+                if(i > p.begin && (st + sb > stagingMax || de + db > partMax)){
                     p.end = i;
                     parts.push_back(p);
                     p = Part();
@@ -972,7 +976,14 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             Slot &sl = *slots[k];
             Part &p = parts[pi];
             layOut(units, p, c);
-            growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
+            bool decodes = false;
+            for(size_t i = p.begin; i < p.end && !decodes; i++) decodes = units[i].how == Host;
+            // (a buffer a part decoding on the host grew is marked, one a GPU-decoded part grew not: only the marked
+            // ones are let go as a read decoding on the host ends, see freeOrKeep)
+            if(p.staging > sl.hostBytes){
+                growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
+                sl.hostGrown = decodes;
+            }
             uint8_t* host = sl.host;
 
             // The stored bytes read, and the units the GPU does not decode decoded, by the host's threads, a thread a
@@ -1003,8 +1014,6 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                 }
                 tasks.push_back({i, i + 1});
             }
-            bool decodes = false;
-            for(size_t i = p.begin; i < p.end && !decodes; i++) decodes = units[i].how == Host;
             hostRoute = hostRoute || decodes;
             const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)tasks.size()/(4*(int64_t)threads));
             #pragma omp parallel for num_threads(threads) schedule(dynamic, run)

@@ -39,7 +39,6 @@ static inline void mexWarnNoNvcompOnce(){
     if(warned) return;
     // (an nvCOMP loaded that lacks one function: only those strips go to the CPU)
     const char* what = why.find("does not compress zstd") != std::string::npos ? "GPU writes of zstd files compress them" :
-                       why.find("does not decompress zstd") != std::string::npos ? "GPU reads of zstd files decode them" :
                        why.find("does not decompress deflate") != std::string::npos ? "GPU reads of deflate files decode them" :
                        "GPU reads and writes of zstd and deflate files decode and encode them";
     mexWarnMsgIdAndTxt("tiff:noNvcomp", "nvCOMP is not available (%s), so %s on the CPU, which can be much slower", why.c_str(), what);

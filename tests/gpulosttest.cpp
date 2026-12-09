@@ -211,7 +211,13 @@ int main(int argc, char** argv){
             syncAll();
             // T1: a read in X whose frees at its end take 4 s
             setenv("CPPTIFF_GPU_TEST_FAIL", "freedelay:0", 1);
-            std::thread t1([&](){ std::string e; read(p64, o64, sa, e); });
+            double sec1 = 0;
+            std::thread t1([&](){
+                const auto u0 = std::chrono::steady_clock::now();
+                std::string e;
+                read(p64, o64, sa, e);
+                sec1 = since(u0);
+            });
             // (the hook left set until T4 has been timed: the calls between keep their buffers, and do not reach it)
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             // T3: a small tiled write in X, which ends (and would free) while T1's frees run
@@ -257,6 +263,8 @@ int main(int argc, char** argv){
                   "frees: a read while another context's frees run and Y's work is set aside fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e4.substr(0, 80));
             t1.join();
             t3.join();
+            // (T1 must have made its delayed frees, else the checks above test nothing)
+            check(sec1 >= 4, "frees: the read in X made its frees, delayed 4 s, while the others ran (" + std::to_string(sec1).substr(0, 5) + " s)");
             check(sec3 < 1, "frees: the tiled write ends at once, waiting for no other call's frees (" + std::to_string(sec3).substr(0, 5) + " s)");
             ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
             ck(A->cuStreamSynchronize(hogY), "cuStreamSynchronize");

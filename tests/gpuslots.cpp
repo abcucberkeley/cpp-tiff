@@ -7,7 +7,9 @@
 // back to use, its buffers kept.
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <string>
+#include <thread>
 #include "gpu/gpucommon.h"
 
 using namespace ctcuda;
@@ -90,28 +92,38 @@ int main(){
         w0.lostAlsoOn = streamAnswering(0);
         check(!lostWorkPendingLocked(&fake, c) && !w0.lost && !w0.lostAlsoOn && lostSlotCount() == 0 && counted(c), "once both streams are idle it goes back to use");
     }
-    // CPPTIFF_GPU_KEEP_MB: MB, fractions taken, below 0 and not a number meaning 0; unset or empty, 1024 MB or an eighth
-    // of the memory the process may use, whichever is less
+    // CPPTIFF_GPU_KEEP_MB: MB, fractions taken, below 0 meaning 0; unset, empty or not a number (as "1G"), 1024 MB or an
+    // eighth of the memory the process may use, whichever is less
     {
         const uint64_t mb = (uint64_t)1 << 20, dflt = std::min<uint64_t>(1024*mb, memoryBudget()/8);
         check(keptPinnedCapFrom("64") == 64*mb && keptPinnedCapFrom("0.5") == mb/2 && keptPinnedCapFrom("-3") == 0 &&
-              keptPinnedCapFrom("abc") == 0 && keptPinnedCapFrom("1e30") == (uint64_t)1e18, "CPPTIFF_GPU_KEEP_MB's numbers");
+              keptPinnedCapFrom("0") == 0 && keptPinnedCapFrom("1e30") == (uint64_t)1e18, "CPPTIFF_GPU_KEEP_MB's numbers");
+        check(keptPinnedCapFrom("abc") == dflt && keptPinnedCapFrom("1G") == dflt && keptPinnedCapFrom("64 ") == dflt,
+              "CPPTIFF_GPU_KEEP_MB that is not a number: the default (warned about once)");
         check(keptPinnedCapFrom(nullptr) == dflt && keptPinnedCapFrom("") == dflt && dflt > 0 && dflt <= 1024*mb,
               "CPPTIFF_GPU_KEEP_MB's default: " + std::to_string(dflt/mb) + " MB (memory budget " + std::to_string(memoryBudget()/mb) + " MB)");
     }
-    // Kernels that cannot be loaded (a stand-in driver table): a failure that may not recur (out of memory) is tried
-    // again by the next call, which then works, and the module and sentinel allocation are let go each time; one that
-    // will (invalid PTX) is kept, and the next call fails with it without loading again
+    // A context's setup (a stand-in driver table). A failure that may not recur (kernels or the sentinel allocation out of
+    // memory) is kept for 3 s, the calls meanwhile failing at once without trying again, and then tried again by the next
+    // call, which works; one that will (invalid PTX, a kernel missing) is kept for good. The module (once loaded) and the
+    // sentinel allocation are let go each time. A context found reset drops its set-aside slots from both counts.
     {
-        static int loads, frees, unloads, loadFails;
+        static int loads, frees, unloads, loadFails, allocs, allocFails;
         static CUresult failWith;
+        static unsigned long long sentinelIdNow = 77;
+        static const char* missingFn = nullptr;
         Api d{};
         d.cuStreamQuery = query;
         d.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 0; return 0; };
         d.cuDeviceGetAttribute = +[](int* v, int what, CUdevice) -> CUresult { *v = what == 75 ? 7 : what == 76 ? 0 : 80; return 0; };
-        d.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { *p = 0x5000; return 0; };
+        d.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult {
+            allocs++;
+            if(allocFails > 0){ allocFails--; return (CUresult)2; }
+            *p = 0x5000;
+            return 0;
+        };
         d.cuMemFree = +[](CUdeviceptr) -> CUresult { frees++; return 0; };
-        d.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr) -> CUresult { *(unsigned long long*)v = 77; return 0; };
+        d.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr) -> CUresult { *(unsigned long long*)v = sentinelIdNow; return 0; };
         d.cuModuleLoadDataEx = +[](CUmodule* m, const void*, unsigned, int*, void**) -> CUresult {
             loads++;
             *m = (CUmodule)(uintptr_t)0x6000;
@@ -119,24 +131,65 @@ int main(){
             return 0;
         };
         d.cuModuleUnload = +[](CUmodule) -> CUresult { unloads++; return 0; };
-        d.cuModuleGetFunction = +[](CUfunction* f, CUmodule, const char*) -> CUresult { *f = (CUfunction)(uintptr_t)0x7000; return 0; };
+        d.cuModuleGetFunction = +[](CUfunction* f, CUmodule, const char* name) -> CUresult {
+            if(missingFn && std::string(name) == missingFn) return (CUresult)500;   // (CUDA_ERROR_NOT_FOUND)
+            *f = (CUfunction)(uintptr_t)0x7000;
+            return 0;
+        };
+        auto fails = [&](uintptr_t ctx){
+            try{ context(&d, (CUcontext)ctx); } catch(const Fail&){ return true; }
+            return false;
+        };
+        auto works = [&](uintptr_t ctx){
+            try{ return context(&d, (CUcontext)ctx).ctx == (CUcontext)ctx; } catch(const Fail&){ return false; }
+        };
+        // (kernels out of memory)
         failWith = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
         loadFails = 1;
-        bool threw = false;
-        try{ context(&d, (CUcontext)(uintptr_t)0x100); } catch(const Fail&){ threw = true; }
-        const bool freed = frees == 1 && loads == 1;
-        bool second = false;
-        try{ second = context(&d, (CUcontext)(uintptr_t)0x100).ctx == (CUcontext)(uintptr_t)0x100; } catch(const Fail&){}
-        check(threw && freed && second && loads == 2, "kernels that ran out of memory are loaded again by the next call, which works (loads " +
-              std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ")");
+        const bool t1 = fails(0x100);
+        const int loads1 = loads, frees1 = frees, unloads1 = unloads;
+        const bool t1b = fails(0x100);
+        check(t1 && loads1 == 1 && frees1 == 1 && unloads1 == 0 && t1b && loads == 1 && allocs == 1,
+              "kernels that ran out of memory: the sentinel let go, no module to unload, the next call within 3 s failing at once (loads " +
+              std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ", unloads " + std::to_string(unloads) + ")");
+        // (the sentinel allocation out of memory)
+        loads = frees = unloads = allocs = 0;
+        allocFails = 1;
+        const bool s1 = fails(0x400), s1b = fails(0x400);
+        check(s1 && s1b && allocs == 1 && loads == 0 && frees == 0 && unloads == 0,
+              "a sentinel allocation that ran out of memory fails the setup, the next call within 3 s failing at once (allocations " +
+              std::to_string(allocs) + ", loads " + std::to_string(loads) + ")");
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        loads = frees = unloads = allocs = 0;
+        const bool w1 = works(0x100), w4 = works(0x400);
+        check(w1 && w4 && loads == 2 && allocs == 2 && frees == 0, "after 3 s, the next calls set both up again, and work (loads " +
+              std::to_string(loads) + ")");
+        // (invalid PTX)
         failWith = 218;   // (CUDA_ERROR_INVALID_PTX)
         loadFails = 1;
         loads = frees = unloads = 0;
-        bool t1 = false, t2 = false;
-        try{ context(&d, (CUcontext)(uintptr_t)0x200); } catch(const Fail&){ t1 = true; }
-        try{ context(&d, (CUcontext)(uintptr_t)0x200); } catch(const Fail&){ t2 = true; }
-        check(t1 && t2 && loads == 1 && frees == 1, "kernels that cannot be loaded (invalid PTX) are not tried again, the next call failing at once (loads " +
+        const bool p1 = fails(0x200), p2 = fails(0x200);
+        check(p1 && p2 && loads == 1 && frees == 1 && unloads == 0, "kernels that cannot be loaded (invalid PTX) are not tried again, the next call failing at once (loads " +
               std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ")");
+        // (a kernel missing from the module)
+        missingFn = "ct_lzw";
+        loads = frees = unloads = 0;
+        const bool m1 = fails(0x500), m2 = fails(0x500);
+        missingFn = nullptr;
+        check(m1 && m2 && loads == 1 && unloads == 1 && frees == 1, "a kernel missing from the loaded module: the module unloaded and the sentinel let go, not tried again (loads " +
+              std::to_string(loads) + ", unloads " + std::to_string(unloads) + ", sentinel frees " + std::to_string(frees) + ")");
+        // (a context found reset while a slot is set aside in it: both counts drop it, and the call sets up a new one)
+        Ctx &c3 = context(&d, (CUcontext)(uintptr_t)0x300);
+        Slot &sl = takeSlot(c3);
+        sl.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY: its work still runs)
+        setAside(&d, c3, sl);
+        const bool counted1 = lostSlotCount() == 1 && c3.lostCount.load() == 1;
+        sentinelIdNow = 78;   // (the sentinel's buffer is another: the context was reset)
+        loads = 0;
+        Ctx* fresh = nullptr;
+        try{ fresh = &context(&d, (CUcontext)(uintptr_t)0x300); } catch(const Fail&){}
+        check(counted1 && fresh && fresh != &c3 && c3.stale && sl.dead && !sl.lost && c3.lostCount.load() == 0 &&
+              lostSlotCount() == 0 && loads == 1, "a context found reset: its set-aside slot dead, the process's and the context's counts 0, a new context set up");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

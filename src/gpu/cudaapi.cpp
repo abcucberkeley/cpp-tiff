@@ -192,7 +192,11 @@ bool loadNvcomp(Api &a, std::string &why){
         if(!lib){
             const std::string err = openError();
             const bool path = n.find('/') != std::string::npos || n.find('\\') != std::string::npos;
+#if defined(_WIN32)
             FILE* f = path ? std::fopen(n.c_str(), "rb") : nullptr;
+#else
+            FILE* f = path ? std::fopen(n.c_str(), "rbe") : nullptr;
+#endif
             if(f){
                 std::fclose(f);
                 refused += (refused.empty() ? "" : "; ")+std::string("the nvCOMP at ")+n+" could not be loaded ("+err+")";

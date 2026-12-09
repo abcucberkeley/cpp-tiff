@@ -31,15 +31,22 @@
 
 namespace ctcuda {
 namespace {
-// (the contexts' list, taken by every GPU read and write in context(), by the frees at a call's end and by
-// releaseBuffers; a context's own lock (Ctx::m) is taken under it, never it under one)
+// (the contexts' list, taken by every GPU read and write in context(), by the frees at a call's end (and let go there
+// when the context's lock is not free) and by releaseBuffers; a context's own lock (Ctx::m) is taken under it, never it
+// under one)
 std::mutex ctxMutex;
 std::vector<std::unique_ptr<Ctx>> ctxs;
-// (the slots set aside in every context, changed under their context's lock; the GPU reads and writes under way)
+// (the slots set aside in every context: changed under their context's lock, or under the contexts' lock when a
+// context found reset drops them, see markStale)
 std::atomic<int> lostSlots{0};
-// (the contexts whose kernels could not be loaded, and why: not tried again, under ctxMutex)
-std::vector<std::pair<CUcontext, std::string>> failedCtxs;
+// (the GPU reads and writes under way: see CallInFlight)
 std::atomic<int> callsInFlight{0};
+// (the contexts whose setup failed, and why, under ctxMutex: a failure that will recur for good, others for a few
+// seconds, so that calls on a GPU another library has filled do not each load the kernels again, under the contexts'
+// lock, which calls on other GPUs wait for)
+struct FailedCtx { CUcontext ctx; std::string why; bool forGood; std::chrono::steady_clock::time_point at; };
+std::vector<FailedCtx> failedCtxs;
+const double retryAfterSeconds = 3;
 // (each device's primary context, retained once)
 std::mutex primaryMutex;
 std::map<int, CUcontext> primary;
@@ -124,7 +131,14 @@ Ctx& context(const Api* a, CUcontext c){
         if(stillValid(a, *x)) return *x;
         markStale(*x);
     }
-    for(const auto &f : failedCtxs) if(f.first == c) throw GpuFail(f.second);
+    for(size_t i = 0; i < failedCtxs.size(); i++){
+        const FailedCtx &f = failedCtxs[i];
+        if(f.ctx != c) continue;
+        if(f.forGood || std::chrono::duration<double>(std::chrono::steady_clock::now() - f.at).count() < retryAfterSeconds)
+            throw GpuFail(f.why);
+        failedCtxs.erase(failedCtxs.begin() + (std::ptrdiff_t)i);
+        break;
+    }
     std::unique_ptr<Ctx> x(new Ctx());
     x->ctx = c;
     // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
@@ -133,17 +147,25 @@ Ctx& context(const Api* a, CUcontext c){
         if(!a->cuCtxGetDevice(&d)) x->cc = computeCapability(a, d);
         if(x->cc > 0 && x->cc < 70) throw GpuFail(oldGpuText(x->cc));
     }
-    if(!a->cuMemAlloc(&x->sentinel, 256) &&
-       a->cuPointerGetAttribute(&x->sentinelId, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x->sentinel)){
-        a->cuMemFree(x->sentinel);
-        x->sentinel = 0;
-    }
-    // (the kernels: where they cannot be loaded, the module and the sentinel are let go, after the contexts' lock, as a
-    // free can wait for the GPU's work; a failure that will recur is kept for the calls after, which fail with it at
-    // once, others are tried again by the next call)
+    // (the kernels, and the sentinel allocation, whose failure, as on a full GPU, fails the setup too: kept without it, a
+    // reset of the context would go unseen. Where the setup fails, the module and the sentinel are let go, after the
+    // contexts' lock, as a free can wait for the GPU's work; a failure that will recur is kept for the calls after, which
+    // fail with it at once, and others for retryAfterSeconds, after which a call tries again)
     CUresult code = 0;
     std::string why;
+    bool failed = false;
     try{
+        const CUresult ra = a->cuMemAlloc(&x->sentinel, 256);
+        if(ra){
+            x->sentinel = 0;
+            code = ra;
+            throw GpuFail("Could not allocate GPU memory (cuMemAlloc): "+errorText(a, ra));
+        }
+        // (a driver that cannot tell a buffer's ID: no sentinel, a reset goes unseen, as before)
+        if(a->cuPointerGetAttribute(&x->sentinelId, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x->sentinel)){
+            a->cuMemFree(x->sentinel);
+            x->sentinel = 0;
+        }
         auto fn = [&](CUfunction &f, const std::string &name){
             const CUresult r = a->cuModuleGetFunction(&f, x->mod, name.c_str());
             if(r){
@@ -180,14 +202,16 @@ Ctx& context(const Api* a, CUcontext c){
         a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
     }
     catch(const std::exception &e){
+        failed = true;
         try{ why = e.what(); } catch(...){}
     }
     catch(...){
-        why = "The GPU kernels could not be loaded (unknown error)";
+        failed = true;
     }
-    if(!why.empty() || code){
+    if(failed){
+        if(why.empty()) why = "The GPU kernels could not be loaded (unknown error)";
         if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
-        if(permanentLoadError(code)) failedCtxs.push_back({c, why});
+        try{ failedCtxs.push_back({c, why, permanentLoadError(code), std::chrono::steady_clock::now()}); } catch(...){}
         g.unlock();
         if(x->mod && a->cuModuleUnload) a->cuModuleUnload(x->mod);
         if(x->sentinel) a->cuMemFree(x->sentinel);
@@ -360,7 +384,7 @@ namespace {
 // statically)
 std::vector<std::string> cgroupFolders(const std::string &controller){
     std::vector<std::string> out;
-    FILE* f = std::fopen("/proc/self/cgroup", "r");
+    FILE* f = std::fopen("/proc/self/cgroup", "re");
     if(!f) return out;
     char buf[4096];
     while(std::fgets(buf, sizeof buf, f)){
@@ -387,7 +411,7 @@ std::vector<std::string> cgroupFolders(const std::string &controller){
 }
 // The first number in a file (false for none, or "max")
 bool firstNumber(const std::string &file, double &v){
-    FILE* f = std::fopen(file.c_str(), "r");
+    FILE* f = std::fopen(file.c_str(), "re");
     if(!f) return false;
     char w[64] = {0};
     const bool got = std::fscanf(f, "%63s", w) == 1;
@@ -429,8 +453,20 @@ uint64_t memoryBudget(){
 uint64_t keptPinnedCapFrom(const char* e){
     // (a number of MB, fractions taken and below 0 meaning 0; by default 1024 MB or an eighth of the memory the process
     // may use, whichever is less: cpp-zarr's CPPZARR_KEEP_MB's rule)
-    if(e && *e) return (uint64_t)std::min(1e18, std::max(0.0, std::atof(e))*(1 << 20));
-    return std::min<uint64_t>(uint64_t(1024) << 20, memoryBudget()/8);
+    const uint64_t dflt = std::min<uint64_t>(uint64_t(1024) << 20, memoryBudget()/8);
+    if(!e || !*e) return dflt;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    // (text that is not a number of MB, such as "1G", which atof took as 1 MB: warned about once a process, the default
+    // used)
+    if(end == e || *end || v != v){
+        static std::atomic<bool> warned{false};
+        if(!warned.exchange(true))
+            std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_KEEP_MB=\"%s\" is not a number of MB: %.0f MB is used\n", e,
+                         (double)dflt/(1 << 20));
+        return dflt;
+    }
+    return (uint64_t)std::min(1e18, std::max(0.0, v)*(1 << 20));
 }
 
 uint64_t keptPinnedCap(){
@@ -476,7 +512,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     c.laterHost.clear();
     if(trimPinned){
         for(auto &s : c.slots){
-            if(s->busy || s->lost || s->dead || !s->host || s->hostBytes <= cap/2) continue;
+            if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= cap/2) continue;
             host.push_back((uint64_t)(uintptr_t)s->host);
             s->host = nullptr;
             s->hostBytes = 0;

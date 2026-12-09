@@ -37,6 +37,7 @@ struct Slot {
     bool dead = false;               // (its stream could not be queried, or its context was reset: never used again)
     uint8_t* host = nullptr;         // pinned staging: stored bytes, units decoded on the host, tables
     size_t hostBytes = 0;
+    bool hostGrown = false;          // (host last grown by a read's part that decodes units on the host: see freeOrKeep)
     uint8_t* small = nullptr;        // pinned: the decompression check's results
     CUdeviceptr comp = 0, dec = 0, temp = 0, work = 0;   // the staging's copy, nvCOMP's output and temporary memory, statuses
     size_t compBytes = 0, decBytes = 0, tempBytes = 0, workBytes = 0;
@@ -96,11 +97,12 @@ struct Ctx {
     std::vector<uint64_t> laterDev, laterHost;
 };
 
-// The context's kernels and buffers (loading its kernels the first time, and again after the context was reset); c
-// must be current. First, under the contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside may
-// still run in any context of the process (lostWorkAnywhere): every GPU read and write calls it before any allocation,
-// free or queued work, since a free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that
-// work may never end.
+// The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup
+// that failed fails the calls after at once with its error, for good when it will recur (the driver cannot load the
+// kernels), else for 3 s, after which a call tries again: see failedCtxs); c must be current. First, under the
+// contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside may still run in any context of the
+// process (lostWorkAnywhere): every GPU read and write calls it before any allocation, free or queued work, since a
+// free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that work may never end.
 Ctx& context(const Api* a, CUcontext c);
 
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
@@ -160,13 +162,17 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // alone with none set aside, or by releaseBuffers). The check is made under the contexts' lock, which every call takes
 // in context() before any of its GPU work, and c's lock, which is held through the frees, so that a call in c that
 // starts meanwhile waits for a slot until they are done, while calls on other GPUs go on (the contexts' lock is let go
-// before the frees). trimPinned (a read decoded on the host): also the pinned buffers above half of keptPinnedCap() of
-// every idle slot of c, its own and those overlapping reads left, when the frees are made now.
+// before the frees). When c's lock is not free (another call's frees hold it), the contexts' lock is let go, c's waited
+// for, and the buffers kept in c for later, freed by a call that ends alone. trimPinned (a read decoded on the host):
+// also the pinned buffers above half of keptPinnedCap() of every idle slot of c that a part decoding on the host last
+// grew (Slot::hostGrown), its own and those overlapping reads left, when the frees are made now; those GPU-decoded
+// parts grew stay, as 1.8.2 kept every one.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false);
 
 // The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
 // it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024
-// MB or an eighth of the memory the process may use, whichever is less (cpp-zarr's CPPZARR_KEEP_MB's rule).
+// MB or an eighth of the memory the process may use, whichever is less (cpp-zarr's CPPZARR_KEEP_MB's rule); text that is
+// not a number (as "1G") is warned about once and the default used.
 // keptPinnedCapFrom: the cap for the variable's text e (nullptr or empty: the default), read anew.
 uint64_t keptPinnedCap();
 uint64_t keptPinnedCapFrom(const char* e);
