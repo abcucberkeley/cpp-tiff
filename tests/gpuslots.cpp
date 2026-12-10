@@ -43,7 +43,11 @@ static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000
 
 int main(){
     // (the cap the frees at a call's end trim pinned buffers by, read once, before any thread: half of it 32 MiB)
+#ifdef _WIN32
+    _putenv_s("CPPTIFF_GPU_KEEP_MB", "64");   // (Windows has no setenv)
+#else
     setenv("CPPTIFF_GPU_KEEP_MB", "64", 1);
+#endif
     Api fake{};
     fake.cuStreamQuery = query;
     {
