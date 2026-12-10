@@ -190,7 +190,7 @@ CI has no GPU, so these skip there ("skipped" in their output). They need Linux,
 capability 7.0 or newer and its driver, CuPy for the Python ones, and nvCOMP for its cases. In a clone:
 
 ```sh
-python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]"   # [ctk]: CUDA libraries CuPy loads
+python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]"   # [ctk]: CUDA libraries CuPy loads (CuPy 14: Python 3.10+)
 export CPPTIFF_NVCOMP_LIBRARY=$(python -c "import site; print(site.getsitepackages()[0])")/nvidia/libnvcomp/lib64/libnvcomp.so.6
 ```
 
