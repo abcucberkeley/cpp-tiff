@@ -271,9 +271,10 @@ elseif(CPPTIFF_PRIVATE_RUNTIME AND APPLE)
 endif()
 
 # CPPTIFF_WINDOWS_EXPORTS (Windows with MinGW, on by default): the DLL exports cpp-tiff's own functions and libtiff's
-# API as libtiff.def lists it (175 names with libtiff 4.7.1), and nothing else: a subset of what the Linux and macOS
-# libraries export, which also export about 90 other libtiff names (TIFFFillStrip, _TIFFGetOffsetFromDirNumber,
-# the codecs' TIFFInit functions and the fax tables among them: 89 with libtiff 4.7.1). MinGW's linker exports every
+# API as libtiff.def lists it (175 of its 197 names with libtiff 4.7.1, those the library links), and nothing else:
+# apart from TIFFOpenW and TIFFOpenWExt, which only Windows has, a subset of what the Linux and macOS libraries export,
+# which also export about 100 other libtiff names (TIFFFillStrip, _TIFFGetOffsetFromDirNumber, the codecs' TIFFInit
+# functions, LogL16toY, uv_decode and the fax tables among them: 102 with libtiff 4.7.1). MinGW's linker exports every
 # global name of a DLL in which none is marked for export (1.9.0's DLL exported 938: the GPU internals, the C++ runtime's templates, libgcc's
 # unwinder and thread-local storage, libtiff's internals and the bundled zstd, libdeflate and zlib among them), and
 # only the marked ones once some are. cpp-tiff's functions are marked where they are defined (CPPTIFF_API,

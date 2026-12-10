@@ -186,7 +186,7 @@ uint64_t soloPinnedKeep(bool decodedOnHost, size_t units, uint64_t staging, uint
 
 // The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
 // it (two slots are in flight), or up to all of it for a strip or tile that alone stages more than the read's parts
-// may (soloPinnedKeep), so that each slot keeps at most the cap and the two together at most twice it; nothing with a
+// may (soloPinnedKeep), so that each buffer kept is at most the cap (two for each read under way at once); none with a
 // cap of 0. CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024
 // MB or an eighth of the memory the process may use, whichever is less (cpp-zarr's CPPZARR_KEEP_MB's rule); text that is
 // not a number (as "1G") is warned about once and the default used.

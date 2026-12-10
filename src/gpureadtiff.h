@@ -41,7 +41,7 @@
 // as 0, they do not, and are let go as it ends alone); bigger ones that reads decoding on the host grew, not those
 // GPU-decoded reads grew, are let go when it ends with no other GPU call under way and no slot set aside, except the
 // staging a strip or tile needs that alone stages more than the read's parts may, kept for the next read of such a
-// file in each buffer it grew when that staging is no more than the cap: each buffer at most the cap, nothing with a
+// file in each buffer it grew when its buffer (staging and a quarter) is no more than the cap: each at most the cap, none with a
 // cap of 0, a strip or tile that needs more pinned anew each read); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU
 // in parts of at most this many MB of stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
