@@ -61,7 +61,7 @@ Exception, version 3.1, which allows programs compiled with GCC and linked with 
 under licenses of their own. GCC's sources are at https://gcc.gnu.org and https://ftp.gnu.org/gnu/gcc/.
 
 - **Linux wheels**: the library and the module link libstdc++ and libgcc statically, from the GCC of the
-  manylinux_2_28 build image (gcc-toolset-14). The wheels carry libgomp as `cpp_tiff.libs/libgomp-e985bcbb.so.1.0.0`,
+  manylinux_2_28 build image (gcc-toolset-14). The wheels carry libgomp as `cpp_tiff.libs/libgomp-6a29c32d.so.1.0.0`,
   the image's system libgomp (AlmaLinux 8's GCC 8.5.0 package; its sources are AlmaLinux's `gcc` source package).
 - **Linux MATLAB folder** (`linux/`): the library links libstdc++ and libgcc statically, from GCC 13.2.0 (the mex
   files load MATLAB's own libstdc++); the folder carries the same libgomp file as the Linux wheels, as
