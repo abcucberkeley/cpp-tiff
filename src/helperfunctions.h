@@ -21,7 +21,9 @@ uint64_t imageJImGetZ(const char* fileName);
 uint32_t getImageSizeZ(const char* fileName);
 
 // {y, x, z} (malloc'd: free it), z the slices a read returns (TiffInfo::z: an
-// ImageJ stack's slices); NULL if the file cannot be opened as a TIFF
+// ImageJ stack's slices); NULL if the file cannot be opened as a TIFF. z is
+// getTiffInfo's, what the readers read, a damaged images= count included, which
+// is not held to the file's size here: the readers then refuse the read.
 uint64_t* getImageSize(const char* fileName);
 
 uint64_t getDataType(const char* fileName);

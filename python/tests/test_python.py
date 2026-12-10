@@ -344,7 +344,7 @@ def write_described_tiff(path, arr, desc, compression=1, tile=0):
         f.write(out)
 
 
-def write_planar_tiff(path, arr, rps, compression=1, byteorder="<"):
+def write_planar_tiff(path, arr, rps, compression=1, byteorder="<", desc=None):
     """Planar (PLANARCONFIG=2) RGB or RGBA TIFF: each color stored as its own
     image, every strip of the first color, then of the next. arr is
     (z, y, x, c); compression is 1 (none) or 8 (deflate, with zlib). The
@@ -374,6 +374,8 @@ def write_planar_tiff(path, arr, rps, compression=1, byteorder="<"):
         ]
         if spp == 4:
             entries.append((338, 3, [2]))     # ExtraSamples: unassociated alpha
+        if desc is not None and k == 0:
+            entries.append((270, 2, desc.encode() + b"\x00"))   # ImageDescription
         ifd, nxt = _append_ifd(out, entries, e)
         out[link:link + 4] = struct.pack(e + "I", ifd)
         link = nxt
@@ -759,6 +761,14 @@ def main():
         check(cpptiff.get_image_shape(path) == (n, 30, 40) and np.array_equal(back, dz[:n]),
               f"ImageJ description, {name}: shape {cpptiff.get_image_shape(path)}, {n} slices read: {np.array_equal(back, dz[:n])}")
         os.remove(path)
+    # (planar RGB, one uncompressed directory: not a stack the ImageJ reader reads, so 1 slice)
+    pz = make((1, 24, 40, 3), np.uint16, rng)
+    path = os.path.join(tmp, "described_planar.tif")
+    write_planar_tiff(path, pz, 7, 1, desc="ImageJ=1.11a\nimages=7\nslices=7\n")
+    back = cpptiff.read_tiff(path)
+    check(cpptiff.get_image_shape(path) == (1, 24, 40, 3) and np.array_equal(back.reshape(pz.shape), pz),
+          f"ImageJ description, planar: shape {cpptiff.get_image_shape(path)}, read {back.shape}")
+    os.remove(path)
     pl = make((4, 24, 40, 3), np.uint16, rng)
     path = os.path.join(tmp, "of_planar.tif")
     write_planar_tiff(path, pl, 7, 8)

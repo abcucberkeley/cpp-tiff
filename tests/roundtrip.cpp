@@ -1301,7 +1301,7 @@ int main(int argc, char** argv){
     // the ImageJ reader does not read although it has an ImageJ description (more
     // than one directory, compressed, tiled), for strips and both byte orders.
     {
-        struct ZS { const char* name; int kind; uint64_t z, images; uint16_t comp; uint32_t tile; bool be; };
+        struct ZS { const char* name; int kind; uint64_t z, images; uint16_t comp; uint32_t tile; bool be; uint64_t spp = 1; bool planar = false; };
         // kind 0: an ImageJ stack (writeImageJTiff); 1: written by libtiff with an ImageJ description
         const ZS zss[] = {
             {"zs-ij-le",       0, 5, 5, COMPRESSION_NONE, 0,  false},
@@ -1310,17 +1310,19 @@ int main(int argc, char** argv){
             {"zs-ij-lzw",      1, 1, 5, COMPRESSION_LZW,  0,  false},
             {"zs-ij-lzw-dirs", 1, 4, 9, COMPRESSION_LZW,  0,  false},
             {"zs-ij-tiled",    1, 1, 5, COMPRESSION_NONE, 16, false},
+            // (planar RGB, one uncompressed directory: not an ImageJ stack the ImageJ reader reads, so 1 slice)
+            {"zs-ij-planar",   1, 1, 5, COMPRESSION_NONE, 0,  false, 3, true},
         };
         const uint64_t zx = 40, zy = 30;
         for(const ZS& c : zss){
             total++;
             const std::string path = dir + "/" + c.name + ".tif";
-            std::vector<uint16_t> src(zx*zy*c.z);
+            std::vector<uint16_t> src(zx*zy*c.z*c.spp);
             for(size_t i = 0; i < src.size(); i++) src[i] = (uint16_t)(i*40503u + 11);
             const std::string desc = "ImageJ=1.11a\nimages=" + std::to_string(c.images) + "\nslices=" + std::to_string(c.images) + "\n";
             step(c.name, "getImageSize", "write fixture");
             const bool made = c.kind == 0 ? writeImageJTiff(path, (const uint8_t*)src.data(), zx, zy, c.z, 1, 16, c.be)
-                                          : writeLibtiff(path, (const uint8_t*)src.data(), zx, zy, c.z, 1, 16, 1, c.comp, 8, c.tile, false,
+                                          : writeLibtiff(path, (const uint8_t*)src.data(), zx, zy, c.z, c.spp, 16, 1, c.comp, 8, c.tile, c.planar,
                                                          c.be, PREDICTOR_NONE, FILLORDER_MSB2LSB, 0, desc.c_str());
             step(c.name, "getImageSize", "size and read");
             uint64_t* dims = made ? getImageSize(path.c_str()) : nullptr;

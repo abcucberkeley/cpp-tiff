@@ -193,6 +193,17 @@ function test_matlab(mexDir)
         delete(f);
         fprintf('PASS  ImageJ description, %s\n', name);
     end
+    % (planar RGB, one uncompressed directory: not a stack the ImageJ reader
+    % reads, so 1 slice)
+    f = fullfile(tmp, 'described_planar.tif');
+    pz = makeData([24 40 3 1], 'uint16');
+    writePlanarTiff(f, pz, 'None', 0, sprintf('ImageJ=1.11a\nimages=7\nslices=7\n'));
+    im = parallelReadTiff(f);
+    dims = getImageSizeMex(f);
+    assert(isequal(im, pz), 'ImageJ description, planar: read %s', mat2str(size(im)));
+    assert(isequal(double(dims), [24 40 1 3]), 'ImageJ description, planar: getImageSizeMex %s', mat2str(dims));
+    delete(f);
+    fprintf('PASS  ImageJ description, planar\n');
 
     % 6. RGB and RGBA writes: 4D (y, x, c, z) data is color, and so is 3D
     %    (y, x, c) data when the sixth argument is true. They read back as
@@ -589,11 +600,12 @@ function writeImageJTiff(f, arr, byteorder, images)
 end
 
 
-function writePlanarTiff(f, data, compression, tile)
+function writePlanarTiff(f, data, compression, tile, desc)
 %WRITEPLANARTIFF Planar (separate color planes) RGB/RGBA fixture written with
 %   MATLAB's Tiff class: every strip or tile of the first color, then of the
 %   next. data is (y, x, c, z); compression is a Tiff.Compression name and
-%   tile 0 for 5-row strips. The library's writer only writes chunky color.
+%   tile 0 for 5-row strips; desc, if given, the first directory's
+%   ImageDescription. The library's writer only writes chunky color.
     [y, x, spp, z] = size(data);
     t = Tiff(f, 'w');
     closer = onCleanup(@() t.close()); %#ok<NASGU>
@@ -613,6 +625,9 @@ function writePlanarTiff(f, data, compression, tile)
         tags.Compression = Tiff.Compression.(compression);
         if spp == 4
             tags.ExtraSamples = Tiff.ExtraSamples.UnassociatedAlpha;
+        end
+        if nargin > 4 && k == 1
+            tags.ImageDescription = desc;
         end
         if tile
             tags.TileWidth = tile;
