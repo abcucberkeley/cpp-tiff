@@ -1,6 +1,8 @@
 # cpp-tiff
 An efficient parallel Tiff reader/writer that utilizes LibTIFF and OpenMP.
 
+Coding agents (and people) building, testing or changing cpp-tiff: see [AGENTS.md](AGENTS.md).
+
 ## Python
 
 A Python version of cpp-tiff is available through pip

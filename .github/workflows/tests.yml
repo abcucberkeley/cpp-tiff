@@ -23,6 +23,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Compare the copies
         run: cmp LICENSE python/LICENSE && cmp THIRD_PARTY_NOTICES.md python/THIRD_PARTY_NOTICES.md && diff -r licenses python/licenses
+      # AGENTS.md names only what the repository has, and names what it declares (see the script)
+      - name: Check AGENTS.md
+        run: python3 .github/scripts/check_agents_md.py
 
   cpp-python:
     name: C++ and Python (${{ matrix.name }})
