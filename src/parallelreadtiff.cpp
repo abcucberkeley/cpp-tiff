@@ -14,6 +14,7 @@
 #include "pathutil.h"
 #include "tiffdirs.h"
 #include "stripdecode.h"
+#include "apiexport.h"
 
 // RAII for libtiff handles: TIFFClose runs on every exit path, so the worker
 // functions don't carry a naked TIFF* with a manual close. (C++11: no make_unique.)
@@ -837,7 +838,7 @@ static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const c
     return err;
 }
 
-uint8_t readTiffParallelBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
+CPPTIFF_API uint8_t readTiffParallelBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
@@ -1280,7 +1281,7 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
 // their first row, so workers split the image by whole strips and read each
 // one in row order. Reports an error if a row still cannot be read rather than
 // leaving it unwritten.
-uint8_t readTiffParallel(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY, uint16_t compression){
+CPPTIFF_API uint8_t readTiffParallel(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY, uint16_t compression){
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
@@ -1372,7 +1373,7 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
 }
 
 
-uint8_t readTiffParallel2DBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
+CPPTIFF_API uint8_t readTiffParallel2DBak(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY){
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
@@ -1623,7 +1624,7 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
 }
 
 
-uint8_t readTiffParallel2D(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
+CPPTIFF_API uint8_t readTiffParallel2D(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
@@ -1781,7 +1782,7 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     return err;
 }
 
-uint8_t readTiffParallelImageJ(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
+CPPTIFF_API uint8_t readTiffParallelImageJ(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY){
     (void)stripSize;
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
@@ -1871,7 +1872,7 @@ static uint8_t readTiffParallelInfoRegions(const char* fileName, const TiffInfo 
 	return readTiffParallelInfoAt(fileName, info, out, flipXY, startSlice, z);
 }
 
-void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange)
+CPPTIFF_API void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange)
 {
 	TIFFSetWarningHandler(DummyHandler);
 	uint64_t startSlice, z;
@@ -1912,7 +1913,7 @@ void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tif
 	return tiff;
 }
 
-bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std::vector<void*> &slices, uint8_t flipXY, const std::vector<uint64_t> &zRange)
+CPPTIFF_API bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std::vector<void*> &slices, uint8_t flipXY, const std::vector<uint64_t> &zRange)
 {
 	TIFFSetWarningHandler(DummyHandler);
 	uint64_t startSlice, z;
@@ -1937,24 +1938,24 @@ bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std:
 
 // One open and one walk of the directories for everything the read needs (it
 // was three opens and a walk here).
-void* readTiffParallelWrapperHelper(const char* fileName, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange = {})
+CPPTIFF_API void* readTiffParallelWrapperHelper(const char* fileName, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange = {})
 {
 	TiffInfo info;
 	if(getTiffInfo(fileName, info)) return NULL;
 	return readTiffParallelInfo(fileName, info, tiff, flipXY, zRange);
 }
 
-void* readTiffParallelWrapper(const char* fileName, const std::vector<uint64_t> &zRange)
+CPPTIFF_API void* readTiffParallelWrapper(const char* fileName, const std::vector<uint64_t> &zRange)
 {
 	return readTiffParallelWrapperHelper(fileName,NULL,1,zRange);
 }
 
-void* readTiffParallelWrapperNoXYFlip(const char* fileName, const std::vector<uint64_t> &zRange)
+CPPTIFF_API void* readTiffParallelWrapperNoXYFlip(const char* fileName, const std::vector<uint64_t> &zRange)
 {
 	return readTiffParallelWrapperHelper(fileName,NULL,0,zRange);
 }
 
 // tTiff doesn't matter as tiff is set in the function
-void readTiffParallelWrapperSet(const char* fileName, void* tiff){
+CPPTIFF_API void readTiffParallelWrapperSet(const char* fileName, void* tiff){
 	void* tTiff = readTiffParallelWrapperHelper(fileName,tiff,0);
 }

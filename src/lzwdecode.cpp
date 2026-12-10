@@ -1,4 +1,5 @@
 #include "lzwdecode.h"
+#include "apiexport.h"
 #include <cstring>
 
 namespace {
@@ -35,7 +36,7 @@ inline uint64_t load64BigEndian(const uint8_t* p){
 // decoded: a new code's string is the previous code's string plus one byte,
 // and in the output that byte follows it, so each code is just an offset and a
 // length into the output.
-bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
+CPPTIFF_API bool lzwDecode(const uint8_t* in, uint64_t inBytes, uint8_t* out, uint64_t occ){
     // Old-style (bit-reversed) codes, which libtiff decodes separately
     if(inBytes < 2 || (in[0] == 0 && (in[1] & 1)) || occ == 0 || occ > UINT32_MAX) return false;
     uint32_t start[CSIZE];

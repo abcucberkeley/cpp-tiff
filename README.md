@@ -200,6 +200,9 @@ make -j
 make install
 ````
 
+### What the library exports
+On Linux, macOS and Windows the library exports cpp-tiff's own functions and the functions of the libtiff built into it, so a program can call libtiff through it (tiffio.h is installed with cpp-tiff's headers). Since 1.9.1 the Windows DLL exports nothing else, as the Linux library does: of libtiff, the functions of libtiff's API (those libtiff lists for its own Windows DLL), and none of the zstd, libdeflate and zlib built into it, of libgcc or of cpp-tiff's internals, which the DLLs up to 1.9.0 exported with every other name in them (938 names in 1.9.0). A program that was linked to an earlier DLL is linked again for this one: the linker may have given it names such as libgcc's _Unwind_Resume from the DLL, which it now takes from its own libraries. cmake -DCPPTIFF_WINDOWS_EXPORTS=OFF builds a DLL that exports every name, as before
+
 ### Reading into GPU memory and writing from it
 gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, and gpuwritetiff.h writes them from GPU memory, compressing zstd strips on the GPU (see the Python section; Linux only for now). Building needs nothing more: the library loads the NVIDIA driver when a GPU read or write first needs it, and nvCOMP (version 5 or 6: pip install "nvidia-libnvcomp-cu12>=5,<7", or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file) when one first has zstd or deflate strips to decompress or zstd strips to compress, and builds and runs without either (without nvCOMP, those are done on the CPU). A stream given as CU_STREAM_PER_THREAD (2) in a child made by fork(), where the call runs on another thread, is waited for before the call (the call then orders its work after the legacy default stream)
 

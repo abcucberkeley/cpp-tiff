@@ -86,16 +86,16 @@ jobs:
           esac
           bash .github/scripts/check_build_paths.sh "$PWD" "$LIB" "$PWD/build"
 
-      # The installed library exports none of its static C++ runtime, on Linux none of the zstd, libdeflate and
-      # zlib it bundles either, and still the libtiff API (see the script)
+      # The installed library exports none of its static C++ runtime, on Linux and Windows none of the zstd,
+      # libdeflate and zlib it bundles either, and still the libtiff API and each of cpp-tiff's own functions; the
+      # Windows DLL exports nothing but those, by libtiff's own list of its API (see the script)
       - name: The library's exports
-        if: runner.os != 'Windows'
         run: |
           case "$RUNNER_OS" in
-            macOS) LIB=install/lib/libcppTiff.dylib ;;
-            *)     LIB=install/lib/libcppTiff.so ;;
+            Windows) bash .github/scripts/check_exports.sh install/bin/libcppTiff.dll build/_deps/tiff-src/libtiff/libtiff.def ;;
+            macOS)   bash .github/scripts/check_exports.sh install/lib/libcppTiff.dylib ;;
+            *)       bash .github/scripts/check_exports.sh install/lib/libcppTiff.so ;;
           esac
-          bash .github/scripts/check_exports.sh "$LIB"
 
       - name: C++ tests
         run: ctest --test-dir build --output-on-failure
@@ -170,6 +170,11 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" -DCMAKE_C_COMPILER="$MINGW_BIN/gcc.exe" \
             -DCMAKE_CXX_COMPILER="$MINGW_BIN/g++.exe" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
           cmake --build build --parallel 4
+
+      # The DLL the release's linker makes exports cpp-tiff's functions and the libtiff API, and nothing else (see
+      # the script)
+      - name: The library's exports
+        run: bash .github/scripts/check_exports.sh build/libcppTiff.dll build/_deps/tiff-src/libtiff/libtiff.def
 
       - name: C++ tests
         run: ctest --test-dir build --output-on-failure

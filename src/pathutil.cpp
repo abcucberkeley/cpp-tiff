@@ -1,4 +1,5 @@
 #include "pathutil.h"
+#include "apiexport.h"
 #include <sys/stat.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -25,18 +26,18 @@ static std::wstring widePath(const char* path){
     return wide;
 }
 
-TIFF* tiffOpenPath(const char* path, const char* mode){
+CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
     const std::wstring wide = widePath(path);
     return wide.empty() ? TIFFOpen(path, mode) : TIFFOpenW(wide.c_str(), mode);
 }
 
-bool folderExistsPath(const char* path){
+CPPTIFF_API bool folderExistsPath(const char* path){
     const std::wstring wide = widePath(path);
     struct _stat64 info;
     return !wide.empty() && _wstat64(wide.c_str(), &info) == 0 && (info.st_mode & _S_IFDIR);
 }
 
-int mkdirPath(const char* path){
+CPPTIFF_API int mkdirPath(const char* path){
     const std::wstring wide = widePath(path);
     return wide.empty() ? -1 : _wmkdir(wide.c_str());
 }
@@ -49,16 +50,16 @@ bool fileSizePath(const char* path, uint64_t &size){
     return true;
 }
 #else
-TIFF* tiffOpenPath(const char* path, const char* mode){
+CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
     return TIFFOpen(path, mode);
 }
 
-bool folderExistsPath(const char* path){
+CPPTIFF_API bool folderExistsPath(const char* path){
     struct stat info;
     return stat(path, &info) == 0 && (info.st_mode & S_IFDIR);
 }
 
-int mkdirPath(const char* path){
+CPPTIFF_API int mkdirPath(const char* path){
     return mkdir(path, 0777);
 }
 

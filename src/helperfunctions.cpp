@@ -9,6 +9,7 @@
 #include "helperfunctions.h"
 #include "pathutil.h"
 #include "tiffdirs.h"
+#include "apiexport.h"
 #ifdef __linux__
 #include <fcntl.h>
 #endif
@@ -25,7 +26,7 @@
 // used before, expanded the whole path as a shell word whenever it held a ~ anywhere: it cut the
 // path at spaces, crashed on characters such as parentheses, and substituted variables and ran
 // commands in $(...) and backquotes.)
-std::string expandTilde(const std::string &path){
+CPPTIFF_API std::string expandTilde(const std::string &path){
     if(path.empty() || path[0] != '~') return path;
     const size_t end = std::min(path.find('/'), path.size());
     std::string home;
@@ -52,12 +53,12 @@ std::string expandTilde(const std::string &path){
 }
 #endif
 
-bool folderExists(const std::string &folderName){
+CPPTIFF_API bool folderExists(const std::string &folderName){
     return folderExistsPath(folderName.c_str());
 }
 
 // Recursively make a directory
-void mkdirRecursive(const char *dir) {
+CPPTIFF_API void mkdirRecursive(const char *dir) {
     if(folderExists(dir)) return;
 
     std::string dirPath(dir);
@@ -84,7 +85,7 @@ void mkdirRecursive(const char *dir) {
     mkdirPath(dirPath.c_str());
 }
 
-void DummyHandler(const char* module, const char* fmt, va_list ap)
+CPPTIFF_API void DummyHandler(const char* module, const char* fmt, va_list ap)
 {
     // ignore errors and warnings
 }
@@ -114,7 +115,7 @@ static TIFF* openForDirectoryWalk(const char* fileName){
 }
 
 // The check for if it is an ImageJ image needs to be improved in the future
-uint8_t isImageJIm(const char* fileName){
+CPPTIFF_API uint8_t isImageJIm(const char* fileName){
     TIFF* tif = tiffOpenPath(fileName, "r");
     if(!tif) return 0;
     char* tiffDesc = NULL;
@@ -136,7 +137,7 @@ uint8_t isImageJIm(const char* fileName){
     return 0;
 }
 
-uint64_t imageJImGetZ(const char* fileName){
+CPPTIFF_API uint64_t imageJImGetZ(const char* fileName){
     TIFF* tif = tiffOpenPath(fileName, "r");
     if(!tif) return 0;
     char* tiffDesc = NULL;
@@ -186,7 +187,7 @@ static uint32_t countDirectories(TIFF* tif){
     return s+1;
 }
 
-uint32_t getImageSizeZ(const char* fileName){
+CPPTIFF_API uint32_t getImageSizeZ(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
     TIFF* tif = openForDirectoryWalk(fileName);
     if(!tif){ printf("File \"%s\" cannot be opened\n",fileName); return 0; }
@@ -195,7 +196,7 @@ uint32_t getImageSizeZ(const char* fileName){
     return z;
 }
 
-uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
+CPPTIFF_API uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
     TIFFSetWarningHandler(DummyHandler);
     TIFF* tif = openForDirectoryWalk(fileName);
     if(!tif) return 1;
@@ -243,18 +244,18 @@ uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
     return 0;
 }
 
-int callThreads(){
+CPPTIFF_API int callThreads(){
     return omp_get_max_threads();
 }
 
-void setCallThreads(int n){
+CPPTIFF_API void setCallThreads(int n){
     if(n > 0) omp_set_num_threads(n);
 }
 
 // {y, x, z}, z the slices the readers read (getTiffInfo's z: an ImageJ stack's
 // images= count, which it counted as its one directory, so that a caller
 // sizing a volume by it read or wrote one slice of such a stack)
-uint64_t* getImageSize(const char* fileName){
+CPPTIFF_API uint64_t* getImageSize(const char* fileName){
     TiffInfo info;
     if(getTiffInfo(fileName, info)){ printf("File \"%s\" cannot be opened\n",fileName); return NULL; }
 
@@ -267,7 +268,7 @@ uint64_t* getImageSize(const char* fileName){
 }
 
 // Returns number of bits the tiff file is.
-uint64_t getDataType(const char* fileName){
+CPPTIFF_API uint64_t getDataType(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
     TIFF* tif = tiffOpenPath(fileName, "r");
     if(!tif){ printf("File \"%s\" cannot be opened\n",fileName); return 0; }
@@ -281,7 +282,7 @@ uint64_t getDataType(const char* fileName){
 
 // Returns the samples per pixel (1 = grayscale, 3 = RGB, 4 = RGBA).
 // Uses the defaulted getter so files that omit the tag report 1.
-uint64_t getSamplesPerPixel(const char* fileName){
+CPPTIFF_API uint64_t getSamplesPerPixel(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
     TIFF* tif = tiffOpenPath(fileName, "r");
     if(!tif){ printf("File \"%s\" cannot be opened",fileName); return 1; }
@@ -295,7 +296,7 @@ uint64_t getSamplesPerPixel(const char* fileName){
 
 // Returns the sample format (1 = unsigned int, 2 = signed int, 3 = IEEE float).
 // Uses the defaulted getter so files that omit the tag report unsigned int.
-uint64_t getSampleFormat(const char* fileName){
+CPPTIFF_API uint64_t getSampleFormat(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
     TIFF* tif = tiffOpenPath(fileName, "r");
     if(!tif){ printf("File \"%s\" cannot be opened",fileName); return 1; }
