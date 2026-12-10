@@ -99,7 +99,8 @@ struct Ctx {
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup
 // that failed fails the calls after at once with its error, for good when it will recur (the driver cannot load the
-// kernels), else for 3 s, after which a call tries again: see failedCtxs); c must be current. First, under the
+// kernels), else for 3 s, its error then saying it is an earlier attempt's, after which a call tries again: see
+// failedCtxs); c must be current. First, under the
 // contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside may still run in any context of the
 // process (lostWorkAnywhere): every GPU read and write calls it before any allocation, free or queued work, since a
 // free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that work may never end.
@@ -153,6 +154,8 @@ struct CallInFlight {
 // first keep bytes): the one it outgrew is not freed now but put in later, which freeOrKeep frees once the call's GPU
 // work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end
 void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later);
+// The size of the pinned buffer growPinnedLater makes for need bytes (a quarter more, 1 MiB at least)
+size_t pinnedSizeFor(const size_t need);
 void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
                      const size_t keep = 0);
 
@@ -166,8 +169,11 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // for, and the buffers kept in c for later, freed by a call that ends alone. trimPinned (a read decoded on the host):
 // also the pinned buffers above half of keptPinnedCap() of every idle slot of c that a part decoding on the host last
 // grew (Slot::hostGrown), its own and those overlapping reads left, when the frees are made now; those GPU-decoded
-// parts grew stay, as 1.8.2 kept every one.
-void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false);
+// parts grew stay, as 1.8.2 kept every one. keepUpTo: the buffers up to this many bytes stay too (a read one of whose
+// units, alone in its part, stages more than the cap lets its parts: the buffer that unit needs, which a read of the
+// same file needs again, where it was pinned anew each call).
+void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
+                uint64_t keepUpTo = 0);
 
 // The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
 // it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024

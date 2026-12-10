@@ -42,6 +42,7 @@ static double since(std::chrono::steady_clock::time_point t0){
 }
 static const char* const lostWords = "the GPU is still running the work of an earlier call that timed out";
 static bool mayRun(const std::string &e){ return e.find("its work may still write into out") != std::string::npos; }
+// (only while no other thread of the test runs: see frees)
 static void setTimeout(const char* v){ if(v) setenv("CPPTIFF_GPU_TIMEOUT", v, 1); else unsetenv("CPPTIFF_GPU_TIMEOUT"); }
 
 int main(int argc, char** argv){
@@ -209,8 +210,12 @@ int main(int argc, char** argv){
             const CUdeviceptr wsrc = alloc(d64.size()*2);
             ck(A->cuMemcpyHtoDAsync(wsrc, d64.data(), d64.size()*2, nullptr), "cuMemcpyHtoDAsync");
             syncAll();
-            // T1: a read in X whose frees at its end take 4 s
+            // (the variables the calls read, set while no other thread runs and unset once every thread has been joined:
+            // setenv while another thread calls getenv, as each read and write does, can crash it. T1 and T3, not behind
+            // a kernel, read with the 1 s limit T2 needs too.)
             setenv("CPPTIFF_GPU_TEST_FAIL", "freedelay:0", 1);
+            setTimeout("1");
+            // T1: a read in X whose frees at its end take 4 s
             double sec1 = 0;
             std::thread t1([&](){
                 const auto u0 = std::chrono::steady_clock::now();
@@ -239,7 +244,6 @@ int main(int argc, char** argv){
             }
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            setTimeout("1");
             uint8_t r2 = 0;
             std::string e2;
             double sec2 = 0;
@@ -249,20 +253,20 @@ int main(int argc, char** argv){
                 sec2 = since(u0);
             });
             t2.join();
-            setTimeout(nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             // T4: a read in X, while Y's work is set aside and T1's frees still run
             const auto t0 = std::chrono::steady_clock::now();
             std::string e4;
             const uint8_t r4 = read(p64, o64b, sb, e4);
             const double sec = since(t0);
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
             check(r2 && mayRun(e2) && sec2 < 3, "frees: the read in Y behind its kernel times out on its own clock (" + std::to_string(sec2).substr(0, 5) + " s)" +
                   (r2 ? std::string() : std::string(": it worked")));
             check(r4 && e4.find(lostWords) != std::string::npos && sec < 0.1,
                   "frees: a read while another context's frees run and Y's work is set aside fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e4.substr(0, 80));
             t1.join();
             t3.join();
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            setTimeout(nullptr);
             // (T1 must have made its delayed frees, else the checks above test nothing)
             check(sec1 >= 4, "frees: the read in X made its frees, delayed 4 s, while the others ran (" + std::to_string(sec1).substr(0, 5) + " s)");
             check(sec3 < 1, "frees: the tiled write ends at once, waiting for no other call's frees (" + std::to_string(sec3).substr(0, 5) + " s)");

@@ -134,8 +134,16 @@ Ctx& context(const Api* a, CUcontext c){
     for(size_t i = 0; i < failedCtxs.size(); i++){
         const FailedCtx &f = failedCtxs[i];
         if(f.ctx != c) continue;
-        if(f.forGood || std::chrono::duration<double>(std::chrono::steady_clock::now() - f.at).count() < retryAfterSeconds)
-            throw GpuFail(f.why);
+        const double ago = std::chrono::duration<double>(std::chrono::steady_clock::now() - f.at).count();
+        if(f.forGood) throw GpuFail(f.why);
+        // (a failure that may not recur, returned as it was: said to be an earlier attempt's, which this call did not
+        // make again, so that its error, as out of memory, is not read as this call's)
+        if(ago < retryAfterSeconds){
+            char t[160];
+            std::snprintf(t, sizeof t, " (the error of an earlier attempt to set up this GPU, %.1f s ago, not tried again "
+                          "until %g s after it)", ago, retryAfterSeconds);
+            throw GpuFail(f.why+t);
+        }
         failedCtxs.erase(failedCtxs.begin() + (std::ptrdiff_t)i);
         break;
     }
@@ -154,6 +162,8 @@ Ctx& context(const Api* a, CUcontext c){
     CUresult code = 0;
     std::string why;
     bool failed = false;
+    // (a sentinel the driver cannot tell the ID of, freed after the contexts' lock: a free can wait for the GPU's work)
+    CUdeviceptr noIdSentinel = 0;
     try{
         const CUresult ra = a->cuMemAlloc(&x->sentinel, 256);
         if(ra){
@@ -163,7 +173,7 @@ Ctx& context(const Api* a, CUcontext c){
         }
         // (a driver that cannot tell a buffer's ID: no sentinel, a reset goes unseen, as before)
         if(a->cuPointerGetAttribute(&x->sentinelId, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x->sentinel)){
-            a->cuMemFree(x->sentinel);
+            noIdSentinel = x->sentinel;
             x->sentinel = 0;
         }
         auto fn = [&](CUfunction &f, const std::string &name){
@@ -215,11 +225,21 @@ Ctx& context(const Api* a, CUcontext c){
         g.unlock();
         if(x->mod && a->cuModuleUnload) a->cuModuleUnload(x->mod);
         if(x->sentinel) a->cuMemFree(x->sentinel);
+        if(noIdSentinel) a->cuMemFree(noIdSentinel);
         throw GpuFail(why);
     }
     for(int k = 0; k < NCodecs; k++) x->align[k] = {1, 1, 1};
-    ctxs.push_back(std::move(x));
-    return *ctxs.back();
+    try{ ctxs.push_back(std::move(x)); }
+    catch(...){
+        g.unlock();
+        if(noIdSentinel) a->cuMemFree(noIdSentinel);
+        throw;
+    }
+    // (the context stays in the list, and at this address, for the life of the process: see markStale)
+    Ctx &made = *ctxs.back();
+    g.unlock();
+    if(noIdSentinel) a->cuMemFree(noIdSentinel);
+    return made;
 }
 
 void setAlignments(const Api* a, Ctx &c){
@@ -474,7 +494,7 @@ uint64_t keptPinnedCap(){
     return cap;
 }
 
-void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned){
+void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -512,7 +532,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     c.laterHost.clear();
     if(trimPinned){
         for(auto &s : c.slots){
-            if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= cap/2) continue;
+            if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= std::max<uint64_t>(cap/2, keepUpTo)) continue;
             host.push_back((uint64_t)(uintptr_t)s->host);
             s->host = nullptr;
             s->hostBytes = 0;
@@ -538,9 +558,13 @@ void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
     have = n;
 }
 
+size_t pinnedSizeFor(const size_t need){
+    return std::max<size_t>(need+need/4, 1 << 20);
+}
+
 void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep){
     if(need <= have) return;
-    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
+    const size_t n = pinnedSizeFor(need);
     void* q = nullptr;
     ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
     if(keep && p) std::memcpy(q, p, std::min(keep, have));

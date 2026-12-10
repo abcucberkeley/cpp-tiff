@@ -834,6 +834,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         if(std::getenv("CPPTIFF_GPU_PART_MAX_MB") && *std::getenv("CPPTIFF_GPU_PART_MAX_MB"))
             partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_PART_MAX_MB", 256, (uint64_t)1 << 30)) << 20;
         std::vector<Part> parts;
+        uint64_t soloStagingMax = partMax;   // (the most a part of several units stages)
         {
             Part p;
             uint64_t st = 0, de = 0;
@@ -843,11 +844,13 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
             // parts' buffers and pinning them again took a mixed batch 1.09 times as long a call; parts of 3/8 of the
             // cap made it 0.92 times as long as 1.8.2's, its host decoding overlapping the GPU's work more. Not below
             // 64 MB (a cap under about 171 MB, as CPPTIFF_GPU_KEEP_MB=0): parts of a strip or two would decode on one
-            // thread; their buffers are then let go as such a read ends alone)
+            // thread; their buffers are then let go as such a read ends alone. (With such a cap its parts staged as much
+            // as other reads' parts, up to 1 GB, which it pinned and let go each call.))
             bool anyHost = false;
             for(const Planned &q : units) anyHost = anyHost || q.how == Host;
             uint64_t stagingMax = partMax;
-            if(anyHost && keptPinnedCap()/8*3 >= ((uint64_t)64 << 20)) stagingMax = std::min<uint64_t>(partMax, keptPinnedCap()/8*3);
+            if(anyHost) stagingMax = std::min<uint64_t>(partMax, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
+            soloStagingMax = stagingMax;
             for(size_t i = 0; i < units.size(); i++){
                 const Planned &q = units[i];
                 const bool onGpu = q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw;
@@ -886,6 +889,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         bool queuedOn[2] = {false, false}, lostK[2] = {false, false};
         std::vector<uint64_t> laterDev, laterHost;
         bool hostRoute = false;
+        // (the pinned buffer a part of one unit decoded on the host needs, where that unit alone stages more than the
+        // read's parts may (soloStagingMax): kept as the read ends alone, as the next read of such a file needs it again)
+        uint64_t hostKeep = 0;
         // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
         // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
         // on each stream that has part work of the call is waited for (as long as a read waits for the GPU, one limit
@@ -895,7 +901,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
         bool ended = false;
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; bool* queuedOn; bool* lostK; double timeout; CUevent after;
-            std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute;
+            std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++){
@@ -928,10 +934,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                     try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error"); }
                     catch(...){}
                 }
-                try{ freeOrKeep(a, c, dev, host, hostRoute); }
+                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep); }
                 catch(...){}
             }
-        } give{a, c, slots, ended, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute};
+        } give{a, c, slots, ended, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
@@ -984,6 +990,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
                 growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
                 sl.hostGrown = decodes;
             }
+            if(decodes && p.end - p.begin == 1 && p.staging > soloStagingMax) hostKeep = std::max<uint64_t>(hostKeep, pinnedSizeFor(p.staging));
             uint8_t* host = sl.host;
 
             // The stored bytes read, and the units the GPU does not decode decoded, by the host's threads, a thread a

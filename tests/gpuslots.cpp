@@ -4,12 +4,18 @@
 // aside, so that it holds up no free elsewhere, and is never used again; one whose stream is captured into a graph in
 // another thread (errors 900-907) still counts as running; a slot set aside in a context found reset is dead and not
 // counted; a write slot set aside for the other slot's work counts until both streams are idle, and an idle slot goes
-// back to use, its buffers kept.
+// back to use, its buffers kept. Also CPPTIFF_GPU_KEEP_MB's numbers, a context's setup and its failures (a failure kept
+// for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is freed after the contexts'
+// lock), and which idle slots' pinned buffers a read decoded on the host lets go as it ends alone (CPPTIFF_GPU_KEEP_MB=64).
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <memory>
+#include <cstdlib>
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 #include "gpu/gpucommon.h"
 
 using namespace ctcuda;
@@ -36,6 +42,8 @@ static CUresult query(CUstream s){ return (CUresult)((uintptr_t)s - 0x1000); }
 static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000 + r); }
 
 int main(){
+    // (the cap the frees at a call's end trim pinned buffers by, read once, before any thread: half of it 32 MiB)
+    setenv("CPPTIFF_GPU_KEEP_MB", "64", 1);
     Api fake{};
     fake.cuStreamQuery = query;
     {
@@ -112,6 +120,13 @@ int main(){
         static CUresult failWith;
         static unsigned long long sentinelIdNow = 77;
         static const char* missingFn = nullptr;
+        // (a driver that cannot tell a buffer's ID; and whether the contexts' lock was held as the sentinel was freed: a
+        // thread that takes it, through setAlignments, did not get it within 1 s)
+        static bool noIds = false, probeLock = false;
+        static std::atomic<int> freedUnderLock{0}, freedFree{0};
+        static Ctx alignsDone;
+        alignsDone.alignsSet = true;
+        static std::vector<std::thread> probes;
         Api d{};
         d.cuStreamQuery = query;
         d.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 0; return 0; };
@@ -122,8 +137,24 @@ int main(){
             *p = 0x5000;
             return 0;
         };
-        d.cuMemFree = +[](CUdeviceptr) -> CUresult { frees++; return 0; };
-        d.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr) -> CUresult { *(unsigned long long*)v = sentinelIdNow; return 0; };
+        static Api* dp = &d;
+        d.cuMemFree = +[](CUdeviceptr) -> CUresult {
+            frees++;
+            if(probeLock){
+                std::shared_ptr<std::atomic<bool>> got(new std::atomic<bool>(false));
+                probes.emplace_back([got](){ setAlignments(dp, alignsDone); *got = true; });
+                const auto t0 = std::chrono::steady_clock::now();
+                while(!*got && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                (*got ? freedFree : freedUnderLock)++;
+            }
+            return 0;
+        };
+        d.cuPointerGetAttribute = +[](void* v, int what, CUdeviceptr) -> CUresult {
+            if(noIds && what == 7) return (CUresult)1;   // (CUDA_ERROR_INVALID_VALUE)
+            *(unsigned long long*)v = sentinelIdNow;
+            return 0;
+        };
         d.cuModuleLoadDataEx = +[](CUmodule* m, const void*, unsigned, int*, void**) -> CUresult {
             loads++;
             *m = (CUmodule)(uintptr_t)0x6000;
@@ -143,15 +174,23 @@ int main(){
         auto works = [&](uintptr_t ctx){
             try{ return context(&d, (CUcontext)ctx).ctx == (CUcontext)ctx; } catch(const Fail&){ return false; }
         };
+        // (the error of a call that fails)
+        auto error = [&](uintptr_t ctx){
+            try{ context(&d, (CUcontext)ctx); } catch(const Fail &e){ return std::string(e.what()); }
+            return std::string();
+        };
+        const std::string earlier = "the error of an earlier attempt to set up this GPU";
         // (kernels out of memory)
         failWith = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
         loadFails = 1;
-        const bool t1 = fails(0x100);
+        const std::string e1 = error(0x100);
         const int loads1 = loads, frees1 = frees, unloads1 = unloads;
-        const bool t1b = fails(0x100);
-        check(t1 && loads1 == 1 && frees1 == 1 && unloads1 == 0 && t1b && loads == 1 && allocs == 1,
+        const std::string e1b = error(0x100);
+        check(!e1.empty() && loads1 == 1 && frees1 == 1 && unloads1 == 0 && !e1b.empty() && loads == 1 && allocs == 1,
               "kernels that ran out of memory: the sentinel let go, no module to unload, the next call within 3 s failing at once (loads " +
               std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ", unloads " + std::to_string(unloads) + ")");
+        check(e1.find(earlier) == std::string::npos && e1b.find(earlier) != std::string::npos && e1b.find(e1) == 0,
+              "the failure the next call returns says it is an earlier attempt's, the first call's not: \"" + e1b + "\"");
         // (the sentinel allocation out of memory)
         loads = frees = unloads = allocs = 0;
         allocFails = 1;
@@ -168,8 +207,8 @@ int main(){
         failWith = 218;   // (CUDA_ERROR_INVALID_PTX)
         loadFails = 1;
         loads = frees = unloads = 0;
-        const bool p1 = fails(0x200), p2 = fails(0x200);
-        check(p1 && p2 && loads == 1 && frees == 1 && unloads == 0, "kernels that cannot be loaded (invalid PTX) are not tried again, the next call failing at once (loads " +
+        const std::string p1 = error(0x200), p2 = error(0x200);
+        check(!p1.empty() && p1 == p2 && loads == 1 && frees == 1 && unloads == 0, "kernels that cannot be loaded (invalid PTX) are not tried again, the next call failing at once with the same error (loads " +
               std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ")");
         // (a kernel missing from the module)
         missingFn = "ct_lzw";
@@ -190,6 +229,94 @@ int main(){
         try{ fresh = &context(&d, (CUcontext)(uintptr_t)0x300); } catch(const Fail&){}
         check(counted1 && fresh && fresh != &c3 && c3.stale && sl.dead && !sl.lost && c3.lostCount.load() == 0 &&
               lostSlotCount() == 0 && loads == 1, "a context found reset: its set-aside slot dead, the process's and the context's counts 0, a new context set up");
+        // (a driver that cannot tell a buffer's ID: the sentinel freed, after the contexts' lock, in a setup that works and
+        // in one that fails)
+        noIds = probeLock = true;
+        frees = 0;
+        Ctx* noId = nullptr;
+        try{ noId = &context(&d, (CUcontext)(uintptr_t)0x600); } catch(const Fail&){}
+        failWith = 2;
+        loadFails = 1;
+        const bool f7 = fails(0x700);
+        noIds = probeLock = false;
+        for(auto &t : probes) t.join();
+        check(noId && !noId->sentinel && frees == 2 && freedFree.load() == 2 && freedUnderLock.load() == 0,
+              "a driver without buffer IDs: no sentinel kept, its allocation freed after the contexts' lock, in a setup that works and one that fails (" +
+              std::to_string(freedFree.load()) + " of " + std::to_string(frees) + " frees with the lock free)");
+        check(f7, "that setup failed (kernels out of memory)");
+    }
+    // The pinned buffers a read decoded on the host lets go as it ends alone (freeOrKeep with trimPinned): those of idle
+    // slots that a part decoding on the host grew, above half of CPPTIFF_GPU_KEEP_MB's cap (64 MiB here) and above
+    // keepUpTo (the buffer a unit that alone stages more than the read's parts may needs); not those of slots in use,
+    // set aside or grown by GPU-decoded parts, nothing while another call is under way, and nothing without trimPinned
+    {
+        static std::vector<uintptr_t> freedHost;
+        static int freedDev = 0;
+        Api t{};
+        t.cuMemFreeHost = +[](void* p) -> CUresult { freedHost.push_back((uintptr_t)p); return 0; };
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { freedDev++; return 0; };
+        const size_t mb = (size_t)1 << 20;
+        struct S { size_t bytes; bool grown, busy, lost; };
+        // 0: freed (above keepUpTo too); 1: under half the cap; 2: grown by a GPU-decoded part; 3: in use; 4: set aside; 5: above half the cap,
+        // at most keepUpTo (80 MiB) when that is given
+        const S want[] = {{120*mb, true, false, false}, {30*mb, true, false, false}, {100*mb, false, false, false},
+                          {100*mb, true, true, false}, {100*mb, true, false, true}, {80*mb, true, false, false}};
+        auto make = [&](Ctx &c){
+            for(size_t i = 0; i < 6; i++){
+                c.slots.emplace_back(new Slot());
+                Slot &sl = *c.slots.back();
+                sl.host = (uint8_t*)(uintptr_t)(0x10000 + 0x100*i);
+                sl.hostBytes = want[i].bytes;
+                sl.hostGrown = want[i].grown;
+                sl.busy = want[i].busy;
+                sl.lost = want[i].lost;
+            }
+        };
+        auto left = [&](Ctx &c){
+            std::string k;
+            for(auto &sl : c.slots) k += sl->host ? '1' : '0';
+            return k;
+        };
+        auto freed = [&](){
+            std::string k;
+            for(size_t i = 0; i < 6; i++)
+                k += std::find(freedHost.begin(), freedHost.end(), (uintptr_t)(0x10000 + 0x100*i)) != freedHost.end() ? '1' : '0';
+            return k;
+        };
+        const bool none = lostSlotCount() == 0 && callsInFlightCount() == 0;
+        {
+            Ctx c;
+            make(c);
+            std::vector<uint64_t> dev{0x9000}, host{0x20000};
+            freeOrKeep(&t, c, dev, host, true, 80*mb);
+            check(none && left(c) == "011111" && freed() == "100000" && freedHost.size() == 2 && freedDev == 1 && dev.empty() && host.empty(),
+                  "trim with keepUpTo 80 MiB: only the idle slot grown on the host above 32 MiB and 80 MiB freed, with the call's own buffers (slots left " +
+                  left(c) + ", " + std::to_string(freedHost.size()) + " pinned frees)");
+            freedHost.clear();
+            freedDev = 0;
+            freeOrKeep(&t, c, dev, host, true);
+            check(left(c) == "011110" && freed() == "000001" && freedHost.size() == 1,
+                  "trim without keepUpTo: the slot of 80 MiB freed too (slots left " + left(c) + ")");
+        }
+        freedHost.clear();
+        freedDev = 0;
+        {
+            Ctx c;
+            make(c);
+            std::vector<uint64_t> dev, host;
+            freeOrKeep(&t, c, dev, host, false);
+            check(left(c) == "111111" && freedHost.empty(), "no trim without trimPinned (slots left " + left(c) + ")");
+            {
+                CallInFlight other, self;
+                std::vector<uint64_t> host2{0x30000};
+                freeOrKeep(&t, c, dev, host2, true);
+                check(left(c) == "111111" && freedHost.empty() && c.laterHost.size() == 1,
+                      "no trim, and the call's buffers kept for later, while another call is under way (slots left " + left(c) + ")");
+            }
+            freeOrKeep(&t, c, dev, host, true);
+            check(left(c) == "011110" && freed() == "100001" && freedHost.size() == 3 && c.laterHost.empty(),
+                  "a call that ends alone then trims, and frees the buffers kept for later (slots left " + left(c) + ")");
+        }
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;
