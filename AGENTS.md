@@ -34,7 +34,7 @@ python -c "import numpy as np, cpptiff; cpptiff.write_tiff('t.tif', np.ones((3, 
 
 MATLAB: a GitHub release's archives (`linuxMatlab.tar.gz`, `macArmMatlab.tar.gz`, `windowsMatlab.zip`) hold the MEX
 files and the library; unpack and `addpath` the folder. C++: build and install with CMake ("Build").
-<!-- check-agents-md: ignore linuxMatlab.tar.gz macArmMatlab.tar.gz ctk -->
+<!-- check-agents-md: ignore linuxMatlab.tar.gz macArmMatlab.tar.gz -->
 
 ### Main entry points
 
