@@ -46,18 +46,13 @@ struct VolInfo {
 
 VolInfo logicalSize(const std::string& path) {
     VolInfo v;
-    uint64_t* dims = getImageSize(path.c_str());  // {y, x, z}
-    if (dims) {
-        v.y = dims[0];
-        v.x = dims[1];
-        v.z = dims[2];
-        free(dims);
-    }
-    if (isImageJIm(path.c_str())) {
-        uint64_t tempZ = imageJImGetZ(path.c_str());
-        if (tempZ) v.z = tempZ;
-    }
-    v.bits = getDataType(path.c_str());
+    // (getTiffInfo's z: the slices the readers read, an ImageJ stack's included, as they decide it)
+    TiffInfo info;
+    if (getTiffInfo(path.c_str(), info)) return v;
+    v.y = info.y;
+    v.x = info.x;
+    v.z = info.z;
+    v.bits = info.bits;
     v.bytes = v.x * v.y * v.z * (v.bits / 8);
     return v;
 }
