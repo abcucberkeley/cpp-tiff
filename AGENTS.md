@@ -5,7 +5,7 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.9.0`.
+> Checked against release `1.9.1`.
 
 ## What this is
 
@@ -28,7 +28,7 @@ none, grayscale and RGB/RGBA; reads into and writes from GPU memory on Linux. Py
 python -m pip install -U pip                # an older pip (before 20.3) silently takes cpp-tiff 1.1.3
 python -m pip install "cpp-tiff>=1.9"       # wheels only: Linux x86-64, macOS arm64, Windows x86-64
 python -m pip install "cpp-tiff[gpu]>=1.9"  # adds nvCOMP; gpu=True also needs CuPy: pip install cupy-cuda12x
-python -c "import importlib.metadata as m, cpptiff; print(m.version('cpp-tiff'))"   # 1.9.0
+python -c "import importlib.metadata as m, cpptiff; print(m.version('cpp-tiff'))"   # 1.9.1
 python -c "import numpy as np, cpptiff; cpptiff.write_tiff('t.tif', np.ones((3, 4, 5), np.uint16)); print(cpptiff.read_tiff('t.tif').shape)"
 ```
 
