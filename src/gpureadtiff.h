@@ -40,8 +40,10 @@
 // at most 3/8 of it and at least 64 MB, so that its own buffers stay under half of it (with a cap under about 171 MB,
 // as 0, they do not, and are let go as it ends alone); bigger ones that reads decoding on the host grew, not those
 // GPU-decoded reads grew, are let go when it ends with no other GPU call under way and no slot set aside, except the
-// staging a strip or tile needs that alone stages more than the read's parts may, kept for the next read of such a file); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU in parts of at most this many MB of
-// stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
+// staging a strip or tile needs that alone stages more than the read's parts may, kept for the next read of such a
+// file in each buffer it grew when that staging is no more than the cap: each buffer at most the cap, nothing with a
+// cap of 0, a strip or tile that needs more pinned anew each read); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU
+// in parts of at most this many MB of stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be

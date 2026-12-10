@@ -162,7 +162,9 @@ Ctx& context(const Api* a, CUcontext c){
     CUresult code = 0;
     std::string why;
     bool failed = false;
-    // (a sentinel the driver cannot tell the ID of, freed after the contexts' lock: a free can wait for the GPU's work)
+    // (a sentinel the driver cannot tell the ID of: kept, unused, for the context's life (Ctx::unusedSentinel) where the
+    // setup works, as its free could wait for GPU work of an earlier call that may never end, which the frees at a call's
+    // end are guarded against and this one could not be; freed after the contexts' lock where the setup fails)
     CUdeviceptr noIdSentinel = 0;
     try{
         const CUresult ra = a->cuMemAlloc(&x->sentinel, 256);
@@ -229,6 +231,7 @@ Ctx& context(const Api* a, CUcontext c){
         throw GpuFail(why);
     }
     for(int k = 0; k < NCodecs; k++) x->align[k] = {1, 1, 1};
+    x->unusedSentinel = noIdSentinel;
     try{ ctxs.push_back(std::move(x)); }
     catch(...){
         g.unlock();
@@ -236,10 +239,7 @@ Ctx& context(const Api* a, CUcontext c){
         throw;
     }
     // (the context stays in the list, and at this address, for the life of the process: see markStale)
-    Ctx &made = *ctxs.back();
-    g.unlock();
-    if(noIdSentinel) a->cuMemFree(noIdSentinel);
-    return made;
+    return *ctxs.back();
 }
 
 void setAlignments(const Api* a, Ctx &c){
@@ -532,7 +532,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     c.laterHost.clear();
     if(trimPinned){
         for(auto &s : c.slots){
-            if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= std::max<uint64_t>(cap/2, keepUpTo)) continue;
+            if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= std::max<uint64_t>(cap/2, std::min(keepUpTo, cap))) continue;
             host.push_back((uint64_t)(uintptr_t)s->host);
             s->host = nullptr;
             s->hostBytes = 0;
@@ -556,6 +556,12 @@ void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
     const size_t n = std::max<size_t>(need+need/4, 1 << 20);
     ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
     have = n;
+}
+
+uint64_t soloPinnedKeep(bool decodedOnHost, size_t units, uint64_t staging, uint64_t partLimit, uint64_t cap){
+    if(!decodedOnHost || units != 1 || staging <= partLimit || !cap) return 0;
+    const uint64_t n = pinnedSizeFor((size_t)staging);
+    return n <= cap ? n : 0;
 }
 
 size_t pinnedSizeFor(const size_t need){

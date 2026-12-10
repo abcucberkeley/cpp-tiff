@@ -8,9 +8,11 @@
 #   under 64 MiB), its staging is above half of the cap and it grew it, so the read lets it go as it ends; with a cap of 256 MiB
 #   its parts stage at most 96 MiB (2 parts), its two buffers stay under 128 MiB, and it keeps them: resident memory grows
 #   by at least 64 MiB more over the read with the cap of 256 MiB.
-# - big unit: a zstd tile of 128 MiB (one unit, staging more than parts may with a cap of 64 MiB) decoded on the host:
-#   the read keeps the staging that unit needs (resident memory grows by at least 128 MiB over it), and a read of the
-#   128 MiB stack after it, whose units are small, lets it go (resident memory drops by at least 100 MiB).
+# - big unit: a zstd tile of 128 MiB (one unit, staging more than the parts may) decoded on the host. With a cap of 200
+#   MiB, which its buffer (160 MiB) fits, the read keeps it (resident memory grows by at least 128 MiB over it), and a
+#   read of the 128 MiB stack after it, whose units are small, lets it go (resident memory drops by at least 50 MiB,
+#   net of the stack's own staging of under half the cap); with a cap of 64 MiB, which it does not fit, and of 0, the
+#   read keeps none of it (resident memory grows by less than 32 MiB).
 # - parts: the same read in the parts the library's rule gives (CPPTIFF_GPU_PROFILE's count), staging at most 3/8 of
 #   the cap and at least 64 MiB (of at most the parts other reads take, 256 MiB here), with CPPTIFF_GPU_KEEP_MB=0, 0.5,
 #   1G (warned about, the default used), unset (the default: 1024 MiB or an eighth of the memory the process may use,
@@ -201,10 +203,14 @@ grew = {cap: child('trimmed', cap)[0] for cap in ('64', '256')}
 report(grew['256'] >= grew['64'] + 64,
        "a read decoded on the host lets the staging it grew above half of the cap go (cap 64 MiB) and keeps its own staging of parts "
        f"of 3/8 of the cap (cap 256 MiB): resident memory grew {grew['64']} and {grew['256']} MiB")
-(kept, dropped), _ = child('bigunit', '64')
-report(kept >= 128 and dropped <= -100,
-       "a read whose one 128 MiB tile stages more than its parts may (cap 64 MiB) keeps the staging it needs, and a read of small "
-       f"strips after it lets it go: resident memory changed {kept} MiB over the first, {dropped} MiB over the second")
+(kept, dropped), _ = child('bigunit', '200')
+report(kept >= 128 and dropped <= -50,
+       "a read whose one 128 MiB tile stages more than its parts may keeps the staging it needs where the cap (200 MiB) holds it, "
+       f"and a read of small strips after it lets it go: resident memory changed {kept} MiB over the first, {dropped} MiB over the second")
+for cap in ('64', '0'):
+    (kept, _), _ = child('bigunit', cap)
+    report(kept < 32, f"a read of that tile keeps none of its staging where the cap ({cap} MiB) does not hold it: resident memory "
+                      f"changed {kept} MiB over it")
 # (the parts other reads take: 256 MiB, or an eighth of the GPU's free memory and at least 64 MiB, the less)
 import cupy  # noqa: E402  (after the children above, which the parent's CUDA does not touch: they are new processes)
 free_mem = cupy.cuda.runtime.memGetInfo()[0]

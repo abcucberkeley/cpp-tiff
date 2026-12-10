@@ -74,6 +74,9 @@ struct Ctx {
     // destroyed, the allocation is gone or another's, and the kernels and buffers here with it (see context)
     CUdeviceptr sentinel = 0;
     unsigned long long sentinelId = 0;
+    // (the sentinel's allocation where the driver cannot tell a buffer's ID: no sentinel then, a reset goes unseen; the
+    // 256 bytes kept, never freed, as a free could wait behind GPU work that never ends)
+    CUdeviceptr unusedSentinel = 0;
     bool stale = false;
     CUmodule mod = nullptr;
     CUfunction placeC[4] = {nullptr, nullptr, nullptr, nullptr};   // (by element size: 1, 2, 4, 8 bytes)
@@ -169,14 +172,22 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // for, and the buffers kept in c for later, freed by a call that ends alone. trimPinned (a read decoded on the host):
 // also the pinned buffers above half of keptPinnedCap() of every idle slot of c that a part decoding on the host last
 // grew (Slot::hostGrown), its own and those overlapping reads left, when the frees are made now; those GPU-decoded
-// parts grew stay, as 1.8.2 kept every one. keepUpTo: the buffers up to this many bytes stay too (a read one of whose
-// units, alone in its part, stages more than the cap lets its parts: the buffer that unit needs, which a read of the
-// same file needs again, where it was pinned anew each call).
+// parts grew stay, as 1.8.2 kept every one. keepUpTo (soloPinnedKeep's): the buffers up to this many bytes, and never
+// more than keptPinnedCap(), stay too.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
                 uint64_t keepUpTo = 0);
 
+// The pinned buffer a read keeps for a part of one unit (strip or tile), staging staging bytes, as it ends alone (the
+// keepUpTo of freeOrKeep): where that unit is decoded on the host and alone stages more than the read's parts may
+// (partLimit), the buffer it needs (pinnedSizeFor), up to the whole of the cap, not half of it, as the next read of such
+// a file needs it again; 0 otherwise, for a unit that needs more than the cap (pinned anew each call, as in 1.9.0) and
+// with a cap of 0.
+uint64_t soloPinnedKeep(bool decodedOnHost, size_t units, uint64_t staging, uint64_t partLimit, uint64_t cap);
+
 // The pinned host memory a GPU read decoded on the host keeps for the next read: each slot's buffer only up to half of
-// it (two slots are in flight). CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024
+// it (two slots are in flight), or up to all of it for a strip or tile that alone stages more than the read's parts
+// may (soloPinnedKeep), so that each slot keeps at most the cap and the two together at most twice it; nothing with a
+// cap of 0. CPPTIFF_GPU_KEEP_MB (MB, read once; fractions taken, below 0 meaning 0), by default 1024
 // MB or an eighth of the memory the process may use, whichever is less (cpp-zarr's CPPZARR_KEEP_MB's rule); text that is
 // not a number (as "1G") is warned about once and the default used.
 // keptPinnedCapFrom: the cap for the variable's text e (nullptr or empty: the default), read anew.

@@ -891,7 +891,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         std::vector<uint64_t> laterDev, laterHost;
         bool hostRoute = false;
         // (the pinned buffer a part of one unit decoded on the host needs, where that unit alone stages more than the
-        // read's parts may (soloStagingMax): kept as the read ends alone, as the next read of such a file needs it again)
+        // read's parts may (soloStagingMax) and the buffer is no more than CPPTIFF_GPU_KEEP_MB's cap: kept as the read
+        // ends alone, as the next read of such a file needs it again; see soloPinnedKeep)
         uint64_t hostKeep = 0;
         // Given back as the call ends. After an error, the GPU work queued on the slots' streams (after the last event,
         // too) finishes before the call returns, so that none of it writes into the outputs after: an event recorded
@@ -991,7 +992,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
                 sl.hostGrown = decodes;
             }
-            if(decodes && p.end - p.begin == 1 && p.staging > soloStagingMax) hostKeep = std::max<uint64_t>(hostKeep, pinnedSizeFor(p.staging));
+            hostKeep = std::max(hostKeep, soloPinnedKeep(decodes, p.end - p.begin, p.staging, soloStagingMax, keptPinnedCap()));
             uint8_t* host = sl.host;
 
             // The stored bytes read, and the units the GPU does not decode decoded, by the host's threads, a thread a

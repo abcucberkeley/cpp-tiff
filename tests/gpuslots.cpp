@@ -5,8 +5,10 @@
 // another thread (errors 900-907) still counts as running; a slot set aside in a context found reset is dead and not
 // counted; a write slot set aside for the other slot's work counts until both streams are idle, and an idle slot goes
 // back to use, its buffers kept. Also CPPTIFF_GPU_KEEP_MB's numbers, a context's setup and its failures (a failure kept
-// for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is freed after the contexts'
-// lock), and which idle slots' pinned buffers a read decoded on the host lets go as it ends alone (CPPTIFF_GPU_KEEP_MB=64).
+// for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is kept where the setup works and
+// freed after the contexts' lock where it fails), which idle slots' pinned buffers a read decoded on the host lets go
+// as it ends alone (CPPTIFF_GPU_KEEP_MB=64), and the buffer it keeps for a strip or tile that alone stages more than its
+// parts may (soloPinnedKeep).
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -244,9 +246,9 @@ int main(){
         const bool f7 = fails(0x700);
         noIds = probeLock = false;
         for(auto &t : probes) t.join();
-        check(noId && !noId->sentinel && frees == 2 && freedFree.load() == 2 && freedUnderLock.load() == 0,
-              "a driver without buffer IDs: no sentinel kept, its allocation freed after the contexts' lock, in a setup that works and one that fails (" +
-              std::to_string(freedFree.load()) + " of " + std::to_string(frees) + " frees with the lock free)");
+        check(noId && !noId->sentinel && noId->unusedSentinel == 0x5000 && frees == 1 && freedFree.load() == 1 && freedUnderLock.load() == 0,
+              "a driver without buffer IDs: no sentinel; its allocation kept for the context's life where the setup works, freed after the "
+              "contexts' lock where it fails (" + std::to_string(frees) + " frees, " + std::to_string(freedFree.load()) + " with the lock free)");
         check(f7, "that setup failed (kernels out of memory)");
     }
     // The pinned buffers a read decoded on the host lets go as it ends alone (freeOrKeep with trimPinned): those of idle
@@ -261,10 +263,10 @@ int main(){
         t.cuMemFree = +[](CUdeviceptr) -> CUresult { freedDev++; return 0; };
         const size_t mb = (size_t)1 << 20;
         struct S { size_t bytes; bool grown, busy, lost; };
-        // 0: freed (above keepUpTo too); 1: under half the cap; 2: grown by a GPU-decoded part; 3: in use; 4: set aside; 5: above half the cap,
-        // at most keepUpTo (80 MiB) when that is given
+        // 0: freed (above keepUpTo and the cap too); 1: under half the cap; 2: grown by a GPU-decoded part; 3: in use; 4: set
+        // aside; 5: between half the cap and the cap, at most keepUpTo (60 MiB) when that is given
         const S want[] = {{120*mb, true, false, false}, {30*mb, true, false, false}, {100*mb, false, false, false},
-                          {100*mb, true, true, false}, {100*mb, true, false, true}, {80*mb, true, false, false}};
+                          {100*mb, true, true, false}, {100*mb, true, false, true}, {60*mb, true, false, false}};
         auto make = [&](Ctx &c){
             for(size_t i = 0; i < 6; i++){
                 c.slots.emplace_back(new Slot());
@@ -292,15 +294,15 @@ int main(){
             Ctx c;
             make(c);
             std::vector<uint64_t> dev{0x9000}, host{0x20000};
-            freeOrKeep(&t, c, dev, host, true, 80*mb);
+            freeOrKeep(&t, c, dev, host, true, 60*mb);
             check(none && left(c) == "011111" && freed() == "100000" && freedHost.size() == 2 && freedDev == 1 && dev.empty() && host.empty(),
-                  "trim with keepUpTo 80 MiB: only the idle slot grown on the host above 32 MiB and 80 MiB freed, with the call's own buffers (slots left " +
+                  "trim with keepUpTo 60 MiB: only the idle slot grown on the host above 32 MiB and 60 MiB freed, with the call's own buffers (slots left " +
                   left(c) + ", " + std::to_string(freedHost.size()) + " pinned frees)");
             freedHost.clear();
             freedDev = 0;
             freeOrKeep(&t, c, dev, host, true);
             check(left(c) == "011110" && freed() == "000001" && freedHost.size() == 1,
-                  "trim without keepUpTo: the slot of 80 MiB freed too (slots left " + left(c) + ")");
+                  "trim without keepUpTo: the slot of 60 MiB freed too (slots left " + left(c) + ")");
         }
         freedHost.clear();
         freedDev = 0;
@@ -321,6 +323,35 @@ int main(){
             check(left(c) == "011110" && freed() == "100001" && freedHost.size() == 3 && c.laterHost.empty(),
                   "a call that ends alone then trims, and frees the buffers kept for later (slots left " + left(c) + ")");
         }
+    }
+    // The buffer a read keeps for a part of one strip or tile (soloPinnedKeep, freeOrKeep's keepUpTo): only for a unit
+    // decoded on the host, alone in its part, staging more than the read's parts may, and needing no more than the
+    // cap (a quarter more than its staging): then up to the whole cap, not half; nothing with a cap of 0. And
+    // freeOrKeep holds any keepUpTo to the cap.
+    {
+        const uint64_t mb = (uint64_t)1 << 20, cap = 64*mb, part = 24*mb;
+        check(soloPinnedKeep(true, 1, 40*mb, part, cap) == pinnedSizeFor(40*mb) && pinnedSizeFor(40*mb) == 50*mb,
+              "a unit decoded on the host whose buffer (50 MiB) is between half the cap and the cap: kept");
+        check(soloPinnedKeep(true, 1, 60*mb, part, cap) == 0, "a unit whose buffer (75 MiB) is above the cap: not kept, pinned anew each read");
+        check(soloPinnedKeep(true, 1, 40*mb, part, 0) == 0 && soloPinnedKeep(true, 1, mb, 0, 0) == 0, "a cap of 0: nothing kept");
+        check(soloPinnedKeep(false, 1, 40*mb, part, cap) == 0, "a big unit decoded on the GPU, alone in its part: keepUpTo stays 0");
+        check(soloPinnedKeep(true, 2, 40*mb, part, cap) == 0 && soloPinnedKeep(true, 1, 20*mb, part, cap) == 0,
+              "a part of several units, and a unit within the parts' limit: keepUpTo stays 0");
+        static std::vector<uintptr_t> freedSolo;
+        Api t{};
+        t.cuMemFreeHost = +[](void* p) -> CUresult { freedSolo.push_back((uintptr_t)p); return 0; };
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        Ctx c;
+        for(size_t i = 0; i < 2; i++){
+            c.slots.emplace_back(new Slot());
+            c.slots.back()->host = (uint8_t*)(uintptr_t)(0x40000 + 0x100*i);
+            c.slots.back()->hostBytes = i ? 100*mb : 60*mb;
+            c.slots.back()->hostGrown = true;
+        }
+        std::vector<uint64_t> dev, host;
+        freeOrKeep(&t, c, dev, host, true, 200*mb);
+        check(c.slots[0]->host && !c.slots[1]->host && freedSolo.size() == 1,
+              "freeOrKeep holds keepUpTo (200 MiB) to the cap (64 MiB): the 60 MiB buffer kept, the 100 MiB one freed");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

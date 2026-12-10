@@ -95,7 +95,7 @@ int main(){
 | `CPPTIFF_GPU_STRICT` | `1`: GPU reads and writes fail instead of doing zstd/deflate on the CPU for want of nvCOMP |
 | `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work (default 30 + 1 per 50 MB; `0`: no limit) |
 | `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU) |
-| `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps (default 1024 or 1/8 of memory, the lesser) |
+| `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | `1`: print where each GPU read's or write's time went (stderr) |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
