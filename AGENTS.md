@@ -213,13 +213,14 @@ and before a release.
 
 - `.github/workflows/tests.yml`: every push (branches and tags), pull requests, by hand; about 5 minutes. Jobs:
   license copies and this file's check; C++ and Python on ubuntu-24.04, macos-15, windows-2025 (build, the
-  build-path and export checks, CTest, the Python tests); C++ with the release's Windows GCC 12.2; MATLAB R2024b
-  tests on the three systems. Every job gates. It builds no release and publishes nothing.
+  build-path and export checks, CTest, the Python tests); C++ and the export check with the release's Windows
+  GCC 12.2; MATLAB R2024b tests on the three systems. Every job gates. It builds no release and publishes nothing.
 
 ### Conventions
 
-- The library exports libtiff's API and its own functions only: `.github/scripts/check_exports.sh` and
-  `check_build_paths.sh` fail on anything else, and on build-machine paths.
+- The library exports libtiff's API and its own functions only, the Windows DLL too: define a function it exports
+  with `CPPTIFF_API` (`src/apiexport.h`) and name it in `own_api` in `.github/scripts/check_exports.sh`, which with
+  `check_build_paths.sh` fails on anything else, and on build-machine paths.
 - The Linux wheel image pinned in `python/pyproject.toml` changes only together with cpp-zarr's (one shared libgomp).
 - A commit message is one sentence, past tense: what changed and why, with its measurements. Branches: `main`, `dev`.
 

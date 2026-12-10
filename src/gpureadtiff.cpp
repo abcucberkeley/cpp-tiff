@@ -18,6 +18,7 @@
 #include "forksafety.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
+#include "apiexport.h"
 
 using namespace ctcuda;
 
@@ -630,7 +631,7 @@ double secondsSince(std::chrono::steady_clock::time_point t0){
 
 }  // namespace
 
-bool gpuReadTiffAvailable(std::string &why){
+CPPTIFF_API bool gpuReadTiffAvailable(std::string &why){
     const Api* a = api(&why);
     if(!a) return false;
     CUdevice dev = 0;
@@ -651,11 +652,11 @@ bool gpuReadTiffAvailable(std::string &why){
     return false;
 }
 
-bool gpuTiffNvcompVersion(std::string &version, std::string &why){
+CPPTIFF_API bool gpuTiffNvcompVersion(std::string &version, std::string &why){
     return gpuTiffNvcompVersion(version, why, true);
 }
 
-bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load){
+CPPTIFF_API bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load){
     version.clear();
     why.clear();
     if(!load){
@@ -676,16 +677,16 @@ bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load){
     return true;
 }
 
-void gpuReadTiffSetNvcompLibrary(const std::string &path){
+CPPTIFF_API void gpuReadTiffSetNvcompLibrary(const std::string &path){
     setNvcompLibrary(path);
 }
 
-void gpuReleaseTiffBuffers(){
+CPPTIFF_API void gpuReleaseTiffBuffers(){
     // (no GPU read or write has loaded the driver: nothing was kept)
     if(const Api* a = apiIfLoaded()) releaseBuffers(a);
 }
 
-uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
                     std::string &errString){
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)

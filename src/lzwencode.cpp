@@ -10,6 +10,7 @@
 #endif
 #include "tiffio.h"
 #include "forksafety.h"
+#include "apiexport.h"
 typedef size_t WordType;
 
 /*
@@ -432,7 +433,7 @@ __attribute__((noinline)) static uint64_t encodeWithTable(LzwTable* table, uint8
 // Encodes len bytes as one LZW strip (libtiff's encoder: the same codes, code
 // widths and clear codes, so the same bytes, whichever string table finds
 // them). Returns the bytes written to compr, or 0 if no table could be had.
-uint64_t lzwEncode(uint8_t* unCompr, uint8_t* compr, tmsize_t cc){
+CPPTIFF_API uint64_t lzwEncode(uint8_t* unCompr, uint8_t* compr, tmsize_t cc){
     // A short strip starts with a cold table: on a 24-core Skylake node, many
     // small files written with every core took 1.1x as long with the tables
     // (23 of them, 46 MB, crowding the caches) as with the hash table.

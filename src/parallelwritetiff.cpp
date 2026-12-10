@@ -36,6 +36,7 @@
 #include "parallelwritetiff.h"
 #include "pathutil.h"
 #include "tiffdirs.h"
+#include "apiexport.h"
 
 // zstd one-shot encode; symbols come from the libzstd statically linked into libtiff
 extern "C" {
@@ -1243,7 +1244,7 @@ uint8_t makeJob(WriteJob& j, uint64_t x, uint64_t y, uint64_t z, const void* dat
 }
 
 // Single-threaded write of row-major data.
-uint8_t writeTiffSingle(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
+CPPTIFF_API uint8_t writeTiffSingle(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
     (void)tiffOld; (void)transpose;   // tiff is already row-major
     WriteJob j;
     if(makeJob(j, x, y, z, tiff, bits, startSlice, stripSize, false, compression, sampleFormat, tileSize, samples)) return 1;
@@ -1251,7 +1252,7 @@ uint8_t writeTiffSingle(const uint64_t x, const uint64_t y, const uint64_t z, co
 }
 
 // Parallel write of row-major data.
-uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
+CPPTIFF_API uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
     (void)tiffOld; (void)transpose;   // tiff is already row-major
     WriteJob j;
     if(makeJob(j, x, y, z, tiff, bits, startSlice, stripSize, false, compression, sampleFormat, tileSize, samples)) return 1;
@@ -1259,13 +1260,13 @@ uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const uint64_t z, 
 }
 
 // data is row-major (z, y, x[, c]), or column-major MATLAB order (y, x[, c], z) when transpose.
-uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
+CPPTIFF_API uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
     WriteJob j;
     if(makeJob(j, x, y, z, data, bits, startSlice, stripSize, transpose, compression, sampleFormat, tileSize, samples)) return 1;
     return writeJobRegions(j, fileName, mode, omp_get_max_threads());
 }
 
-uint8_t writeTiffParallelHelper(const char* fileName, const void* tiffOld, uint64_t bits, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t startSlice, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples)
+CPPTIFF_API uint8_t writeTiffParallelHelper(const char* fileName, const void* tiffOld, uint64_t bits, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t startSlice, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples)
 {
 	// Check if folder exists, if not then make it (recursive if needed)
 	char* folderName = strdup(fileName);

@@ -225,7 +225,8 @@ target_link_libraries(cppTiff_shared PRIVATE
 # loads another copy of one of them (another Python module, a MATLAB toolbox), ELF's single namespace could bind
 # that copy's callers to this one, a different version with different internals. libtiff stays exported: the tests
 # and older mex files call it through this library. macOS and Windows do not bind one image's calls to another's
-# copy, so they are left as they are.
+# copy: macOS is left as it is, and the Windows DLL exports none of them either, as it exports only what
+# CPPTIFF_WINDOWS_EXPORTS below names.
 if(UNIX AND NOT APPLE)
     target_link_options(cppTiff_shared PRIVATE "-Wl,-Bsymbolic" "LINKER:--exclude-libs,libzstd.a:libdeflate.a:libz.a")
 else()
@@ -267,6 +268,52 @@ elseif(CPPTIFF_PRIVATE_RUNTIME AND APPLE)
     string(REPLACE ";" "\n" CPPTIFF_RUNTIME_TEXT "${CPPTIFF_RUNTIME_MACHO}")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cpptiff_private_runtime.txt" "${CPPTIFF_RUNTIME_TEXT}\n")
     target_link_options(cppTiff_shared PRIVATE "LINKER:-unexported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/cpptiff_private_runtime.txt")
+endif()
+
+# CPPTIFF_WINDOWS_EXPORTS (Windows, on by default): the DLL exports cpp-tiff's own functions and the libtiff API, as
+# the Linux and macOS libraries do, and nothing else. MinGW's linker exports every global name of a DLL in which
+# none is marked for export (1.9.0's DLL exported 938: the GPU internals, the C++ runtime's templates, libgcc's
+# unwinder and thread-local storage, libtiff's internals and the bundled zstd, libdeflate and zlib among them), and
+# only the marked ones once some are. cpp-tiff's functions are marked where they are defined (CPPTIFF_API,
+# src/apiexport.h). libtiff's are listed for the linker in a module-definition file written here: the names of
+# libtiff's own list for its Windows DLL (libtiff/libtiff.def), without the functions of the parts of libtiff that
+# the library does not link (CPPTIFF_LIBTIFF_NOT_LINKED: its RGBA image reader, color conversions, directory
+# printing, client info, tag extensions and version text; the Linux and macOS libraries hold none of them either).
+# The file is the last thing on the link line, after libtiff.a: there it only exports names the link already
+# holds, so that the DLL's code is the code it was, where a name listed before the archives is looked up in them
+# (the whole of libtiff's list would link those parts in, and move the rest). A listed function that the link
+# does not hold fails it ("cannot export <name>: symbol not defined"): add the name to CPPTIFF_LIBTIFF_NOT_LINKED
+# (another libtiff version may bring one). --exclude-all-symbols keeps the linker from exporting everything again,
+# should the marks and the list both be gone. With explicit exports, the linker's --exclude-libs changes nothing
+# (it limits only what the linker exports by itself). Off, the DLL exports every global name, as up to 1.9.0, or
+# what the linker options of a build that includes this one say.
+option(CPPTIFF_WINDOWS_EXPORTS "Windows: the DLL exports only cpp-tiff's functions and the libtiff API" ON)
+if(WIN32 AND CPPTIFF_WINDOWS_EXPORTS)
+    set(CPPTIFF_LIBTIFF_NOT_LINKED
+        TIFFAccessTagMethods TIFFCIELabToRGBInit TIFFCIELabToXYZ TIFFGetClientInfo TIFFGetTagListCount
+        TIFFGetTagListEntry TIFFGetVersion TIFFPrintDirectory TIFFReadRGBAImage TIFFReadRGBAImageOriented
+        TIFFReadRGBAStrip TIFFReadRGBAStripExt TIFFReadRGBATile TIFFReadRGBATileExt TIFFRGBAImageBegin
+        TIFFRGBAImageEnd TIFFRGBAImageGet TIFFRGBAImageOK TIFFSetClientInfo TIFFXYZToRGB TIFFYCbCrtoRGB
+        TIFFYCbCrToRGBInit)
+    # (libtiff.def is "EXPORTS" and one name a line: every word of it that is a libtiff name)
+    file(READ "${LIBTIFF_DIR}/libtiff/libtiff.def" CPPTIFF_LIBTIFF_DEF)
+    string(REGEX REPLACE "[ \t\r\n]+" ";" CPPTIFF_LIBTIFF_API "${CPPTIFF_LIBTIFF_DEF}")
+    list(FILTER CPPTIFF_LIBTIFF_API INCLUDE REGEX "^_?TIFF[A-Za-z0-9_]*$")
+    list(REMOVE_ITEM CPPTIFF_LIBTIFF_API ${CPPTIFF_LIBTIFF_NOT_LINKED})
+    list(REMOVE_DUPLICATES CPPTIFF_LIBTIFF_API)
+    list(LENGTH CPPTIFF_LIBTIFF_API CPPTIFF_LIBTIFF_API_COUNT)
+    if(CPPTIFF_LIBTIFF_API_COUNT LESS 150 OR NOT "TIFFOpen" IN_LIST CPPTIFF_LIBTIFF_API)
+        message(FATAL_ERROR "${LIBTIFF_DIR}/libtiff/libtiff.def names ${CPPTIFF_LIBTIFF_API_COUNT} functions of "
+                            "libtiff's API to export (175 with libtiff 4.7.1): it is not the list it was")
+    endif()
+    string(REPLACE ";" "\n    " CPPTIFF_LIBTIFF_EXPORTS "${CPPTIFF_LIBTIFF_API}")
+    # (written when it changes only: the link depends on it)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cpptiff_exports.def"
+         CONTENT "EXPORTS\n    ${CPPTIFF_LIBTIFF_EXPORTS}\n")
+    target_compile_definitions(cppTiff_shared PRIVATE CPPTIFF_DLL_EXPORTS)
+    target_link_options(cppTiff_shared PRIVATE "LINKER:--exclude-all-symbols")
+    # (after the target's other link libraries, which are given above)
+    target_link_libraries(cppTiff_shared PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/cpptiff_exports.def")
 endif()
 
 install(TARGETS cppTiff_shared
@@ -372,7 +419,8 @@ if(BUILD_TESTS)
         set_target_properties(fakemex PROPERTIES PREFIX "")
         target_include_directories(fakemex PRIVATE ${SRC_DIR})
         # Linked as build_mex.m links the mex files: their own C++ runtime and threads library inside them, and
-        # libgcc_eh.a before the library, which exports its static libgcc's unwinder too
+        # libgcc_eh.a before the library, which exported its static libgcc's unwinder too up to 1.9.0 (and does
+        # with CPPTIFF_WINDOWS_EXPORTS off)
         execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libgcc_eh.a
                         OUTPUT_VARIABLE CPPTIFF_GCC_EH OUTPUT_STRIP_TRAILING_WHITESPACE)
         file(TO_CMAKE_PATH "${CPPTIFF_GCC_EH}" CPPTIFF_GCC_EH)

@@ -20,6 +20,7 @@
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
 #include "gpureadtiff.h"
+#include "apiexport.h"
 
 using namespace ctcuda;
 
@@ -98,11 +99,11 @@ struct Tables {
 
 }  // namespace
 
-bool gpuWriteTiffAvailable(std::string &why){
+CPPTIFF_API bool gpuWriteTiffAvailable(std::string &why){
     return gpuReadTiffAvailable(why);
 }
 
-uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
+CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
                      const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                      const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
                      void* stream, const int threadsGiven, std::string &errString){
