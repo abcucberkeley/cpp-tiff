@@ -218,7 +218,8 @@ and before a release.
 
 ### Conventions
 
-- The library exports libtiff's API and its own functions only, the Windows DLL too: define a function it exports
+- The library exports its own functions and libtiff's (the Windows DLL: libtiff's API as libtiff.def lists it, a
+  subset; `CPPTIFF_WINDOWS_EXPORTS=OFF` exports everything, as up to 1.9.0): define a function it exports
   with `CPPTIFF_API` (`src/apiexport.h`) and name it in `own_api` in `.github/scripts/check_exports.sh`, which with
   `check_build_paths.sh` fails on anything else, and on build-machine paths.
 - The Linux wheel image pinned in `python/pyproject.toml` changes only together with cpp-zarr's (one shared libgomp).

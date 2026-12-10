@@ -270,9 +270,11 @@ elseif(CPPTIFF_PRIVATE_RUNTIME AND APPLE)
     target_link_options(cppTiff_shared PRIVATE "LINKER:-unexported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/cpptiff_private_runtime.txt")
 endif()
 
-# CPPTIFF_WINDOWS_EXPORTS (Windows, on by default): the DLL exports cpp-tiff's own functions and the libtiff API, as
-# the Linux and macOS libraries do, and nothing else. MinGW's linker exports every global name of a DLL in which
-# none is marked for export (1.9.0's DLL exported 938: the GPU internals, the C++ runtime's templates, libgcc's
+# CPPTIFF_WINDOWS_EXPORTS (Windows with MinGW, on by default): the DLL exports cpp-tiff's own functions and libtiff's
+# API as libtiff.def lists it (175 names with libtiff 4.7.1), and nothing else: a subset of what the Linux and macOS
+# libraries export, which also export about 90 other libtiff names (TIFFFillStrip, _TIFFGetOffsetFromDirNumber,
+# the codecs' TIFFInit functions and the fax tables among them: 89 with libtiff 4.7.1). MinGW's linker exports every
+# global name of a DLL in which none is marked for export (1.9.0's DLL exported 938: the GPU internals, the C++ runtime's templates, libgcc's
 # unwinder and thread-local storage, libtiff's internals and the bundled zstd, libdeflate and zlib among them), and
 # only the marked ones once some are. cpp-tiff's functions are marked where they are defined (CPPTIFF_API,
 # src/apiexport.h). libtiff's are listed for the linker in a module-definition file written here: the names of
@@ -287,18 +289,36 @@ endif()
 # should the marks and the list both be gone. With explicit exports, the linker's --exclude-libs changes nothing
 # (it limits only what the linker exports by itself). Off, the DLL exports every global name, as up to 1.9.0, or
 # what the linker options of a build that includes this one say.
-option(CPPTIFF_WINDOWS_EXPORTS "Windows: the DLL exports only cpp-tiff's functions and the libtiff API" ON)
-if(WIN32 AND CPPTIFF_WINDOWS_EXPORTS)
+option(CPPTIFF_WINDOWS_EXPORTS "Windows (MinGW): the DLL exports only cpp-tiff's functions and the libtiff API" ON)
+# (the linker options and the module-definition file below are GNU ld's: MinGW only)
+if(WIN32 AND MINGW AND CPPTIFF_WINDOWS_EXPORTS)
     set(CPPTIFF_LIBTIFF_NOT_LINKED
         TIFFAccessTagMethods TIFFCIELabToRGBInit TIFFCIELabToXYZ TIFFGetClientInfo TIFFGetTagListCount
         TIFFGetTagListEntry TIFFGetVersion TIFFPrintDirectory TIFFReadRGBAImage TIFFReadRGBAImageOriented
         TIFFReadRGBAStrip TIFFReadRGBAStripExt TIFFReadRGBATile TIFFReadRGBATileExt TIFFRGBAImageBegin
         TIFFRGBAImageEnd TIFFRGBAImageGet TIFFRGBAImageOK TIFFSetClientInfo TIFFXYZToRGB TIFFYCbCrtoRGB
         TIFFYCbCrToRGBInit)
-    # (libtiff.def is "EXPORTS" and one name a line: every word of it that is a libtiff name)
+    # (libtiff.def is "EXPORTS" and one name a line: each line, ';' comments and the EXPORTS keyword taken off, is a
+    # libtiff name. A line with more after its name, such as @ordinal, DATA or =internal, is not a list of names
+    # this reads: it fails the configure, rather than the DLL exporting something else than libtiff's list says)
+    # (the comments taken off the file's text first: a ';' in a line would split it as a CMake list)
     file(READ "${LIBTIFF_DIR}/libtiff/libtiff.def" CPPTIFF_LIBTIFF_DEF)
-    string(REGEX REPLACE "[ \t\r\n]+" ";" CPPTIFF_LIBTIFF_API "${CPPTIFF_LIBTIFF_DEF}")
-    list(FILTER CPPTIFF_LIBTIFF_API INCLUDE REGEX "^_?TIFF[A-Za-z0-9_]*$")
+    string(REGEX REPLACE ";[^\n]*" "" CPPTIFF_LIBTIFF_DEF "${CPPTIFF_LIBTIFF_DEF}")
+    string(REPLACE "\n" ";" CPPTIFF_LIBTIFF_DEF_LINES "${CPPTIFF_LIBTIFF_DEF}")
+    set(CPPTIFF_LIBTIFF_API)
+    foreach(CPPTIFF_LINE IN LISTS CPPTIFF_LIBTIFF_DEF_LINES)
+        string(STRIP "${CPPTIFF_LINE}" CPPTIFF_LINE)
+        # (the EXPORTS keyword before the first name, on its line; a LIBRARY line names the DLL)
+        string(REGEX REPLACE "^EXPORTS([ \t]+|$)" "" CPPTIFF_LINE "${CPPTIFF_LINE}")
+        if(CPPTIFF_LINE STREQUAL "" OR CPPTIFF_LINE MATCHES "^LIBRARY([ \t]|$)")
+            continue()
+        endif()
+        if(NOT CPPTIFF_LINE MATCHES "^_?TIFF[A-Za-z0-9_]*$")
+            message(FATAL_ERROR "${LIBTIFF_DIR}/libtiff/libtiff.def has a line this does not read: \"${CPPTIFF_LINE}\" "
+                                "(one libtiff name a line expected)")
+        endif()
+        list(APPEND CPPTIFF_LIBTIFF_API "${CPPTIFF_LINE}")
+    endforeach()
     list(REMOVE_ITEM CPPTIFF_LIBTIFF_API ${CPPTIFF_LIBTIFF_NOT_LINKED})
     list(REMOVE_DUPLICATES CPPTIFF_LIBTIFF_API)
     list(LENGTH CPPTIFF_LIBTIFF_API CPPTIFF_LIBTIFF_API_COUNT)
