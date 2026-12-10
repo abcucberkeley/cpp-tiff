@@ -251,21 +251,18 @@ void setCallThreads(int n){
     if(n > 0) omp_set_num_threads(n);
 }
 
+// {y, x, z}, z the slices the readers read (getTiffInfo's z: an ImageJ stack's
+// images= count, which it counted as its one directory, so that a caller
+// sizing a volume by it read or wrote one slice of such a stack)
 uint64_t* getImageSize(const char* fileName){
-    TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = tiffOpenPath(fileName, "r");
-    if(!tif){ printf("File \"%s\" cannot be opened\n",fileName); return NULL; }
-
-    uint64_t x = 1,y = 1,z = 1;
-    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &x);
-    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &y);
-    z = getImageSizeZ(fileName);
-    TIFFClose(tif);
+    TiffInfo info;
+    if(getTiffInfo(fileName, info)){ printf("File \"%s\" cannot be opened\n",fileName); return NULL; }
 
     uint64_t* dims = (uint64_t*)malloc(3*sizeof(uint64_t));
-    dims[0] = y;
-    dims[1] = x;
-    dims[2] = z;
+    if(!dims) return NULL;
+    dims[0] = info.y;
+    dims[1] = info.x;
+    dims[2] = info.z;
     return dims;
 }
 

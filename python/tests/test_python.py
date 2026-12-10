@@ -284,11 +284,12 @@ def write_imagej_tiff(path, arr, byteorder="<"):
 
 def _append_ifd(out, entries, e):
     """Append an IFD of (tag, type, values) entries to out, with values that do
-    not fit in an entry stored just before it. Types are 3 (SHORT) and 4
-    (LONG). Returns where its next-IFD offset is, for linking the next IFD."""
+    not fit in an entry stored just before it. Types are 2 (ASCII, values a
+    bytes object), 3 (SHORT) and 4 (LONG). Returns where its next-IFD offset
+    is, for linking the next IFD."""
     fields = []
     for tag, typ, vals in sorted(entries):
-        raw = struct.pack(e + ("H" if typ == 3 else "I") * len(vals), *vals)
+        raw = bytes(vals) if typ == 2 else struct.pack(e + ("H" if typ == 3 else "I") * len(vals), *vals)
         if len(raw) > 4:
             out += b"\x00" * (len(out) % 2)
             fields.append((tag, typ, len(vals), struct.pack(e + "I", len(out))))
@@ -302,6 +303,45 @@ def _append_ifd(out, entries, e):
         out += struct.pack(e + "HHI", tag, typ, n) + value
     out += struct.pack(e + "I", 0)
     return ifd, len(out) - 4
+
+
+def write_described_tiff(path, arr, desc, compression=1, tile=0):
+    """A little-endian uint16 TIFF of one directory a slice of arr (z, y, x), in strips of 8 rows or tiles of
+    tile x tile, compression 1 (none) or 8 (deflate), with desc as the first directory's ImageDescription: files with
+    an ImageJ description that the ImageJ reader does not read."""
+    z, y, x = arr.shape
+    out = bytearray(b"II" + struct.pack("<HI", 42, 0))
+    link = 4
+    for k in range(z):
+        img = arr[k].astype("<u2")
+        if tile:
+            pieces = []
+            for ty in range(0, y, tile):
+                for tx in range(0, x, tile):
+                    t = np.zeros((tile, tile), "<u2")
+                    part = img[ty:ty + tile, tx:tx + tile]
+                    t[:part.shape[0], :part.shape[1]] = part
+                    pieces.append(t.tobytes())
+        else:
+            pieces = [img[r:r + 8].tobytes() for r in range(0, y, 8)]
+        offsets, counts = [], []
+        for raw in pieces:
+            data = zlib.compress(raw) if compression == 8 else raw
+            offsets.append(len(out))
+            counts.append(len(data))
+            out += data
+        entries = [(256, 4, [x]), (257, 4, [y]), (258, 3, [16]), (259, 3, [compression]), (262, 3, [1])]
+        if tile:
+            entries += [(322, 4, [tile]), (323, 4, [tile]), (324, 4, offsets), (325, 4, counts)]
+        else:
+            entries += [(273, 4, offsets), (278, 4, [8]), (279, 4, counts)]
+        if k == 0:
+            entries.append((270, 2, desc.encode() + b"\x00"))
+        ifd, nxt = _append_ifd(out, entries, "<")
+        out[link:link + 4] = struct.pack("<I", ifd)
+        link = nxt
+    with open(path, "wb") as f:
+        f.write(out)
 
 
 def write_planar_tiff(path, arr, rps, compression=1, byteorder="<"):
@@ -707,6 +747,18 @@ def main():
     check(cpptiff.get_image_shape(path) == ij_g16.shape, f"ImageJ stack shape {cpptiff.get_image_shape(path)}")
     check(cpptiff.get_image_shape(path, order="F") == fortran(ij_g16, False).shape, "ImageJ stack shape, order='F'")
     os.remove(path)
+    # Files with an ImageJ description that the ImageJ reader does not read (more than one directory, compressed,
+    # tiled): their shape is their directories, the slices read_tiff reads, not the description's images= count
+    dz = make((4, 30, 40), np.uint16, rng)
+    for name, n, comp, tile in (("dirs", 3, 1, 0), ("deflate", 1, 8, 0), ("deflate dirs", 4, 8, 0), ("tiled", 1, 1, 16),
+                                ("tiled dirs", 2, 1, 16)):
+        path = os.path.join(tmp, "described.tif")
+        write_described_tiff(path, dz[:n], "ImageJ=1.11a\nimages=7\nslices=7\n", comp, tile)
+        back = cpptiff.read_tiff(path)
+        back = back.reshape((n,) + back.shape[-2:])
+        check(cpptiff.get_image_shape(path) == (n, 30, 40) and np.array_equal(back, dz[:n]),
+              f"ImageJ description, {name}: shape {cpptiff.get_image_shape(path)}, {n} slices read: {np.array_equal(back, dz[:n])}")
+        os.remove(path)
     pl = make((4, 24, 40, 3), np.uint16, rng)
     path = os.path.join(tmp, "of_planar.tif")
     write_planar_tiff(path, pl, 7, 8)

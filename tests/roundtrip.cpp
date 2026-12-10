@@ -327,12 +327,13 @@ static bool writeReversedStripsTiff(const std::string& path, const uint8_t* data
 // it: planar color (PLANARCONFIG=2: every strip or tile of the first color,
 // then of the next, one sample per pixel), any libtiff codec, any RowsPerStrip
 // (rps) or tile size, big-endian, a predictor, the other bit order (fillOrder),
-// and another RowsPerStrip for the directories after the first (laterRps, or
-// rps when 0). data is chunky (z, y, x, c) in host order.
+// another RowsPerStrip for the directories after the first (laterRps, or
+// rps when 0), and an ImageDescription on the first directory (description,
+// none when NULL). data is chunky (z, y, x, c) in host order.
 static bool writeLibtiff(const std::string& path, const uint8_t* data, uint64_t x, uint64_t y, uint64_t z,
                          uint64_t spp, uint64_t bits, uint16_t fmt, uint16_t comp, uint32_t rps, uint32_t tile,
                          bool planar, bool bigEndian = false, uint16_t predictor = PREDICTOR_NONE,
-                         uint16_t fillOrder = FILLORDER_MSB2LSB, uint32_t laterRps = 0){
+                         uint16_t fillOrder = FILLORDER_MSB2LSB, uint32_t laterRps = 0, const char* description = nullptr){
     TIFF* tif = TIFFOpen(path.c_str(), bigEndian ? "wb" : "wl");
     if(!tif) return false;
     const uint64_t es = bits/8, planes = planar ? spp : 1, px = planar ? es : spp*es;   // px: bytes per pixel of one plane
@@ -354,6 +355,7 @@ static bool writeLibtiff(const std::string& path, const uint8_t* data, uint64_t 
         TIFFSetField(tif, TIFFTAG_COMPRESSION, comp);
         if(predictor != PREDICTOR_NONE) TIFFSetField(tif, TIFFTAG_PREDICTOR, predictor);
         if(fillOrder != FILLORDER_MSB2LSB) TIFFSetField(tif, TIFFTAG_FILLORDER, fillOrder);
+        if(description && !k) TIFFSetField(tif, TIFFTAG_IMAGEDESCRIPTION, description);
         if(tile){ TIFFSetField(tif, TIFFTAG_TILEWIDTH, tile); TIFFSetField(tif, TIFFTAG_TILELENGTH, tile); }
         else TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, pageRps);
         const uint8_t* slice = data + k*x*y*spp*es;
@@ -1272,8 +1274,9 @@ int main(int argc, char** argv){
                 const bool planar = spp > 1 && pc == PLANARCONFIG_SEPARATE;
                 const bool ij = !tiled && !planar && isImageJIm(path.c_str());
                 const uint64_t ijImages = imageJImGetZ(path.c_str());
-                ok = info.x == dims[1] && info.y == dims[0] && info.directories == dims[2]
-                  && info.z == (ij && ijImages ? ijImages : dims[2]) && info.z == c.z
+                ok = info.x == dims[1] && info.y == dims[0] && info.z == dims[2]
+                  && info.directories == getImageSizeZ(path.c_str())
+                  && info.z == (ij && ijImages ? ijImages : info.directories) && info.z == c.z
                   && info.bits == getDataType(path.c_str()) && info.samples == spp
                   && info.sampleFormat == getSampleFormat(path.c_str())
                   && info.stripSize == rps && info.compression == comp
@@ -1289,6 +1292,49 @@ int main(int argc, char** argv){
             std::remove(path.c_str());
             if(ok) std::printf("PASS  %-16s metadata in one pass\n", c.name);
             else { std::printf("FAIL  %-16s metadata in one pass  (differs from the helpers)\n", c.name); failures++; }
+        }
+    }
+
+    // ---- getImageSize's z is the slices the readers read: an ImageJ stack's
+    // images= count (it counted the stack's one directory, so that a caller
+    // sizing a volume by it read or wrote one slice), the directories of a file
+    // the ImageJ reader does not read although it has an ImageJ description (more
+    // than one directory, compressed, tiled), for strips and both byte orders.
+    {
+        struct ZS { const char* name; int kind; uint64_t z, images; uint16_t comp; uint32_t tile; bool be; };
+        // kind 0: an ImageJ stack (writeImageJTiff); 1: written by libtiff with an ImageJ description
+        const ZS zss[] = {
+            {"zs-ij-le",       0, 5, 5, COMPRESSION_NONE, 0,  false},
+            {"zs-ij-be",       0, 7, 7, COMPRESSION_NONE, 0,  true},
+            {"zs-ij-dirs",     1, 3, 7, COMPRESSION_NONE, 0,  false},
+            {"zs-ij-lzw",      1, 1, 5, COMPRESSION_LZW,  0,  false},
+            {"zs-ij-lzw-dirs", 1, 4, 9, COMPRESSION_LZW,  0,  false},
+            {"zs-ij-tiled",    1, 1, 5, COMPRESSION_NONE, 16, false},
+        };
+        const uint64_t zx = 40, zy = 30;
+        for(const ZS& c : zss){
+            total++;
+            const std::string path = dir + "/" + c.name + ".tif";
+            std::vector<uint16_t> src(zx*zy*c.z);
+            for(size_t i = 0; i < src.size(); i++) src[i] = (uint16_t)(i*40503u + 11);
+            const std::string desc = "ImageJ=1.11a\nimages=" + std::to_string(c.images) + "\nslices=" + std::to_string(c.images) + "\n";
+            step(c.name, "getImageSize", "write fixture");
+            const bool made = c.kind == 0 ? writeImageJTiff(path, (const uint8_t*)src.data(), zx, zy, c.z, 1, 16, c.be)
+                                          : writeLibtiff(path, (const uint8_t*)src.data(), zx, zy, c.z, 1, 16, 1, c.comp, 8, c.tile, false,
+                                                         c.be, PREDICTOR_NONE, FILLORDER_MSB2LSB, 0, desc.c_str());
+            step(c.name, "getImageSize", "size and read");
+            uint64_t* dims = made ? getImageSize(path.c_str()) : nullptr;
+            TiffInfo info;
+            const bool gotInfo = made && !getTiffInfo(path.c_str(), info);
+            void* back = gotInfo && dims && dims[2] == c.z ? readTiffParallelWrapperNoXYFlip(path.c_str(), {}) : nullptr;
+            const bool ok = dims && gotInfo && back && dims[0] == zy && dims[1] == zx && dims[2] == c.z && info.z == dims[2]
+                            && std::memcmp(back, src.data(), src.size()*2) == 0;
+            const uint64_t gz = dims ? dims[2] : 0;
+            free(back);
+            free(dims);
+            std::remove(path.c_str());
+            if(ok) std::printf("PASS  %-16s getImageSize z = %llu, the slices read\n", c.name, (unsigned long long)c.z);
+            else { std::printf("FAIL  %-16s getImageSize z = %llu, not the %llu slices read\n", c.name, (unsigned long long)gz, (unsigned long long)c.z); failures++; }
         }
     }
 

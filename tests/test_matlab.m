@@ -170,6 +170,30 @@ function test_matlab(mexDir)
         fprintf('PASS  imagej %s\n', name);
     end
 
+    %    getImageSizeMex's z is the slices parallelReadTiff reads: an ImageJ
+    %    description's images= count only for a stack the ImageJ reader reads
+    %    (one uncompressed, untiled directory), the directories otherwise (a
+    %    tiled directory with images= reported that count, and read one slice).
+    dz = makeData([30 40 4], 'uint16');
+    dcases = { ...
+        'dirs',    3, 'None',    0; ...
+        'lzw',     1, 'LZW',     0; ...
+        'lzw dirs', 4, 'LZW',    0; ...
+        'tiled',   1, 'None',    16; ...
+        'tiled dirs', 2, 'None', 16};
+    for ci = 1:size(dcases, 1)
+        [name, n, comp, tile] = dcases{ci, :};
+        f = fullfile(tmp, 'described.tif');
+        writeDescribedTiff(f, dz(:, :, 1:n), sprintf('ImageJ=1.11a\nimages=7\nslices=7\n'), comp, tile);
+        im = parallelReadTiff(f);
+        dims = getImageSizeMex(f);
+        assert(isequal(im, dz(:, :, 1:n)), 'ImageJ description, %s: read %s', name, mat2str(size(im)));
+        assert(isequal(double(dims), [30 40 n]), 'ImageJ description, %s: getImageSizeMex %s, %d slices read', ...
+               name, mat2str(dims), size(im, 3));
+        delete(f);
+        fprintf('PASS  ImageJ description, %s\n', name);
+    end
+
     % 6. RGB and RGBA writes: 4D (y, x, c, z) data is color, and so is 3D
     %    (y, x, c) data when the sixth argument is true. They read back as
     %    written, getImageSizeMex reports [y x z c], and MATLAB's own reader
@@ -598,6 +622,42 @@ function writePlanarTiff(f, data, compression, tile)
         end
         t.setTag(tags);
         t.write(data(:, :, :, k));
+        if k < z
+            t.writeDirectory();
+        end
+    end
+end
+
+
+function writeDescribedTiff(f, data, desc, compression, tile)
+%WRITEDESCRIBEDTIFF A uint16 fixture of one directory a slice of data (y, x, z),
+%   written with MATLAB's Tiff class, with desc as the first directory's
+%   ImageDescription; compression is a Tiff.Compression name and tile 0 for
+%   8-row strips: files with an ImageJ description the ImageJ reader does not read.
+    [y, x, z] = size(data);
+    t = Tiff(f, 'w');
+    closer = onCleanup(@() t.close()); %#ok<NASGU>
+    for k = 1:z
+        tags = struct();
+        tags.ImageLength = y;
+        tags.ImageWidth = x;
+        tags.Photometric = Tiff.Photometric.MinIsBlack;
+        tags.BitsPerSample = 16;
+        tags.SamplesPerPixel = 1;
+        tags.SampleFormat = Tiff.SampleFormat.UInt;
+        tags.PlanarConfiguration = Tiff.PlanarConfiguration.Chunky;
+        tags.Compression = Tiff.Compression.(compression);
+        if k == 1
+            tags.ImageDescription = desc;
+        end
+        if tile
+            tags.TileWidth = tile;
+            tags.TileLength = tile;
+        else
+            tags.RowsPerStrip = 8;
+        end
+        t.setTag(tags);
+        t.write(data(:, :, k));
         if k < z
             t.writeDirectory();
         end

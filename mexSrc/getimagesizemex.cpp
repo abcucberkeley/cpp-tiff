@@ -2,7 +2,6 @@
 #include <cstring>
 #include <string>
 #include "mex.h"
-#include "tiffio.h"
 #include "../src/helperfunctions.h"
 
 
@@ -46,9 +45,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
     if(getTiffInfo(fileName, info)) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
 
     const uint64_t x = info.x, y = info.y;
-    uint64_t z = info.directories;
-    // An ImageJ stack: one uncompressed directory followed by every slice
-    if(info.directories == 1 && info.compression == COMPRESSION_NONE && info.imageJImages) z = info.imageJImages;
+    // The slices parallelReadTiff reads: an ImageJ stack's (one uncompressed, untiled, chunky directory followed
+    // by every slice), the directories otherwise (a tiled one with an ImageJ description reported its images= count)
+    const uint64_t z = info.z;
 
     // Report channels as a 4th element only for RGB/RGBA, so grayscale callers
     // that expect [y x z] are unaffected.

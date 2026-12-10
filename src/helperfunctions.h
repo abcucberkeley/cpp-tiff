@@ -20,6 +20,8 @@ uint64_t imageJImGetZ(const char* fileName);
 
 uint32_t getImageSizeZ(const char* fileName);
 
+// {y, x, z} (malloc'd: free it), z the slices a read returns (TiffInfo::z: an
+// ImageJ stack's slices); NULL if the file cannot be opened as a TIFF
 uint64_t* getImageSize(const char* fileName);
 
 uint64_t getDataType(const char* fileName);
