@@ -383,6 +383,234 @@ def write_planar_tiff(path, arr, rps, compression=1, byteorder="<", desc=None):
         f.write(out)
 
 
+def test_gpu_capture(tmp, have_torch):
+    """GPU reads and writes beside CUDA graph captures, in a process of its own (main's GPU block). With PyTorch: beside
+    torch.cuda.graph in its default mode (global, which forbids other threads the CUDA calls it holds unsafe and is
+    invalidated when one is tried), a thread's read into a tensor (its default stream), write, write of a strided tensor
+    (copied by the wrapper first), gpu_release_buffers(), read given a stream and read with gpu=True (with CuPy) all
+    work, and the graph is captured and replays; inside a capture on the calling thread, thread-local and global, a read
+    given the capturing stream, a read given no stream (its default: out's library's current stream, the one being
+    captured), a write given no stream and a write of a tensor the wrapper would copy first raise GpuError before
+    anything is queued (work_may_still_run False, out untouched, nothing written), and a read given another stream
+    works. With CuPy: beside a capture on a CuPy Stream() (a blocking stream), in another thread a read given no stream
+    (the legacy default stream, which CUDA lets nobody use then) and a write of a broadcast array (copied on that
+    stream first) raise GpuError in the same way, while reads given a non-blocking stream (gpu=True's too) and a write of
+    a contiguous array work; inside a capture on a non-blocking CuPy stream current on this thread, a write of a
+    broadcast array and a read given no stream raise GpuError, reads given another stream work; the graphs are captured
+    and launch right; and while that stream's capture is invalidated, a read and a write given no stream raise GpuError
+    saying so. PyTorch's cases are skipped, with a note, without PyTorch"""
+    import json
+    import subprocess
+    if not have_torch:
+        print("  (no PyTorch: the torch.cuda.graph cases skipped)")
+    shape = (16, 256, 256)
+    want = ((np.arange(np.prod(shape), dtype=np.int64) // 5) % 3000).astype(np.int16).reshape(shape)
+    path = os.path.join(tmp, "gpu_capture.tif")
+    cpptiff.write_tiff(path, want, "zstd")
+    code = r"""
+import inspect, json, os, sys, threading
+import numpy as np, cpptiff, cupy
+path, tmp, have_torch = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
+want = cpptiff.read_tiff(path)
+res = {}
+def attempt(call):
+    try:
+        call()
+        return 'ok'
+    except cpptiff.GpuError as e:
+        return ['GpuError', e.work_may_still_run, str(e)[:300]]
+    except Exception as e:
+        return [type(e).__name__, str(e)[:300]]
+def in_thread(calls):
+    out = []
+    t = threading.Thread(target=lambda: out.extend(attempt(c) for c in calls), daemon=True)
+    t.start()
+    t.join(300)
+    return out if len(out) == len(calls) else out + ['no answer in 300 s']
+def back(name):
+    p = os.path.join(tmp, name)
+    return os.path.exists(p) and bool(np.array_equal(cpptiff.read_tiff(p), want))
+def gone(*names):
+    return not any(os.path.exists(os.path.join(tmp, n)) for n in names)
+if have_torch:
+    import torch
+    x, y = torch.zeros(1000, device='cuda'), torch.zeros(1000, device='cuda')
+    y.copy_(x * 2 + 1)
+    y.add_(x)
+    t1, t2 = (torch.full(want.shape, 7, dtype=torch.int16, device='cuda') for _ in range(2))
+    td = torch.as_tensor(want, device='cuda')
+    # (a strided tensor of the data: every second column of one twice as wide)
+    tstr = torch.as_tensor(np.repeat(want, 2, axis=2), device='cuda')[:, :, ::2]
+    side = torch.cuda.Stream()
+    modes = 'capture_error_mode' in inspect.signature(torch.cuda.graph.__init__).parameters
+    def graph(body, mode=None):
+        g = torch.cuda.CUDAGraph()
+        r = None
+        try:
+            with torch.cuda.graph(g, **({'capture_error_mode': mode} if mode else {})):
+                y.copy_(x * 2 + 1)
+                r = body()
+                y.add_(x)
+            x.fill_(3)
+            y.zero_()
+            g.replay()
+            torch.cuda.synchronize()
+            x.zero_()
+            return r, 'ok' if bool((y == 10).all()) else 'the replayed graph gave other values'
+        except Exception as e:
+            return r, f'{type(e).__name__}: {str(e)[:300]}'
+    held = {}
+    calls = [lambda: cpptiff.read_tiff(path, out=t1),
+             lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w1.tif'), td, 'zstd', stream=side),
+             lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w2.tif'), tstr, 'zstd', stream=side),
+             cpptiff.gpu_release_buffers,
+             lambda: cpptiff.read_tiff(path, out=t2, stream=side),
+             lambda: held.update(g=cpptiff.read_tiff(path, gpu=True))]
+    r, cap = graph(lambda: in_thread(calls))
+    torch.cuda.synchronize()
+    res['torch_global'] = dict(calls=r, capture=cap, t1=bool((t1.cpu().numpy() == want).all()), t2=bool((t2.cpu().numpy() == want).all()),
+                               w1=back('gpu_capture_w1.tif'), w2=back('gpu_capture_w2.tif'),
+                               gpu_true='g' in held and bool((cupy.asnumpy(held['g']) == want).all()))
+    # (inside a capture on this thread)
+    one = torch.full((1, 1, 1), 5, dtype=torch.int16, device='cuda')
+    for mode in ('thread_local', 'global'):
+        if mode == 'thread_local' and not modes:
+            res['torch_same_thread_' + mode] = 'skipped'
+            continue
+        t3, t4 = (torch.full(want.shape, 7, dtype=torch.int16, device='cuda') for _ in range(2))
+        r, cap = graph(lambda: [attempt(lambda: cpptiff.read_tiff(path, out=t3, stream=torch.cuda.current_stream())),
+                                attempt(lambda: cpptiff.read_tiff(path, out=t3)),
+                                attempt(lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w3.tif'), td, 'zstd')),
+                                attempt(lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w4.tif'), one.expand(*want.shape), 'zstd', stream=side)),
+                                attempt(lambda: cpptiff.read_tiff(path, out=t4, stream=side))], mode if modes else None)
+        torch.cuda.synchronize()
+        w4 = os.path.join(tmp, 'gpu_capture_w4.tif')
+        res['torch_same_thread_' + mode] = dict(calls=r, capture=cap, t3_untouched=bool((t3.cpu().numpy() == 7).all()),
+                                                t4=bool((t4.cpu().numpy() == want).all()), not_written=gone('gpu_capture_w3.tif', 'gpu_capture_w4.tif'),
+                                                w4=None if not os.path.exists(w4) else 'fives' if bool((cpptiff.read_tiff(w4) == 5).all()) else 'other values')
+        for n in ('gpu_capture_w3.tif', 'gpu_capture_w4.tif'):
+            if os.path.exists(os.path.join(tmp, n)):
+                os.remove(os.path.join(tmp, n))
+a, b = cupy.zeros(1000, dtype=cupy.float32), cupy.zeros(1000, dtype=cupy.float32)
+cupy.multiply(a, 2, out=b)
+cupy.add(b, a, out=b)
+c1, c2 = (cupy.full(want.shape, 7, dtype=cupy.int16) for _ in range(2))
+cone, cwant = cupy.full((1, 1, 1), 5, dtype=cupy.int16), cupy.asarray(want)
+cside = cupy.cuda.Stream(non_blocking=True)
+def launched(s, body):
+    r, cap = None, 'ok'
+    try:
+        with s:
+            s.begin_capture()
+            try:
+                cupy.multiply(a, 2, out=b)
+                r = body()
+                cupy.add(b, a, out=b)
+            finally:
+                g = s.end_capture()
+            a.fill(3)
+            b.fill(0)
+            g.launch()
+        s.synchronize()
+        if not bool((b == 9).all()):
+            cap = 'the launched graph gave other values'
+    except Exception as e:
+        cap = f'{type(e).__name__}: {str(e)[:300]}'
+    cupy.cuda.Device().synchronize()
+    a.fill(0)
+    return r, cap
+held = {}
+r, cap = launched(cupy.cuda.Stream(), lambda: in_thread([
+    lambda: cpptiff.read_tiff(path, out=c1),
+    lambda: cpptiff.read_tiff(path, out=c2, stream=cside),
+    lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w5.tif'), cupy.broadcast_to(cone, want.shape), 'zstd', stream=cside),
+    lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w6.tif'), cwant, 'zstd', stream=cside),
+    lambda: held.update(g=cpptiff.read_tiff(path, gpu=True, stream=cside))]))
+res['cupy_blocking'] = dict(calls=r, capture=cap, c1_untouched=bool((c1 == 7).all()), c2=bool((cupy.asnumpy(c2) == want).all()),
+                            not_written=gone('gpu_capture_w5.tif'), w6=back('gpu_capture_w6.tif'),
+                            gpu_true='g' in held and bool((cupy.asnumpy(held['g']) == want).all()))
+c3 = cupy.full(want.shape, 7, dtype=cupy.int16)
+held = {}
+r, cap = launched(cupy.cuda.Stream(non_blocking=True), lambda: [
+    attempt(lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w7.tif'), cupy.broadcast_to(cone, want.shape), 'zstd', stream=cside)),
+    attempt(lambda: cpptiff.read_tiff(path, out=c3, stream=cside)),
+    attempt(lambda: held.update(g=cpptiff.read_tiff(path, gpu=True, stream=cside))),
+    attempt(lambda: cpptiff.read_tiff(path, out=c3))])
+res['cupy_same_thread'] = dict(calls=r, capture=cap, c3=bool((cupy.asnumpy(c3) == want).all()),
+                               gpu_true='g' in held and bool((cupy.asnumpy(held['g']) == want).all()), not_written=gone('gpu_capture_w7.tif'))
+# (a capture on a non-blocking CuPy stream current on this thread, invalidated by a wait on it inside the capture, which
+# CUDA refuses: CuPy's is_capturing then raises a plain RuntimeError; a read and a write given no stream are refused with
+# a GpuError that says the capture was invalidated, out untouched, nothing written; then a read on that stream works)
+c4 = cupy.full(want.shape, 7, dtype=cupy.int16)
+s3 = cupy.cuda.Stream(non_blocking=True)
+r, ended = None, 'no error'
+with s3:
+    s3.begin_capture()
+    try:
+        s3.synchronize()
+    except Exception:
+        pass
+    try:
+        r = [attempt(lambda: cpptiff.read_tiff(path, out=c4)),
+             attempt(lambda: cpptiff.write_tiff(os.path.join(tmp, 'gpu_capture_w8.tif'), cwant, 'zstd'))]
+    finally:
+        try:
+            s3.end_capture()
+        except Exception as e:
+            ended = type(e).__name__
+cupy.cuda.Device().synchronize()
+untouched = bool((c4 == 7).all())
+after = attempt(lambda: cpptiff.read_tiff(path, out=c4, stream=s3))
+res['cupy_invalidated'] = dict(calls=r, end=ended, c4_untouched=untouched, after=after, c4=bool((cupy.asnumpy(c4) == want).all()),
+                               not_written=gone('gpu_capture_w8.tif'))
+print(json.dumps(res))
+"""
+    label = "GPU reads and writes beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture)"
+    try:
+        child = subprocess.run([sys.executable, "-c", code, path, tmp, "1" if have_torch else "0"], capture_output=True, text=True, timeout=900)
+        r = json.loads(child.stdout.strip().splitlines()[-1])
+    except subprocess.TimeoutExpired as e:
+        check(False, f"{label}: the child gave no answer in 900 s: {str(e.stderr or '')[-800:]}")
+        return
+    except (ValueError, IndexError):
+        check(False, f"{label}: the child failed ({child.returncode}): {child.stderr[-800:]}")
+        return
+    before = len(_failures)
+
+    def refused(x, words):
+        return isinstance(x, list) and x[0] == 'GpuError' and x[1] is False and x[2].startswith('GPU: ') and words in x[2]
+
+    data_lib, out_lib = "the current stream of the data's library", "the current stream of out's library"
+    if have_torch:
+        g = r.get('torch_global', {})
+        check(g.get('capture') == 'ok' and g.get('calls') and all(c == 'ok' for c in g['calls']) and g.get('t1') and g.get('t2')
+              and g.get('w1') and g.get('w2') and g.get('gpu_true'), f"beside torch.cuda.graph (global) in another thread: {g}")
+        for mode in ('thread_local', 'global'):
+            t = r.get('torch_same_thread_' + mode, {})
+            if t == 'skipped':
+                print(f"  (this PyTorch's torch.cuda.graph takes no capture_error_mode: the {mode} case skipped)")
+                continue
+            c = t.get('calls') or [None] * 5
+            check(t.get('capture') == 'ok' and refused(c[0], 'is being captured into a CUDA graph') and refused(c[1], out_lib)
+                  and refused(c[2], data_lib) and refused(c[3], data_lib) and c[4] == 'ok' and t.get('t3_untouched') and t.get('t4')
+                  and t.get('not_written'), f"inside torch.cuda.graph ({mode}), on its thread: {t}")
+    b = r.get('cupy_blocking', {})
+    c = b.get('calls') or [None] * 5
+    check(b.get('capture') == 'ok' and refused(c[0], 'legacy default stream') and c[1] == 'ok' and refused(c[2], 'legacy default stream')
+          and c[3] == 'ok' and c[4] == 'ok' and b.get('c1_untouched') and b.get('c2') and b.get('not_written') and b.get('w6') and b.get('gpu_true'),
+          f"beside a capture on a CuPy Stream(), in another thread: {b}")
+    b = r.get('cupy_same_thread', {})
+    c = b.get('calls') or [None] * 4
+    check(b.get('capture') == 'ok' and refused(c[0], data_lib) and c[1] == 'ok' and c[2] == 'ok' and refused(c[3], out_lib) and b.get('c3')
+          and b.get('gpu_true') and b.get('not_written'), f"inside a capture on a non-blocking CuPy stream, on its thread: {b}")
+    b = r.get('cupy_invalidated', {})
+    c = b.get('calls') or [None] * 2
+    check(refused(c[0], out_lib) and refused(c[0], 'a capture that an earlier error has invalidated') and refused(c[1], data_lib)
+          and refused(c[1], 'a capture that an earlier error has invalidated') and b.get('c4_untouched') and b.get('not_written')
+          and b.get('after') == 'ok' and b.get('c4'), f"a call given no stream while its CuPy stream's capture is invalidated: {b}")
+    print(f"{label} {'OK' if len(_failures) == before else 'FAIL'}")
+
+
 def main():
     rng = np.random.default_rng(1234567)
     tmp = tempfile.mkdtemp()
@@ -1240,6 +1468,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         want_kinds = (['strict GpuError', 'strict GpuError'] if nv is None else []) + ['damaged RuntimeError', 'huge GpuError']
         check(kinds == want_kinds, f"GPU error kinds: {kinds}")
         print(f"GPU errors (cpptiff.GpuError: timeouts{', strict' if nv is None else ''}, CuPy's out of memory; a damaged file not) OK")
+        test_gpu_capture(tmp, torch is not None)
     else:
         # (nothing kept: freeing is nothing)
         if not gpu_ok:
@@ -1261,6 +1490,12 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                                else f'{type(e).__name__}: {e}')
             check(got == ['GpuError', 'GpuError'], f"GPU read and write without a GPU: {got}")
             os.remove(fp)
+        # (the functions the wrapper sets a thread's CUDA stream capture mode with, there on every system: -1 when there
+        # is no driver that works)
+        from cpptiff.cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode
+        m = pybind11_gpu_relax_capture_mode()
+        check(m in (-1, 0, 1, 2), f"pybind11_gpu_relax_capture_mode() = {m}")
+        pybind11_gpu_restore_capture_mode(m)
         cpptiff.gpu_release_buffers()
         print(f"GPU reads and writes skipped: {gpu_why}")
 

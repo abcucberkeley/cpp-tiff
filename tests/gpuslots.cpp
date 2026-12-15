@@ -8,7 +8,9 @@
 // for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is kept where the setup works and
 // freed after the contexts' lock where it fails), which idle slots' pinned buffers a read decoded on the host lets go
 // as it ends alone (CPPTIFF_GPU_KEEP_MB=64), and the buffer it keeps for a strip or tile that alone stages more than its
-// parts may (soloPinnedKeep).
+// parts may (soloPinnedKeep). And beside CUDA graph captures: checkCallerStream's answers to a stream being captured or
+// the legacy default stream beside a capture, CaptureRelaxed's exchange of the thread's mode, and the text of a wait
+// that failed before the call had queued work of its own.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -352,6 +354,100 @@ int main(){
         freeOrKeep(&t, c, dev, host, true, 200*mb);
         check(c.slots[0]->host && !c.slots[1]->host && freedSolo.size() == 1,
               "freeOrKeep holds keepUpTo (200 MiB) to the cap (64 MiB): the 60 MiB buffer kept, the 100 MiB one freed");
+    }
+    // Beside CUDA graph captures (no driver: stand-in answers). checkCallerStream: a stream not being captured passes; one
+    // being captured (status 1) fails with a GPU error that says so, without "invalidated", and one whose capture an
+    // earlier error invalidated (2) says that too; the legacy default stream beside a capture of a stream that
+    // synchronizes with it (CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, 906) fails with its own text; another answer (here 400)
+    // and a driver without cuStreamIsCapturing pass, left to cuEventRecord; none says that work may still run, and a
+    // write's says "this write"
+    {
+        static CUresult isResult = 0;
+        static int isStatus = 0;
+        Api t{};
+        t.cuStreamIsCapturing = +[](CUstream, int* st) -> CUresult { *st = isStatus; return isResult; };
+        auto thrown = [&](const char* what) -> std::string {
+            try{ checkCallerStream(&t, nullptr, what); }
+            catch(const GpuFail &e){ return e.what(); }
+            catch(const std::exception &e){ return std::string("another exception: ") + e.what(); }
+            return "";
+        };
+        auto has = [](const std::string &m, const char* w){ return m.find(w) != std::string::npos; };
+        isResult = 0; isStatus = 0;
+        check(thrown("read").empty(), "checkCallerStream: a stream not being captured passes");
+        isStatus = 1;
+        std::string m = thrown("read");
+        check(isGpuText(m) && has(m, "the stream given to this read is being captured into a CUDA graph") && !has(m, "invalidated") && !saysWorkMayRun(m),
+              "checkCallerStream: a stream being captured fails with a GPU error that says so (" + m.substr(0, 90) + "...)");
+        isStatus = 2;
+        m = thrown("read");
+        check(isGpuText(m) && has(m, "is being captured into a CUDA graph") && has(m, "a capture that an earlier error has invalidated") && !saysWorkMayRun(m),
+              "checkCallerStream: a capture an earlier error invalidated says so");
+        isResult = 906; isStatus = 0;
+        m = thrown("read");
+        check(isGpuText(m) && has(m, "this read was given the legacy default stream") && !saysWorkMayRun(m),
+              "checkCallerStream: the legacy default stream beside a capture of a blocking stream fails with its own text");
+        m = thrown("write");
+        check(isGpuText(m) && has(m, "this write was given the legacy default stream") && has(m, "give the write a non-blocking stream") && !saysWorkMayRun(m),
+              "checkCallerStream: a write's text says write");
+        isResult = 0; isStatus = 1;
+        m = thrown("write");
+        check(has(m, "the stream given to this write is being captured") && !saysWorkMayRun(m), "checkCallerStream: a write given a stream being captured");
+        isResult = 400; isStatus = 1;
+        check(thrown("read").empty(), "checkCallerStream: another answer of cuStreamIsCapturing is left to cuEventRecord");
+        t.cuStreamIsCapturing = nullptr;
+        check(thrown("read").empty(), "checkCallerStream: a driver without cuStreamIsCapturing changes nothing");
+    }
+    // CaptureRelaxed: the thread's mode relaxed (2) for the object's life and its starting mode (0 global, 1 thread-local,
+    // 2 relaxed) after; an exchange that fails is not undone by the destructor; a null Api and a driver without the
+    // function make no call
+    {
+        static int threadMode = 0, calls = 0;
+        static bool failing = false;
+        Api t{};
+        t.cuThreadExchangeStreamCaptureMode = +[](int* m) -> CUresult {
+            calls++;
+            if(failing) return 1;
+            std::swap(*m, threadMode);
+            return 0;
+        };
+        for(const int start : {0, 1, 2}){
+            threadMode = start;
+            int inside = -1;
+            {
+                const CaptureRelaxed relaxed(&t);
+                inside = threadMode;
+            }
+            check(inside == 2 && threadMode == start, "CaptureRelaxed from mode " + std::to_string(start) + ": relaxed (2) inside, " +
+                  std::to_string(start) + " after (" + std::to_string(inside) + ", " + std::to_string(threadMode) + ")");
+        }
+        failing = true;
+        calls = 0;
+        threadMode = 0;
+        { const CaptureRelaxed relaxed(&t); }
+        check(calls == 1 && threadMode == 0, "CaptureRelaxed: an exchange that failed is not called again by the destructor (" + std::to_string(calls) + " calls)");
+        failing = false;
+        calls = 0;
+        { const CaptureRelaxed relaxed(nullptr); }
+        Api none{};
+        { const CaptureRelaxed relaxed(&none); }
+        check(calls == 0, "CaptureRelaxed: a null Api and a driver without cuThreadExchangeStreamCaptureMode make no call");
+    }
+    // The text of a wait that failed before the call had queued work of its own (work false): it says that nothing of
+    // the call touches the memory, not that work may still run, so that the error the call returns keeps its GPU prefix
+    // and does not say so either; with work it does
+    {
+        const std::string r0 = unconfirmedText("read", "operation not permitted when stream is capturing", false);
+        const std::string w0 = unconfirmedText("write", "x", false), r1 = unconfirmedText("read", "x");
+        const std::string e0 = gpuCallError("The file x could not be read", r0, true, "read");
+        const std::string e1 = gpuCallError("The file x could not be read", r1, true, "read");
+        check(r0.find("could not confirm that the streams of this read are idle (operation not permitted when stream is capturing); it had queued "
+                      "no GPU work, so nothing of it writes into out") == 0 && !saysWorkMayRun(r0) &&
+              w0.find("it had queued no GPU work, so nothing of it reads the data") != std::string::npos && !saysWorkMayRun(w0),
+              "unconfirmedText without work of the call's own: says nothing of it writes into out (reads the data), not that work may run");
+        check(isGpuText(e0) && !saysWorkMayRun(e0) && e0.find(": The file x could not be read") != std::string::npos,
+              "gpuCallError with that text: a GPU error, the error kept after it, work not said to run (" + e0.substr(0, 60) + "...)");
+        check(saysWorkMayRun(r1) && isGpuText(e1) && saysWorkMayRun(e1), "unconfirmedText with work, and gpuCallError with it: work may still run");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

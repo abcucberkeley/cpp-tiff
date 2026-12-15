@@ -114,6 +114,9 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 - The device is that of the memory given (`out=`, the data), or CuPy's current device for `gpu=True`. GPU-path
   failures raise `cpptiff.GpuError` ("GPU: ..."; MATLAB `tiff:gpuError`); a CPU read of the file still works.
 - A child forked after its parent used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one whose stream
+  (by default the current stream of its memory's library) is being captured, or is the legacy default stream while a
+  blocking stream is captured (CuPy's `Stream()`), raises `GpuError` before it queues anything: `README.md`.
 
 ### Threads and memory
 
@@ -198,7 +201,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu`, `gpuwrite`, `gpulost`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |

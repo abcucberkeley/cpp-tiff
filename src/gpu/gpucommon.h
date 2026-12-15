@@ -210,7 +210,29 @@ std::string timeoutText(const char* what, double timeout);
 // The error of a read or write whose wait for its GPU work ended in a CUDA error (cudaError) rather than the clock:
 // "could not confirm that the GPU finished this <what> (<error>); its work may still write into out" (a write: "read
 // the data"). Callers match either on "its work may still write into out" or "its work may still read the data".
-std::string unconfirmedText(const char* what, const std::string &cudaError);
+// work false, for a call that had queued no part work on its slots' streams (only their waits for the caller's event),
+// so that nothing of it can touch the caller's memory: "could not confirm that the streams of this <what> are idle
+// (<error>); it had queued no GPU work, so nothing of it writes into out" (a write: "reads the data"), which does not
+// say that work may run; its buffers are set aside all the same.
+std::string unconfirmedText(const char* what, const std::string &cudaError, bool work = true);
+
+// The errors of a read or write ("read", "write") given a stream it cannot follow, said before anything is queued
+// (checkCallerStream): the stream is being captured into a CUDA graph (invalidated: a capture an earlier error has
+// invalidated); or it is the legacy default stream while a stream that synchronizes with it (one not made
+// non-blocking) is being captured in its context. The words are cpp-zarr's, so that one pattern matches both libraries.
+std::string capturingStreamText(const char* what, bool invalidated);
+std::string legacyCaptureText(const char* what);
+
+// Before a call records its event on the caller's stream (the first thing it puts there): throws GpuFail, with nothing
+// queued and without touching a capture under way, when CUDA would refuse that event in every capture mode and
+// invalidate the capture. cuStreamIsCapturing only looks: it says that stream is being captured (its status: 1 active, 2
+// invalidated), and for the legacy default stream it fails with CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) while a stream
+// that synchronizes with the legacy stream is being captured in the context. (An event recorded on a stream that is
+// being captured is a captured event, and a stream that waits for one joins the capture: the call's work on its slots'
+// streams would be captured instead of run, and the capture invalidated. The legacy default stream takes nothing while
+// it would depend on a captured stream.) Anything else it answers is left to cuEventRecord, as before. The context must
+// be current. what: "read" or "write".
+void checkCallerStream(const Api* a, CUstream stream, const char* what);
 
 // Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
 bool saysWorkMayRun(const std::string &message);
@@ -244,8 +266,9 @@ void requireGpuMemory(const Api* a, const void* p, const std::string &what);
 // work after: the caller's, but for the per-thread default stream (handle 2, CU_STREAM_PER_THREAD), which on another
 // thread is that thread's: there the caller's per-thread stream is waited for first, and the call orders its work after
 // the legacy default stream (nullptr) instead. The call is done when it returns, so work the caller queues after it
-// stays after it.
-void* streamForHandOff(void* stream);
+// stays after it. That wait runs with the thread's capture mode relaxed (CaptureRelaxed), and is refused, with
+// checkCallerStream's error for what ("read", "write"), while that per-thread stream is being captured.
+void* streamForHandOff(void* stream, const char* what);
 
 // Prints, once in a process, that nvCOMP is not available (why) and that GPU reads and writes decode and encode zstd and
 // deflate strips on the CPU instead: called when a read or write does so for that reason only

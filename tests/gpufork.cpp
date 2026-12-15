@@ -1,6 +1,7 @@
 // GPU reads and writes in a child made by fork() after the parent read with 4 CPU threads (Linux).
 // Case "clean": the parent never touched CUDA before forking; the child must read and write on the GPU (LZW
-// decoded on the GPU, LZW encoded on the host by a team of >= 2 threads, zstd on the GPU), with threads 1, 4 and 0.
+// decoded on the GPU, LZW encoded on the host by a team of >= 2 threads, zstd on the GPU), with threads 1, 4 and 0,
+// and beside a CUDA graph capture of another thread of the child (the calls handed to its thread for parallel regions).
 // Case "cudaparent": the parent used CUDA (context, allocation, a GPU read) before forking; CUDA cannot be used in
 // such a child, so every call must end with an error that says so (no hang).
 // Case "nothreads": the child can start no thread (RLIMIT_NPROC 0): the calls of more than one thread, which run on a
@@ -11,11 +12,14 @@
 // Each child is killed by alarm(120) if it hangs; the parent reports how it ended. Without a GPU, clean and
 // cudaparent are skipped.
 // usage: gpuFork <scratch dir> clean|cudaparent|nothreads|failedparent
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 #include <omp.h>
 #include <dirent.h>
@@ -159,9 +163,10 @@ int main(int argc, char** argv){
         const Api* C = api(&why);
         CUdeviceptr d = 0, d2 = 0;
         bool cudaOk = false;
+        CUcontext ctx = nullptr;
         if(!C) say("child: api() failed: " + why);
         else{
-            CUdevice dev; CUcontext ctx;
+            CUdevice dev;
             CUresult r = C->cuDeviceGet(&dev, 0);
             if(!r) r = C->cuDevicePrimaryCtxRetain(&ctx, dev);
             if(!r) r = C->cuCtxSetCurrent(ctx);
@@ -207,6 +212,70 @@ int main(int argc, char** argv){
                     (r ? "error: " + err : good ? (std::string(comp) == "zstd" ? "OK, reads back as the data" : "OK, the CPU writer's file byte for byte")
                                          : "returned 0 but WRONG file") + ", " + std::to_string(ntasks()) + " threads");
             }
+        }
+        // Beside a CUDA graph capture: a thread of the child captures a non-blocking stream in global mode (CUDA's default,
+        // PyTorch's) while the forking thread reads (LZW, 4 threads) on the legacy default stream and on the per-thread
+        // default stream (waited for on this thread first) and writes (LZW, 4 threads) on the legacy default stream, all
+        // handed to the child's thread for parallel regions: they must work and leave the capture valid
+        if(cudaOk && C->cuThreadExchangeStreamCaptureMode && C->cuStreamBeginCapture && C->cuStreamEndCapture && C->cuGraphDestroy){
+            std::atomic<int> phase{0};   // (1: the capture is open; 2: the calls are done; -1: it could not begin)
+            std::string capWhy;
+            CUdeviceptr gbuf = 0, d3 = 0;
+            // (the reads' outputs cleared first: d, and d3 for the read on the per-thread default stream)
+            if(C->cuMemAlloc(&gbuf, 8192) || C->cuMemAlloc(&d3, a.size()*2) || C->cuMemsetD8Async(d, 0, a.size()*2, nullptr) ||
+               C->cuMemsetD8Async(d3, 0, a.size()*2, nullptr) || C->cuStreamSynchronize(nullptr)){ say("child: FAIL the capture's setup"); bad++; }
+            std::thread capturer([&](){
+                CUstream cs = nullptr;
+                CUresult r = C->cuCtxSetCurrent(ctx);
+                if(!r) r = C->cuStreamCreate(&cs, 1 /* CU_STREAM_NON_BLOCKING */);
+                if(!r) r = C->cuStreamBeginCapture(cs, 0 /* CU_STREAM_CAPTURE_MODE_GLOBAL */);
+                if(r){ capWhy = "the capture could not begin: " + errorText(C, r); phase = -1; return; }
+                const CUresult m1 = C->cuMemsetD8Async(gbuf, 0x11, 4096, cs);
+                phase = 1;
+                while(phase.load() != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const CUresult m2 = C->cuMemsetD8Async(gbuf + 4096, 0x22, 4096, cs);
+                void* graph = nullptr;
+                const CUresult re = C->cuStreamEndCapture(cs, &graph);
+                if(m1 || m2 || re) capWhy = "the capture did not stay valid (memsets: " + errorText(C, m1) + ", " + errorText(C, m2) +
+                                            "; cuStreamEndCapture: " + errorText(C, re) + ")";
+                if(graph) C->cuGraphDestroy(graph);
+            });
+            while(phase.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(phase.load() == 1){
+                for(int k = 0; k < 3; k++){
+                    std::string err;
+                    const char* what = k == 0 ? "gpuReadTiff lzw threads 4 on the legacy default stream" : k == 1 ? "gpuReadTiff lzw threads 4 on the per-thread default stream"
+                                                                                                                  : "gpuWriteTiff lzw threads 4 on the legacy default stream";
+                    uint8_t r = 1;
+                    bool good = false;
+                    if(k < 2){
+                        // (the data copied back once the capture has ended, below: here the wait would be refused beside it)
+                        r = gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)(k == 0 ? d : d3)}}, false, k == 0 ? nullptr : (void*)2, 4, err);
+                        good = !r;
+                    }
+                    else{
+                        const std::string pg = dir + "/fk_cap_lzw.tif";
+                        r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d2, x, y, z, 16, 1, 1, "lzw", "w", false, 0, nullptr, 4, err);
+                        TiffInfo gi; std::vector<uint16_t> h(a.size());
+                        good = !r && !getTiffInfo(pg.c_str(), gi) && readTiffParallelInfo(pg.c_str(), gi, h.data(), 0, {}) && h == a;
+                    }
+                    if(!good) bad++;
+                    say(std::string("child: beside a global capture in another thread, ") + what + ": " + (r ? "error: " + err : good ? "OK" : "returned 0 but WRONG file") +
+                        (good ? "" : "  <- WRONG"));
+                }
+                phase = 2;
+            }
+            capturer.join();
+            if(phase.load() == -1) bad++;
+            bool same = true;
+            for(CUdeviceptr p : {d, d3}){
+                std::vector<uint16_t> h(a.size());
+                same = same && p && !C->cuMemcpyDtoHAsync(h.data(), p, h.size()*2, nullptr) && !C->cuStreamSynchronize(nullptr) && h == a;
+            }
+            if(!capWhy.empty() || !same) bad++;
+            say("child: the capture beside them: " + (capWhy.empty() ? std::string("valid") : capWhy) + "; the data read: " + (same ? "equal to the data" : "DIFFERENT"));
+            if(gbuf) C->cuMemFree(gbuf);
+            if(d3) C->cuMemFree(d3);
         }
         if(!cudaOk){
             // (a read and a write of 4 threads given the per-thread default stream, handed to another thread here: CUDA

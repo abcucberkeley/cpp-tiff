@@ -634,6 +634,7 @@ double secondsSince(std::chrono::steady_clock::time_point t0){
 CPPTIFF_API bool gpuReadTiffAvailable(std::string &why){
     const Api* a = api(&why);
     if(!a) return false;
+    const CaptureRelaxed relaxed(a);
     CUdevice dev = 0;
     if(a->cuDeviceGet(&dev, 0)){
         why = "no NVIDIA GPU was found";
@@ -669,6 +670,7 @@ CPPTIFF_API bool gpuTiffNvcompVersion(std::string &version, std::string &why, bo
     }
     const Api* a = api(&why);
     if(!a) return false;
+    const CaptureRelaxed relaxed(a);
     if(!nvcomp(a, &why)) return false;
     // (and that it runs on device 0, CUDA's first device of those the process sees)
     CUdevice dev = 0;
@@ -683,7 +685,25 @@ CPPTIFF_API void gpuReadTiffSetNvcompLibrary(const std::string &path){
 
 CPPTIFF_API void gpuReleaseTiffBuffers(){
     // (no GPU read or write has loaded the driver: nothing was kept)
-    if(const Api* a = apiIfLoaded()) releaseBuffers(a);
+    if(const Api* a = apiIfLoaded()){
+        // (its frees and stream queries with the thread's capture mode relaxed: see CaptureRelaxed)
+        const CaptureRelaxed relaxed(a);
+        releaseBuffers(a);
+    }
+}
+
+CPPTIFF_API int gpuTiffRelaxCaptureMode(){
+    const Api* a = api(nullptr);
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return -1;
+    int mode = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+    return a->cuThreadExchangeStreamCaptureMode(&mode) ? -1 : mode;
+}
+
+CPPTIFF_API void gpuTiffRestoreCaptureMode(const int mode){
+    const Api* a = mode >= 0 ? apiIfLoaded() : nullptr;
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return;
+    int m = mode;
+    a->cuThreadExchangeStreamCaptureMode(&m);
 }
 
 CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
@@ -693,7 +713,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
         uint8_t r = 1;
         try{
-            void* const s = streamForHandOff(stream);
+            void* const s = streamForHandOff(stream, "read");
             std::string why;
             if(!cpptiff_fork::onRegionThread([&]{ r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString); }, &why)){
                 errString = "GPU read: "+why;
@@ -722,6 +742,9 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     }
     // (under way until it returns: see freeOrKeep and releaseBuffers)
     const CallInFlight inFlight;
+    // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it valid:
+    // see CaptureRelaxed; made before Give below, so that it outlives Give's waits and frees)
+    const CaptureRelaxed relaxed(a);
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
@@ -747,6 +770,9 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         for(const auto &r : reads)
             if(memoryContext(a, r.out) != ctx) throw Fail("the reads' outputs are on more than one GPU (CUDA context)");
         CtxScope scope(a, ctx);
+        // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
+        // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
+        checkCallerStream(a, s, "read");
         // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
         // allocates, frees or queues anything, which could wait for that work; it queued nothing, so its outputs are
         // untouched)
@@ -901,8 +927,11 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         // whose work does not finish then, or that already timed out, are set aside (until that work ends, see context)
         // and the call's error says so (lostWhy). Then the buffers the call outgrew are freed, or kept for later.
         bool ended = false;
+        // (whether the call queued a copy into an output on the caller's stream: a file read on the CPU, copied after the
+        // GPU's work; such a copy, like part work, may still write into out when a wait after it fails)
+        bool callerCopy = false;
         struct Give {
-            const Api* a; Ctx &c; Slot** s; const bool &ended; bool* queuedOn; bool* lostK; double timeout; CUevent after;
+            const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; CUevent after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
@@ -933,13 +962,13 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     else giveSlot(c, *s[k]);
                 }
                 if(lostAny && lostWhy.empty()){
-                    try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error"); }
+                    try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error", queuedOn[0] || queuedOn[1] || callerCopy); }
                     catch(...){}
                 }
                 try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep); }
                 catch(...){}
             }
-        } give{a, c, slots, ended, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep};
+        } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep};
         // Each slot's parts on a stream of its own, so that one part's copy to the GPU overlaps the other's
         // decompression (on the caller's stream alone, each copy waited for the part before), both after the
         // caller's work on its stream
@@ -1199,6 +1228,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             if(q.r->zRange.size()) zr = {q.start, q.start + q.z};
             if(!readTiffParallelInfo(q.r->fileName.c_str(), q.info, buf.data(), flipXY ? 1 : 0, zr))
                 throw Fail("File \""+q.r->fileName+"\" could not be read");
+            callerCopy = true;
             ck(a, a->cuMemcpyHtoDAsync((CUdeviceptr)(uintptr_t)q.r->out, buf.data(), q.bytes, s), "cuMemcpyHtoDAsync");
             ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
         }

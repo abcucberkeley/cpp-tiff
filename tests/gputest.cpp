@@ -7,9 +7,11 @@
 // offset near 2^64, each failing as the CPU read fails (or read as the CPU reads it) and writing nothing it should
 // not; a failure in a later part of a read (nothing written into the output after the call returns); a batch of 1,100
 // files with 16 threads under a limit of 512 open files. Without nvCOMP, zstd and deflate strips are decoded on the host
-// (in strict mode such a read fails). Exits 0 with a message when this machine has no NVIDIA GPU or driver.
-// Usage: gpuTest <scratch folder> [damaged | big]   (damaged: only the damaged and crafted files; big: also a strip
-// that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory)
+// (in strict mode such a read fails). Apart (capture): reads and writes beside CUDA graph captures (captureChecks).
+// Exits 0 with a message when this machine has no NVIDIA GPU or driver.
+// Usage: gpuTest <scratch folder> [damaged | big | capture]   (damaged: only the damaged and crafted files; big: also a
+// strip that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory; capture: only the
+// checks beside CUDA graph captures, see captureChecks)
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -424,6 +426,292 @@ static bool nvcompRunsHere(const Api* a){
     return major*10 + minor >= 75 && (a->driverVersion <= 0 || a->driverVersion/1000 >= (int)(a->nvcompCudaVersion/1000));
 }
 
+// ---- CUDA graph captures
+
+// GPU reads and writes beside a CUDA graph capture (cudaapi.h's CaptureRelaxed, gpucommon.h's checkCallerStream).
+// While a stream is captured in global mode, CUDA's default and PyTorch's, the driver refuses other threads in the
+// default mode the calls it holds potentially unsafe (cuMemAlloc, cuMemFree, cuMemHostAlloc, cuEventQuery,
+// cuStreamQuery, cuStreamSynchronize, ...) and invalidates the capture at each refusal; a thread whose own capture is
+// open is refused them too. The library's calls run in relaxed mode, so that (K1) beside a global capture in another
+// thread the library's first GPU calls (its context's setup, loading nvCOMP), a zstd read, a zstd write,
+// gpuReleaseTiffBuffers, an LZW read on the legacy default stream, gpuReadTiffAvailable and gpuTiffNvcompVersion all
+// work, the capture stays valid and its graph replays, and the calling thread's own mode is the default again after;
+// (K2) so do an LZW write (compressed on the host), an uncompressed write on the legacy default stream, a flipXY zstd
+// write, a tiled write (copied to the host on the caller's stream and waited for), a flipXY LZW read and, with nvCOMP,
+// a file of zstd frames with content checksums (read on the CPU and copied on the caller's stream); (K3) beside a
+// capture of a blocking stream, a read and a write given the legacy default stream, which CUDA lets nobody use then,
+// fail before they queue anything, say so without "its work may still", and leave out untouched and the capture valid,
+// while a read given a non-blocking stream works; (K4, K5) in the capturing thread itself (a thread-local capture, then
+// a global one), a read and a write given the capturing stream fail in the same way, a read given another stream works,
+// and after the capture a read on that stream works; (K6) gpuTiffRelaxCaptureMode and gpuTiffRestoreCaptureMode set the
+// thread's mode and set it back. Each capture holds two memsets, one before and one after the calls; its graph is
+// launched afterwards and must set both halves of a buffer. They run in a process of their own (gpuTest <dir> capture,
+// the CTest entry gpucapture), before anything else of the library's, so that its first GPU call is made beside a
+// capture. Their files: 1024 x 1024 x 32 of uint16 (64 MiB), strips of 64 rows, zstd and LZW.
+static void captureChecks(const std::string &dir){
+    if(!(A->cuThreadExchangeStreamCaptureMode && A->cuStreamIsCapturing && A->cuStreamBeginCapture && A->cuStreamEndCapture &&
+         A->cuGraphInstantiate && A->cuGraphLaunch && A->cuGraphExecDestroy && A->cuGraphDestroy)){
+        std::printf("(the driver lacks the stream capture functions: the capture checks are left out)\n");
+        return;
+    }
+    const uint64_t X = 1024, Y = 1024, Z = 32, bytes = X*Y*Z*2;
+    std::vector<uint8_t> data(bytes);
+    for(uint64_t i = 0; i < X*Y*Z; i++){
+        const uint16_t v = (uint16_t)((i/7) % 3000 + ((i*2654435761u) >> 28));
+        std::memcpy(&data[2*i], &v, 2);
+    }
+    const Spec zs{X, Y, Z, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 64, 0, false, false};
+    Spec ls = zs;
+    ls.comp = COMPRESSION_LZW;
+    const std::string pz = dir + "/gpu_capture_zstd.tif", pl = dir + "/gpu_capture_lzw.tif", pk = dir + "/gpu_capture_ck.tif";
+    const std::string pw = dir + "/gpu_capture_w.tif";
+    if(!writeStack(pz, zs, data) || !writeStack(pl, ls, data)){
+        std::printf("FAIL  the capture checks' files could not be written\n");
+        total++; failures++;
+        return;
+    }
+    // (what the CPU reader reads, the reference)
+    auto cpuRead = [](const std::string &p, bool flip){
+        std::vector<uint8_t> v;
+        TiffInfo info;
+        if(getTiffInfo(p.c_str(), info)) return v;
+        v.resize(info.x*info.y*info.samples*(info.bits/8)*info.z);
+        if(!readTiffParallelInfo(p.c_str(), info, v.data(), flip ? 1 : 0, {})) v.clear();
+        return v;
+    };
+    const std::vector<uint8_t> flipped = cpuRead(pl, true);
+    auto mayRun = [](const std::string &e){
+        return e.find("its work may still write into out") != std::string::npos || e.find("its work may still read the data") != std::string::npos;
+    };
+    auto isGpu = [](const std::string &e){ return e.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) == 0; };
+    CUstream capNb = nullptr, capBl = nullptr, user = nullptr;
+    ck(A->cuStreamCreate(&capNb, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+    ck(A->cuStreamCreate(&capBl, 0), "cuStreamCreate");
+    ck(A->cuStreamCreate(&user, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate");
+    const size_t half = 4096;
+    CUdeviceptr gbuf = 0, src = 0, srcF = 0, d = 0, d2 = 0;
+    ck(A->cuMemAlloc(&gbuf, 2*half), "cuMemAlloc");
+    for(CUdeviceptr* p : {&src, &srcF, &d, &d2}) ck(A->cuMemAlloc(p, bytes), "cuMemAlloc");
+    ck(A->cuMemcpyHtoDAsync(src, data.data(), bytes, user), "cuMemcpyHtoDAsync");
+    ck(A->cuMemcpyHtoDAsync(srcF, flipped.data(), bytes, user), "cuMemcpyHtoDAsync");
+    ck(A->cuStreamSynchronize(user), "cuStreamSynchronize");
+    // (out set to a pattern, and whether it still holds it; whether it holds want)
+    auto pattern = [&](CUdeviceptr p){
+        ck(A->cuMemsetD8Async(p, 0xab, bytes, user), "cuMemsetD8Async");
+        ck(A->cuStreamSynchronize(user), "cuStreamSynchronize");
+    };
+    auto untouched = [&](CUdeviceptr p){
+        std::vector<uint8_t> b(bytes);
+        ck(A->cuMemcpyDtoHAsync(b.data(), p, bytes, user), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(user), "cuStreamSynchronize");
+        for(uint8_t v : b) if(v != 0xab) return false;
+        return true;
+    };
+    auto holds = [&](CUdeviceptr p, const std::vector<uint8_t> &want){
+        std::vector<uint8_t> b(bytes);
+        ck(A->cuMemcpyDtoHAsync(b.data(), p, bytes, user), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(user), "cuStreamSynchronize");
+        return b == want;
+    };
+    auto readInto = [&](const std::string &p, CUdeviceptr out, CUstream on, bool flip, std::string &e) -> std::string {
+        return gpuReadTiff({GpuTiffRead{p, {}, (void*)(uintptr_t)out}}, flip, on, 4, e) ? e : std::string();
+    };
+    // (a write of data to pw: "" when it worked and the file reads back as the data (want: the CPU reader's, unflipped))
+    auto writeFrom = [&](CUdeviceptr from, const char* comp, bool flip, uint64_t tile, CUstream on, std::string &e) -> std::string {
+        std::remove(pw.c_str());
+        return gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)from, X, Y, Z, 16, 1, 1, comp, "w", flip, tile, on, 4, e) ? e : std::string();
+    };
+    auto wrote = [&](){ return cpuRead(pw, false) == data; };
+    // A capture of s in a mode (0 global, 1 thread-local) around body, which runs with the capture open: "" when the
+    // capture ended valid and its graph, launched on another stream, set both halves; else why not
+    auto capture = [&](CUstream s, int mode, const std::function<void()> &body) -> std::string {
+        CUresult r = A->cuStreamBeginCapture(s, mode);
+        if(r) return "cuStreamBeginCapture: " + errorText(A, r);
+        r = A->cuMemsetD8Async(gbuf, 0x11, half, s);
+        body();
+        const CUresult r2 = A->cuMemsetD8Async(gbuf + half, 0x22, half, s);
+        void* graph = nullptr;
+        const CUresult re = A->cuStreamEndCapture(s, &graph);
+        if(r || r2 || re){
+            if(graph) A->cuGraphDestroy(graph);
+            return "the capture did not stay valid (memsets: " + errorText(A, r) + ", " + errorText(A, r2) + "; cuStreamEndCapture: " + errorText(A, re) + ")";
+        }
+        void* exec = nullptr;
+        std::vector<uint8_t> b(2*half, 9);
+        CUresult q = A->cuGraphInstantiate(&exec, graph, 0);
+        if(!q) q = A->cuMemsetD8Async(gbuf, 0, 2*half, user);
+        if(!q) q = A->cuGraphLaunch(exec, user);
+        if(!q) q = A->cuMemcpyDtoHAsync(b.data(), gbuf, 2*half, user);
+        if(!q) q = A->cuStreamSynchronize(user);
+        if(exec) A->cuGraphExecDestroy(exec);
+        A->cuGraphDestroy(graph);
+        if(q) return "the graph could not be launched: " + errorText(A, q);
+        for(size_t i = 0; i < 2*half; i++) if(b[i] != (i < half ? 0x11 : 0x22)) return "the launched graph did not set its buffer";
+        return "";
+    };
+    // (a call's result for the FAIL line)
+    auto said = [](const std::string &e){ return e.empty() ? std::string("ok") : e; };
+    auto report = [&](bool ok, const std::string &label, const std::string &detail){
+        total++;
+        if(ok) std::printf("ok    %s\n", label.c_str());
+        else{ std::printf("FAIL  %s: %s\n", label.c_str(), detail.c_str()); failures++; }
+    };
+    // (K1) a global capture of a non-blocking stream here; in another thread, in the default mode: the library's first
+    // GPU calls
+    bool haveNv = false;
+    {
+        pattern(d);
+        pattern(d2);
+        std::string e1, ew, e2, avail, nvv;
+        std::string m1, mw, m2;
+        bool released = false, availOk = false;
+        int modeAfter = -1;
+        CUresult modeGot = 0;
+        const std::string cap = capture(capNb, 0 /* CU_STREAM_CAPTURE_MODE_GLOBAL */, [&](){
+            std::thread t([&](){
+                m1 = readInto(pz, d, user, false, e1);
+                mw = writeFrom(src, "zstd", false, 0, user, ew);
+                gpuReleaseTiffBuffers();
+                released = true;
+                m2 = readInto(pl, d2, nullptr, false, e2);
+                availOk = gpuReadTiffAvailable(avail);
+                std::string why;
+                haveNv = gpuTiffNvcompVersion(nvv, why);
+                // (asked for by setting it to global, which it should be already)
+                modeAfter = 0 /* CU_STREAM_CAPTURE_MODE_GLOBAL */;
+                modeGot = A->cuThreadExchangeStreamCaptureMode(&modeAfter);
+            });
+            t.join();
+        });
+        const bool ok = cap.empty() && m1.empty() && mw.empty() && m2.empty() && released && availOk && !modeGot && modeAfter == 0 &&
+                        holds(d, data) && holds(d2, data) && wrote();
+        report(ok, "K1 beside a global capture in another thread: the library's first calls, a zstd read, a zstd write, gpuReleaseTiffBuffers, "
+                   "an LZW read on the legacy default stream, gpuReadTiffAvailable and gpuTiffNvcompVersion (" + (haveNv ? "nvCOMP " + nvv : std::string("no nvCOMP")) +
+                   ") work; the capture is valid and its graph replays; the thread's mode is global after",
+               (cap.empty() ? std::string("the capture is valid") : cap) + "; read: " + said(m1) + "; write: " + said(mw) + "; read on the legacy stream: " +
+               said(m2) + "; available: " + (availOk ? "yes" : avail) + "; the thread's mode after: " + std::to_string(modeAfter) + " (0 expected)");
+    }
+    // (with nvCOMP: a file of zstd frames with content checksums, which the GPU path reads on the CPU and copies on the
+    // caller's stream)
+    const bool haveCk = haveNv && writeZstdChecksummed(pk, zs, data, [](uint64_t, uint32_t, std::vector<uint8_t>&){});
+    if(haveNv && !haveCk){ std::printf("FAIL  the checksummed file could not be written\n"); total++; failures++; }
+    // (K2) the same capture; in another thread: writes and reads of the other kinds
+    {
+        pattern(d);
+        pattern(d2);
+        std::string e[8];
+        std::string m[8];
+        bool w[4] = {false, false, false, false};
+        bool r[3] = {false, false, false};
+        const std::string cap = capture(capNb, 0, [&](){
+            std::thread t([&](){
+                m[0] = writeFrom(src, "lzw", false, 0, user, e[0]);
+                w[0] = m[0].empty() && wrote();
+                m[1] = writeFrom(src, "none", false, 0, nullptr, e[1]);
+                w[1] = m[1].empty() && wrote();
+                m[2] = writeFrom(srcF, "zstd", true, 0, user, e[2]);
+                w[2] = m[2].empty() && wrote();
+                m[3] = writeFrom(src, "zstd", false, 256, user, e[3]);
+                w[3] = m[3].empty() && wrote();
+                m[4] = readInto(pl, d, user, true, e[4]);
+                if(haveCk){
+                    m[5] = readInto(pk, d2, user, false, e[5]);
+                }
+            });
+            t.join();
+        });
+        r[0] = m[4].empty() && holds(d, flipped);
+        r[1] = !haveCk || (m[5].empty() && holds(d2, data));
+        if(haveCk){
+            pattern(d2);
+            const std::string cap2 = capture(capNb, 0, [&](){
+                std::thread t([&](){ m[6] = readInto(pk, d2, nullptr, false, e[6]); });
+                t.join();
+            });
+            r[2] = cap2.empty() && m[6].empty() && holds(d2, data);
+            if(!cap2.empty()) m[6] += " (" + cap2 + ")";
+        }
+        else r[2] = true;
+        const bool ok = cap.empty() && w[0] && w[1] && w[2] && w[3] && r[0] && r[1] && r[2];
+        report(ok, std::string("K2 beside a global capture in another thread: an LZW write, an uncompressed write on the legacy default stream, a flipXY zstd write, "
+                   "a tiled write and a flipXY LZW read work") + (haveCk ? ", and a file with zstd checksums read on the CPU, on a non-blocking stream and on "
+                   "the legacy one" : "") + "; the capture is valid",
+               (cap.empty() ? std::string("the capture is valid") : cap) + "; LZW write: " + said(m[0]) + (w[0] ? "" : " (file wrong)") + "; uncompressed: " +
+               said(m[1]) + (w[1] ? "" : " (file wrong)") + "; flipXY zstd: " + said(m[2]) + (w[2] ? "" : " (file wrong)") + "; tiled: " + said(m[3]) +
+               (w[3] ? "" : " (file wrong)") + "; flipXY LZW read: " + said(m[4]) + (r[0] ? "" : " (data wrong)") + "; checksummed: " + said(m[5]) +
+               (r[1] ? "" : " (data wrong)") + ", on the legacy stream: " + said(m[6]) + (r[2] ? "" : " (data wrong)"));
+    }
+    // (K3) a global capture of a blocking stream here; in another thread, a read and a write given the legacy default
+    // stream fail before they queue anything, and a read given a non-blocking stream works
+    {
+        pattern(d);
+        pattern(d2);
+        std::string e1, ew, e2, m1, mw, m2;
+        const std::string cap = capture(capBl, 0, [&](){
+            std::thread t([&](){
+                m1 = readInto(pl, d, nullptr, false, e1);
+                mw = writeFrom(src, "zstd", false, 0, nullptr, ew);
+                m2 = readInto(pl, d2, user, false, e2);
+            });
+            t.join();
+        });
+        auto refused = [&](const std::string &e){
+            return !e.empty() && isGpu(e) && !mayRun(e) && e.find("was given the legacy default stream") != std::string::npos;
+        };
+        const bool ok = cap.empty() && refused(m1) && refused(mw) && m2.empty() && untouched(d) && holds(d2, data);
+        report(ok, "K3 beside a capture of a blocking stream: a read and a write given the legacy default stream fail before they queue anything (" +
+                   m1.substr(0, 70) + "...), a read given a non-blocking stream works; the capture is valid",
+               (cap.empty() ? std::string("the capture is valid") : cap) + "; read on the legacy stream: " + (m1.empty() ? "it worked" : m1) +
+               "; write on it: " + (mw.empty() ? "it worked" : mw) + "; read on a non-blocking stream: " + said(m2) + (untouched(d) ? "" : "; out was written"));
+    }
+    // (K4, K5) a capture here, thread-local and then global, and the calls in this thread: a read and a write given the
+    // capturing stream fail before they queue anything, a read given another stream works, and after the capture a read
+    // on that stream works
+    for(const int mode : {1 /* CU_STREAM_CAPTURE_MODE_THREAD_LOCAL */, 0 /* CU_STREAM_CAPTURE_MODE_GLOBAL */}){
+        const std::string name = mode ? "K4 thread-local" : "K5 global";
+        pattern(d);
+        pattern(d2);
+        std::string e1, ew, e2, e3, m1, mw, m2;
+        const std::string cap = capture(capNb, mode, [&](){
+            m1 = readInto(pz, d, capNb, false, e1);
+            mw = writeFrom(src, "zstd", false, 0, capNb, ew);
+            m2 = readInto(pz, d2, user, false, e2);
+        });
+        auto refused = [&](const std::string &e){
+            return !e.empty() && isGpu(e) && !mayRun(e) && e.find("is being captured into a CUDA graph") != std::string::npos;
+        };
+        const bool keep = untouched(d);
+        const std::string m3 = readInto(pz, d, capNb, false, e3);
+        const bool ok = cap.empty() && refused(m1) && refused(mw) && m2.empty() && keep && holds(d2, data) && m3.empty() && holds(d, data);
+        report(ok, name + " capture in this thread: a read and a write given the capturing stream fail before they queue anything (" + m1.substr(0, 70) +
+                   "...), a read given another stream works; the capture is valid; a read on that stream after it works",
+               (cap.empty() ? std::string("the capture is valid") : cap) + "; read on the capturing stream: " + (m1.empty() ? "it worked" : m1) +
+               "; write on it: " + (mw.empty() ? "it worked" : mw) + "; read on another stream: " + said(m2) + (keep ? "" : "; out was written") +
+               "; read on it after the capture: " + said(m3));
+    }
+    // (K6) gpuTiffRelaxCaptureMode and gpuTiffRestoreCaptureMode, with no capture: relaxed, then the old mode again; -1
+    // changes nothing
+    {
+        auto modeNow = [&](){
+            int m = 2;
+            if(A->cuThreadExchangeStreamCaptureMode(&m)) return -2;
+            int back = m;
+            A->cuThreadExchangeStreamCaptureMode(&back);
+            return m;
+        };
+        const int old = gpuTiffRelaxCaptureMode();
+        const int inside = modeNow();
+        gpuTiffRestoreCaptureMode(old);
+        const int after = modeNow();
+        gpuTiffRestoreCaptureMode(-1);
+        const int still = modeNow();
+        report(old == 0 && inside == 2 && after == 0 && still == 0, "K6 gpuTiffRelaxCaptureMode gives 0 and sets relaxed (2); gpuTiffRestoreCaptureMode sets 0 back; -1 changes nothing",
+               "old " + std::to_string(old) + ", inside " + std::to_string(inside) + ", after " + std::to_string(after) + ", after -1 " + std::to_string(still));
+    }
+    for(CUdeviceptr p : {gbuf, src, srcF, d, d2}) A->cuMemFree(p);
+    for(const std::string &p : {pz, pl, pk, pw}) std::remove(p.c_str());
+}
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
@@ -438,6 +726,12 @@ int main(int argc, char** argv){
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
     const std::string mode = argc > 2 ? argv[2] : "";
+    // (gpuTest <dir> capture: the capture checks only, in a process of their own, before the library's first GPU call)
+    if(mode == "capture"){
+        captureChecks(dir);
+        std::printf("\n%d/%d GPU capture checks passed\n", total - failures, total);
+        return failures ? 1 : 0;
+    }
     const bool onlyDamaged = mode == "damaged";
     std::string nvWhy;
     const bool haveNv = nvcomp(A, &nvWhy) && nvcompRunsHere(A);

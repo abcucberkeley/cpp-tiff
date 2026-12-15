@@ -141,6 +141,17 @@ bool loadDriver(Api &a, std::string &why){
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
     if(ok && !get(lib, a.cuDeviceGetCount, "cuDeviceGetCount")) a.cuDeviceGetCount = nullptr;
     if(ok && !get(lib, a.cuModuleUnload, "cuModuleUnload")) a.cuModuleUnload = nullptr;
+    // (stream capture: optional, see cudaapi.h; a driver without them has nothing to guard against)
+    if(ok){
+        if(!get(lib, a.cuThreadExchangeStreamCaptureMode, "cuThreadExchangeStreamCaptureMode")) a.cuThreadExchangeStreamCaptureMode = nullptr;
+        if(!get(lib, a.cuStreamIsCapturing, "cuStreamIsCapturing")) a.cuStreamIsCapturing = nullptr;
+        if(!get(lib, a.cuStreamBeginCapture, "cuStreamBeginCapture_v2")) a.cuStreamBeginCapture = nullptr;
+        if(!get(lib, a.cuStreamEndCapture, "cuStreamEndCapture")) a.cuStreamEndCapture = nullptr;
+        if(!get(lib, a.cuGraphInstantiate, "cuGraphInstantiateWithFlags")) a.cuGraphInstantiate = nullptr;
+        if(!get(lib, a.cuGraphLaunch, "cuGraphLaunch")) a.cuGraphLaunch = nullptr;
+        if(!get(lib, a.cuGraphExecDestroy, "cuGraphExecDestroy")) a.cuGraphExecDestroy = nullptr;
+        if(!get(lib, a.cuGraphDestroy, "cuGraphDestroy")) a.cuGraphDestroy = nullptr;
+    }
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-tiff needs: it may be too old";
         return false;
@@ -315,12 +326,25 @@ const Api* apiIfLoaded(){
     return result && sameProcess() ? result : nullptr;
 }
 
+CaptureRelaxed::CaptureRelaxed(const Api* api) : a(api) {
+    if(!a || !a->cuThreadExchangeStreamCaptureMode) return;
+    was = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+    set = a->cuThreadExchangeStreamCaptureMode(&was) == 0;
+}
+
+CaptureRelaxed::~CaptureRelaxed(){
+    if(set) a->cuThreadExchangeStreamCaptureMode(&was);
+}
+
 bool nvcomp(const Api* a, std::string* why){
     int st = nvState.load(std::memory_order_acquire);
     if(!st){
         std::lock_guard<std::mutex> g(loadMutex);
         st = nvState.load(std::memory_order_relaxed);
         if(!st && a == &loaded){
+            // (with the thread's capture mode relaxed, see CaptureRelaxed: nvCOMP's start may make calls a capture in
+            // another thread refuses; once a process, on the calling thread or a read's OpenMP worker)
+            const CaptureRelaxed relaxed(&loaded);
             // (into a copy, then into `loaded` field by field: the driver's pointers, which other threads read, stay put)
             Api n = loaded;
             // (CPPTIFF_NVCOMP=0: nvCOMP is not loaded, even where it is installed, as cpp-zarr's CPPZARR_NVCOMP=0; read

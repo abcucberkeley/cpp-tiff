@@ -38,6 +38,11 @@ bool gpuWriteTiffAvailable(std::string &why);
 // unchanged then, and later GPU reads and writes fail at once until that work ends (see gpureadtiff.h). threads: the
 // host threads that compress strips nvCOMP does not (0: the call's threads, as for writeTiffParallelWrapper). A tiled
 // write is copied to the host whole (a copy CPPTIFF_GPU_TIMEOUT does not bound) and written by the CPU writer.
+// CUDA graphs: as for reads (gpureadtiff.h). A write runs beside a stream capture in any thread and leaves it valid;
+// one given a stream that is being captured, or the legacy default stream while a stream that synchronizes with it is
+// being captured, fails before it queues anything ("GPU: GPU write of "<file>": the stream given to this write is being
+// captured into a CUDA graph ...", "... this write was given the legacy default stream ..."), with the capture as it
+// was. A tiled write's copy on stream, waited for, is made after that check, as a read's copy of a file read on the CPU.
 uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
                      const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                      const std::string &compression, const char* mode, const bool flipXY, const uint64_t tileSize,

@@ -62,11 +62,11 @@ done
 # expandTilde is not built on Windows.
 own_api='DummyHandler callThreads folderExists folderExistsPath getDataType getImageSize getImageSizeZ getSampleFormat
          getSamplesPerPixel getTiffInfo gpuReadTiff gpuReadTiffAvailable gpuReadTiffSetNvcompLibrary gpuReleaseTiffBuffers
-         gpuTiffNvcompVersion gpuWriteTiff gpuWriteTiffAvailable imageJImGetZ isImageJIm lzwDecode lzwEncode mkdirPath
-         mkdirRecursive readTiffParallel readTiffParallel2D readTiffParallel2DBak readTiffParallelBak
-         readTiffParallelImageJ readTiffParallelInfo readTiffParallelWrapper readTiffParallelWrapperHelper
-         readTiffParallelWrapperNoXYFlip readTiffParallelWrapperSet setCallThreads tiffOpenPath writeTiffParallel
-         writeTiffParallelHelper writeTiffParallelWrapper writeTiffSingle'
+         gpuTiffNvcompVersion gpuTiffRelaxCaptureMode gpuTiffRestoreCaptureMode gpuWriteTiff gpuWriteTiffAvailable
+         imageJImGetZ isImageJIm lzwDecode lzwEncode mkdirPath mkdirRecursive readTiffParallel readTiffParallel2D
+         readTiffParallel2DBak readTiffParallelBak readTiffParallelImageJ readTiffParallelInfo readTiffParallelWrapper
+         readTiffParallelWrapperHelper readTiffParallelWrapperNoXYFlip readTiffParallelWrapperSet setCallThreads
+         tiffOpenPath writeTiffParallel writeTiffParallelHelper writeTiffParallelWrapper writeTiffSingle'
 [ "$kind" = pe ] || own_api="$own_api expandTilde"
 [ -f "$lib" ] || { echo "no library at $lib"; exit 1; }
 bad=0

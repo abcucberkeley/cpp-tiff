@@ -589,11 +589,37 @@ std::string timeoutText(const char* what, double timeout){
            "nvCOMP hang)";
 }
 
-std::string unconfirmedText(const char* what, const std::string &cudaError){
+std::string unconfirmedText(const char* what, const std::string &cudaError, const bool work){
     const bool read = !std::strcmp(what, "read");
+    if(!work)
+        return std::string("could not confirm that the streams of this ")+what+" are idle ("+cudaError+"); it had queued no GPU work, so "
+               "nothing of it "+(read ? "writes into out" : "reads the data")+" (the "+what+"'s GPU buffers are set aside, and GPU reads "
+               "and writes fail until those streams answer)";
     return std::string("could not confirm that the GPU finished this ")+what+" ("+cudaError+"); its work may still "+
            (read ? "write into out" : "read the data")+" (keep "+(read ? "out" : "the data")+" alive and do not reuse it; the "+
            what+"'s GPU buffers are set aside, and GPU reads and writes fail until that work ends)";
+}
+
+std::string capturingStreamText(const char* what, const bool invalidated){
+    return std::string("the stream given to this ")+what+" is being captured into a CUDA graph (cuStreamBeginCapture, torch.cuda.graph, "
+           "CuPy's begin_capture)"+(invalidated ? ", a capture that an earlier error has invalidated" : "")+": a GPU "+what+
+           " runs at once and cannot be captured. Nothing was queued, and the capture is as it was: give the "+what+
+           " a stream that is not being captured, or call it once the capture has ended";
+}
+
+std::string legacyCaptureText(const char* what){
+    return std::string("this ")+what+" was given the legacy default stream (or none), which CUDA lets nobody use while a stream that "
+           "is not non-blocking is being captured into a CUDA graph in the same context (CuPy's Stream() is such a stream; "
+           "PyTorch's streams are non-blocking). Nothing was queued, and the capture is as it was: give the "+what+
+           " a non-blocking stream of your own, capture on a non-blocking stream, or call it once the capture has ended";
+}
+
+void checkCallerStream(const Api* a, CUstream stream, const char* what){
+    if(!a->cuStreamIsCapturing) return;
+    int status = 0;
+    const CUresult r = a->cuStreamIsCapturing(stream, &status);
+    if(r == 906 /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */) throw GpuFail(legacyCaptureText(what));
+    if(!r && status != 0 /* CU_STREAM_CAPTURE_STATUS_NONE */) throw GpuFail(capturingStreamText(what, status == 2));
 }
 
 std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost, const char* what){
@@ -677,13 +703,27 @@ double gpuTimeout(double dflt){
     return v;
 }
 
-void* streamForHandOff(void* stream){
+void* streamForHandOff(void* stream, const char* what){
     if(stream != (void*)2) return stream;
     std::string why;
     const Api* a = api(&why);
     if(!a) throw GpuFail("GPU work cannot run here: "+why);
+    // (the wait with the thread's capture mode relaxed, beside a capture in another thread; refused while that per-thread
+    // stream itself is captured, which the wait would invalidate)
+    const CaptureRelaxed relaxed(a);
     CUcontext cur = nullptr;
-    if(!a->cuCtxGetCurrent(&cur) && cur) ck(a, a->cuStreamSynchronize((CUstream)2), "cuStreamSynchronize (the per-thread default stream)");
+    if(!a->cuCtxGetCurrent(&cur) && cur){
+        // (said with where the call goes: in a child made by fork() it runs on the child's thread for parallel regions,
+        // after the legacy default stream)
+        try{ checkCallerStream(a, (CUstream)2, what); }
+        catch(const GpuFail &e){
+            std::string m = e.what();
+            m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
+            throw GpuFail(m+" (it was given the per-thread default stream in a child made by fork(), where it runs on another thread, "
+                          "after the legacy default stream, once that per-thread stream's work is done)");
+        }
+        ck(a, a->cuStreamSynchronize((CUstream)2), "cuStreamSynchronize (the per-thread default stream)");
+    }
     return nullptr;
 }
 

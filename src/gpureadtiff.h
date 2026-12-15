@@ -58,7 +58,8 @@
 // 7.0, a child made by fork() after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, the
 // kernels not loading, nvCOMP failing to run, the call's GPU work not finished within CPPTIFF_GPU_TIMEOUT or a wait for
 // it that ended in a CUDA error ("its work may still write into out"; a write's "... read the data"), the work of an
-// earlier call that timed out still running, and CPPTIFF_GPU_STRICT=1 without a usable nvCOMP. The rest of the message
+// earlier call that timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP, and a stream that cannot be
+// followed beside a CUDA graph capture (see gpuReadTiff). The rest of the message
 // is as before. Errors about the data (a damaged strip, a file that cannot be read) and the arguments do not have it,
 // but damaged data that makes nvCOMP fail with a CUDA error or hang comes back as such a failure. Python raises
 // cpptiff.GpuError for these, MATLAB's GPU functions the error tiff:gpuError.
@@ -99,6 +100,16 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // buffers went with it and makes new ones: nothing is to be freed then.
 void gpuReleaseTiffBuffers();
 
+// For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's
+// CuPy arrays, and copies data the writer cannot take as it is): gpuTiffRelaxCaptureMode sets the calling thread's CUDA
+// stream capture mode to relaxed, as GPU reads and writes do around their own CUDA calls (see "CUDA graphs" at
+// gpuReadTiff), and returns the mode the thread had, which gpuTiffRestoreCaptureMode sets back; -1, which
+// gpuTiffRestoreCaptureMode ignores, when nothing was changed (no driver that works, which this loads and starts as
+// gpuReadTiffAvailable does, so that a child made by fork() after it cannot use CUDA; a driver without capture modes;
+// a child made by fork() after the parent used CUDA).
+int gpuTiffRelaxCaptureMode();
+void gpuTiffRestoreCaptureMode(int mode);
+
 // One file to read: its slices (all of them, or zRange: {first} or {first, end}, as for
 // readTiffParallelInfo) and the GPU memory they go to, every read's in one CUDA context (the device's
 // primary context for memory that CUDA runtime users such as PyTorch, CuPy and MATLAB allocate)
@@ -127,6 +138,28 @@ struct GpuTiffRead {
 // threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
 // GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.
+// CUDA graphs: reads and writes run beside stream captures (cuStreamBeginCapture, torch.cuda.graph, CuPy's
+// begin_capture) and leave them valid. While a stream is captured in global mode, CUDA's default and PyTorch's, the
+// driver refuses the process's other threads the calls it holds potentially unsafe beside a capture (cuMemAlloc,
+// cuMemFree, cuMemHostAlloc, cuMemFreeHost, cuEventQuery, cuEventSynchronize, cuStreamQuery, cuStreamSynchronize: each
+// fails with CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and the capture is invalidated), and a thread whose own capture is
+// open in global or thread-local mode is refused them too. The library makes its CUDA calls with the calling thread's
+// capture mode set to relaxed (cuThreadExchangeStreamCaptureMode), which lifts that, and sets the thread's mode back
+// before it returns; so do gpuReleaseTiffBuffers, gpuReadTiffAvailable and gpuTiffNvcompVersion. Its work is on its own
+// streams, and none of it becomes part of a graph: a call made while its own thread captures runs at once as well.
+// Two things CUDA forbids in every mode make a read or write fail before it queues or allocates anything, with the
+// capture left as it was and an error that does not say that work may still run: stream is being captured ("the
+// stream given to this read is being captured into a CUDA graph ..."; its event there would join the library's
+// streams to the capture), or stream is the legacy default stream while a stream that synchronizes with it (one not
+// made with CU_STREAM_NON_BLOCKING, a per-thread default stream among them) is being captured in the context ("this
+// read was given the legacy default stream (or none), which CUDA lets nobody use while ..."): give the call a
+// non-blocking stream that is not being captured, or make it once the capture has ended. That is checked as the call
+// starts: a capture begun on such a stream during a read can still be invalidated by the copy on stream of a file read
+// on the CPU, and the read then fails. (Measured with NVIDIA's driver 580: tests/gputest.cpp has the cases.) An error
+// that says "could not confirm that the streams of this read are idle (...); it had queued no GPU work, so nothing of
+// it writes into out" is a wait that failed before the read had queued work of its own: its buffers are set aside as
+// after a timeout, and out is not written to. (The Python wrapper also refuses a call whose default stream, the current
+// stream of out's or the data's library, is being captured, before it copies, waits for or queues anything: README.md.)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
 

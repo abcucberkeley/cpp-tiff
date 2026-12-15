@@ -156,7 +156,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     if(comp != "none" && cpptiff_fork::needRegionThreadFor(std::max(2, threadsGiven > 0 ? threadsGiven : omp_get_max_threads()))){
         uint8_t r = 1;
         try{
-            void* const s = streamForHandOff(stream);
+            void* const s = streamForHandOff(stream, "write");
             std::string why;
             if(!cpptiff_fork::onRegionThread([&]{
                    r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
@@ -185,6 +185,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     }
     // (under way until it returns: see freeOrKeep and releaseBuffers)
     const CallInFlight inFlight;
+    // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it valid:
+    // see CaptureRelaxed; made before finish below, so that it outlives both its calls)
+    const CaptureRelaxed relaxed(a);
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     const CUstream s = (CUstream)stream;
     const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
@@ -265,7 +268,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             sl = nullptr;
         }
         if(setAsideN && lostWhy.empty()){
-            try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("write", "a CUDA error"); }
+            try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("write", "a CUDA error", queuedW[0] || queuedW[1]); }
             catch(...){}
         }
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
@@ -281,6 +284,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         requireGpuMemory(a, data, "the data");
         const CUcontext ctx = memoryContext(a, data);
         CtxScope scope(a, ctx);
+        // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
+        // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
+        checkCallerStream(a, s, "write");
         // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
         // allocates, frees or queues anything, which could wait for that work; it queued nothing)
         Ctx &c = context(a, ctx);

@@ -73,6 +73,18 @@ struct Api {
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
     CUresult (*cuDeviceGetCount)(int*);              // (null when the driver lacks it)
     CUresult (*cuModuleUnload)(CUmodule);            // (null when the driver lacks it)
+    // Stream capture (CUDA graphs; null when the driver lacks them): the calling thread's capture mode exchanged (see
+    // CaptureRelaxed), and whether a stream is being captured (see checkCallerStream in gpucommon.h)
+    CUresult (*cuThreadExchangeStreamCaptureMode)(int*) = nullptr;
+    CUresult (*cuStreamIsCapturing)(CUstream, int*) = nullptr;
+    // (for tests; null when the driver lacks them: a capture begun in a mode and ended, its graph instantiated,
+    // launched and destroyed)
+    CUresult (*cuStreamBeginCapture)(CUstream, int) = nullptr;
+    CUresult (*cuStreamEndCapture)(CUstream, void**) = nullptr;
+    CUresult (*cuGraphInstantiate)(void**, void*, unsigned long long) = nullptr;
+    CUresult (*cuGraphLaunch)(void*, CUstream) = nullptr;
+    CUresult (*cuGraphExecDestroy)(void*) = nullptr;
+    CUresult (*cuGraphDestroy)(void*) = nullptr;
     // nvCOMP, per codec (null for one the loaded nvCOMP does not have)
     int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
                                     void* const*, NvcompOpts, int*, void*);
@@ -95,6 +107,29 @@ struct Api {
     // (the driver's CUDA version, cuDriverGetVersion's: 12080 for CUDA 12.8; 0 when it did not say)
     int driverVersion = 0;
     std::string nvcompPath, nvcompVersion;
+};
+
+// The calling thread's stream capture mode set to relaxed (CU_STREAM_CAPTURE_MODE_RELAXED) for the life of the object,
+// and set back after it: every thread of the library that makes CUDA calls has one around them (GPU reads and writes,
+// on the calling thread or, in a child made by fork(), on the thread they are handed to, and the wait for the
+// per-thread default stream before that hand-off; gpuReleaseTiffBuffers, gpuReadTiffAvailable, gpuTiffNvcompVersion;
+// nvCOMP's first load, on whichever thread asks first). While another thread captures a stream into a CUDA graph in
+// global mode, which is CUDA's default and PyTorch's (torch.cuda.graph), a thread in the default mode is refused the
+// calls the driver holds potentially unsafe beside a capture (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED from cuMemAlloc,
+// cuMemFree, cuMemHostAlloc, cuMemFreeHost, cuEventQuery, cuEventSynchronize, cuStreamQuery, cuStreamSynchronize),
+// and each refusal invalidates that capture; a thread whose own capture is open is refused them too (global and
+// thread-local modes). In relaxed mode they run: the library's work is on streams of its own, which nobody captures,
+// and none of it belongs in the caller's graph. What CUDA forbids in every mode is checked for before anything is
+// queued (checkCallerStream in gpucommon.h). (A null, or a driver without the function: nothing is changed.)
+struct CaptureRelaxed {
+    explicit CaptureRelaxed(const Api* api);
+    ~CaptureRelaxed();
+    CaptureRelaxed(const CaptureRelaxed&) = delete;
+    CaptureRelaxed& operator=(const CaptureRelaxed&) = delete;
+private:
+    const Api* a;
+    int was = 0;
+    bool set = false;
 };
 
 // The loaded driver API, or nullptr with the reason in why (no NVIDIA driver, or a child made by fork() after

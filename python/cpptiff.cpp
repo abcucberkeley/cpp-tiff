@@ -462,6 +462,12 @@ PYBIND11_MODULE(cpptiff, m) {
 	          gpuReleaseTiffBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
+	m.def("pybind11_gpu_relax_capture_mode", &gpuTiffRelaxCaptureMode,
+	      "Set the calling thread's CUDA stream capture mode to relaxed; returns the mode it had, or -1 when nothing was changed");
+
+	m.def("pybind11_gpu_restore_capture_mode", &gpuTiffRestoreCaptureMode, pybind11::arg("mode"),
+	      "Set the calling thread's CUDA stream capture mode back to what pybind11_gpu_relax_capture_mode returned");
+
 	m.def("pybind11_default_threads", &callThreads,
 	      "The threads a call uses by default from the calling thread (OMP_NUM_THREADS, or every CPU)");
 }
