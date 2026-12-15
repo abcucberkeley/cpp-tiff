@@ -1517,11 +1517,20 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         import subprocess
         fork_dir = tempfile.mkdtemp()
         code = """
-import json, os, signal, sys, warnings
+import json, os, signal, sys, time, warnings
 import numpy as np, cpptiff
 d = sys.argv[1]
 def threads():
     return len(os.listdir('/proc/self/task')) if sys.platform.startswith('linux') else 0
+def settled(want):
+    # (the count once it is want, or after 2 s: a thread a call joined just before it returned, as the writer's
+    # std::async thread, can still be listed in /proc/self/task for a moment, since pthread_join returns once the
+    # kernel has cleared the thread's id, before the thread is taken off the process's list)
+    c, t0 = threads(), time.monotonic()
+    while want is not None and c != want and time.monotonic() - t0 < 2:
+        time.sleep(0.001)
+        c = threads()
+    return c
 a = (np.random.default_rng(5).random((24, 200, 180)) * 50000).astype(np.uint16)
 src = os.path.join(d, 'src.tif')
 cpptiff.write_tiff(src, a, compression='lzw', num_threads=1)
@@ -1531,8 +1540,14 @@ res['cpus'] = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') e
 if sys.platform.startswith('linux'):
     res['runtimes'] = sorted({os.path.basename(l.split()[-1]) for l in open('/proc/self/maps')
                               if 'omp' in os.path.basename(l.split()[-1]) and '.so' in l})
+# (the threads expected after the write and after the read, as the parent checks them: only with GCC's OpenMP alone)
+gomp = sys.platform.startswith('linux') and bool(res['runtimes']) and all('gomp' in r for r in res['runtimes'])
 for n in (1, 4, None):
     kw = {} if n is None else {'num_threads': n}
+    k = n or int(os.environ.get('OMP_NUM_THREADS', '1'))
+    producers = max(1, k - 1) if k >= res['cpus'] else k
+    want_write = (1 if k == 1 else 1 + producers) if gomp else None
+    want_read = ((2 if os.environ.get('CPPTIFF_FORK_DIRECT') == '0' else 1) if k == 1 else 1 + k) if gomp else None
     r, wr = os.pipe()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
@@ -1545,9 +1560,9 @@ for n in (1, 4, None):
             start = threads()
             w = os.path.join(d, 'child.tif')
             cpptiff.write_tiff(w, a, compression='zstd', **kw)
-            after_write = threads()
+            after_write = settled(want_write)
             b = cpptiff.read_tiff(w, **kw)
-            after_read = threads()
+            after_read = settled(want_read)
             good = np.array_equal(a, b) and np.array_equal(cpptiff.read_tiff(w, 5, **kw), a[5])
             cpptiff.write_tiff(w, a, compression='none', **kw)
             good = good and np.array_equal(cpptiff.read_tiff(w, **kw), a)
