@@ -124,7 +124,8 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
   `maxNumCompThreads` and ignores `OMP_NUM_THREADS`; on macOS and Windows it is the reverse.
 - Python calls release the GIL and run at once from several threads. Forked children (multiprocessing, PyTorch
   DataLoader) work: import `cpptiff` before forking; give each thread or worker a share of the CPUs (`num_threads`).
-- GPU calls keep GPU and pinned buffers (several GB after big zstd writes); `gpu_release_buffers()` frees them.
+- GPU calls keep GPU and pinned buffers (several GB after big zstd writes); `gpu_release_buffers()` frees them. Calls
+  that allocate (the first, a bigger file, after a release) can wait seconds beside big GPU frees elsewhere: `README.md`.
 
 ### Limits and pitfalls
 
@@ -201,7 +202,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpuwarm*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |

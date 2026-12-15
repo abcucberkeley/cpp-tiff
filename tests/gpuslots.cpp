@@ -230,6 +230,7 @@ int main(){
         Slot &sl = takeSlot(c3);
         sl.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY: its work still runs)
         setAside(&d, c3, sl);
+        c3.freeKnown = (uint64_t)5 << 30;   // (the free memory it kept)
         const bool counted1 = lostSlotCount() == 1 && c3.lostCount.load() == 1;
         sentinelIdNow = 78;   // (the sentinel's buffer is another: the context was reset)
         loads = 0;
@@ -237,6 +238,7 @@ int main(){
         try{ fresh = &context(&d, (CUcontext)(uintptr_t)0x300); } catch(const Fail&){}
         check(counted1 && fresh && fresh != &c3 && c3.stale && sl.dead && !sl.lost && c3.lostCount.load() == 0 &&
               lostSlotCount() == 0 && loads == 1, "a context found reset: its set-aside slot dead, the process's and the context's counts 0, a new context set up");
+        check(fresh && freeMemoryKnown(*fresh) == 0, "the context set up after a reset keeps no free memory: its first call asks");
         // (a driver that cannot tell a buffer's ID: the sentinel freed, after the contexts' lock, in a setup that works and
         // in one that fails)
         noIds = probeLock = true;
@@ -252,6 +254,15 @@ int main(){
               "a driver without buffer IDs: no sentinel; its allocation kept for the context's life where the setup works, freed after the "
               "contexts' lock where it fails (" + std::to_string(frees) + " frees, " + std::to_string(freedFree.load()) + " with the lock free)");
         check(f7, "that setup failed (kernels out of memory)");
+        // (releaseBuffers forgets the free memory of each context it frees: their next calls ask)
+        d.cuCtxPushCurrent = +[](CUcontext) -> CUresult { return 0; };
+        d.cuCtxPopCurrent = +[](CUcontext* c) -> CUresult { if(c) *c = nullptr; return 0; };
+        d.cuMemGetInfo = +[](size_t* f, size_t* t) -> CUresult { *f = (size_t)3 << 30; *t = (size_t)8 << 30; return 0; };
+        Ctx* c8 = nullptr;
+        try{ c8 = &context(&d, (CUcontext)(uintptr_t)0x800); } catch(const Fail&){}
+        const bool had = c8 && askFreeMemory(&d, *c8) == (uint64_t)3 << 30 && freeMemoryKnown(*c8) == (uint64_t)3 << 30;
+        releaseBuffers(&d);
+        check(had && freeMemoryKnown(*c8) == 0, "releaseBuffers forgets the free memory a context kept");
     }
     // The pinned buffers a read decoded on the host lets go as it ends alone (freeOrKeep with trimPinned): those of idle
     // slots that a part decoding on the host grew, above half of CPPTIFF_GPU_KEEP_MB's cap (64 MiB here) and above
@@ -448,6 +459,164 @@ int main(){
         check(isGpuText(e0) && !saysWorkMayRun(e0) && e0.find(": The file x could not be read") != std::string::npos,
               "gpuCallError with that text: a GPU error, the error kept after it, work not said to run (" + e0.substr(0, 60) + "...)");
         check(saysWorkMayRun(r1) && isGpuText(e1) && saysWorkMayRun(e1), "unconfirmedText with work, and gpuCallError with it: work may still run");
+    }
+    // When a call's end asks the free memory again (freeOrKeep's changed, a stand-in cuMemGetInfo, the order of the frees
+    // and the query logged): a call that allocated and frees nothing asks once and keeps the answer; one that neither
+    // allocated nor frees anything asks nothing; one that frees asks once, after its frees; one that allocated while
+    // another call is under way (its buffers kept for later) still asks once, and the call that ends alone and frees them
+    // asks after its frees; one that allocated while a slot is set aside asks nothing and forgets the figure. (The
+    // checks above, whose tables have no cuMemGetInfo, pass as before.)
+    {
+        static std::string order;
+        static size_t freeNow = 0;
+        Api t{};
+        t.cuStreamQuery = query;
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { order += 'd'; return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { order += 'h'; return 0; };
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { order += 'q'; *f = freeNow; *tot = (size_t)16 << 30; return 0; };
+        Ctx c;
+        std::vector<uint64_t> dev, host;
+        freeNow = (size_t)7 << 30;
+        freeOrKeep(&t, c, dev, host, false, 0, true);
+        check(order == "q" && freeMemoryKnown(c) == (uint64_t)7 << 30, "a call that allocated and frees nothing asks once as it ends, and keeps the answer (" + order + ")");
+        order.clear();
+        freeNow = (size_t)6 << 30;
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(order.empty() && freeMemoryKnown(c) == (uint64_t)7 << 30, "a call that neither allocated nor frees anything asks nothing (" + order + ")");
+        dev = {0x9000};
+        host = {0x20000};
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(order == "dhq" && freeMemoryKnown(c) == (uint64_t)6 << 30, "a call that frees asks once, after its frees (" + order + ")");
+        order.clear();
+        {
+            CallInFlight other, self;
+            dev = {0x9100};
+            freeOrKeep(&t, c, dev, host, false, 0, true);
+            check(order == "q" && c.laterDev.size() == 1, "a call that allocated while another is under way keeps its buffers for later and asks once (" + order + ")");
+        }
+        order.clear();
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(order == "dq" && c.laterDev.empty(), "the call that then ends alone frees them and asks after its frees (" + order + ")");
+        Ctx elsewhere;
+        elsewhere.slots.emplace_back(new Slot());
+        Slot &sl = *elsewhere.slots.back();
+        sl.stream = streamAnswering(600);
+        sl.busy = true;
+        setAside(&t, elsewhere, sl);
+        order.clear();
+        dev = {0x9200};
+        freeOrKeep(&t, c, dev, host, false, 0, true);
+        check(order.empty() && freeMemoryKnown(c) == 0 && lostSlotCount() == 1 && c.laterDev.size() == 1,
+              "a call that allocated while a slot is set aside asks nothing and forgets the figure (" + order + ")");
+        sl.stream = streamAnswering(0);
+        lostWorkPendingLocked(&t, elsewhere);
+        c.laterDev.clear();
+        check(lostSlotCount() == 0, "(that slot back to use)");
+    }
+    // growDeviceLater and growPinnedLater say whether they allocated; growDeviceLater given failed keeps a failed
+    // cuMemAlloc's error there, throwing nothing (the buffer then 0, the old one for later), and throws GpuFail without it
+    {
+        static CUresult allocResult = 0;
+        static int allocs = 0;
+        Api t{};
+        t.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { allocs++; if(allocResult) return allocResult; *p = 0xA000; return 0; };
+        t.cuMemHostAlloc = +[](void** p, size_t, unsigned) -> CUresult { *p = (void*)(uintptr_t)0xB000; return 0; };
+        const size_t mb = (size_t)1 << 20;
+        CUdeviceptr p = 0x7000;
+        size_t have = 4*mb;
+        std::vector<uint64_t> later;
+        const bool g0 = growDeviceLater(&t, p, have, 2*mb, later);
+        const bool g1 = growDeviceLater(&t, p, have, 8*mb, later);
+        uint8_t* hp = nullptr;
+        size_t hhave = 0;
+        std::vector<uint64_t> hlater;
+        const bool h1 = growPinnedLater(&t, hp, hhave, mb, hlater), h0 = growPinnedLater(&t, hp, hhave, mb, hlater);
+        check(!g0 && g1 && p == 0xA000 && have == 10*mb && later.size() == 1 && later[0] == 0x7000 && allocs == 1 && h1 && !h0,
+              "growDeviceLater and growPinnedLater return false for a buffer big enough, true when they allocated");
+        allocResult = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
+        bool threw = false;
+        try{ growDeviceLater(&t, p, have, 64*mb, later); } catch(const GpuFail&){ threw = true; }
+        check(threw && p == 0 && have == 0 && later.size() == 2, "growDeviceLater without failed: a failed cuMemAlloc throws GpuFail");
+        p = 0x7100;
+        have = 4*mb;
+        later.clear();
+        CUresult r = 0;
+        bool grew = false;
+        threw = false;
+        try{ grew = growDeviceLater(&t, p, have, 64*mb, later, &r); } catch(...){ threw = true; }
+        check(!threw && grew && r == 2 && p == 0 && have == 0 && later.size() == 1 && later[0] == 0x7100,
+              "growDeviceLater with failed: the error kept (2), nothing thrown, the buffer 0 and the old one for later");
+        allocResult = 0;
+    }
+    // The parts' limits (readPartLimit, writePartLimit) against 1.9.1's expressions, typed out here, over a grid of
+    // multiprocessors, unit or strip sizes and free memory (0: none known)
+    {
+        const uint64_t K = 1024, M = K*K, G = K*M;
+        auto read191 = [](uint64_t codecBytes, uint64_t codecUnits, int sms, uint64_t freeMem){
+            uint64_t partMax = (uint64_t)256 << 20;
+            if(codecUnits) partMax = std::max<uint64_t>(partMax, 4*(uint64_t)std::max(1, sms)*(codecBytes/codecUnits));
+            partMax = std::min<uint64_t>(partMax, (uint64_t)1 << 30);
+            if(freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/8, (uint64_t)64 << 20));
+            return partMax;
+        };
+        auto write191 = [](bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem){
+            uint64_t partMax = (uint64_t)256 << 20;
+            if(onGpu) partMax = std::min<uint64_t>((uint64_t)2 << 30, std::max<uint64_t>(partMax, 6*(uint64_t)std::max(1, sms)*maxStrip));
+            if(freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/24, (uint64_t)16 << 20));
+            return partMax;
+        };
+        int n = 0, bad = 0;
+        for(int sms : {0, 1, 80, 108, 148})
+            for(uint64_t unit : {(uint64_t)0, 64*K, 2*M, 64*M})
+                for(uint64_t fr : {(uint64_t)0, 100*M, 512*M - 1, 512*M, 2*G, 8*G, 11*G + G/2, 80*G}){
+                    for(uint64_t units : {(uint64_t)0, (uint64_t)1, (uint64_t)7, (uint64_t)1000}){
+                        n++;
+                        if(readPartLimit(unit*units, units, sms, fr) != read191(unit*units, units, sms, fr)) bad++;
+                    }
+                    for(bool onGpu : {false, true}){
+                        n++;
+                        if(writePartLimit(onGpu, sms, unit, fr) != write191(onGpu, sms, unit, fr)) bad++;
+                    }
+                }
+        check(bad == 0, "the parts' limits equal 1.9.1's expressions (" + std::to_string(n - bad) + " of " + std::to_string(n) + " cases)");
+        check(readPartLimit(0, 0, 80, 1*G) == 128*M && writePartLimit(false, 80, 512*K, 3*G) == 128*M &&
+              writePartLimit(true, 108, 512*K, 0) == 324*M && readPartLimit(0, 0, 80, 100*M) == 64*M,
+              "the parts' limits: a read with 1 GiB free 128 MiB, a write with 3 GiB free 128 MiB, a zstd write of 512 KiB strips on 108 "
+              "multiprocessors 324 MiB, a read with 100 MiB free 64 MiB");
+    }
+    // The free memory a context keeps (askFreeMemory, a stand-in cuMemGetInfo): none in a new context; asked, kept and
+    // counted; read without a query; a driver error, a free figure of 0 and a table without the function give 0, keep
+    // nothing and are counted; forgotten
+    {
+        static int infoCalls = 0;
+        static CUresult infoResult = 0;
+        static size_t infoFree = 0;
+        Api t{};
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { infoCalls++; *f = infoFree; *tot = (size_t)16 << 30; return infoResult; };
+        Ctx c;
+        const uint64_t q0 = freeMemoryAsked();
+        check(freeMemoryKnown(c) == 0, "a new context keeps no free memory");
+        infoFree = (size_t)5 << 30;
+        const uint64_t got = askFreeMemory(&t, c);
+        check(got == (uint64_t)5 << 30 && freeMemoryKnown(c) == got && infoCalls == 1 && freeMemoryAsked() == q0 + 1,
+              "askFreeMemory asks the driver once, keeps the figure and counts the query");
+        const uint64_t again = freeMemoryKnown(c);
+        check(again == got && infoCalls == 1 && freeMemoryAsked() == q0 + 1, "freeMemoryKnown asks nothing");
+        infoResult = 1;
+        const uint64_t e = askFreeMemory(&t, c);
+        check(e == 0 && freeMemoryKnown(c) == 0 && infoCalls == 2 && freeMemoryAsked() == q0 + 2,
+              "a query that fails gives 0, keeps nothing, and is counted");
+        infoResult = 0;
+        infoFree = 0;
+        const uint64_t z = askFreeMemory(&t, c);
+        check(z == 0 && freeMemoryKnown(c) == 0 && infoCalls == 3 && freeMemoryAsked() == q0 + 3, "a free figure of 0 keeps nothing");
+        Api none{};
+        const uint64_t nn = askFreeMemory(&none, c);
+        check(nn == 0 && freeMemoryKnown(c) == 0 && freeMemoryAsked() == q0 + 4, "a table without cuMemGetInfo gives 0, keeps nothing, and is counted");
+        infoFree = (size_t)3 << 30;
+        askFreeMemory(&t, c);
+        forgetFreeMemory(c);
+        check(freeMemoryKnown(c) == 0 && freeMemoryAsked() == q0 + 5, "forgetFreeMemory forgets the figure, asking nothing");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

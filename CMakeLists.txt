@@ -431,6 +431,19 @@ if(BUILD_TESTS)
         target_link_libraries(gpuLostTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpulost)
         add_test(NAME gpulost COMMAND gpuLostTest ${CMAKE_CURRENT_BINARY_DIR}/gpulost)
+        # GPU reads and writes whose kept buffers are big enough ask the driver for no free memory, and calls that
+        # allocate size their parts as 1.9.1 did (tests/gpuwarm.cpp: the driver's control calls counted by the test's own
+        # ioctl, which the executable exports, and by the library's profile line; skipped without a GPU); keep0: a read
+        # decoded on the host under CPPTIFF_GPU_KEEP_MB=0 pins its staging anew each call
+        add_executable(gpuWarmTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuwarm.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
+        set_target_properties(gpuWarmTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON ENABLE_EXPORTS ON)
+        target_include_directories(gpuWarmTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+        target_link_libraries(gpuWarmTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpuwarm)
+        add_test(NAME gpuwarm COMMAND gpuWarmTest ${CMAKE_CURRENT_BINARY_DIR}/gpuwarm)
+        add_test(NAME gpuwarm_keep0 COMMAND gpuWarmTest ${CMAKE_CURRENT_BINARY_DIR}/gpuwarm keep0)
+        set_tests_properties(gpuwarm_keep0 PROPERTIES ENVIRONMENT "CPPTIFF_GPU_KEEP_MB=0;CPPTIFF_NVCOMP=0")
+        set_tests_properties(gpuwarm gpuwarm_keep0 PROPERTIES RUN_SERIAL TRUE)
         foreach(m refused fallback note off device)
             add_test(NAME nvcomp_${m} COMMAND nvcompLoadTest ${m} $<TARGET_FILE:fakeNvcomp4> ${CMAKE_CURRENT_BINARY_DIR})
         endforeach()

@@ -17,11 +17,12 @@
 // Supported on Linux for now. Environment variables: CPPTIFF_GPU_WRITE_PART_MB (a write goes to the GPU in
 // parts of at most this many MB of its data, so that writing one part overlaps the GPU's work on the next
 // and the write's own buffers stay small; by default 256, and for zstd about 6 strips for each of the GPU's
-// multiprocessors, up to 2 GB, so that nvCOMP has enough of them at once); CPPTIFF_GPU_PROFILE (each write
-// prints where its time went to stderr); CPPTIFF_GPU_TIMEOUT (as for reads); CPPTIFF_GPU_WRITE_HOST=1 (for
-// tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (a write whose zstd strips would be
-// compressed on the host for want of nvCOMP fails instead; writes on the host for other reasons, such as tiles,
-// still go); CPPTIFF_NVCOMP=0 (as for reads).
+// multiprocessors, up to 2 GB, so that nvCOMP has enough of them at once, and at most a 24th of the GPU's free memory
+// as the library last asked it, as for reads (gpureadtiff.h)); CPPTIFF_GPU_PROFILE (each write prints where its time
+// went to stderr, the limit, that free memory and the process's queries); CPPTIFF_GPU_TIMEOUT (as for reads);
+// CPPTIFF_GPU_WRITE_HOST=1 (for tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (a
+// write whose zstd strips would be compressed on the host for want of nvCOMP fails instead; writes on the host for
+// other reasons, such as tiles, still go); CPPTIFF_NVCOMP=0 (as for reads).
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

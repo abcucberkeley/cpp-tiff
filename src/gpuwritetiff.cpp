@@ -40,14 +40,16 @@ double secondsSince(std::chrono::steady_clock::time_point t0){
 
 // GPU memory of at least need bytes in p (have of them), allocated as asked (growDeviceLater adds a quarter): a write's
 // shared buffers are sized once for its biggest part. The buffer it outgrew goes to later (see freeOrKeep).
-void ensureDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later){
-    if(need <= have) return;
+// Returns whether it allocated.
+bool ensureDevice(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later){
+    if(need <= have) return false;
     if(p) later.push_back((uint64_t)p);
     p = 0;
     have = 0;
     const size_t n = (size_t)alignUp(std::max<size_t>(need, 1), (uint64_t)2 << 20);
     ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
     have = n;
+    return true;
 }
 
 // The writer failed: its message (writerWhy, which the writer's thread sets) is read once that thread has ended
@@ -225,6 +227,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     int setAsideN = 0;   // (slots set aside as the write ended, for its error)
     bool lostW[2] = {false, false}, queuedW[2] = {false, false};
     std::vector<uint64_t> laterDev, laterHost;
+    // (whether the write allocated: it did not fit, or a buffer grew after all; it then asks the free memory again as it
+    // ends, see freeOrKeep)
+    bool memChanged = false;
     auto finish = [&](bool afterError){
         if(writer.valid()) writer.wait();
         if(!cx) return;
@@ -273,12 +278,15 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         }
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         if(tookSlots || !laterDev.empty() || !laterHost.empty()){
-            try{ freeOrKeep(a, *cx, laterDev, laterHost); }
+            try{ freeOrKeep(a, *cx, laterDev, laterHost, false, 0, memChanged); }
             catch(...){}
         }
     };
     size_t nParts = 0;
     uint64_t gpuBytes = 0, pinnedBytes = 0;   // (the slots' buffers, for CPPTIFF_GPU_PROFILE)
+    // (for CPPTIFF_GPU_PROFILE: the parts' limit, the free memory it took and how that was had)
+    uint64_t partLimit = 0, freeUsed = 0;
+    const char* freeHow = "not asked";
     How how = AsTheyAre;
     try{
         requireGpuMemory(a, data, "the data");
@@ -361,19 +369,18 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // A100 0.51, 0.54 and 0.60 times. Other parts are 256 MB (LZW was as fast in parts of 1 GB). A part is at most
         // a 24th of the GPU's free memory, as a write takes four to five times a part there (the strips gathered,
         // nvCOMP's output and its temporary memory, about twice the part, and two parts' output packed): under a fifth
-        // of it. CPPTIFF_GPU_WRITE_PART_MB sets the size instead.
-        uint64_t partMax = (uint64_t)256 << 20;
-        if(how == OnGpu)
-            partMax = std::min<uint64_t>((uint64_t)2 << 30, std::max<uint64_t>(partMax, 6*(uint64_t)std::max(1, c.sms)*maxStrip));
-        if(std::getenv("CPPTIFF_GPU_WRITE_PART_MB") && *std::getenv("CPPTIFF_GPU_WRITE_PART_MB"))
-            partMax = std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_WRITE_PART_MB", 256, (uint64_t)1 << 30)) << 20;
-        else{
-            size_t freeMem = 0, totalMem = 0;
-            if(!a->cuMemGetInfo(&freeMem, &totalMem) && freeMem)
-                partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/24, (uint64_t)16 << 20));
-        }
+        // of it (writePartLimit). CPPTIFF_GPU_WRITE_PART_MB sets the size instead. The free memory is the one the
+        // library knows, as for reads (gpureadtiff.cpp): a write whose parts fit the buffers its slots hold asks the
+        // driver nothing; one that has no figure, or whose parts do not fit, asks before it allocates anything and plans
+        // its parts again from the answer, and asks once more as it ends.
+        const bool limitSet = std::getenv("CPPTIFF_GPU_WRITE_PART_MB") && *std::getenv("CPPTIFF_GPU_WRITE_PART_MB");
+        uint64_t partMax = 0;
         std::vector<Part> parts;
-        {
+        auto plan = [&](uint64_t freeMem){
+            partMax = limitSet ? std::max<uint64_t>(1, envNumber("CPPTIFF_GPU_WRITE_PART_MB", 256, (uint64_t)1 << 30)) << 20
+                               : writePartLimit(how == OnGpu, c.sms, maxStrip, freeMem);
+            partLimit = partMax;
+            parts.clear();
             Part p;
             for(uint64_t i = 0; i < nChunks; i++){
                 const uint64_t b = g.bytes(i);
@@ -387,8 +394,31 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             }
             p.end = nChunks;
             parts.push_back(p);
+            nParts = parts.size();
+        };
+        bool askedNow = false;
+        uint64_t freeMem = limitSet ? 0 : freeMemoryKnown(c);
+        if(!limitSet && !freeMem){
+            freeMem = askFreeMemory(a, c);
+            askedNow = true;
         }
-        nParts = parts.size();
+        auto noteFree = [&](uint64_t f){
+            freeUsed = f;
+            freeHow = limitSet ? "not asked" : !f ? "asked, no answer" : askedNow ? "asked" : "as last asked";
+        };
+        noteFree(freeMem);
+        plan(freeMem);
+        // (a write whose parts do not fit its slots' buffers, which has not asked yet: asks now, before its first
+        // allocation, and plans its parts again when the limit differs; returns whether it did)
+        auto askAgain = [&](){
+            if(limitSet || askedNow) return false;
+            askedNow = true;
+            const uint64_t f = askFreeMemory(a, c);
+            noteFree(f);
+            if(writePartLimit(how == OnGpu, c.sms, maxStrip, f) == partMax) return false;
+            plan(f);
+            return true;
+        };
         timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
         // (C-order strips nvCOMP can take where they are: every one aligned as it needs)
         bool inPlace = !flipXY;
@@ -398,6 +428,10 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
 
         slots[0] = &takeWriteSlot(c);
         slots[1] = &takeWriteSlot(c);
+        // (a slot not set up yet allocates: the free memory asked before it does)
+        bool cold = false;
+        for(const WriteSlot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->sharedDone;
+        if(cold) askAgain();
         ck(a, a->cuEventCreate(&callerDone, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate");
         ck(a, a->cuEventRecord(callerDone, s), "cuEventRecord");
         for(WriteSlot* sl : slots){
@@ -419,23 +453,48 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             for(uint64_t i = p.begin; i < p.end; i++) b += how == OnGpu ? alignUp(g.bytes(i), inAlign) : g.bytes(i);
             return b;
         };
+        // (the shared buffers' sizes for the parts, nvCOMP's temporary memory asked here, before anything is allocated)
         size_t tempNeed = 0;
-        {
-            uint64_t maxIn = 0, maxN = 0, maxBytes = 0;
+        uint64_t maxIn = 0, maxN = 0, maxBytes = 0;
+        auto sizeShared = [&](){
+            maxIn = maxN = maxBytes = 0;
             for(const Part &p : parts){
                 if(gathers) maxIn = std::max(maxIn, inBytesOf(p));
                 maxN = std::max(maxN, p.end - p.begin);
                 maxBytes = std::max(maxBytes, p.bytes);
             }
-            if(gathers) ensureDevice(a, sh.in, sh.inBytes, maxIn + 16, laterDev);
+            tempNeed = 0;
             if(how == OnGpu){
-                ensureDevice(a, sh.out, sh.outBytes, maxN*outSlot + 16, laterDev);
                 const int r = a->compTempSize6[Zstd] ? a->compTempSize6[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes, sh.stream)
                                                      : a->compTempSize5[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes);
                 if(r) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(r)+")");
-                ensureDevice(a, sh.temp, sh.tempBytes, tempNeed + 16, laterDev);
+            }
+        };
+        sizeShared();
+        // (whether the parts fit the buffers the slots hold, the shared ones and each part's own: the conditions of the
+        // allocations below and of queueA's; queueB's, which the compressed sizes decide, are not foreseen. If they do
+        // not fit, the write asks the free memory now, and plans its parts again from it)
+        if(!cold){
+            bool fits = (!gathers || maxIn + 16 <= sh.inBytes) &&
+                        (how != OnGpu || (maxN*outSlot + 16 <= sh.outBytes && tempNeed + 16 <= sh.tempBytes));
+            for(size_t pi = 0; pi < parts.size() && fits; pi++){
+                const Part &p = parts[pi];
+                const WriteSlot &sl = *slots[pi % 2];
+                const Tables t(p.end - p.begin, flipXY);
+                fits = 8*t.hostWords + 8 <= sl.tabBytes && t.resultBytes() + 8 <= sl.resBytes && 8*t.words + 8 <= sl.workBytes &&
+                       (how == OnGpu || p.bytes <= sl.hostBytes);
+            }
+            if(!fits){
+                cold = true;
+                if(askAgain()) sizeShared();
             }
         }
+        if(gathers) memChanged |= ensureDevice(a, sh.in, sh.inBytes, maxIn + 16, laterDev);
+        if(how == OnGpu){
+            memChanged |= ensureDevice(a, sh.out, sh.outBytes, maxN*outSlot + 16, laterDev);
+            memChanged |= ensureDevice(a, sh.temp, sh.tempBytes, tempNeed + 16, laterDev);
+        }
+        memChanged = memChanged || cold;
 
         // The writer, on a thread of its own, writing the strips as they become ready (its arguments checked above, so that
         // it does not refuse them: see preparedwrite.h)
@@ -471,9 +530,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             WriteSlot &sl = *slots[pi % 2];
             const uint64_t n = p.end - p.begin;
             const Tables t(n, flipXY);
-            growPinnedLater(a, sl.tab, sl.tabBytes, 8*t.hostWords + 8, laterHost);
-            growPinnedLater(a, sl.res, sl.resBytes, t.resultBytes() + 8, laterHost);
-            growDeviceLater(a, sl.work, sl.workBytes, 8*t.words + 8, laterDev);
+            memChanged |= growPinnedLater(a, sl.tab, sl.tabBytes, 8*t.hostWords + 8, laterHost);
+            memChanged |= growPinnedLater(a, sl.res, sl.resBytes, t.resultBytes() + 8, laterHost);
+            memChanged |= growDeviceLater(a, sl.work, sl.workBytes, 8*t.words + 8, laterDev);
             uint64_t* tab = reinterpret_cast<uint64_t*>(sl.tab);
             // each strip's place in the shared input (see inBytesOf)
             uint64_t inBytes = 0;
@@ -528,7 +587,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 ck(a, a->cuMemcpyDtoHAsync(sl.res, w + 8*t.hostWords, t.resultBytes(), sl.stream), "cuMemcpyDtoHAsync");
             }
             else{
-                growPinnedLater(a, sl.host, sl.hostBytes, p.bytes, laterHost);
+                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.bytes, laterHost);
                 if(how == OnHost && sl.encBytes < n*encBound){
                     std::free(sl.enc);
                     sl.encBytes = 0;
@@ -559,15 +618,38 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                                std::to_string((p.begin + k)/g.perSlice)+" (status "+std::to_string(status[k])+")");
             }
             const uint64_t total = res[t.total - t.hostWords];
-            growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev);
-            growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost);
-            const CUdeviceptr w = sl.work;
-            CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = sl.packed;
-            unsigned nn = (unsigned)n;
-            void* args[] = {&ps, &pl, &po, &nn, &dst};
-            launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
-            ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
-            ck(a, a->cuMemcpyDtoHAsync(sl.host, sl.packed, total, sl.stream), "cuMemcpyDtoHAsync");
+            // (packed on the GPU into one buffer and copied back at once; where no GPU memory is left for that buffer, as
+            // when other memory on the GPU was taken since the free memory the parts were sized by was asked, each strip
+            // is copied back from nvCOMP's output to the same place instead, the shared buffers in use until the last copy.
+            // For tests, CPPTIFF_GPU_TEST_FAIL=packalloc:<part>: as if the GPU had no memory for this part's packed strips,
+            // whether or not the buffer kept is big enough)
+            bool packedOk = true;
+            const bool noPacked = testHook("packalloc", pi);
+            if(noPacked || total + 16 > sl.packedBytes){
+                CUresult r = noPacked ? 2 : 0;
+                if(!r){
+                    growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r);
+                    memChanged = true;
+                }
+                if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
+                else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+            }
+            memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost);
+            if(packedOk){
+                const CUdeviceptr w = sl.work;
+                CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = sl.packed;
+                unsigned nn = (unsigned)n;
+                void* args[] = {&ps, &pl, &po, &nn, &dst};
+                launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
+                ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
+                ck(a, a->cuMemcpyDtoHAsync(sl.host, sl.packed, total, sl.stream), "cuMemcpyDtoHAsync");
+            }
+            else{
+                for(uint64_t k = 0; k < n; k++)
+                    ck(a, a->cuMemcpyDtoHAsync(sl.host + res[t.off - t.hostWords + k], sh.out + k*outSlot, res[t.outLen - t.hostWords + k],
+                                               sl.stream), "cuMemcpyDtoHAsync");
+                ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
+            }
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
         };
         // The part's strips handed to the writer (but strips compressed on the host: see hostLoop)
@@ -740,9 +822,11 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     if(profile){
         const double total = secondsSince(tStart);
         std::fprintf(stderr, "cpptiff GPU write %s: %.1f MB, %s, %zu parts: %.3f s (waiting for the GPU %.3f s, for the writer "
-                     "%.3f s, compressing on the host %.3f s); buffers kept: %.0f MB on the GPU, %.0f MB pinned\n", name.c_str(),
+                     "%.3f s, compressing on the host %.3f s); buffers kept: %.0f MB on the GPU, %.0f MB pinned; parts of at most %llu "
+                     "bytes (free memory %llu bytes, %s); %llu free-memory queries so far\n", name.c_str(),
                      totalBytes/1e6, how == OnGpu ? "zstd on the GPU" : how == OnHost ? (comp+" on the host").c_str() : "uncompressed",
-                     nParts, total, tGpu, tWriter, tEncode, gpuBytes/1e6, pinnedBytes/1e6);
+                     nParts, total, tGpu, tWriter, tEncode, gpuBytes/1e6, pinnedBytes/1e6, (unsigned long long)partLimit,
+                     (unsigned long long)freeUsed, freeHow, (unsigned long long)freeMemoryAsked());
     }
     return 0;
 }

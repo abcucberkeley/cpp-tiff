@@ -564,13 +564,15 @@ def gpu_nvcomp_version():
 
 def gpu_release_buffers():
     """Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it keep for the next
-    call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory.
-    The next GPU read or write makes new ones. While another GPU read or write is under way in another thread, this
-    frees nothing and returns at once (a free could wait for that call's GPU work). Buffers set aside after a read or
-    write whose GPU work may still run (an error saying "its work may still write into out" or "its work may still read
-    the data") are not freed but used again once that work ends; while it runs, this frees nothing and returns at once
-    too. A GPU call that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs,
-    the data of a write and the copies a write makes) stay allocated for the life of the process."""
+    call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory. The
+    next GPU read or write makes new ones, and asks the driver for the GPU's free memory, which can wait for seconds
+    beside another process that frees and allocates much GPU memory (README.md): do not call this in a loop. While
+    another GPU read or write is under way in another thread, this frees nothing and returns at once (a free could wait
+    for that call's GPU work). Buffers set aside after a read or write whose GPU work may still run (an error saying
+    "its work may still write into out" or "its work may still read the data") are not freed but used again once that
+    work ends; while it runs, this frees nothing and returns at once too. A GPU call that starts while it frees waits
+    for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
+    makes) stay allocated for the life of the process."""
     pybind11_gpu_release_buffers()
 
 

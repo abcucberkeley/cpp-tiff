@@ -255,6 +255,41 @@ void setAlignments(const Api* a, Ctx &c){
     c.alignsSet = true;
 }
 
+namespace {
+// (askFreeMemory's driver calls in the process)
+std::atomic<uint64_t> freeQueries{0};
+}  // namespace
+
+uint64_t freeMemoryKnown(const Ctx &c){ return c.freeKnown.load(); }
+
+uint64_t askFreeMemory(const Api* a, Ctx &c){
+    std::lock_guard<std::mutex> g(c.memM);
+    freeQueries++;
+    size_t f = 0, t = 0;
+    const uint64_t v = (a->cuMemGetInfo && !a->cuMemGetInfo(&f, &t)) ? (uint64_t)f : 0;
+    c.freeKnown.store(v);
+    return v;
+}
+
+void forgetFreeMemory(Ctx &c){ c.freeKnown.store(0); }
+
+uint64_t freeMemoryAsked(){ return freeQueries.load(); }
+
+uint64_t readPartLimit(uint64_t codecBytes, uint64_t codecUnits, int sms, uint64_t freeMem){
+    uint64_t partMax = (uint64_t)256 << 20;
+    if(codecUnits) partMax = std::max<uint64_t>(partMax, 4*(uint64_t)std::max(1, sms)*(codecBytes/codecUnits));
+    partMax = std::min<uint64_t>(partMax, (uint64_t)1 << 30);
+    if(freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/8, (uint64_t)64 << 20));
+    return partMax;
+}
+
+uint64_t writePartLimit(bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem){
+    uint64_t partMax = (uint64_t)256 << 20;
+    if(onGpu) partMax = std::min<uint64_t>((uint64_t)2 << 30, std::max<uint64_t>(partMax, 6*(uint64_t)std::max(1, sms)*maxStrip));
+    if(freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/24, (uint64_t)16 << 20));
+    return partMax;
+}
+
 Slot& takeSlot(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
     for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
@@ -394,6 +429,8 @@ void releaseBuffers(const Api* a){
         if(x->stale || !stillValid(a, *x) || lostSlots.load() > 0) continue;
         CtxScope scope(a, x->ctx);
         freeIdle(a, *x);
+        // (the next call in this context asks the free memory first)
+        forgetFreeMemory(*x);
     }
 }
 
@@ -494,7 +531,10 @@ uint64_t keptPinnedCap(){
     return cap;
 }
 
-void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo){
+namespace {
+// The frees of freeOrKeep (see there), under its locks; whether any were made now, and whether c was found reset
+void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
+                      uint64_t keepUpTo, bool &freed, bool &stale){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -505,6 +545,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     if(!gc.owns_lock()){
         g.unlock();
         gc.lock();
+        stale = c.stale;
         if(!c.stale){
             c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
             c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
@@ -514,6 +555,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
         return;
     }
     // (a context found reset: its buffers went with it, and their addresses may be new allocations')
+    stale = c.stale;
     if(c.stale){
         dev.clear();
         host.clear();
@@ -542,20 +584,41 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     g.unlock();
     // (for tests, CPPTIFF_GPU_TEST_FAIL=freedelay:0: frees that take 4 s, as behind other GPU work)
     if(testHook("freedelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(4));
+    freed = !dev.empty() || !host.empty();
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
     host.clear();
 }
+}  // namespace
 
-void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later){
-    if(need <= have) return;
+void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo,
+                bool changed){
+    bool freed = false, stale = false;
+    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale);
+    // (the free memory asked again, with neither lock held, when the call allocated or this freed: the figure the next
+    // call sizes its parts by is then the one its own query would have had. While a slot is set aside anywhere its work
+    // may still run, and the figure is forgotten instead: the next call asks)
+    if(stale || (!changed && !freed)) return;
+    if(lostSlots.load() > 0) forgetFreeMemory(c);
+    else askFreeMemory(a, c);
+}
+
+bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later, CUresult* failed){
+    if(need <= have) return false;
     if(p) later.push_back((uint64_t)p);
     p = 0;
     have = 0;
     const size_t n = std::max<size_t>(need+need/4, 1 << 20);
-    ck(a, a->cuMemAlloc(&p, n), "Could not allocate GPU memory (cuMemAlloc)");
+    const CUresult r = a->cuMemAlloc(&p, n);
+    if(r && failed){
+        p = 0;
+        *failed = r;
+        return true;
+    }
+    ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
     have = n;
+    return true;
 }
 
 uint64_t soloPinnedKeep(bool decodedOnHost, size_t units, uint64_t staging, uint64_t partLimit, uint64_t cap){
@@ -568,8 +631,8 @@ size_t pinnedSizeFor(const size_t need){
     return std::max<size_t>(need+need/4, 1 << 20);
 }
 
-void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep){
-    if(need <= have) return;
+bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep){
+    if(need <= have) return false;
     const size_t n = pinnedSizeFor(need);
     void* q = nullptr;
     ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
@@ -577,6 +640,7 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
     if(p) later.push_back((uint64_t)(uintptr_t)p);
     p = static_cast<uint8_t*>(q);
     have = n;
+    return true;
 }
 
 std::string timeoutText(const char* what, double timeout){

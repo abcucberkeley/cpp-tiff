@@ -98,6 +98,13 @@ struct Ctx {
     // (buffers calls outgrew while a slot was set aside somewhere or another call was under way, GPU and pinned host
     // memory: freed once neither is so, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
+    // The GPU's free memory as cuMemGetInfo last reported it to the library in this context (0: none kept), which calls
+    // size their parts by (see askFreeMemory): asked when a call allocates or frees, not by a call whose kept buffers
+    // are big enough, since the query waits behind other processes' driver calls on any GPU of the machine. memM
+    // orders the queries and their stores (a leaf lock, held only around the query: never with m or the contexts'
+    // lock); a call that only reads the figure takes no lock.
+    std::atomic<uint64_t> freeKnown{0};
+    std::mutex memM;
 };
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup
@@ -111,6 +118,30 @@ Ctx& context(const Api* a, CUcontext c);
 
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
 void setAlignments(const Api* a, Ctx &c);
+
+// The free memory of c's GPU the library knows (Ctx::freeKnown): the figure a GPU read or write sizes its parts by.
+// A call asks the driver (askFreeMemory) only when it has no figure (a context's first call, after releaseBuffers or a
+// reset), when its parts do not fit the buffers it holds (asked before its first allocation, and its parts planned
+// again from the answer, as 1.9.1 planned every call), and as it ends when it allocated or freed GPU or pinned memory
+// (after its frees and its locks, so that the figure kept is the one the next call would have asked for); a call while
+// a slot is set aside anywhere forgets the figure instead (forgetFreeMemory). A call whose parts fit asks nothing.
+// freeMemoryKnown: the figure kept (0: none). askFreeMemory: asks the driver (c current), under c.memM, counts the
+// query (freeMemoryAsked) and keeps and returns the free memory, or 0, keeping nothing, when the driver lacks the
+// function, the query fails or it reports none. forgetFreeMemory: no figure. freeMemoryAsked: the process's count of
+// askFreeMemory's queries (CPPTIFF_GPU_PROFILE prints it).
+uint64_t freeMemoryKnown(const Ctx &c);
+uint64_t askFreeMemory(const Api* a, Ctx &c);
+void forgetFreeMemory(Ctx &c);
+uint64_t freeMemoryAsked();
+
+// The most a GPU read's part stages or decodes (CPPTIFF_GPU_PART_MAX_MB not set): 256 MiB, or 4 x the GPU's
+// multiprocessors x the mean decoded size of the units the GPU decodes (codecBytes over codecUnits) if that is more, at
+// most 1 GiB, and no more than an eighth of freeMem (64 MiB at least; freeMem 0: not limited by it)
+uint64_t readPartLimit(uint64_t codecBytes, uint64_t codecUnits, int sms, uint64_t freeMem);
+// The most a GPU write's part holds (CPPTIFF_GPU_WRITE_PART_MB not set): 256 MiB, for zstd on the GPU (onGpu) 6 x the
+// multiprocessors x the biggest strip if that is more, at most 2 GiB, and no more than a 24th of freeMem (16 MiB at
+// least; freeMem 0: not limited by it)
+uint64_t writePartLimit(bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem);
 
 // Frees the buffers of every context's slots that no read or write is using, and those calls outgrew
 // (gpuReleaseTiffBuffers); frees nothing, and returns at once, while another GPU read or write is under way (before
@@ -155,11 +186,15 @@ struct CallInFlight {
 
 // A buffer of a call's slot grown to at least need bytes (GPU memory, pinned host memory; the pinned one keeping its
 // first keep bytes): the one it outgrew is not freed now but put in later, which freeOrKeep frees once the call's GPU
-// work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end
-void growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later);
+// work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end.
+// Both return whether the buffer had to grow (false: it was big enough). growDeviceLater with failed: a cuMemAlloc that
+// fails stores its error there and returns true, throwing nothing (p and have are then 0, the old buffer in later);
+// without it, it throws GpuFail.
+bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
+                     CUresult* failed = nullptr);
 // The size of the pinned buffer growPinnedLater makes for need bytes (a quarter more, 1 MiB at least)
 size_t pinnedSizeFor(const size_t need);
-void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
+bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
                      const size_t keep = 0);
 
 // At a call's end (c current), once its GPU work has ended or its slots are set aside: the buffers it let go (dev,
@@ -173,9 +208,11 @@ void growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // also the pinned buffers above half of keptPinnedCap() of every idle slot of c that a part decoding on the host last
 // grew (Slot::hostGrown), its own and those overlapping reads left, when the frees are made now; those GPU-decoded
 // parts grew stay, as 1.8.2 kept every one. keepUpTo (soloPinnedKeep's): the buffers up to this many bytes, and never
-// more than keptPinnedCap(), stay too.
+// more than keptPinnedCap(), stay too. Then, after both locks are let go: when the call allocated (changed) or this
+// freed anything, the free memory is asked again and kept (askFreeMemory), or forgotten while a slot is set aside
+// anywhere (its work may still run); a context found reset asks nothing.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
-                uint64_t keepUpTo = 0);
+                uint64_t keepUpTo = 0, bool changed = false);
 
 // The pinned buffer a read keeps for a part of one unit (strip or tile), staging staging bytes, as it ends alone (the
 // keepUpTo of freeOrKeep): where that unit is decoded on the host and alone stages more than the read's parts may

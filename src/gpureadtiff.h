@@ -45,7 +45,10 @@
 // cap of 0, a strip or tile that needs more pinned anew each read); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU
 // in parts of at most this many MB of stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
-// GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory); CPPTIFF_GPU_LZW=0 (LZW
+// GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory, the free memory found when the
+// library's buffers in that context last changed: a call asks the driver for it only when it has to allocate, as the
+// query waits behind other processes' driver calls on any GPU of the machine (see gpuReleaseTiffBuffers);
+// CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
 // decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression or not running
 // on this GPU or under this driver (a CUDA 13 build), fails instead; reads that go to the
@@ -98,6 +101,11 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // once (a free can wait for that work); a call that starts while it frees waits for it.
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
+// A call asks the driver for the GPU's free memory (which sizes its parts) only when it allocates: a process's first
+// call on a GPU, one whose kept buffers are too small for its parts, the first after this or after a reset, and again as
+// such a call ends; a call whose buffers fit asks nothing. The driver answers that query, and every allocation and free,
+// one process at a time for the whole machine: beside a process that frees and allocates much GPU memory such calls can
+// wait for seconds, so do not call this in a loop (README.md).
 void gpuReleaseTiffBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's

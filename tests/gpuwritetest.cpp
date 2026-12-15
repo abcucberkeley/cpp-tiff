@@ -278,6 +278,16 @@ int main(int argc, char** argv){
         for(bool flip : {false, true})
             check({512, 512, 12, 1, 16, SAMPLEFORMAT_UINT}, comp, flip, dir, std::string("parts ")+comp+(flip ? " flip" : ""),
                   std::string(comp) != "zstd" || !haveNv);
+    // (and zstd parts whose packed strips find no GPU memory, CPPTIFF_GPU_TEST_FAIL=packalloc:<part>: copied back from
+    // nvCOMP's output one by one, the file the same)
+    if(haveNv)
+        for(const char* hook : {"packalloc:0", "packalloc:3"}){
+            setEnv("CPPTIFF_GPU_TEST_FAIL", hook);
+            for(bool flip : {false, true})
+                check({512, 512, 12, 1, 16, SAMPLEFORMAT_UINT}, "zstd", flip, dir, std::string("parts zstd, no GPU memory for the packed strips (")+hook+")"+
+                      (flip ? " flip" : ""), false);
+            setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+        }
     setEnv("CPPTIFF_GPU_PROFILE", nullptr);
     setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
 

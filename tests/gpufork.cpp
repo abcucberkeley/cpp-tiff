@@ -213,6 +213,42 @@ int main(int argc, char** argv){
                                          : "returned 0 but WRONG file") + ", " + std::to_string(ntasks()) + " threads");
             }
         }
+        // Warm reads in the child, handed to its thread (4 threads) and made where they are (1): their buffers kept, they
+        // ask the driver for no free memory (CPPTIFF_GPU_PROFILE's count of free-memory queries, the same in the last two
+        // lines of each group of three)
+        if(cudaOk){
+            const std::string log = dir + "/fk_profile.txt";
+            setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+            fflush(stderr);
+            const int saved = dup(2);
+            FILE* lf = fopen(log.c_str(), "w");
+            if(lf) dup2(fileno(lf), 2);
+            for(int t : {4, 1})
+                for(int k = 0; k < 3; k++){
+                    std::string err;
+                    if(gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)d}}, false, nullptr, t, err)) say("child: warm read failed: " + err);
+                }
+            fflush(stderr);
+            if(lf){ dup2(saved, 2); fclose(lf); }
+            close(saved);
+            unsetenv("CPPTIFF_GPU_PROFILE");
+            std::vector<unsigned long long> q;
+            FILE* r = fopen(log.c_str(), "r");
+            char ln[4096];
+            while(r && fgets(ln, sizeof ln, r)){
+                // ("...; <n> free-memory queries so far")
+                const std::string l(ln);
+                const size_t at = l.find(" free-memory queries so far"), semi = at == std::string::npos ? at : l.rfind(';', at);
+                if(semi != std::string::npos) q.push_back(std::strtoull(l.c_str() + semi + 1, nullptr, 10));
+            }
+            if(r) fclose(r);
+            const bool warm = q.size() == 6 && q[1] == q[2] && q[4] == q[5];
+            if(!warm) bad++;
+            std::string seen;
+            for(unsigned long long v : q) seen += " " + std::to_string(v);
+            say(std::string("child: warm reads (3 of 4 threads, 3 of 1) asked the driver for no free memory after the first of each: ") +
+                (warm ? "OK" : "WRONG") + " (queries so far:" + seen + ")");
+        }
         // Beside a CUDA graph capture: a thread of the child captures a non-blocking stream in global mode (CUDA's default,
         // PyTorch's) while the forking thread reads (LZW, 4 threads) on the legacy default stream and on the per-thread
         // default stream (waited for on this thread first) and writes (LZW, 4 threads) on the legacy default stream, all
