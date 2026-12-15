@@ -2829,6 +2829,18 @@ int main(int argc, char** argv){
 #endif
             return k;
         };
+        // (the count once it is want, read again every 1 ms for up to 2 s: a thread a call joined just before it
+        // returned, as the writer's std::async thread, can still be listed in /proc/self/task for a moment, since
+        // pthread_join returns once the kernel has cleared the thread's id, before the thread is taken off the
+        // process's list; a count that stays wrong is returned as it is)
+        auto threadsSettled = [&](int want){
+            int k = threadsNow();
+            for(int i = 0; i < 2000 && k != want; i++){
+                usleep(1000);
+                k = threadsNow();
+            }
+            return k;
+        };
         struct ForkCase { int threads; bool direct, viaExit; };
         const ForkCase forkCases[] = {{1, true, false}, {2, true, false}, {3, true, false}, {1, false, false}, {3, true, true}};
         for(const ForkCase& fc : forkCases){
@@ -2845,13 +2857,18 @@ int main(int argc, char** argv){
                 alarm(120);
                 if(fc.direct) unsetenv("CPPTIFF_FORK_DIRECT");
                 else setenv("CPPTIFF_FORK_DIRECT", "0", 1);
-                const int atStart = threadsNow();
+                // (a region of one thread takes the child's thread only with CPPTIFF_FORK_DIRECT=0; a write of
+                // one thread runs no region)
+                const int producers = fc.threads >= omp_get_num_procs() ? std::max(1, fc.threads - 1) : fc.threads;
+                const int wantWrite = fc.threads == 1 ? 1 : 1 + producers;
+                const int wantRead = fc.threads == 1 ? (fc.direct ? 1 : 2) : 1 + fc.threads;
+                const int atStart = threadsSettled(1);
                 omp_set_num_threads(fc.threads);
                 const std::string cp = dir + "/fork_child.tif";
                 const uint8_t wc = writeTiffParallelWrapper(fx, fy, fz, cp.c_str(), fd.data(), 16, 0, 0, "w", false, "zstd", 1, 0);
-                const int afterWrite = threadsNow();
+                const int afterWrite = threadsSettled(wantWrite);
                 void* all = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
-                const int afterRead = threadsNow();
+                const int afterRead = threadsSettled(wantRead);
                 void* one = readTiffParallelWrapperNoXYFlip(cp.c_str(), {5});
                 void* flip = readTiffParallelWrapper(cp.c_str(), {});
                 const std::vector<uint8_t> wantFlip = flipped((const uint8_t*)fd.data(), fx, fy, fz, 1, 2);
@@ -2863,17 +2880,12 @@ int main(int argc, char** argv){
                 const uint8_t r2 = known ? readTiffParallel2D(fx, fy, 1, cp.c_str(), old2.data(), 16, 7, info.stripSize, 0) : 1;
                 const uint8_t w2 = writeTiffParallel(fx, fy, fz, cp.c_str(), fd.data(), NULL, 16, 0, 0, "w", false, "lzw", 1, 0);
                 void* again = readTiffParallelWrapperNoXYFlip(cp.c_str(), {});
-                const int atEnd = threadsNow();
+                const int atEnd = threadsSettled(wantRead);
                 const bool data = all && one && flip && again && !r3 && !r2 && !w2
                                   && std::memcmp(all, fd.data(), fn*2) == 0 && std::memcmp(one, fd.data() + 5*fx*fy, fx*fy*2) == 0
                                   && std::memcmp(flip, wantFlip.data(), wantFlip.size()) == 0
                                   && old3 == fd && std::memcmp(old2.data(), fd.data() + 7*fx*fy, fx*fy*2) == 0
                                   && std::memcmp(again, fd.data(), fn*2) == 0;
-                // (a region of one thread takes the child's thread only with CPPTIFF_FORK_DIRECT=0; a write of
-                // one thread runs no region)
-                const int producers = fc.threads >= omp_get_num_procs() ? std::max(1, fc.threads - 1) : fc.threads;
-                const int wantWrite = fc.threads == 1 ? 1 : 1 + producers;
-                const int wantRead = fc.threads == 1 ? (fc.direct ? 1 : 2) : 1 + fc.threads;
                 code = wc ? 2 : !data ? 1 : 0;
 #ifdef __linux__
                 if(!code) code = atStart != 1 ? 5 : afterWrite != wantWrite ? 4 : afterRead != wantRead || atEnd != wantRead ? 3 : 0;
