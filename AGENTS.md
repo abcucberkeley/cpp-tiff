@@ -15,7 +15,7 @@ none, grayscale and RGB/RGBA; reads into and writes from GPU memory on Linux. Py
 - Ships: the PyPI package `cpp-tiff` (import `cpptiff`); the C++ library `libcppTiff` with its headers; the MATLAB
   MEX functions `parallelReadTiff`, `parallelWriteTiff`, `getImageSizeMex` (release archives), and
   `parallelReadTiffGPU`, `parallelWriteTiffGPU` (built from source only).
-- Runs on: Python 3.9 to 3.15; Linux x86-64 (glibc 2.28 or newer), macOS 13 or newer on Apple silicon, Windows 10
+- Runs on: Python 3.9 to 3.15; Linux x86-64 (glibc 2.26 or newer), macOS 13 or newer on Apple silicon, Windows 10
   or newer. Needs: nothing; MATLAB for the MEX files; a GPU is optional.
 - Status: maintained. License: BSD-3-Clause (`LICENSE`; bundled code: `THIRD_PARTY_NOTICES.md`, `licenses/`).
   Docs: `README.md`. Used by `petakit5d`.
