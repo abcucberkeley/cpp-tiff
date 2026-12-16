@@ -298,8 +298,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
         // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, s, "write");
-        // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
-        // allocates, frees or queues anything, which could wait for that work; it queued nothing)
+        // (an earlier call's work that timed out still running in this context: this call fails at once, before it
+        // allocates, frees or queues anything, which could wait for that work; it queued nothing. Work set aside in
+        // other contexts, on this GPU or another, does not hold it up)
         Ctx* found = &context(a, ctx);
         // (while a call short of GPU memory waits in this context for its calls under way to end, this one waits here,
         // not yet counted in it, until that call has made its room or this one's time limit has passed; then the
@@ -635,8 +636,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 }
                 if(!waited && (!freedIdle || othersUnderWay(c))){
                     waited = true;
-                    // (not while a slot is set aside anywhere: nothing would free them then)
-                    if(lostSlotCount() <= 0){
+                    // (not while a slot of its context is set aside: nothing would free them then)
+                    if(!setAsideIn(c)){
                         dropDevice(*slots[0], laterDev);
                         dropDevice(*slots[1], laterDev);
                     }
@@ -651,7 +652,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     }
                 }
                 noMemory = true;
-                throw GpuFail(noMemoryText("write", need, freeB, freedIdle, true, false) +
+                throw GpuFail(noMemoryText(&c, "write", need, freeB, freedIdle, true, false) +
                               (how == OnGpu ? "; CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host" : ""));
             }
         }
@@ -975,7 +976,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         std::string m = writers && !writerWhy.empty() ? writerWhy : std::string(e.what());
         // (GPU memory for something other than the buffers made before the writer started, which smaller parts do not help
         // with: none is expected)
-        if(const NoGpuMemory* nm = dynamic_cast<const NoGpuMemory*>(&e)) m = gpuText(noMemoryText("write", nm->need, nm->freeB, false, false, false));
+        if(const NoGpuMemory* nm = dynamic_cast<const NoGpuMemory*>(&e)) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false));
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }

@@ -1338,9 +1338,9 @@ int main(int argc, char** argv){
 
             // Work set aside after a timeout that may still run, against a kernel that holds every SM (32 blocks of 64
             // threads a multiprocessor) on a stream of its own, so that the reads' and writes' kernels cannot start.
-            // While it may run, every GPU read and write fails at once, touching no GPU memory (a free waits for the
-            // GPU's work, and the work may never end), on any stream, and gpuReleaseTiffBuffers frees nothing and
-            // returns at once; the caller's own work on its stream is not held up (the read's work was on the slots'
+            // While it may run, every GPU read and write in that context fails at once, touching no GPU memory (a free
+            // waits for the GPU's work, and the work may never end), on any stream, and gpuReleaseTiffBuffers frees
+            // nothing in that context and returns at once; the caller's own work on its stream is not held up (the read's work was on the slots'
             // streams); a call already under way when another times out ends on its own clock; once the work has
             // ended, calls work again and gpuReleaseTiffBuffers frees every buffer. Writes are flipXY zstd writes, whose
             // gather kernel waits behind the kernel with nvCOMP and without it.

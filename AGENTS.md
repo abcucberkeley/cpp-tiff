@@ -206,7 +206,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 |---|---|---|
 | C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
-| GPU work set aside after timeouts (~6 min) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
+| GPU work set aside after timeouts (~7 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |
 | GPU calls in forked children | CuPy | `PYTHONPATH=python python python/tests/pyfork_gpu.py <dir> clean` (and `cudaparent`) |
 | MATLAB GPU sections (11, 12 of test_matlab.m) | Parallel Computing Toolbox | the MATLAB line under "Test" (it builds the GPU MEX files too) |

@@ -32,7 +32,7 @@
 // nvCOMP can hang on damaged data; it bounds the read's own GPU work, not the caller's work queued before the call,
 // CUDA's setup on a process's first GPU read or write (loading the kernels, first allocations) nor freeing, at the
 // read's end, the buffers it outgrew, which waits for the other GPU work in the read's CUDA context and is not done
-// while another GPU call is under way in it or the work of a call that timed out may run (they are kept for later then); each of a read's
+// while another GPU call is under way in it or the work of a call that timed out may run in it (they are kept for later then); each of a read's
 // waits has a limit of its own, the host's work between them is not timed, and after an error the read waits for its
 // GPU work once more, up to the limit; it also bounds a call's wait at its start while another call short of GPU memory
 // waits for room, see gpuReleaseTiffBuffers: 30 s by default for a read there, and 30 s with 0 too); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
@@ -40,7 +40,7 @@
 // eighth of the memory the process may use, whichever is less, as cpp-zarr's CPPZARR_KEEP_MB; such a read's parts stage
 // at most 3/8 of it and at least 64 MB, so that its own buffers stay under half of it (with a cap under about 171 MB,
 // as 0, they do not, and are let go as it ends alone); bigger ones that reads decoding on the host grew, not those
-// GPU-decoded reads grew, are let go when it ends with no other GPU call under way and no slot set aside, except the
+// GPU-decoded reads grew, are let go when it ends with no other GPU call under way and no slot set aside in its context, except the
 // staging a strip or tile needs that alone stages more than the read's parts may, kept for the next read of such a
 // file in each buffer it grew when its buffer (staging and a quarter) is no more than the cap: each at most the cap, none with a
 // cap of 0, a strip or tile that needs more pinned anew each read); CPPTIFF_GPU_PART_MAX_MB (a read goes to the GPU
@@ -102,8 +102,9 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritetiff.h) keep for the next call: a
 // read's or a write's buffers for two of its parts (after a write of zstd strips, several GB of GPU memory; parts are
 // sized to the GPU), and those calls outgrew. The next call makes new ones. While another GPU read or write is under
-// way in the process, or the work of an earlier call that timed out is still running, it frees nothing and returns at
-// once (a free can wait for that work); a call that starts while it frees waits for it.
+// way in the process it frees nothing and returns at once (a free can wait for that call's work); a CUDA context in
+// which the work of an earlier call that timed out may still run keeps its buffers, as a free there would wait for
+// that work, and the other contexts' are freed all the same; a call that starts while it frees waits for it.
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
 // A call asks the driver for the GPU's free memory (which sizes its parts) only when it allocates: a process's first
@@ -114,7 +115,7 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // GPU memory: a read or write short of GPU memory (its next part has no room for its GPU buffers, which a call makes
 // together before that part's host work and before any of its GPU work is queued) lets its GPU work so far end, goes on
 // with one part in flight (a read), frees the library's own kept GPU buffers that no call is using (when no other GPU
-// read or write is under way on that GPU, in its CUDA context, and no slot is set aside: those frees wait for the GPU
+// read or write is under way on that GPU, in its CUDA context, and no slot of it is set aside: those frees wait for the GPU
 // work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its
 // limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
 // memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
@@ -161,13 +162,23 @@ struct GpuTiffRead {
 // outputs must be kept alive and not reused (the read's buffers are set aside).
 // The read's GPU work runs on the library's own streams: it queues nothing on stream but an event (and the copy of a
 // file the GPU path does not take, read on the CPU, which the read then waits for, without a time limit), so the caller's
-// other work there goes on. After such an error, GPU reads and writes on any GPU of the process begun after it returned
+// other work there goes on. After such an error, GPU reads and writes in that CUDA context (for PyTorch's, CuPy's and
+// MATLAB's memory: on that GPU) begun after it returned
 // fail at once with "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes
 // cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)", touching no GPU memory, until that work ends; then they work
-// again (the set-aside buffers are used again). Calls already under way then end on their own clock. If that work
-// never ends (a hung kernel), only a new process (in MATLAB, reset(gpuDevice)) frees the GPU path. threads: the host
-// threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the
-// GPU together, which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
+// again (the set-aside buffers are used again). Calls already under way there then end on their own clock. Calls in
+// other contexts, on other GPUs or on the same one, go on meanwhile: nothing they do waits for that work (their setup,
+// allocations, copies, kernels and frees took their usual time beside a kernel that did not end in another context,
+// NVIDIA's driver 580; a free of the stuck context's own memory does wait for it, from any context, and so does the
+// tearing down of a context, on any GPU: the library makes neither). If that work
+// never ends (a hung kernel), only a new process frees that GPU's path: a reset of the context waits for that work too
+// (MATLAB's reset(gpuDevice) returned 0.2 s after a kernel of up to 60 s ended, and reads and writes worked again after
+// it; cuDevicePrimaryCtxReset waited likewise), so it does not return while a kernel hangs, and selecting another GPU
+// with gpuDevice waits for it too (gpuDevice(2) returned only when the kernel on GPU 1 ended): use another MATLAB
+// process (a parpool worker) for the other GPU. After a timeout, read that file on the CPU, not on another GPU: if its
+// data made the GPU hang (nvCOMP can hang on damaged data), it would hold that GPU up as well. threads: the host
+// threads that read and decode (0: the call's threads, as for readTiffParallelInfo). The reads go to the GPU together,
+// which does its work best in big batches. A file the GPU does not decode (strips nvCOMP
 // rejects or the checks above refuse, or a layout the GPU path does not take) is read on the CPU and copied.
 // CUDA graphs: reads and writes run beside stream captures (cuStreamBeginCapture, torch.cuda.graph, CuPy's
 // begin_capture) and leave them valid. While a stream is captured in global mode, CUDA's default and PyTorch's, the

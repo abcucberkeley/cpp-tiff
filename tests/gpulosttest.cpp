@@ -5,13 +5,15 @@
 //          buffers it outgrew would wait for the kernel; those buffers are freed later, by a read that ends alone.
 // release: gpuReleaseTiffBuffers from another thread while a read is under way behind the kernel returns at once (a
 //          free would wait for the kernel), and that read reads the file right.
-// context: a read in a second context of the same GPU (cuCtxCreate), while a read's set-aside work may still run in the
-//          device's primary context, fails at once.
+// context: a read in a second context of the same GPU (cuCtxCreate), set up while a read's set-aside work may still
+//          run in the device's primary context, reads the file right (work set aside holds up its own context only),
+//          while a read in the primary context fails at once.
 // frees:   while a read's frees at its end hold its context's lock (4 s, a test hook: as behind other GPU work), a
 //          small tiled write in that context ends, and then another context's read times out behind the kernel: a read
-//          then fails at once, held up neither by the write (which took the contexts' lock to free nothing, and then
-//          waited for that context's lock under it) nor by the context whose frees run (it has nothing set aside, and
-//          is not asked).
+//          in that other context then fails at once, held up neither by the write (which took the contexts' lock to
+//          free nothing, and then waited for that context's lock under it) nor by the context whose frees run (it has
+//          nothing set aside, and is not asked), and a read in the context whose frees run waits for them and reads
+//          the file right.
 // The checks look for the words of the messages only, so that the test runs against any version of the library.
 #include <chrono>
 #include <cstdio>
@@ -93,6 +95,13 @@ int main(int argc, char** argv){
         std::vector<uint16_t> h(want.size());
         return !A->cuMemcpyDtoHAsync(h.data(), out, h.size()*2, nullptr) && !A->cuStreamSynchronize(nullptr) && h == want;
     };
+    // (the same for memory of another context, current for the copy)
+    auto rightIn = [&](CUcontext c, CUdeviceptr out, const std::vector<uint16_t> &want){
+        ck(A->cuCtxSetCurrent(c), "cuCtxSetCurrent");
+        const bool ok = right(out, want);
+        ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+        return ok;
+    };
     // (once the kernel has ended: retried while the set-aside work runs, for at most 60 s)
     auto readWhenFree = [&](const std::string &p, CUdeviceptr out, std::string &err){
         const auto t0 = std::chrono::steady_clock::now();
@@ -169,13 +178,23 @@ int main(int argc, char** argv){
             setTimeout("1");
             const uint8_t r1 = read(p64, o64, sa, err);
             setTimeout(nullptr);
+            // (the second context's first call: its kernels loaded and its buffers made beside the set-aside work, its GPU
+            // work sharing the GPU with the kernel)
             const auto t0 = std::chrono::steady_clock::now();
             std::string e2;
             const uint8_t r2 = read(p64, o2, nullptr, e2);
             const double sec = since(t0);
+            const auto t1 = std::chrono::steady_clock::now();
+            std::string e3;
+            const uint8_t r3 = read(p64, o64b, sb, e3);
+            const double sec3 = since(t1);
+            const bool still = A->cuStreamQuery(hog) == 600 /* CUDA_ERROR_NOT_READY */;
             check(r1 && mayRun(err), "context: a read in the primary context behind the kernel times out" + (r1 ? std::string() : std::string(": it worked")));
-            check(r2 && e2.find(lostWords) != std::string::npos && sec < 0.1,
-                  "context: a read in a second context of the GPU fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e2.substr(0, 90));
+            check(!r2 && rightIn(second, o2, d64) && still,
+                  "context: a read in a second context of the GPU, set up while the primary's set-aside work runs, reads the file right (" +
+                  std::to_string(sec).substr(0, 6) + " s, the kernel still running after: " + (still ? "yes" : "no") + ")" + (r2 ? ": " + e2.substr(0, 90) : std::string()));
+            check(r3 && e3.find(lostWords) != std::string::npos && sec3 < 0.1,
+                  "context: a read in the primary context then fails at once (" + std::to_string(sec3).substr(0, 6) + " s): " + e3.substr(0, 90));
             ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
             readWhenFree(p64, o64, err);
             syncAll();
@@ -202,7 +221,7 @@ int main(int argc, char** argv){
             ck(A->cuModuleLoadDataEx(&modY, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
             ck(A->cuModuleGetFunction(&spinY, modY, "spin"), "cuModuleGetFunction");
             ck(A->cuStreamCreate(&hogY, 1), "cuStreamCreate");
-            const CUdeviceptr oY = alloc(d64.size()*2);
+            const CUdeviceptr oY = alloc(d64.size()*2), oY2 = alloc(d64.size()*2);
             std::string e0;
             if(read(p64, oY, nullptr, e0)){ std::printf("FAIL frees: a read in Y: %s\n", e0.c_str()); failures++; }
             // (X, the primary context: the data of a tiled write)
@@ -254,15 +273,24 @@ int main(int argc, char** argv){
             });
             t2.join();
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
-            // T4: a read in X, while Y's work is set aside and T1's frees still run
+            // T4: a read in Y, while Y's work is set aside and T1's frees still run in X
             const auto t0 = std::chrono::steady_clock::now();
             std::string e4;
-            const uint8_t r4 = read(p64, o64b, sb, e4);
+            const uint8_t r4 = read(p64, oY2, nullptr, e4);
             const double sec = since(t0);
+            // T5: a read in X then: it waits for T1's frees (a slot of X is taken under the lock they hold) and reads (its
+            // own frees as it ends alone are delayed by the hook too: about 6 s in all)
+            const auto t5 = std::chrono::steady_clock::now();
+            std::string e5;
+            const uint8_t r5 = read(p64, o64b, sb, e5);
+            const double sec5 = since(t5);
             check(r2 && mayRun(e2) && sec2 < 3, "frees: the read in Y behind its kernel times out on its own clock (" + std::to_string(sec2).substr(0, 5) + " s)" +
                   (r2 ? std::string() : std::string(": it worked")));
             check(r4 && e4.find(lostWords) != std::string::npos && sec < 0.1,
-                  "frees: a read while another context's frees run and Y's work is set aside fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e4.substr(0, 80));
+                  "frees: a read in Y while X's frees run and Y's work is set aside fails at once (" + std::to_string(sec).substr(0, 6) + " s): " + e4.substr(0, 80));
+            check(!r5 && right(o64b, d64),
+                  "frees: a read in X meanwhile, beside Y's set-aside work, reads the file right (" + std::to_string(sec5).substr(0, 5) + " s)" +
+                  (r5 ? ": " + e5.substr(0, 90) : std::string()));
             t1.join();
             t3.join();
             unsetenv("CPPTIFF_GPU_TEST_FAIL");
@@ -278,6 +306,7 @@ int main(int argc, char** argv){
             A->cuMemFree(wsrc);
             ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
             A->cuMemFree(oY);
+            A->cuMemFree(oY2);
             destroy(Y);
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
             std::remove(pw.c_str());

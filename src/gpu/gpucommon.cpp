@@ -36,9 +36,6 @@ namespace {
 // under one)
 std::mutex ctxMutex;
 std::vector<std::unique_ptr<Ctx>> ctxs;
-// (the slots set aside in every context: changed under their context's lock, or under the contexts' lock when a
-// context found reset drops them, see markStale)
-std::atomic<int> lostSlots{0};
 // (the GPU reads and writes under way in the process: see CallInFlight; releaseBuffers' test. Each context counts its
 // own, and those of them that wait for room: Ctx::callsInFlight, Ctx::callsWaiting)
 std::atomic<int> callsInFlight{0};
@@ -88,30 +85,20 @@ static bool stillValid(const Api* a, const Ctx &x){
 static void markStale(Ctx &x){
     std::lock_guard<std::mutex> g(x.m);
     x.stale = true;
-    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; lostSlots--; x.lostCount--; }
-    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; lostSlots--; x.lostCount--; }
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; x.lostCount--; }
     x.laterDev.clear();
     x.laterHost.clear();
 }
 
-// (under ctxMutex) Whether a slot set aside in any context may still be running (lostWorkPendingLocked, each context
-// current for its queries); contexts found reset are marked stale. Nothing to ask while none is set aside.
-static bool lostWorkAnywhere(const Api* a){
-    if(lostSlots.load() <= 0) return false;
-    bool pending = false;
-    for(auto &x : ctxs){
-        // (a context with no slot set aside: neither asked nor locked, as a call's frees at its end hold its lock while
-        // they wait for its GPU work)
-        if(x->stale || x->lostCount.load() <= 0) continue;
-        if(!stillValid(a, *x)){
-            markStale(*x);
-            continue;
-        }
-        CtxScope scope(a, x->ctx);
-        std::lock_guard<std::mutex> gs(x->m);
-        if(lostWorkPendingLocked(a, *x)) pending = true;
-    }
-    return pending;
+// (under ctxMutex, x current and found valid) Whether a slot set aside in x may still be running
+// (lostWorkPendingLocked). Only x is asked: the work set aside in other contexts holds up nothing in x (see context in
+// gpucommon.h). A context with no slot set aside is neither asked nor locked, as a call's frees at its end hold its
+// lock while they wait for its GPU work.
+static bool lostWorkIn(const Api* a, Ctx &x){
+    if(x.lostCount.load() <= 0) return false;
+    std::lock_guard<std::mutex> gs(x.m);
+    return lostWorkPendingLocked(a, x);
 }
 
 // Whether a failure to load the kernels will recur: the driver cannot take their PTX (too old for its version, no
@@ -124,13 +111,17 @@ static bool permanentLoadError(CUresult r){
 
 Ctx& context(const Api* a, CUcontext c){
     std::unique_lock<std::mutex> g(ctxMutex);
-    // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may still
-    // run on any GPU of the process, since a free or the setup of a new context could wait for it with no limit)
-    if(lostWorkAnywhere(a)) throw GpuFail(lostWorkText);
     for(auto &x : ctxs){
         if(x->ctx != c || x->stale) continue;
-        if(stillValid(a, *x)) return *x;
-        markStale(*x);
+        if(!stillValid(a, *x)){
+            markStale(*x);
+            continue;
+        }
+        // (first: a call fails at once, touching no GPU memory, while the work of an earlier call that timed out may
+        // still run in its own context, since a free there would wait for it with no limit; that of other contexts,
+        // on this GPU or another, is not asked about: nothing this call does waits for it)
+        if(lostWorkIn(a, *x)) throw GpuFail(lostWorkText);
+        return *x;
     }
     for(size_t i = 0; i < failedCtxs.size(); i++){
         const FailedCtx &f = failedCtxs[i];
@@ -324,7 +315,6 @@ void setAsideLocked(Ctx &c, S &s){
     if(c.stale) s.dead = true;
     else if(!s.lost){
         s.lost = true;
-        lostSlots++;
         c.lostCount++;
     }
     s.busy = false;
@@ -348,7 +338,6 @@ bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
         if(r){ s.dead = true; break; }
     }
     s.lost = false;
-    lostSlots--;
     c.lostCount--;
     return false;
 }
@@ -380,9 +369,9 @@ bool lostWorkPendingLocked(const Api* a, Ctx &c){
 const char* const lostWorkText = "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes "
                                  "cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)";
 
-int lostSlotCount(){ return lostSlots.load(); }
+bool setAsideIn(const Ctx &c){ return c.lostCount.load() > 0; }
 int callsInFlightCount(){ return callsInFlight.load(); }
-bool freesNow(const Ctx &c){ return lostSlots.load() <= 0 && c.callsInFlight.load() - c.callsWaiting.load() <= 1; }
+bool freesNow(const Ctx &c){ return !setAsideIn(c) && c.callsInFlight.load() - c.callsWaiting.load() <= 1; }
 bool othersUnderWay(const Ctx &c){ return c.callsInFlight.load() - c.callsWaiting.load() > 1; }
 CallInFlight::CallInFlight(){ callsInFlight++; }
 void CallInFlight::enter(Ctx &c){ if(counted && !in){ in = &c; c.callsInFlight++; } }
@@ -433,19 +422,23 @@ void releaseBuffers(const Api* a){
     // context whose frees wait for its GPU work)
     if(callsInFlight.load() > 0) return;
     std::lock_guard<std::mutex> g(ctxMutex);
-    // (nothing freed, and back at once, while the work of a set-aside slot may still run in any context, or a GPU read
-    // or write has started meanwhile: a free waits for the GPU's work, theirs too, which may be stuck. A call that
-    // starts now waits for ctxMutex in context(); every context's lock is held to the end, released on every path, so
-    // that no call takes or sets aside a slot in between: a call takes one context's lock at a time, and never
-    // ctxMutex under it.)
-    if(callsInFlight.load() > 0 || lostWorkAnywhere(a)) return;
+    // (nothing freed, and back at once, when a GPU read or write has started meanwhile: a free waits for the GPU work
+    // of its context, that call's too. A call that starts now waits for ctxMutex in context(); every context's lock is
+    // held to the end, released on every path, so that no call takes or sets aside a slot in between: a call takes one
+    // context's lock at a time, and never ctxMutex under it.)
+    if(callsInFlight.load() > 0) return;
     struct AllLocked {
         AllLocked(){ for(auto &x : ctxs) x->m.lock(); }
         ~AllLocked(){ for(auto &x : ctxs) x->m.unlock(); }
     } locked;
     for(auto &x : ctxs){
-        if(x->stale || !stillValid(a, *x) || lostSlots.load() > 0) continue;
+        if(x->stale || !stillValid(a, *x)) continue;
         CtxScope scope(a, x->ctx);
+        // (a context whose set-aside work may still run keeps everything: a free there would wait for that work, which
+        // may never end. Its slots whose work has ended go back to use first, and once none is left running its
+        // buffers are freed like any other's. The other contexts are freed all the same: their frees wait for no
+        // work of this one.)
+        if(setAsideIn(*x) && lostWorkPendingLocked(a, *x)) continue;
         freeIdle(a, *x);
         // (the next call in this context asks the free memory first)
         forgetFreeMemory(*x);
@@ -623,10 +616,10 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     bool freed = false, stale = false, now = false;
     freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now);
     // (the free memory asked again, with neither lock held, when the call allocated or this freed: the figure the next
-    // call sizes its parts by is then the one its own query would have had. While a slot is set aside anywhere its work
+    // call sizes its parts by is then the one its own query would have had. While a slot of c is set aside its work
     // may still run, and the figure is forgotten instead: the next call asks)
     if(stale || (!changed && !freed)) return;
-    if(lostSlots.load() > 0) forgetFreeMemory(c);
+    if(setAsideIn(c)) forgetFreeMemory(c);
     else askFreeMemory(a, c);
 }
 
@@ -764,8 +757,8 @@ void ckSetup(const Api* a, const CUresult r, const char* what){
     ck(a, r, what);
 }
 
-std::string noMemoryText(const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest, const bool several,
-                         const bool setup){
+std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest,
+                         const bool several, const bool setup){
     const bool read = !std::strcmp(what, "read");
     // (an allocation can fail although the driver reported enough free memory, as another process or pool took it
     // meanwhile: said so, rather than more needed than free)
@@ -776,11 +769,23 @@ std::string noMemoryText(const char* what, const uint64_t need, const uint64_t f
                                             : needMiB+" MiB more needed, "+freeMiB+" MiB free")+
                              (smallest ? ", for its smallest part" : ""))+"): ";
     t += freed ? "cpp-tiff freed its own kept GPU buffers first"
-       : lostSlots.load() > 0 ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
+       : c && setAsideIn(*c) ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
        : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
          "them between calls)";
-    t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
-         "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
+    // (torch.cuda.empty_cache() frees every GPU's cache, a stuck GPU's too, and so waits for its work, which may never
+    // end: not advised while work is set aside in any context of the process)
+    bool setAsideSomewhere = false;
+    {
+        std::lock_guard<std::mutex> g(ctxMutex);
+        for(const auto &x : ctxs) if(!x->stale && setAsideIn(*x)) setAsideSomewhere = true;
+    }
+    t += setAsideSomewhere
+         ? "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
+           "cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back (PyTorch's cache cannot "
+           "be given back while another GPU's work is stuck: torch.cuda.empty_cache() would wait for it) (in MATLAB, clear "
+           "gpuArrays that are no longer needed)"
+         : "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
+           "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
     if(read && several) t += ", or read fewer files at a time";
     if(!read) t += ", or write on the CPU from a copy of the data in host memory";
     return t;

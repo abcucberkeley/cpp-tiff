@@ -4,7 +4,10 @@
 // aside, so that it holds up no free elsewhere, and is never used again; one whose stream is captured into a graph in
 // another thread (errors 900-907) still counts as running; a slot set aside in a context found reset is dead and not
 // counted; a write slot set aside for the other slot's work counts until both streams are idle, and an idle slot goes
-// back to use, its buffers kept. Also CPPTIFF_GPU_KEEP_MB's numbers, a context's setup and its failures (a failure kept
+// back to use, its buffers kept. Work set aside holds up its own context only (L1 to L6): in another context the frees
+// at a call's end, the room a call makes, the free-memory figure and the reason an error gives are as with nothing set
+// aside, the check a call makes first fails that context's calls and no other's (a context set up meanwhile too), and
+// releaseBuffers frees the other contexts and leaves that one. Also CPPTIFF_GPU_KEEP_MB's numbers, a context's setup and its failures (a failure kept
 // for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is kept where the setup works and
 // freed after the contexts' lock where it fails), which idle slots' pinned buffers a read decoded on the host lets go
 // as it ends alone (CPPTIFF_GPU_KEEP_MB=64), and the buffer it keeps for a strip or tile that alone stages more than its
@@ -66,9 +69,9 @@ int main(){
         sl.stream = streamAnswering(700);   // (CUDA_ERROR_ILLEGAL_ADDRESS)
         sl.busy = true;
         setAside(&fake, c, sl);
-        check(lostSlotCount() == 1 && sl.lost && !sl.busy, "a slot set aside is counted and given back");
+        check(c.lostCount.load() == 1 && setAsideIn(c) && sl.lost && !sl.busy, "a slot set aside is counted in its context and given back");
         const bool pending = lostWorkPendingLocked(&fake, c);
-        check(!pending && sl.dead && !sl.lost && lostSlotCount() == 0, "a set-aside slot whose stream query fails is dead and not counted");
+        check(!pending && sl.dead && !sl.lost && c.lostCount.load() == 0 && !setAsideIn(c), "a set-aside slot whose stream query fails is dead and not counted");
         check(&takeSlot(c) != &sl, "a dead slot is not taken again");
         check(counted(c), "the context's count of set-aside slots is right (dead)");
     }
@@ -79,14 +82,14 @@ int main(){
         sl.stream = streamAnswering(901);   // (CUDA_ERROR_STREAM_CAPTURE_INVALIDATED)
         sl.busy = true;
         setAside(&fake, c, sl);
-        check(lostWorkPendingLocked(&fake, c) && sl.lost && !sl.dead && lostSlotCount() == 1 && counted(c) && c.lostCount.load() == 1,
+        check(lostWorkPendingLocked(&fake, c) && sl.lost && !sl.dead && counted(c) && c.lostCount.load() == 1,
               "a slot whose stream is being captured still counts, in its context too");
         check(&takeSlot(c) != &sl, "a set-aside slot is not taken");
         sl.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY)
-        check(lostWorkPendingLocked(&fake, c) && lostSlotCount() == 1, "a slot whose stream is busy still counts");
+        check(lostWorkPendingLocked(&fake, c) && c.lostCount.load() == 1, "a slot whose stream is busy still counts");
         sl.stream = streamAnswering(0);
         sl.compBytes = 1 << 20;
-        check(!lostWorkPendingLocked(&fake, c) && !sl.lost && !sl.dead && lostSlotCount() == 0 && counted(c) && c.lostCount.load() == 0,
+        check(!lostWorkPendingLocked(&fake, c) && !sl.lost && !sl.dead && counted(c) && c.lostCount.load() == 0,
               "a slot whose stream is idle goes back to use, counted no more");
         c.slots.back()->busy = false;
         Slot &again = takeSlot(c);
@@ -100,7 +103,7 @@ int main(){
         ws.stream = streamAnswering(600);
         ws.busy = true;
         setAside(&fake, stale, ws);
-        check(ws.dead && !ws.lost && !ws.busy && lostSlotCount() == 0 && counted(stale), "a slot set aside in a context found reset is dead and not counted");
+        check(ws.dead && !ws.lost && !ws.busy && stale.lostCount.load() == 0 && counted(stale), "a slot set aside in a context found reset is dead and not counted");
     }
     {
         Ctx c;
@@ -109,9 +112,9 @@ int main(){
         w0.stream = streamAnswering(0);
         w0.busy = true;
         setAside(&fake, c, w0, streamAnswering(600));
-        check(lostWorkPendingLocked(&fake, c) && w0.lost && lostSlotCount() == 1 && counted(c), "a write slot set aside for the other slot's busy stream counts");
+        check(lostWorkPendingLocked(&fake, c) && w0.lost && c.lostCount.load() == 1 && counted(c), "a write slot set aside for the other slot's busy stream counts");
         w0.lostAlsoOn = streamAnswering(0);
-        check(!lostWorkPendingLocked(&fake, c) && !w0.lost && !w0.lostAlsoOn && lostSlotCount() == 0 && counted(c), "once both streams are idle it goes back to use");
+        check(!lostWorkPendingLocked(&fake, c) && !w0.lost && !w0.lostAlsoOn && c.lostCount.load() == 0 && counted(c), "once both streams are idle it goes back to use");
     }
     // CPPTIFF_GPU_KEEP_MB: MB, fractions taken, below 0 meaning 0; unset, empty or not a number (as "1G"), 1024 MB or an
     // eighth of the memory the process may use, whichever is less
@@ -230,19 +233,19 @@ int main(){
         missingFn = nullptr;
         check(m1 && m2 && loads == 1 && unloads == 1 && frees == 1, "a kernel missing from the loaded module: the module unloaded and the sentinel let go, not tried again (loads " +
               std::to_string(loads) + ", unloads " + std::to_string(unloads) + ", sentinel frees " + std::to_string(frees) + ")");
-        // (a context found reset while a slot is set aside in it: both counts drop it, and the call sets up a new one)
+        // (a context found reset while a slot is set aside in it: its count drops it, and the call sets up a new one)
         Ctx &c3 = context(&d, (CUcontext)(uintptr_t)0x300);
         Slot &sl = takeSlot(c3);
         sl.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY: its work still runs)
         setAside(&d, c3, sl);
         c3.freeKnown = (uint64_t)5 << 30;   // (the free memory it kept)
-        const bool counted1 = lostSlotCount() == 1 && c3.lostCount.load() == 1;
+        const bool counted1 = c3.lostCount.load() == 1;
         sentinelIdNow = 78;   // (the sentinel's buffer is another: the context was reset)
         loads = 0;
         Ctx* fresh = nullptr;
         try{ fresh = &context(&d, (CUcontext)(uintptr_t)0x300); } catch(const Fail&){}
         check(counted1 && fresh && fresh != &c3 && c3.stale && sl.dead && !sl.lost && c3.lostCount.load() == 0 &&
-              lostSlotCount() == 0 && loads == 1, "a context found reset: its set-aside slot dead, the process's and the context's counts 0, a new context set up");
+              loads == 1, "a context found reset: its set-aside slot dead, the context's count 0, a new context set up");
         check(fresh && freeMemoryKnown(*fresh) == 0, "the context set up after a reset keeps no free memory: its first call asks");
         // (a driver that cannot tell a buffer's ID: the sentinel freed, after the contexts' lock, in a setup that works and
         // in one that fails)
@@ -307,7 +310,7 @@ int main(){
                 k += std::find(freedHost.begin(), freedHost.end(), (uintptr_t)(0x10000 + 0x100*i)) != freedHost.end() ? '1' : '0';
             return k;
         };
-        const bool none = lostSlotCount() == 0 && callsInFlightCount() == 0;
+        const bool none = callsInFlightCount() == 0;
         {
             Ctx c;
             make(c);
@@ -469,7 +472,8 @@ int main(){
     // and the query logged): a call that allocated and frees nothing asks once and keeps the answer; one that neither
     // allocated nor frees anything asks nothing; one that frees asks once, after its frees; one that allocated while
     // another call is under way (its buffers kept for later) still asks once, and the call that ends alone and frees them
-    // asks after its frees; one that allocated while a slot is set aside asks nothing and forgets the figure. (The
+    // asks after its frees; one that allocated while a slot of its context is set aside asks nothing and forgets the
+    // figure, and one beside a slot set aside in another context frees and asks as usual. (The
     // checks above, whose tables have no cuMemGetInfo, pass as before.)
     {
         static std::string order;
@@ -510,13 +514,27 @@ int main(){
         setAside(&t, elsewhere, sl);
         order.clear();
         dev = {0x9200};
+        freeNow = (size_t)5 << 30;
         freeOrKeep(&t, c, dev, host, false, 0, true);
-        check(order.empty() && freeMemoryKnown(c) == 0 && lostSlotCount() == 1 && c.laterDev.size() == 1,
-              "a call that allocated while a slot is set aside asks nothing and forgets the figure (" + order + ")");
+        check(order == "dq" && freeMemoryKnown(c) == (uint64_t)5 << 30 && elsewhere.lostCount.load() == 1 && c.laterDev.empty(),
+              "L2 a call that ends alone while a slot is set aside in another context frees and asks as usual (" + order + ")");
+        // (a slot of its own context set aside: kept for later, the figure forgotten)
+        c.slots.emplace_back(new Slot());
+        Slot &own = *c.slots.back();
+        own.stream = streamAnswering(600);
+        own.busy = true;
+        setAside(&t, c, own);
+        order.clear();
+        dev = {0x9300};
+        freeOrKeep(&t, c, dev, host, false, 0, true);
+        check(order.empty() && freeMemoryKnown(c) == 0 && c.lostCount.load() == 1 && c.laterDev.size() == 1,
+              "a call that allocated while a slot of its context is set aside asks nothing and forgets the figure (" + order + ")");
+        own.stream = streamAnswering(0);
         sl.stream = streamAnswering(0);
+        lostWorkPendingLocked(&t, c);
         lostWorkPendingLocked(&t, elsewhere);
         c.laterDev.clear();
-        check(lostSlotCount() == 0, "(that slot back to use)");
+        check(c.lostCount.load() == 0 && elsewhere.lostCount.load() == 0, "(those slots back to use)");
     }
     // growDeviceLater and growPinnedLater say whether they allocated; growDeviceLater given failed keeps a failed
     // cuMemAlloc's error there, throwing nothing (the buffer then 0, the old one for later), and throws GpuFail without it
@@ -653,7 +671,7 @@ int main(){
         // (a device of cap bytes with used of them taken by others, nothing of the library's on it, the log empty)
         auto device = [&](uint64_t cap, uint64_t taken){ capacity = cap; used = taken; live.clear(); log.clear(); };
         auto give = [&](size_t n){ CUdeviceptr p = 0; t.cuMemAlloc(&p, n); return p; };
-        const int lost0 = lostSlotCount(), calls0 = callsInFlightCount();
+        const int calls0 = callsInFlightCount();
         // M1 grownBytes
         check(grownBytes(1, false) == mb && grownBytes(1, true) == 16 && grownBytes(8*mb, false) == 10*mb && grownBytes(8*mb, true) == 8*mb,
               "M1 grownBytes: a quarter more (1 MiB at least) at ease, the bytes asked (16 at least) once exact");
@@ -789,21 +807,20 @@ int main(){
             }
             check(log.find('f') == std::string::npos && !freedIdle && idle->comp && c.laterDev.size() == 1 && own2.compBytes == 32*mb,
                   "M3 tight beside another call: nothing freed, the outgrown buffer kept in the context for later, freedIdle false (" + log + ")");
-            // (with a slot set aside: nothing freed)
-            Ctx elsewhere;
-            elsewhere.slots.emplace_back(new Slot());
-            Slot &sa = *elsewhere.slots.back();
+            // (with a slot of the context set aside: nothing freed)
+            c.slots.emplace_back(new Slot());
+            Slot &sa = *c.slots.back();
             sa.stream = streamAnswering(600);
             sa.busy = true;
-            setAside(&t, elsewhere, sa);
+            setAside(&t, c, sa);
             log.clear();
             {
                 CallInFlight self; self.enter(c);
                 const bool made = makeRoom(&t, c, dev, host);
-                check(!made && log.empty() && idle->comp && lostSlotCount() == lost0 + 1, "M3 makeRoom while a slot is set aside: nothing freed (" + log + ")");
+                check(!made && log.empty() && idle->comp && c.lostCount.load() == 1, "M3 makeRoom while a slot of its context is set aside: nothing freed (" + log + ")");
             }
             sa.stream = streamAnswering(0);
-            lostWorkPendingLocked(&t, elsewhere);
+            lostWorkPendingLocked(&t, c);
             // (beside a call that waits for room: freed)
             log.clear();
             {
@@ -824,7 +841,24 @@ int main(){
                 self.end();
                 waiter.join();
             }
-            check(lostSlotCount() == lost0 && callsInFlightCount() == calls0, "M3 the counts back to where they were");
+            // (with a slot set aside in another context: the frees are made all the same)
+            Ctx elsewhere;
+            elsewhere.slots.emplace_back(new Slot());
+            Slot &sb = *elsewhere.slots.back();
+            sb.stream = streamAnswering(600);
+            sb.busy = true;
+            setAside(&t, elsewhere, sb);
+            idle->comp = give(8*mb); idle->compBytes = 8*mb;
+            log.clear();
+            {
+                CallInFlight self; self.enter(c);
+                const bool made = makeRoom(&t, c, dev, host);
+                check(made && !idle->comp && log.find('f') != std::string::npos && elsewhere.lostCount.load() == 1 && freesNow(c),
+                      "L3 makeRoom while a slot is set aside in another context: the frees are made (" + log + ")");
+            }
+            sb.stream = streamAnswering(0);
+            lostWorkPendingLocked(&t, elsewhere);
+            check(c.lostCount.load() == 0 && elsewhere.lostCount.load() == 0 && callsInFlightCount() == calls0, "M3 the counts back to where they were");
         }
         // M4 dropDevice: the GPU buffers let go, the pinned ones, the stream and the events kept
         {
@@ -935,20 +969,26 @@ int main(){
                                      "kept GPU buffers first; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until "
                                      "torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays "
                                      "that are no longer needed)";
-            const std::string r = noMemoryText("read", 57*mb, 17*mb, true, true, false);
-            const std::string busyT = noMemoryText("read", 57*mb, 17*mb, false, true, false);
-            const std::string notSmallest = noMemoryText("read", 57*mb, 17*mb, true, false, false);
-            const std::string several = noMemoryText("read", 57*mb, 17*mb, true, true, true);
-            const std::string w = noMemoryText("write", 57*mb - 5, 17*mb + 5, true, true, true);
+            Ctx here;
+            const std::string r = noMemoryText(&here, "read", 57*mb, 17*mb, true, true, false);
+            const std::string busyT = noMemoryText(&here, "read", 57*mb, 17*mb, false, true, false);
+            const std::string notSmallest = noMemoryText(&here, "read", 57*mb, 17*mb, true, false, false);
+            const std::string several = noMemoryText(&here, "read", 57*mb, 17*mb, true, true, true);
+            const std::string w = noMemoryText(&here, "write", 57*mb - 5, 17*mb + 5, true, true, true);
             Ctx elsewhere;
             elsewhere.slots.emplace_back(new Slot());
             Slot &sa = *elsewhere.slots.back();
             sa.stream = streamAnswering(600);
             sa.busy = true;
             setAside(&t, elsewhere, sa);
-            const std::string lostT = noMemoryText("read", 57*mb, 17*mb, false, true, false);
+            // (the reason is the call's own context's: a slot set aside elsewhere is not why its buffers were not freed)
+            const std::string lostT = noMemoryText(&elsewhere, "read", 57*mb, 17*mb, false, true, false);
+            const std::string besideLost = noMemoryText(&here, "read", 57*mb, 17*mb, false, true, false);
+            const std::string noCtx = noMemoryText(nullptr, "read", 57*mb, 17*mb, false, true, false);
             sa.stream = streamAnswering(0);
             lostWorkPendingLocked(&t, elsewhere);
+            check(besideLost == busyT && noCtx == busyT && lostT != busyT,
+                  "L4 noMemoryText gives a slot set aside as the reason only for the context it is set aside in");
             check(r == want, "M7 noMemoryText of a read that freed: \"" + r + "\"");
             check(busyT.find("cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees them "
                              "between calls); free GPU memory") != std::string::npos &&
@@ -957,7 +997,7 @@ int main(){
                   w.rfind("Not enough GPU memory for this write (57 MiB more needed, 17 MiB free, for its smallest part): ", 0) == 0 &&
                   w.find(", or write on the CPU from a copy of the data in host memory") == w.size() - std::strlen(", or write on the CPU from a copy of the data in host memory") &&
                   w.find("fewer files") == std::string::npos &&
-                  noMemoryText("read", 5*mb - 3, 5*mb + 7, true, true, false).find(
+                  noMemoryText(&here, "read", 5*mb - 3, 5*mb + 7, true, true, false).find(
                       "(5 MiB needed; the driver reported 5 MiB free but could not allocate it, for its smallest part): ") != std::string::npos,
                   "M7 noMemoryText's variants: not freed beside other calls, with a slot set aside, not its smallest part, several files, a write, an allocation that failed with enough reported free");
             bool any = false;
@@ -1072,12 +1112,12 @@ int main(){
             sa.stream = streamAnswering(600);
             sa.busy = true;
             setAside(&t, B, sa);
-            const bool setAsideInB = !freesNow(A);
+            const bool setAsideInB = freesNow(A) && !freesNow(B) && setAsideIn(B) && !setAsideIn(A);
             sa.stream = streamAnswering(0);
             lostWorkPendingLocked(&t, B);
-            check(ok && withWaiter && setAsideInB && lostSlotCount() == 0,
+            check(ok && withWaiter && setAsideInB && B.lostCount.load() == 0 && freesNow(B),
                   "X2 freesNow: a call in A and one in B: true for both; a second in A: false for A, true for B; a waiting call in A does not count; "
-                  "a slot set aside in B makes it false for A (on purpose)");
+                  "L1 a slot set aside in B makes it false for B and leaves it true for A");
         }
         // X3 freeOrKeep at the end of a call in A beside calls in B (frees now) and in A (kept for later)
         {
@@ -1188,6 +1228,71 @@ int main(){
             }
             check(ok, "X6 releaseBuffers: nothing while a call is under way in A or in B; else A's and B's buffers freed, each with its own context current (" +
                   std::to_string(freed.size()) + " frees)");
+            // L5, L6: work set aside in A holds up A only (a slot of A set aside whose stream stays busy, buffers in both)
+            bool l5 = false, l6 = false;
+            std::string eA, tB1, tB2;
+            size_t n1 = 0, n2 = 0;
+            if(ok){
+                for(Ctx* c : {A, B}){
+                    c->slots.back()->comp = (CUdeviceptr)(((uintptr_t)c->ctx << 8) | 0xF3);
+                    c->slots.back()->compBytes = 1;
+                }
+                A->slots.emplace_back(new Slot());
+                Slot &sa = *A->slots.back();
+                sa.stream = streamAnswering(600);
+                sa.comp = (CUdeviceptr)(((uintptr_t)A->ctx << 8) | 0xF4);
+                sa.compBytes = 1;
+                sa.busy = true;
+                setAside(&x, *A, sa);
+                A->freeKnown = (uint64_t)1 << 30;
+                B->freeKnown = (uint64_t)1 << 30;
+                // L5 the check every call makes first: A's calls fail at once, B's and a new context's go on
+                current = A->ctx;
+                try{ context(&x, current); } catch(const Fail &e){ eA = e.what(); }
+                current = B->ctx;
+                Ctx* b2 = nullptr;
+                try{ b2 = &context(&x, current); } catch(const Fail&){}
+                current = (CUcontext)(uintptr_t)0xC1;
+                Ctx* C = nullptr;
+                try{ C = &context(&x, current); } catch(const Fail&){}
+                current = nullptr;
+                l5 = eA == gpuText(lostWorkText) && b2 == B && C && C != A && C != B && setAsideIn(*A) && !setAsideIn(*B) && !freesNow(*A) && freesNow(*B);
+                // (L7: the error of a call short of memory in B leaves out torch.cuda.empty_cache(), which would wait for A)
+                tB1 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                // L6 releaseBuffers: B's buffers freed with B current and its free memory forgotten, nothing of A's
+                freed.clear();
+                releaseBuffers(&x);
+                n1 = freed.size();
+                int ofB = 0, ofA = 0;
+                for(const auto &f : freed){
+                    ofB += f.first == (uintptr_t)B->ctx && (f.second >> 8) == f.first;
+                    ofA += (f.second >> 8) == (uintptr_t)A->ctx;
+                }
+                const bool part = ofB == 1 && ofA == 0 && n1 == 1 && A->slots[0]->comp && sa.comp && sa.lost && !B->slots.back()->comp &&
+                                  freeMemoryKnown(*B) == 0 && freeMemoryKnown(*A) == (uint64_t)1 << 30;
+                // (once A's work has ended: its slot back to use, and its buffers freed like any other's)
+                sa.stream = streamAnswering(0);
+                freed.clear();
+                releaseBuffers(&x);
+                n2 = freed.size();
+                int ofA2 = 0;
+                for(const auto &f : freed) ofA2 += f.first == (uintptr_t)A->ctx && (f.second >> 8) == f.first;
+                current = A->ctx;
+                Ctx* a2 = nullptr;
+                try{ a2 = &context(&x, current); } catch(const Fail&){}
+                current = nullptr;
+                l6 = part && a2 == A && !sa.lost && !sa.dead && !setAsideIn(*A) && ofA2 == 2 && n2 == 2 && !sa.comp && freeMemoryKnown(*A) == 0;
+                tB2 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+            }
+            check(l5, "L5 work set aside in A: a call in A fails at once with the lost-work error, calls in B and in a context set up now go on (\"" + eA + "\")");
+            check(l6, "L6 releaseBuffers beside work set aside in A: B's buffers freed, B current, nothing of A's (" + std::to_string(n1) +
+                  " frees); once A's work has ended, A's too (" + std::to_string(n2) + " frees)");
+            const std::string cupyFree = "until cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back (PyTorch's cache cannot";
+            check(!tB1.empty() && tB1.find("until torch.cuda.empty_cache()") == std::string::npos &&
+                  tB1.find("torch.cuda.empty_cache() would wait for it") != std::string::npos && tB1.find(cupyFree) != std::string::npos &&
+                  tB2.find("until torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back") != std::string::npos,
+                  "L7 while work is set aside in A, the error of a call short of memory in B leaves out torch.cuda.empty_cache() (it frees every "
+                  "GPU's cache, A's too, and waits for it); once A's work has ended it is advised again");
         }
         check(callsInFlightCount() == p0, "X the process's count back to where it was");
     }

@@ -146,15 +146,18 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     too), for the life of the process. That work runs on cpp-tiff's own streams
     (the read queues nothing on stream but an event, and for a file read on the
     CPU instead, its copy, which the read waits for with no limit). Until it ends, GPU reads
-    and writes begun after the read returned fail at once with "the GPU is still
+    and writes on that GPU begun after the read returned fail at once with "the GPU is still
     running the work of an earlier call that timed out, ..." (they touch no GPU
-    memory), and then work again; reads and writes already under way in other
-    threads end on their own clock. CPPTIFF_GPU_TIMEOUT bounds a read's own GPU
+    memory), and then work again; reads and writes already under way there in other
+    threads end on their own clock, and those on other GPUs go on as usual. After a
+    timeout, read that file on the CPU, not on another GPU: if its data made the GPU
+    hang (nvCOMP can hang on damaged data), it would hold that GPU up as well.
+    CPPTIFF_GPU_TIMEOUT bounds a read's own GPU
     work, not the work queued on stream before it, CUDA's setup on the process's
     first GPU read or write (loading the kernels, first allocations) nor
     freeing, at the read's end, the buffers it outgrew (not done while another
     GPU call is under way on that GPU or the work of one that timed out may
-    run), which can wait while other work fills the GPU. GPU reads run beside CUDA graph
+    run on it), which can wait while other work fills the GPU. GPU reads run beside CUDA graph
     captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
     them valid; one whose stream (by default out's library's current stream) is
     being captured, or is the legacy default stream while a stream that is not
@@ -222,7 +225,7 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     the stream its __cuda_array_interface__ names, as for read_tiff), after the
     work queued there before, and is done when this returns. An error that says
     "its work may still read the data" (a timeout, or a CUDA error while waiting,
-    as for read_tiff; later GPU calls then fail at once until that work ends)
+    as for read_tiff; later GPU calls on that GPU then fail at once until that work ends)
     means that its GPU work may still read the data: keep it
     alive and unchanged (cpp-tiff keeps a reference to it, and to a copy it made
     of it, for the life of the process). Failures of the GPU path itself raise cpptiff.GpuError (see
@@ -770,8 +773,8 @@ def gpu_release_buffers():
     another GPU read or write is under way in another thread, this frees nothing and returns at once (a free could wait
     for that call's GPU work). Buffers set aside after a read or write whose GPU work may still run (an error saying
     "its work may still write into out" or "its work may still read the data") are not freed but used again once that
-    work ends; while it runs, this frees nothing and returns at once too. A GPU call that starts while it frees waits
-    for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
+    work ends; while it runs, this leaves that GPU's buffers as they are and frees those of the other GPUs. A GPU call
+    that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
     makes) stay allocated for the life of the process. Reads and writes short of GPU memory free the library's idle
     buffers themselves (when no other GPU read or write is under way on that GPU) before they work in smaller parts or fail."""
     pybind11_gpu_release_buffers()
@@ -957,7 +960,7 @@ class GpuError(RuntimeError):
     the message, "GPU: Not enough GPU memory for this read (...", says what is needed, what is free and what gives
     memory back), nvCOMP failing to run, its GPU work not
     finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
-    timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
+    timed out still running on that GPU, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
     driver among them) or for a zstd write without the GPU memory for nvCOMP, a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or the
     legacy default stream while a stream that is not non-blocking is being captured, a call's default stream, the
     current stream of out's or the data's library, a stream an out's __cuda_array_interface__ names that a batch would

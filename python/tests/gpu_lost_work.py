@@ -15,7 +15,12 @@
 #       first times out: the second, already under way, ends on its own clock (its own limit of 3 s), never waiting for
 #       the first's work; for reads and for writes;
 # (v)   pinned buffers of reads decoded on the host from overlapping threads stay one per slot (see below).
-# The process's first GPU calls are made before the kernel: CUDA's setup (loading kernels, first allocations) can wait
+# (vi)  with two GPUs visible (skipped with one): while a read's work is set aside on GPU 0, reads and writes there
+#       fail at once as in (i), and those on GPU 1, the first ones the process makes there (its context is set up
+#       then), work, give the right data, hold as much GPU memory after each step and take as long as with nothing
+#       stuck; gpu_release_buffers() frees GPU 1's buffers and leaves GPU 0's; once the kernel has ended GPU 0 works
+#       again. Work set aside holds up its own GPU (CUDA context) only.
+# The process's first GPU calls on the stuck GPU are made before the kernel: CUDA's setup (loading kernels, first allocations) can wait
 # while other work fills the GPU, which CPPTIFF_GPU_TIMEOUT does not bound.
 import os, subprocess, sys, threading, time
 import numpy as np
@@ -230,6 +235,111 @@ for nth in (1, 2):
     r5, r20, right = (int(v) for v in line[0].split()[1:])
     check(r20 - r5 < 256 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPTIFF_GPU_KEEP_MB=64: resident memory "
                                          f"{r5} MiB after the 5th read, {r20} MiB after the 20th, the data {'right' if right else 'wrong'}")
+
+# (vi) two GPUs: work set aside on GPU 0 holds up GPU 0 only
+if cupy.cuda.runtime.getDeviceCount() < 2:
+    print('note  (vi) skipped: it needs two GPUs', flush=True)
+else:
+    import statistics
+    MiB = 1 << 20
+    D0, D1 = cupy.cuda.Device(0), cupy.cuda.Device(1)
+    pl = os.path.join(d, 'big_lzw.tif')
+    cpptiff.write_tiff(pl, big, 'lzw')
+
+    def on(dev, f, limit=120):
+        # f() on a thread with dev current, (seconds, error or ''); a call that does not return in limit s ends the test
+        box = {}
+
+        def run():
+            with dev:
+                box['dt'], box['m'] = attempt(f)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(limit)
+        if th.is_alive():
+            check(False, f"(vi) a call did not return within {limit} s")
+            os._exit(1)
+        return box['dt'], box['m']
+
+    def free_on(dev):
+        with dev:
+            return cupy.cuda.runtime.memGetInfo()[0]
+
+    def gpu1_calls(tag):
+        # GPU 1's reads and writes from nothing kept: whether all were right, what the library held after each step,
+        # the warm calls' medians, and what a release gave back
+        with D1:
+            o_small = cupy.zeros(small.shape, small.dtype); o_big = cupy.zeros(big.shape, big.dtype)
+            o_bigger = cupy.zeros(bigger.shape, bigger.dtype)
+            g1F = cupy.asfortranarray(cupy.asarray(big.transpose(1, 2, 0)))
+            D1.synchronize()
+        pw = os.path.join(d, f'vi_{tag}.tif')
+        f_start = free_on(D1)
+        ok, after = True, []
+        for name, f, right in (
+                ('LZW read', lambda: cpptiff.read_tiff(pl, out=o_big), lambda: np.array_equal(cupy.asnumpy(o_big), big)),
+                ('small zstd read', lambda: cpptiff.read_tiff(ps, out=o_small), lambda: np.array_equal(cupy.asnumpy(o_small), small)),
+                ('zstd read', lambda: cpptiff.read_tiff(pb, out=o_big), lambda: np.array_equal(cupy.asnumpy(o_big), big)),
+                ('zstd write', lambda: write_f(pw, g1F), lambda: np.array_equal(cpptiff.read_tiff(pw), big)),
+                ('bigger zstd read', lambda: cpptiff.read_tiff(pg, out=o_bigger), lambda: np.array_equal(cupy.asnumpy(o_bigger), bigger))):
+            dt, m = on(D1, f)
+            with D1:
+                good = m == '' and right()
+            ok = ok and good
+            after.append(free_on(D1))
+            print(f"      (vi) {tag}: GPU 1 {name}: {dt:.4f} s, {'right' if good else m[:100] or 'WRONG'}", flush=True)
+        warm = []
+        for f, n in ((lambda: cpptiff.read_tiff(ps, out=o_small), 20), (lambda: cpptiff.read_tiff(pb, out=o_big), 5),
+                     (lambda: cpptiff.read_tiff(pl, out=o_big), 5), (lambda: write_f(pw, g1F), 3)):
+            runs = [on(D1, f) for _ in range(n)]
+            ok = ok and all(m == '' for _, m in runs)
+            warm.append(statistics.median(dt for dt, _ in runs))
+        f_kept = free_on(D1)
+        dt_rel, _ = on(D1, cpptiff.gpu_release_buffers)
+        f_rel = free_on(D1)
+        del o_small, o_big, o_bigger, g1F
+        with D1:
+            cupy.get_default_memory_pool().free_all_blocks()
+        # (what a release does not give back, the first time: GPU 1's setup)
+        setup = f_start - f_rel
+        return ok, [f_start - f - setup for f in after[2:]], warm, (f_start - f_kept, f_rel - f_kept, dt_rel)
+
+    with D0:
+        o1 = cupy.empty(big.shape, big.dtype); o2 = cupy.zeros(small.shape, small.dtype)
+        D0.synchronize()
+        f0 = free_on(D0)
+    start_spinner()
+    os.environ['CPPTIFF_GPU_TIMEOUT'] = '3'
+    dt, m = on(D0, lambda: cpptiff.read_tiff(pb, out=o1))
+    del os.environ['CPPTIFF_GPU_TIMEOUT']
+    check(2.5 < dt < 6 and 'may still write into out' in m, f"(vi) GPU 0: read 1, timeout 3 s: {dt:.2f} s, {m[:100]}")
+    dt, m = on(D0, lambda: cpptiff.read_tiff(ps, out=o2))
+    check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(vi) GPU 0: read 2 right after: {dt:.3f} s, {m[:100]}")
+    ok1, held1, warm1, (kept1, back1, rel1) = gpu1_calls('stuck')
+    with D0:
+        still = not spin_stream.done
+    check(ok1 and still, f"(vi) GPU 1: its first reads and writes, beside GPU 0's set-aside work, all gave the right data (the kernel still running after: {still})")
+    check(kept1 > 100 * MiB and back1 > kept1 - 100 * MiB and rel1 < 2,
+          f"(vi) GPU 1: gpu_release_buffers() freed its buffers meanwhile ({back1 / MiB:.0f} of {kept1 / MiB:.0f} MiB, {rel1:.3f} s)")
+    dt, m = on(D0, lambda: cpptiff.read_tiff(ps, out=o2))
+    check(dt < 0.1 and m.startswith(LOST), f"(vi) GPU 0: a read after GPU 1's calls still fails at once: {dt:.3f} s, {m[:100]}")
+    dt, m = on(D0, lambda: write_f(os.path.join(d, 'vi_w0.tif'), g_smallF))
+    check(dt < 0.1 and refused(m) and 'may still' not in m, f"(vi) GPU 0: a write fails at once: {dt:.3f} s, {m[:120]}")
+    f0_now = free_on(D0)
+    check(abs(f0_now - f0) <= 2 * MiB, f"(vi) GPU 0: the releases left its buffers alone ({f0 / MiB:.0f} MiB free before, {f0_now / MiB:.0f} now)")
+    spin_stream.synchronize()
+    check(not bool(o2.any()), "(vi) GPU 0: the refused reads wrote nothing")
+    dt, m = until_free(lambda: cpptiff.read_tiff(ps, out=o2))
+    cupy.cuda.Device().synchronize()
+    check(m == '' and np.array_equal(cupy.asnumpy(o2), small), f"(vi) GPU 0: a read once the kernel and the lost work ended: {dt:.2f} s, {m[:100] or 'the data'}")
+    ok2, held2, warm2, _ = gpu1_calls('after')
+    check(ok2, "(vi) GPU 1: the same calls with nothing stuck worked")
+    check(all(abs(a - b) <= 8 * MiB for a, b in zip(held1, held2)),
+          "(vi) GPU 1: the library held as much GPU memory after each step beside the set-aside work as after it (MiB: " +
+          ', '.join(f'{a / MiB:.0f}/{b / MiB:.0f}' for a, b in zip(held1, held2)) + "): the buffers outgrown were freed as its calls ended")
+    check(all(0.7 < a / b < 1.3 for a, b in zip(warm1, warm2)),
+          "(vi) GPU 1: its warm calls took their usual time beside the set-aside work (ms: " +
+          ', '.join(f'{a * 1e3:.2f}/{b * 1e3:.2f}' for a, b in zip(warm1, warm2)) + ")")
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
 sys.stdout.flush()

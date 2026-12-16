@@ -806,6 +806,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     // so even where the text could not be made, as for want of host memory)
     std::string lostWhy;
     bool lostAny = false;
+    // (the read's context, once it is counted in it: for the error of a read that ends for want of GPU memory)
+    Ctx* entered = nullptr;
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -816,9 +818,9 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
         // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, s, "read");
-        // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
+        // (an earlier call's work that timed out still running in this context: this call fails at once, before it
         // allocates, frees or queues anything, which could wait for that work; it queued nothing, so its outputs are
-        // untouched)
+        // untouched. Work set aside in other contexts, on this GPU or another, does not hold it up)
         Ctx* found = &context(a, ctx);
         // (while a call short of GPU memory waits in this context for its calls under way to end, this one waits here,
         // not yet counted in it, until that call has made its room or this one's time limit has passed; then the
@@ -834,6 +836,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         Ctx &c = *found;
         // (counted in c from here: before it takes a slot, sets anything up or queues anything in c)
         inFlight.enter(c);
+        entered = &c;
 
         // What each file is, and its slices
         auto t0 = std::chrono::steady_clock::now();
@@ -1239,9 +1242,9 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             // ends at once)
             if(!waited && (!freedIdle || othersUnderWay(c))){
                 waited = true;
-                // (its slots' GPU buffers let go for the frees that follow its turn; not while a slot is set aside
-                // anywhere, as nothing would free them then and the read would allocate on top of them)
-                if(lostSlotCount() <= 0){
+                // (its slots' GPU buffers let go for the frees that follow its turn; not while a slot of its context is
+                // set aside, as nothing would free them then and the read would allocate on top of them)
+                if(!setAsideIn(c)){
                     dropDevice(*slots[0], laterDev);
                     dropDevice(*slots[1], laterDev);
                 }
@@ -1255,7 +1258,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 }
             }
             noMemory = true;
-            throw GpuFail(noMemoryText("read", need, freeB, freedIdle, true, reads.size() > 1));
+            throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, true, reads.size() > 1));
         };
 
         for(size_t pi = 0; pi < parts.size(); ){
@@ -1515,7 +1518,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         // (GPU memory for something other than a part's buffers before its work is queued, which smaller parts do not
         // help with: none is expected, as every reservation is tried again where it is made. Give has run, with
         // noMemory unset: such a read keeps its buffers, as any other failed read does)
-        errString = gpuText(noMemoryText("read", e.need, e.freeB, false, false, reads.size() > 1));
+        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1));
     }
     catch(const Fail &e){
         errString = e.what();
