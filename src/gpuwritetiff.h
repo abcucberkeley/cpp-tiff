@@ -32,7 +32,9 @@
 // as a write without nvCOMP does (the same values; said once in a process on stderr, and by CPPTIFF_GPU_PROFILE),
 // unless CPPTIFF_GPU_STRICT=1, with which it fails ("... Not enough GPU memory for this write (...); CPPTIFF_GPU_STRICT
 // is set: ..."). A write that fails for want of GPU memory has not touched the file (a new one is not made, one
-// appended to is unchanged). Packed zstd strips that find no GPU memory are copied back one by one.
+// appended to is unchanged). Packed zstd strips that find no GPU memory are copied back one by one. A GPU's first zstd
+// write is nvCOMP's compressor's start there, which is made only with 16 MiB free (else the write compresses on the
+// host, or fails if strict, as above): nvCOMP keeps a start that found no memory, see gpureadtiff.h.
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

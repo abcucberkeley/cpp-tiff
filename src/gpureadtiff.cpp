@@ -381,23 +381,28 @@ uint64_t fileSizeOf(TIFF* tif){
 // Whether nvCOMP can decompress codec for this read on a GPU of compute capability cc: loaded (the first time it is
 // needed), with that codec, and able to run there (nvcompRunsOn); if not, the note on stderr, or with
 // CPPTIFF_GPU_STRICT a note in rs of why not, which fails the read if the GPU path takes it
-bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, int cc, Codec codec){
+bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, Ctx &c, Codec codec){
     std::string why;
-    if(nvcomp(a, &why) && nvcompRunsOn(a, cc, why)){
-        if(a->decompressAsync[codec]) return true;
+    bool cannotStart = false;
+    if(nvcomp(a, &why) && nvcompRunsOn(a, c.cc, why)){
+        // (a decompressor whose start failed in this context for want of GPU memory: nvCOMP keeps that, see Ctx::nvZstd)
+        cannotStart = a->decompressAsync[codec] && nvDecState(c, codec).load() == NvCannotStart;
+        if(a->decompressAsync[codec] && !cannotStart) return true;
         // (only deflate's can be missing: an nvCOMP without zstd's decompression is not loaded)
-        why = "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not decompress deflate";
+        why = cannotStart ? nvCannotStartWhy(codec == Zstd ? "zstd decompressor" : "deflate decompressor")
+                          : "the nvCOMP loaded ("+a->nvcompPath+", version "+a->nvcompVersion+") does not decompress deflate";
     }
     if(strict){
         std::lock_guard<std::mutex> g(m);
         if(rs.strictWhy.empty()) rs.strictWhy = "\""+rs.r->fileName+"\": its zstd or deflate strips would be decoded on the host, since nvCOMP is not available ("+why+") (CPPTIFF_GPU_STRICT)";
     }
     // (an nvCOMP loaded that lacks deflate's decompression: only deflate strips go to the CPU)
-    else noteNoNvcomp(why, nvcompLoaded() && !a->decompressAsync[codec] ? "GPU reads decode deflate strips" : nullptr);
+    else noteNoNvcomp(why, cannotStart ? (codec == Zstd ? "GPU reads on that GPU decode zstd strips" : "GPU reads on that GPU decode deflate strips")
+                           : nvcompLoaded() && !a->decompressAsync[codec] ? "GPU reads decode deflate strips" : nullptr);
     return false;
 }
 
-bool planRead(ReadState &rs, uint32_t ri, const Api* a, int cc, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
+bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
     const TiffInfo &info = rs.info;
     const uint64_t x = info.x, y = info.y, spp = info.samples, es = rs.es, bits = info.bits;
     const uint64_t rowElems = x*spp, sliceBytes = y*rowElems*es;   // (rs.bytes, of which these are factors, fits in 64 bits)
@@ -464,8 +469,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, int cc, Handles &hs, int
         if(kernelsTake){
             if(comp == COMPRESSION_NONE) gpuHow = Raw;
             // (zstd and deflate: by nvCOMP, loaded when first needed; without it decoded on the host)
-            else if(comp == COMPRESSION_ZSTD && nvcompFor(a, rs, strict, strictM, cc, Zstd)) gpuHow = GpuZstd;
-            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && nvcompFor(a, rs, strict, strictM, cc, Deflate))
+            else if(comp == COMPRESSION_ZSTD && nvcompFor(a, rs, strict, strictM, c, Zstd)) gpuHow = GpuZstd;
+            else if((comp == COMPRESSION_ADOBE_DEFLATE || comp == COMPRESSION_DEFLATE) && nvcompFor(a, rs, strict, strictM, c, Deflate))
                 gpuHow = GpuDeflate;
         }
         const uint64_t planes = planar ? spp : 1, unitSpp = planar ? 1 : spp;
@@ -877,7 +882,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         std::vector<Planned> units;
         for(size_t i = 0; i < rs.size(); i++){
             const size_t before = units.size();
-            if(!planRead(rs[i], (uint32_t)i, a, c.cc, hs, threads, strict, units)){
+            if(!planRead(rs[i], (uint32_t)i, a, c, hs, threads, strict, units)){
                 units.resize(before);
                 rs[i].cpu = true;
                 hs.close((uint32_t)i);
@@ -1178,7 +1183,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                                {&sl.dec, &sl.decBytes, need[1], grownBytes(need[1], false)},
                                {&sl.work, &sl.workBytes, need[2], grownBytes(need[2], false)},
                                {&sl.temp, &sl.tempBytes, need[3], need[3] ? grownBytes(need[3], false) : 0}};
-            memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle);
+            // (a context's first use of nvCOMP's decompressor: with nvStartNeed free beyond the part's buffers, else
+            // the part is short of GPU memory, and nvCOMP's start is not tried: see Ctx::nvZstd)
+            memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle,
+                                        nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0));
         };
         // (the units from part pi's first on planned again in parts of at most cap bytes; false when part pi is as it was)
         auto cutFrom = [&](size_t pi, uint64_t cap){
@@ -1228,12 +1236,15 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 }
             }
             if(!freeB) freeB = askFreeMemory(a, c);
+            // (only nvCOMP's start short of room, the part's buffers fitting: smaller parts do not help, the other calls'
+            // end may)
+            const bool startOnly = e.extra && need - std::min(need, e.extra) <= freeB;
             // (a smaller part: what the free memory holds of it, at most half)
             const uint64_t all = std::max(parts[pi].staging, parts[pi].decoded);
             uint64_t cap = all/2;
             if(need > 0 && freeB > 0 && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)freeB/(double)need*0.9));
             cap = std::max<uint64_t>(cap, minPart);
-            if(parts[pi].end - parts[pi].begin > 1 && all > minPart && cutFrom(pi, cap)){
+            if(!startOnly && parts[pi].end - parts[pi].begin > 1 && all > minPart && cutFrom(pi, cap)){
                 tightCap = tightCap ? std::min(tightCap, cap) : cap;
                 return;
             }
@@ -1258,7 +1269,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 }
             }
             noMemory = true;
-            throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, true, reads.size() > 1));
+            throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, !startOnly, reads.size() > 1, false, e.extra));
         };
 
         for(size_t pi = 0; pi < parts.size(); ){
@@ -1375,13 +1386,19 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 }
                 tempMost = std::max<size_t>({tempMost, temp, 16});
             }
-            if(tempMost > sl.tempBytes){
+            // (a part whose decompression is a context's first use of a decompressor: one such start at a time in the
+            // context (NvStartGuard, held through the decompression below), and the reserve checked again now, as the
+            // memory may have gone since reservePart; a part that finds it short is tried again as one short of memory)
+            NvStartGuard startGuard;
+            startGuard.take(c, nActive[Zstd] > 0, nActive[Deflate] > 0, false);
+            const uint64_t startExtra = nvStartExtra(c, nActive[Zstd] > 0, nActive[Deflate] > 0);
+            if(tempMost > sl.tempBytes || startExtra){
                 try{
                     const Want w = {&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)};
-                    memChanged |= reserveDevice(a, c, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle);
+                    memChanged |= reserveDevice(a, c, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
                     turn.madeRoom();
                 }
-                catch(const NoGpuMemory &e){ turn.madeRoom(); again(e, pi, k); continue; }
+                catch(const NoGpuMemory &e){ startGuard.release(); turn.madeRoom(); again(e, pi, k); continue; }
             }
             // (the pinned buffer kept for a part of one unit: only parts that are queued count, not attempts given up)
             hostKeep = std::max(hostKeep, soloPinnedKeep(decodes, p.end - p.begin, p.staging, soloStagingMax, keptPinnedCap()));
@@ -1432,14 +1449,24 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 // (nvCOMP's temporary memory: the slot's, which holds what the part's streams ask, see above)
                 NvcompOpts o{};
                 const CUdeviceptr arrays = sl.comp + p.arraysAt;
-                const int dr = a->decompressAsync[codec](
-                    reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
-                    reinterpret_cast<const size_t*>(arrays + 8*((uint64_t)nCodecStreams + base)),
-                    reinterpret_cast<const size_t*>(arrays + 8*(2*(uint64_t)nCodecStreams + base)),
-                    reinterpret_cast<size_t*>(gotAt + 8*(uint64_t)base), n,
-                    reinterpret_cast<void*>(sl.temp), sl.tempBytes,
-                    reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
-                    reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
+                auto decompress = [&](){
+                    return a->decompressAsync[codec](
+                        reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
+                        reinterpret_cast<const size_t*>(arrays + 8*((uint64_t)nCodecStreams + base)),
+                        reinterpret_cast<const size_t*>(arrays + 8*(2*(uint64_t)nCodecStreams + base)),
+                        reinterpret_cast<size_t*>(gotAt + 8*(uint64_t)base), n,
+                        reinterpret_cast<void*>(sl.temp), sl.tempBytes,
+                        reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
+                        reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
+                };
+                // (a context's first decompression is nvCOMP's start there: a CUDA error of it is tried once more, and
+                // then kept as a start that failed, see nvStartRetry)
+                const char* const which = codec == Zstd ? "zstd decompressor" : "deflate decompressor";
+                int dr = decompress();
+                if(nvStartRetry(nvDecState(c, codec), dr, false, which)){
+                    dr = decompress();
+                    nvStartRetry(nvDecState(c, codec), dr, true, which);
+                }
                 if(dr) throw GpuFail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
                 // (deflate: each stream's Adler-32 checked, which nvCOMP does not check; see kernels.cu's ct_adler)
                 if(codec == Deflate){
@@ -1518,7 +1545,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         // (GPU memory for something other than a part's buffers before its work is queued, which smaller parts do not
         // help with: none is expected, as every reservation is tried again where it is made. Give has run, with
         // noMemory unset: such a read keeps its buffers, as any other failed read does)
-        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1));
+        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra));
     }
     catch(const Fail &e){
         errString = e.what();

@@ -338,7 +338,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         g.rows = rowsCpu;
         how = comp == "zstd" ? OnGpu : comp == "lzw" ? OnHost : AsTheyAre;
         std::string hostWhy, nvWhy;
-        bool forWantOfNvcomp = false;
+        bool forWantOfNvcomp = false, cannotStart = false;
+        // (what a zstd write that goes to the host's compressor for want of GPU memory says once: see toHost, below)
+        uint64_t hostNeed = 0, hostFree = 0;
         if(how == OnGpu){
             // (nvCOMP loaded only now, when a write would compress zstd strips with it: without it they are compressed
             // on the host)
@@ -351,6 +353,12 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 hostWhy = "nvCOMP is not available ("+nvWhy+")";
                 forWantOfNvcomp = true;
             }
+            // (a compressor whose start failed in this context for want of GPU memory: nvCOMP keeps that, see Ctx::nvZstd)
+            else if(c.nvComp.load() == NvCannotStart){
+                nvWhy = nvCannotStartWhy("zstd compressor");
+                hostWhy = "nvCOMP is not available ("+nvWhy+")";
+                forWantOfNvcomp = cannotStart = true;
+            }
             else if(g.rowBytes > zstdMaxStream) hostWhy = "a row is more than nvCOMP compresses in one zstd frame";
             else if(g.rows*g.rowBytes > zstdMaxStream) g.rows = std::max<uint64_t>(1, zstdMaxStream/g.rowBytes);
             if(!hostWhy.empty()){
@@ -359,7 +367,44 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 if(noCpu && !envOn("CPPTIFF_GPU_WRITE_HOST"))
                     throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: "+hostWhy);
                 // (an nvCOMP that only lacks zstd compression: GPU reads still decompress with it)
-                if(!nvWhy.empty()) noteNoNvcomp(nvWhy, a->compressAsync[Zstd] || !nvcompLoaded() ? nullptr : "GPU writes compress zstd strips");
+                if(!nvWhy.empty()) noteNoNvcomp(nvWhy, cannotStart ? "GPU writes on that GPU compress zstd strips"
+                                                       : a->compressAsync[Zstd] || !nvcompLoaded() ? nullptr : "GPU writes compress zstd strips");
+                how = OnHost;
+            }
+        }
+        // A context's first use of nvCOMP's compressor is its start there, which a GPU with no memory for it fails for
+        // good (see Ctx::nvZstd): made only with nvStartNeed free. A write that finds less, also once the library's
+        // idle buffers are freed, compresses on the host, as one whose parts find no room for the compressor's own
+        // memory does (toHost, below), or fails with its sizes when CPPTIFF_GPU_STRICT is set; nvCOMP is left to start
+        // in a later call.
+        if(how == OnGpu && c.nvComp.load() == NvNotUsed && !testHook("nvstart", 0)){
+            const uint64_t startNeed = nvStartNeed(c, false);
+            uint64_t f = askFreeMemory(a, c);
+            if(f && f < startNeed){
+                memChanged = true;
+                freedIdle = makeRoom(a, c, laterDev, laterHost);
+                f = askFreeMemory(a, c);
+            }
+            // (strict: as the reservation's ladder does before it fails, the other calls under way in c end first, once)
+            if(f && f < startNeed && strict && !waited && othersUnderWay(c)){
+                waited = true;
+                if(turn.wait(c, gpuTimeout(30.0 + (double)totalBytes/50e6))){
+                    freedIdle = makeRoom(a, c, laterDev, laterHost);
+                    f = askFreeMemory(a, c);
+                }
+                turn.madeRoom();
+            }
+            if(f && f < startNeed){
+                if(strict){
+                    noMemory = true;
+                    throw GpuFail(noMemoryText(&c, "write", startNeed, f, freedIdle, false, false, false, startNeed) +
+                                  "; CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host");
+                }
+                if(noCpu) throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: too little GPU memory "
+                                     "for nvCOMP's compressor to start");
+                hostNeed = startNeed;
+                hostFree = f;
+                hostForMemory = true;
                 how = OnHost;
             }
         }
@@ -506,8 +551,24 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             }
             tempNeed = 0;
             if(how == OnGpu){
-                const int r = a->compTempSize6[Zstd] ? a->compTempSize6[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes, sh.stream)
-                                                     : a->compTempSize5[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes);
+                auto ask = [&](){
+                    return a->compTempSize6[Zstd] ? a->compTempSize6[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes, sh.stream)
+                                                  : a->compTempSize5[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes);
+                };
+                // (the compressor's first call in a context is its start there (nvCOMP 6's sizing, given the stream; nvCOMP
+                // 5's asks nothing of the GPU, and its start is the first compression): a CUDA error of it is tried once
+                // more, and then kept as a start that failed, see nvStartRetry. A CUDA error right after another start
+                // failed is tried once more too)
+                const bool sizes = a->compTempSize6[Zstd] != nullptr;
+                // (one compressor start at a time in c, see NvStartGuard: nvCOMP 6's, whose sizing is its start; nvCOMP 5
+                // starts at its first compression, which the guard does not cover, within the 16 MiB reserve's margin)
+                NvStartGuard startGuard;
+                startGuard.take(c, false, false, true);
+                int r = ask();
+                if((sizes || r) && nvStartRetry(c.nvComp, r, false, "zstd compressor")){
+                    r = ask();
+                    if(sizes || r) nvStartRetry(c.nvComp, r, true, "zstd compressor");
+                }
                 if(r) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(r)+")");
             }
         };
@@ -544,7 +605,6 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         };
         // A zstd write whose smallest part has no room for nvCOMP's compressor goes to the host's, as one for want of
         // nvCOMP does: nothing of it is queued and its writer has not started
-        uint64_t hostNeed = 0, hostFree = 0;
         auto toHost = [&](uint64_t need, uint64_t freeB){
             if(noCpu) throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: too little GPU memory "
                                  "for nvCOMP's compressor");
@@ -576,7 +636,10 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                                {&slots[0]->work, &slots[0]->workBytes, w0, grownBytes(w0, false)},
                                {&slots[1]->work, &slots[1]->workBytes, w1, w1 ? grownBytes(w1, false) : 0}};
             try{
-                memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle);
+                // (a context's first use of nvCOMP's compressor: with nvStartNeed free beyond the part's buffers, else the
+                // part is short of GPU memory, and nvCOMP's start is not tried: see Ctx::nvZstd)
+                memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle,
+                                            how == OnGpu ? nvStartExtra(c, false, false, true) : 0);
                 turn.madeRoom();
                 break;
             }
@@ -617,11 +680,13 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     }
                 }
                 if(!freeB) freeB = askFreeMemory(a, c);
+                // (only nvCOMP's start short of room, the part's buffers fitting: smaller parts do not help)
+                const bool startOnly = e.extra && need - std::min(need, e.extra) <= freeB;
                 // (smaller parts: what the free memory holds, at most half)
                 uint64_t cap = maxBytes/2;
                 if(need > 0 && freeB > 0 && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)maxBytes*(double)freeB/(double)need*0.9));
                 cap = std::max<uint64_t>(cap, minPart);
-                if(maxN > 1 && maxBytes > minPart && cap < maxBytes){
+                if(!startOnly && maxN > 1 && maxBytes > minPart && cap < maxBytes){
                     partCap = cap;
                     plan(freeUsed);
                     sizeShared();
@@ -652,7 +717,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     }
                 }
                 noMemory = true;
-                throw GpuFail(noMemoryText(&c, "write", need, freeB, freedIdle, true, false) +
+                throw GpuFail(noMemoryText(&c, "write", need, freeB, freedIdle, !startOnly, false, false, e.extra) +
                               (how == OnGpu ? "; CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host" : ""));
             }
         }
@@ -742,10 +807,18 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
             }
             if(how == OnGpu){
-                const int cr = a->compressAsync[Zstd]((const void* const*)(uintptr_t)(w + 8*t.inPtr), (const size_t*)(uintptr_t)(w + 8*t.inLen),
-                                                      maxStrip, n, (void*)(uintptr_t)sh.temp, tempNeed,
-                                                      (void* const*)(uintptr_t)(w + 8*t.outPtr), (size_t*)(uintptr_t)(w + 8*t.outLen), opts,
-                                                      (int*)(uintptr_t)(w + 8*t.status), (void*)sl.stream);
+                auto compress = [&](){
+                    return a->compressAsync[Zstd]((const void* const*)(uintptr_t)(w + 8*t.inPtr), (const size_t*)(uintptr_t)(w + 8*t.inLen),
+                                                  maxStrip, n, (void*)(uintptr_t)sh.temp, tempNeed,
+                                                  (void* const*)(uintptr_t)(w + 8*t.outPtr), (size_t*)(uintptr_t)(w + 8*t.outLen), opts,
+                                                  (int*)(uintptr_t)(w + 8*t.status), (void*)sl.stream);
+                };
+                // (as for the compressor's sizing above: its first compression in a context)
+                int cr = compress();
+                if(nvStartRetry(c.nvComp, cr, false, "zstd compressor")){
+                    cr = compress();
+                    nvStartRetry(c.nvComp, cr, true, "zstd compressor");
+                }
                 if(cr) throw GpuFail("nvCOMP could not compress (status "+std::to_string(cr)+")");
                 CUdeviceptr pl = w + 8*t.outLen, po = w + 8*t.off, pt = w + 8*t.total;
                 void* args[] = {&pl, &po, &nn, &pt};
@@ -976,7 +1049,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         std::string m = writers && !writerWhy.empty() ? writerWhy : std::string(e.what());
         // (GPU memory for something other than the buffers made before the writer started, which smaller parts do not help
         // with: none is expected)
-        if(const NoGpuMemory* nm = dynamic_cast<const NoGpuMemory*>(&e)) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false));
+        if(const NoGpuMemory* nm = dynamic_cast<const NoGpuMemory*>(&e)) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra));
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }

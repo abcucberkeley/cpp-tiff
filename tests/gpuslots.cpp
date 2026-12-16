@@ -860,6 +860,144 @@ int main(){
             lostWorkPendingLocked(&t, elsewhere);
             check(c.lostCount.load() == 0 && elsewhere.lostCount.load() == 0 && callsInFlightCount() == calls0, "M3 the counts back to where they were");
         }
+        // V1 reserveDevice's extra (nvCOMP's start at a context's first use of it): the driver is asked also when no
+        // buffer must grow; a call that finds less than its buffers and the extra free is short of GPU memory, the extra
+        // in what it needs, and nothing of its buffers is touched
+        {
+            Ctx c;
+            device((uint64_t)1 << 30, 0);
+            Slot own;
+            own.busy = true;
+            own.comp = give(16*mb); own.compBytes = 16*mb;
+            std::vector<uint64_t> dev, host;
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            fc.known = true;
+            fc.bytes = (uint64_t)1 << 30;
+            Want w = {&own.comp, &own.compBytes, 8*mb, grownBytes(8*mb, false)};
+            log.clear();
+            bool r0 = true, r1 = true;
+            { CallInFlight self; self.enter(c); r0 = reserveDevice(&t, c, &w, 1, false, exact, fc, dev, host, freedIdle); }
+            const std::string l0 = log;
+            log.clear();
+            { CallInFlight self; self.enter(c); r1 = reserveDevice(&t, c, &w, 1, false, exact, fc, dev, host, freedIdle, 56*mb); }
+            const std::string l1 = log;
+            // (the device nearly full: 40 MiB left)
+            const CUdeviceptr fill = give(((size_t)1 << 30) - 16*mb - 40*mb);
+            log.clear();
+            uint64_t need = 0, freeB = 0, need2 = 0;
+            try{ CallInFlight self; self.enter(c); reserveDevice(&t, c, &w, 1, false, exact, fc, dev, host, freedIdle, 56*mb); }
+            catch(const NoGpuMemory &e){ need = e.need; freeB = e.freeB; }
+            const std::string l2 = log;
+            Want w2 = {&own.comp, &own.compBytes, 24*mb, grownBytes(24*mb, false)};
+            try{ CallInFlight self; self.enter(c); reserveDevice(&t, c, &w2, 1, false, exact, fc, dev, host, freedIdle, 56*mb); }
+            catch(const NoGpuMemory &e){ need2 = e.need; }
+            check(!r0 && l0.empty() && !r1 && l1 == "q" && need == 56*mb && freeB == 40*mb && l2 == "q" && need2 == 24*mb + 56*mb &&
+                  own.compBytes == 16*mb && own.comp && dev.empty(),
+                  "V1 reserveDevice's extra: asked for when nothing grows (" + l0 + "|" + l1 + "), short of memory with less than it free (" +
+                  std::to_string(need >> 20) + " MiB needed, " + std::to_string(freeB >> 20) + " free), counted with a buffer that grows (" +
+                  std::to_string(need2 >> 20) + " MiB)");
+            t.cuMemFree(fill);
+            t.cuMemFree(own.comp);
+        }
+        // V2 nvCOMP's start in a context (nvStartExtra, nvStartRetry): the reserve once for a part whose codecs have not
+        // all started, 16 MiB and 0.5 MiB a multiprocessor more while zstd's decompressor is among them; nvCOMP's CUDA
+        // error at a first use is tried once more, a success then starts it, a second such error keeps it as unable to
+        // start and throws the error that says so; once started, and for other statuses, nothing changes
+        {
+            Ctx c;
+            c.sms = 80;
+            device((uint64_t)1 << 30, 0);
+            const uint64_t mib = (uint64_t)1 << 20;
+            bool ok = c.nvZstd.load() == NvNotUsed && nvStartExtra(c, true, false) == 56*mib && nvStartExtra(c, true, true) == 56*mib &&
+                      nvStartExtra(c, false, true) == 16*mib && nvStartExtra(c, false, false, true) == 16*mib && nvStartExtra(c, false, false) == 0 &&
+                      nvStartNeed(c, true) == 56*mib && nvStartNeed(c, false) == 16*mib;
+            {
+                Ctx big;
+                big.sms = 148;
+                ok = ok && nvStartExtra(big, true, true, true) == 90*mib && nvStartExtra(big, false, true, true) == 16*mib;
+            }
+            // (each step made whatever the ones before gave, so that the state they leave is the same)
+            const bool s1 = !nvStartRetry(c.nvZstd, 10, false, "zstd decompressor") && c.nvZstd.load() == NvNotUsed;
+            const bool s2 = nvStartRetry(c.nvZstd, 1000, false, "zstd decompressor") && c.nvZstd.load() == NvNotUsed;
+            const bool s3 = !nvStartRetry(c.nvZstd, 0, true, "zstd decompressor") && c.nvZstd.load() == NvStarted &&
+                            nvStartExtra(c, true, false) == 0 && nvStartExtra(c, true, true) == 16*mib && nvStartExtra(c, true, false, true) == 16*mib;
+            const bool s4 = !nvStartStale() && !nvStartRetry(c.nvZstd, 1000, false, "zstd decompressor") && c.nvZstd.load() == NvStarted;
+            ok = ok && s1 && s2 && s3 && s4;
+            std::string e;
+            bool again = false;
+            try{ again = nvStartRetry(c.nvComp, 1000, false, "zstd compressor"); nvStartRetry(c.nvComp, 1000, true, "zstd compressor"); }
+            catch(const GpuFail &f){ e = f.what(); }
+            ok = ok && again && c.nvComp.load() == NvCannotStart && c.nvDeflate.load() == NvNotUsed && &nvDecState(c, Deflate) == &c.nvDeflate &&
+                 &nvDecState(c, Zstd) == &c.nvZstd && nvStartExtra(c, true, false, true) == 0;
+            check(ok && e.rfind("GPU: nvCOMP's zstd compressor could not start on this GPU (status 1000 at its first use there, as when GPU "
+                                "memory is short), and nvCOMP does not let it start there again in this process", 0) == 0 && !saysWorkMayRun(e) &&
+                  nvCannotStartWhy("zstd decompressor").rfind("its zstd decompressor could not start on this GPU (status 1000 at its first use there", 0) == 0,
+                  "V2 nvCOMP's start: the reserve once a part, scaled by the multiprocessors for zstd's decompressor (56 MiB on 80, 90 on "
+                  "148), one more try after its CUDA error, started by a success, kept as unable to start after a second (\"" + e.substr(0, 90) + "...\")");
+            // V3 after that failed start nvCOMP may hand its error to its next call, of any codec: a status 1000 of a
+            // decompressor that has started is tried once more (once: the flag is taken), and a second one is the
+            // caller's error, the decompressor still started
+            const bool stale = nvStartStale();
+            bool r1 = false, r2 = true, r3 = true;
+            c.nvZstd.store(NvStarted);
+            try{
+                r1 = nvStartRetry(c.nvZstd, 1000, false, "zstd decompressor");
+                r2 = nvStartRetry(c.nvZstd, 1000, true, "zstd decompressor");
+                r3 = nvStartRetry(c.nvZstd, 1000, false, "zstd decompressor");
+            }
+            catch(const GpuFail &){}
+            check(stale && r1 && !r2 && !r3 && !nvStartStale() && c.nvZstd.load() == NvStarted,
+                  "V3 a status 1000 right after a failed start is tried once more although the decompressor has started (" +
+                  std::to_string(stale) + std::to_string(r1) + std::to_string(r2) + std::to_string(r3) + ")");
+        }
+        // V4 one first use at a time of each part of nvCOMP in a context (NvStartGuard): a second call's guard for the same
+        // decompressor waits until the first's start is made and its lock let go, and then holds nothing; a guard for a
+        // part already started, or for another part, takes its lock at once or none
+        {
+            Ctx c;
+            NvStartGuard g1;
+            g1.take(c, true, false, false);
+            const bool held1 = g1.held[0].owns_lock();
+            std::atomic<bool> bDone{false};
+            bool bHolds = true;
+            double bWaited = 0;
+            std::thread b([&](){
+                const auto t = std::chrono::steady_clock::now();
+                NvStartGuard g2;
+                g2.take(c, true, false, false);
+                bWaited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+                bHolds = g2.holds();
+                bDone = true;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const bool waiting = !bDone.load();
+            NvStartGuard g3;
+            g3.take(c, false, true, true);   // (deflate's and the compressor's: other locks, at once)
+            const bool other = g3.held[1].owns_lock() && g3.held[2].owns_lock() && !g3.held[0].owns_lock();
+            g3.release();
+            nvStartRetry(c.nvZstd, 0, false, "zstd decompressor");   // (the start made)
+            g1.release();
+            b.join();
+            NvStartGuard g4;
+            g4.take(c, true, false, false);
+            check(held1 && waiting && other && bDone && !bHolds && bWaited >= 0.25 && !g4.holds() && !g1.holds(),
+                  "V4 NvStartGuard: a second first use of zstd's decompressor in a context waits for the first's start (" +
+                  std::to_string((int)(bWaited*1000)) + " ms) and then holds nothing; other parts' locks are taken at once");
+        }
+        // V5 the error of a call short of memory for nvCOMP's start says how much of what it needs is the start's
+        {
+            Ctx here;
+            const uint64_t mb = (uint64_t)1 << 20;
+            const std::string t = noMemoryText(&here, "read", 73*mb, 40*mb, true, true, false, false, 56*mb);
+            const std::string w = noMemoryText(&here, "write", 16*mb, 3*mb, true, false, false, false, 16*mb);
+            const std::string none = noMemoryText(&here, "read", 73*mb, 40*mb, true, true, false);
+            check(t.find("Not enough GPU memory for this read (73 MiB more needed (56 MiB of it for nvCOMP's start on this GPU), 40 MiB free, "
+                         "for its smallest part): ") == 0 &&
+                  w.find("Not enough GPU memory for this write (16 MiB more needed (16 MiB of it for nvCOMP's start on this GPU), 3 MiB free): ") == 0 &&
+                  none.find("nvCOMP") == std::string::npos,
+                  "V5 noMemoryText names nvCOMP's start's share: \"" + t.substr(0, 110) + "\"");
+        }
         // M4 dropDevice: the GPU buffers let go, the pinned ones, the stream and the events kept
         {
             Slot s;

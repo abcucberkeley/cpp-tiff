@@ -52,8 +52,9 @@
 // CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries; a read short of GPU memory
 // cuts its parts below it, see gpuReleaseTiffBuffers); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
-// decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression or not running
-// on this GPU or under this driver (a CUDA 13 build), fails instead; reads that go to the
+// decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression, not running
+// on this GPU or under this driver (a CUDA 13 build) or unable to start on this GPU (see gpuReleaseTiffBuffers), fails
+// instead; reads that go to the
 // CPU for other reasons, such as damaged data, still do); CPPTIFF_NVCOMP=0 (nvCOMP is not loaded even where it is
 // installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
 // value means on).
@@ -130,6 +131,17 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A call whose
 // setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
 // and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)".
+// nvCOMP's start: nvCOMP sets itself up in a CUDA context at its first use of each codec there (2 MiB of GPU memory,
+// and at its first zstd decompression 0.445 MiB a multiprocessor more: 38 MiB on a TITAN V, 50 on an A100), and it
+// keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP
+// 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a call that would be a context's first use of an nvCOMP
+// codec with less than 16 MiB free beyond its own buffers, and 0.5 MiB a multiprocessor more for zstd's decompressor
+// (56 MiB on a TITAN V, 70 on an A100), is short of GPU memory as above (a zstd write compresses on the host), and
+// nvCOMP starts in a later call. Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
+// GPU work already under way in its context. Where its start fails all the same, the call fails with "nvCOMP's zstd
+// decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and
+// nvCOMP does not let it start there again in this process: ..." and later calls in that context do without that
+// part of nvCOMP, as where it is not installed (said once on stderr; they fail with CPPTIFF_GPU_STRICT=1).
 void gpuReleaseTiffBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's

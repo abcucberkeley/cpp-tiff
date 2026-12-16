@@ -652,21 +652,24 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
 }
 
 bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
-                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle){
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, const uint64_t extra){
     bool grows = false;
     for(size_t i = 0; i < n; i++) grows = grows || w[i].need > *w[i].have;
-    if(!grows) return false;
+    if(!grows && !extra) return false;
     if(tight){
         // (the buffers that are too small let go first, and freed with the idle slots' when no other call is under
-        // way: none of the call's GPU work is queued)
-        for(size_t i = 0; i < n; i++){
-            if(w[i].need <= *w[i].have || !*w[i].p) continue;
-            dev.push_back((uint64_t)*w[i].p);
-            *w[i].p = 0;
-            *w[i].have = 0;
+        // way: none of the call's GPU work is queued. Not for the reserve alone, checked where the call's work may
+        // be queued: see nvStartExtra)
+        if(grows){
+            for(size_t i = 0; i < n; i++){
+                if(w[i].need <= *w[i].have || !*w[i].p) continue;
+                dev.push_back((uint64_t)*w[i].p);
+                *w[i].p = 0;
+                *w[i].have = 0;
+            }
+            freedIdle = makeRoom(a, c, dev, host);
+            fc.known = false;
         }
-        freedIdle = makeRoom(a, c, dev, host);
-        fc.known = false;
         exact = true;
     }
     uint64_t more = 0, least = 0;
@@ -675,13 +678,15 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
         least += grownBytes(w[i].need, true);
         more += exact ? grownBytes(w[i].need, true) : std::max(w[i].make, w[i].need);
     }
-    if(!fc.known || more > fc.bytes){
+    // (extra: what must stay free beyond the buffers, nvCOMP's start at a context's first use of it; the driver is
+    // asked then whatever the call's own count says)
+    if(!fc.known || more > fc.bytes || extra){
         const uint64_t f = askFreeMemory(a, c);
         fc.known = f != 0;
         fc.bytes = f;
         // (a driver that does not say: the allocations decide)
-        if(f && more > f){
-            if(least > f) throw NoGpuMemory(least, f);
+        if(f && more + extra > f){
+            if(least + extra > f) throw NoGpuMemory(least + extra, f, extra);
             exact = true;
         }
     }
@@ -701,7 +706,60 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
         *w[i].have = bytes;
         fc.bytes -= std::min<uint64_t>(fc.bytes, bytes);
     }
-    return true;
+    return grows;
+}
+
+uint64_t nvStartExtra(Ctx &c, const bool zstd, const bool deflate, const bool comp){
+    const bool z = zstd && c.nvZstd.load(std::memory_order_relaxed) == NvNotUsed;
+    const bool any = z || (deflate && c.nvDeflate.load(std::memory_order_relaxed) == NvNotUsed) ||
+                     (comp && c.nvComp.load(std::memory_order_relaxed) == NvNotUsed);
+    // (the test hook asked only where there is a reserve to give: a warm call reads the states and nothing else)
+    if(!any || testHook("nvstart", 0)) return 0;
+    return nvStartNeed(c, z);
+}
+
+void NvStartGuard::take(Ctx &c, const bool zstd, const bool deflate, const bool comp){
+    std::atomic<int>* state[3] = {&c.nvZstd, &c.nvDeflate, &c.nvComp};
+    const bool want[3] = {zstd, deflate, comp};
+    for(int i = 0; i < 3; i++){
+        if(!want[i] || held[i].owns_lock() || state[i]->load(std::memory_order_relaxed) != NvNotUsed) continue;
+        held[i] = std::unique_lock<std::mutex>(c.nvStartM[i]);
+        if(state[i]->load() != NvNotUsed) held[i].unlock();
+    }
+}
+
+// (a start failed in the process: nvCOMP's next call, of any codec and in any context, may return its error once)
+static std::atomic<bool> nvStale{false};
+bool nvStartStale(){ return nvStale.load(); }
+
+bool nvStartRetry(std::atomic<int> &state, const int status, const bool again, const char* what){
+    if(!status){
+        int was = NvNotUsed;
+        if(state.load(std::memory_order_relaxed) == NvNotUsed) state.compare_exchange_strong(was, NvStarted);
+        return false;
+    }
+    if(status != 1000 /* nvcompErrorCudaError */) return false;
+    const bool starting = state.load() != NvStarted;
+    if(!again){
+        if(starting) return true;
+        return nvStale.exchange(false);
+    }
+    if(!starting) return false;
+    int was = NvNotUsed;
+    state.compare_exchange_strong(was, NvCannotStart);
+    nvStale.store(true);
+    throw GpuFail(nvStartFailedText(what));
+}
+
+std::string nvCannotStartWhy(const char* what){
+    return std::string("its ")+what+" could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and "
+           "nvCOMP does not let it start there again in this process";
+}
+
+std::string nvStartFailedText(const char* what){
+    return std::string("nvCOMP's ")+what+" could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), "
+           "and nvCOMP does not let it start there again in this process: GPU reads and writes on this GPU do its work on the CPU from "
+           "now on (with CPPTIFF_GPU_STRICT=1 they fail), and a process started with GPU memory free uses nvCOMP again";
 }
 
 bool roomWantedNow(const Ctx &c){ return c.roomWanted.load(std::memory_order_relaxed) > 0; }
@@ -758,15 +816,16 @@ void ckSetup(const Api* a, const CUresult r, const char* what){
 }
 
 std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest,
-                         const bool several, const bool setup){
+                         const bool several, const bool setup, const uint64_t startExtra){
     const bool read = !std::strcmp(what, "read");
     // (an allocation can fail although the driver reported enough free memory, as another process or pool took it
     // meanwhile: said so, rather than more needed than free)
     const std::string needMiB = std::to_string((need + ((1 << 20) - 1)) >> 20), freeMiB = std::to_string(freeB >> 20);
+    const std::string startPart = startExtra ? " ("+std::to_string((startExtra + ((1 << 20) - 1)) >> 20)+" MiB of it for nvCOMP's start on this GPU)" : "";
     std::string t = std::string("Not enough GPU memory for this ")+what+" ("+
                     (setup ? freeMiB+" MiB free, for its setup"
-                           : (need <= freeB ? needMiB+" MiB needed; the driver reported "+freeMiB+" MiB free but could not allocate it"
-                                            : needMiB+" MiB more needed, "+freeMiB+" MiB free")+
+                           : (need <= freeB ? needMiB+" MiB needed"+startPart+"; the driver reported "+freeMiB+" MiB free but could not allocate it"
+                                            : needMiB+" MiB more needed"+startPart+", "+freeMiB+" MiB free")+
                              (smallest ? ", for its smallest part" : ""))+"): ";
     t += freed ? "cpp-tiff freed its own kept GPU buffers first"
        : c && setAsideIn(*c) ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"

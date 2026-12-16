@@ -3,6 +3,7 @@
 // (not installed); adapted from cpp-zarr's src/gpu/gpucommon.h.
 #ifndef CPPTIFF_GPUCOMMON_H
 #define CPPTIFF_GPUCOMMON_H
+#include <algorithm>
 #include <cstdint>
 #include <atomic>
 #include <cstdlib>
@@ -112,7 +113,62 @@ struct Ctx {
     // lock); a call that only reads the figure takes no lock.
     std::atomic<uint64_t> freeKnown{0};
     std::mutex memM;
+    // nvCOMP's start in this context: its zstd and deflate decompressors and its zstd compressor (NvNotUsed: not used
+    // here yet; NvStarted; NvCannotStart). At a context's first decompression or compression there the driver enlarges
+    // the context's kernel memory: 2 MiB for any first use, and for zstd's decompressor 0.445 MiB a multiprocessor
+    // more (36 MiB of a TITAN V's 38 on its 80, 48 of an A100's 50 on its 108; nothing where other kernels of the
+    // context had enlarged it already, which the driver does not tell). A first use that finds no room for it fails
+    // (status 1000) and keeps failing so for that codec in that context for the rest of the process, memory free or
+    // not: nvCOMP keeps the failed start in its own state (another context, and a second image of its library in the
+    // same context, work; nvCOMP 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a context's first use is
+    // made only with nvStartNeed free beyond the call's buffers (nvStartExtra: a call that finds less is short of GPU
+    // memory like any other, and nvCOMP is left to start later), and a start that fails all the same is remembered here
+    // (nvStartRetry): calls in this context then do without that part of nvCOMP, as where nvCOMP is not installed. A
+    // first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the GPU work under way in its context.
+    std::atomic<int> nvZstd{0}, nvDeflate{0}, nvComp{0};
+    // (one first use at a time of each of them, see NvStartGuard: zstd's decompressor, deflate's, the compressor)
+    std::mutex nvStartM[3];
 };
+
+enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
+inline std::atomic<int>& nvDecState(Ctx &c, int codec){ return codec == Zstd ? c.nvZstd : c.nvDeflate; }
+// The GPU memory a context's first use of nvCOMP must find free beyond the call's own buffers: 16 MiB (a first use
+// takes 2, and with up to 5.9 MiB counted free one failed), and while zstd's decompressor is among the first uses 0.5
+// MiB a multiprocessor more (it takes 0.445): 56 MiB on a TITAN V's 80, 70 on an A100's 108
+const uint64_t nvStartBase = (uint64_t)16 << 20, nvStartPerSm = (uint64_t)512 << 10;
+inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor){
+    return nvStartBase + (zstdDecompressor ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+}
+// What reserveDevice is given as extra for a part in c that uses nvCOMP's zstd decompressor (zstd), its deflate
+// decompressor (deflate) or its zstd compressor (comp): nvStartNeed once for the part when any of those has not started
+// in c, with the multiprocessors' share when zstd's decompressor is among them; 0 once they have (relaxed loads only),
+// and for tests with CPPTIFF_GPU_TEST_FAIL=nvstart:0, so that a start can be made to fail
+uint64_t nvStartExtra(Ctx &c, bool zstd, bool deflate, bool comp = false);
+// After a call of nvCOMP's decompressor or compressor in a context (state: its Ctx's) returned status. 0: the state is
+// NvStarted, false. nvCOMP's CUDA error (1000) before the state is NvStarted, or right after a start failed in the
+// process (in any state, the flag then taken): true the first time (again false), for the caller to make the call once
+// more, as nvCOMP reports an earlier call's error, another codec's and another context's too, at its next call. The
+// second time (again true), before the state is NvStarted, it becomes NvCannotStart and GpuFail(nvStartFailedText) is
+// thrown. Anything else is left to the caller: false.
+bool nvStartRetry(std::atomic<int> &state, int status, bool again, const char* what);
+// (whether a start failed in the process and nvCOMP's next call may report its error: set by nvStartRetry; tests)
+bool nvStartStale();
+// One first use at a time of each part of nvCOMP in a context, so that two calls do not both count on the same free
+// memory for its start: take() locks Ctx::nvStartM of each part asked for (zstd's decompressor, deflate's, the
+// compressor, in that order) that has not started in c, and keeps the lock only while it still has not once it is held
+// (a call that waited for another's start then finds it made, and holds nothing). The locks are held from the reserve's
+// last check through the nvCOMP call that starts the part (its state then set by nvStartRetry), and let go before any
+// wait for other calls (release(), or the guard's end). A warm call takes none (relaxed loads only).
+struct NvStartGuard {
+    std::unique_lock<std::mutex> held[3];
+    void take(Ctx &c, bool zstd, bool deflate, bool comp);
+    void release(){ for(auto &l : held) if(l.owns_lock()) l.unlock(); }
+    bool holds() const { return held[0].owns_lock() || held[1].owns_lock() || held[2].owns_lock(); }
+};
+// Why a part of nvCOMP (what: "zstd decompressor", "deflate decompressor", "zstd compressor") is not available in a
+// context whose start of it failed, for "nvCOMP is not available (...)"; and the error of the call that met the failure
+std::string nvCannotStartWhy(const char* what);
+std::string nvStartFailedText(const char* what);
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup
 // that failed fails the calls after at once with its error, for good when it will recur (the driver cannot load the
@@ -229,8 +285,9 @@ bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the
 // calls' "again"), and fails with noMemoryText when that is not enough either.
 struct NoGpuMemory : GpuFail {
-    uint64_t need, freeB;
-    NoGpuMemory(uint64_t n, uint64_t f) : GpuFail("Not enough GPU memory"), need(n), freeB(f){}
+    // (extra: the part of need that is nvCOMP's start, see reserveDevice)
+    uint64_t need, freeB, extra;
+    NoGpuMemory(uint64_t n, uint64_t f, uint64_t x = 0) : GpuFail("Not enough GPU memory"), need(n), freeB(f), extra(x){}
 };
 
 // The bytes a GPU buffer for need bytes is made with: a quarter more (1 MiB at least), so that calls that each need a
@@ -274,9 +331,11 @@ bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint
 // made so; if only the exact bytes fit, exact is set and they are made exactly, as they are once exact or tight is
 // set; if not even those, NoGpuMemory(the exact bytes, the free memory) is thrown before any is made. An allocation
 // that fails for want of memory all the same throws NoGpuMemory(its bytes, 0): the buffers made before it stay.
-// Outgrown buffers go to dev.
+// Outgrown buffers go to dev. extra: bytes that must be free beyond the buffers (nvStartExtra: nvCOMP's start at a
+// context's first use of it), counted with them in every comparison and thrown with them in NoGpuMemory; with extra
+// the driver is asked also when no buffer must grow, and false is returned when none did.
 bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
-                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle);
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0);
 
 // The turn of a call that found too little GPU memory even for its smallest part while other calls were under way in its
 // context: it waits (wait(c, ...)), with none of its GPU work queued and its slots' GPU buffers let go, until every other
@@ -324,8 +383,9 @@ double gateSeconds(uint64_t bytes);
 // context of the process: it frees every GPU's cache and would wait for that work). smallest: its parts
 // were cut down to the smallest (false: memory a smaller part would not help with). several: a read of several files.
 // setup: the call's slot setup had no room (see setupWithRoom): "(<freeB> MiB free, for its setup)", need not said.
+// startExtra: the part of need that is nvCOMP's start ("(<n> MiB of it for nvCOMP's start on this GPU)"), 0: none.
 std::string noMemoryText(const Ctx* c, const char* what, uint64_t need, uint64_t freeB, bool freed, bool smallest, bool several,
-                         bool setup = false);
+                         bool setup = false, uint64_t startExtra = 0);
 
 // For a call's slot setup (its streams, events and pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY throws
 // NoGpuMemory(0, 0), which setupWithRoom takes as a shortage
