@@ -2381,7 +2381,10 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         # __context__ is the binding's error. A plain failure (CPPTIFF_GPU_TEST_FAIL's part:0 and writepart:0, once a
         # part's GPU work is queued, its work then waited for) keeps nothing and leaves nothing under way; a 1 ms timeout
         # keeps the read's array, and the write's data and its copy; a call that works keeps nothing.
-        import ctypes, functools, operator
+        import ctypes, functools, operator, signal
+        # (Python's SIGINT handler set for the cases, so that PyErr_SetInterrupt acts: a run started in the background from
+        # a non-interactive shell has SIGINT ignored, where it does nothing)
+        prev_int = signal.signal(signal.SIGINT, signal.default_int_handler)
 
         def pending_interrupt(real):
             return lambda *a: list(map(operator.methodcaller('__call__'),
@@ -2437,6 +2440,8 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                 getattr(cpptiffwrappers, '_in_gpu_calls', {}).clear()
         finally:
             cpptiffwrappers.pybind11_read_tiff_gpu, cpptiffwrappers.pybind11_write_tiff_gpu = real_read, real_write
+            if prev_int is not None:
+                signal.signal(signal.SIGINT, prev_int)
         check(all(g_[1] for g_ in got), "a Ctrl-C while a GPU read or write runs keeps only what work that may still run uses: "
               + '; '.join(f'{g_[0]}: {"ok" if g_[1] else "WRONG"} ({g_[2]}, "{g_[3]}", kept {g_[4]}, under way {g_[5]})' for g_ in got))
         del out
