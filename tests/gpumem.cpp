@@ -1,0 +1,884 @@
+// GPU reads and writes with too little free GPU memory (Linux, an NVIDIA GPU; skipped without one, and with less than
+// 6 GiB of the device free): gpuMemTest <dir> [host]
+// The device is filled by the test's own allocations (blocks from 1 GiB down to 1 MiB that leave about so much free;
+// "next to nothing": all of it, then the last block freed). A 512 MiB stack (256 slices of 1024 x 1024, 16 bits) in
+// zstd, LZW and uncompressed, 8 files of 16 slices for a batch, a tiled zstd file, written by the CPU writer:
+//   E1 a read of the zstd stack and a zstd write of its data at ease: what each keeps (needR, needW);
+//   R1, R2 the read with 0.6 and 0.3 of needR free: right data, the profile line says it was short (with nvCOMP);
+//   P1 right after R1, all the memory back: the first read asks, the second asks nothing and is at ease;
+//   R3 the least free memory the read works with (by halving), and a read with 1.5 times that;
+//   R4 next to nothing free: the sized error ("Not enough GPU memory for this read (...), for its smallest part:
+//   cpp-tiff freed its own kept GPU buffers first; ..."), with no GPU work left running and no buffer kept (or the
+//   right data where a part fits, as without nvCOMP); the read after it is right;
+//   R5 the LZW, uncompressed and tiled files with 0.3 of what each keeps;
+//   I1 a zstd write's buffers kept and next to nothing else free: the read frees them and works;
+//   B1 the batch with 0.3 of what it keeps, then with next to nothing ("or read fewer files at a time");
+//   W1 a zstd write with 0.6 of needW; W2 with next to nothing and CPPTIFF_GPU_STRICT=1 (nvCOMP compressing): the
+//   sized error with the strict words, the new file not made, a file appended to unchanged, nothing kept; W5 the
+//   same writes without CPPTIFF_GPU_STRICT: compressed on the host, said once on stderr and in the profile line;
+//   W6 a zstd write in MATLAB's layout with next to nothing (fails: the host route's own buffer has no room) and with
+//   64 MiB (works); W3 an LZW write in MATLAB's layout with 0.1 of what it keeps; W4 a zstd write with 0.6 of needW
+//   whose packed strips get no memory (CPPTIFF_GPU_TEST_FAIL=packalloc:0);
+//   C7 a read short beside another call and again after it, whose unused slot must give its buffers back;
+//   C1 two reads at once with 1.15 x needR free; C2 four (two zstd, two LZW) with 1.3 x the larger of R3's least and the
+//   LZW file's; C3 a thread reading
+//   a small file with 2 ms gaps beside a read with a write's buffers kept and next to nothing free (right data, or the
+//   error saying other calls were under way); C4 C3 with the other thread on a second GPU (when two are visible).
+// host (CPPTIFF_NVCOMP=0 CPPTIFF_GPU_LZW=0 CPPTIFF_GPU_KEEP_MB=64, set by CTest): every strip decoded on the host;
+// E1, R1 to R4, P1, I1, B1, W1 to W3 and W6.
+// Every call's data is compared; a call short of memory may be slow, never wrong. CPPTIFF_GPU_TIMEOUT is 20 here.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "gpu/cudaapi.h"
+#include "gpureadtiff.h"
+#include "gpuwritetiff.h"
+#include "parallelreadtiff.h"
+#include "parallelwritetiff.h"
+#include "tiffio.h"
+
+using namespace ctcuda;
+
+namespace {
+const Api* A = nullptr;
+int failures = 0, total = 0;
+void ck(CUresult r, const char* what){
+    if(r){ std::printf("ERROR %s: %s\n", what, errorText(A, r).c_str()); std::fflush(stdout); std::_Exit(2); }
+}
+void check(bool ok, const std::string &what){
+    total++;
+    std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    std::fflush(stdout);
+    if(!ok) failures++;
+}
+void note(const std::string &what){ std::printf("note  %s\n", what.c_str()); std::fflush(stdout); }
+const uint64_t MiB = (uint64_t)1 << 20, GiB = (uint64_t)1 << 30;
+std::string mib(uint64_t b){ return std::to_string(b >> 20) + " MiB"; }
+bool has(const std::string &s, const char* w){ return s.find(w) != std::string::npos; }
+double since(std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+std::string secs(double s){ char t[32]; std::snprintf(t, sizeof t, "%.2f s", s); return t; }
+
+// ---- stderr, sent to a file for the whole run: the profile lines, and the note of a zstd write sent to the host
+std::string errPath;
+long errAt = 0;
+int hostNotes = 0;
+// The last profile line written since the last call of this (empty: none), the other lines printed
+std::string lastLine(){
+    std::fflush(stderr);
+    FILE* f = std::fopen(errPath.c_str(), "r");
+    if(!f) return "";
+    std::fseek(f, errAt, SEEK_SET);
+    std::string all;
+    char buf[8192];
+    size_t n;
+    while((n = std::fread(buf, 1, sizeof buf, f)) > 0) all.append(buf, n);
+    errAt = std::ftell(f);
+    std::fclose(f);
+    std::string last;
+    size_t at = 0;
+    while(at < all.size()){
+        size_t e = all.find('\n', at);
+        if(e == std::string::npos) e = all.size();
+        const std::string ln = all.substr(at, e - at);
+        at = e + 1;
+        if(ln.rfind("cpp-tiff GPU read:", 0) == 0 || ln.rfind("cpptiff GPU write", 0) == 0) last = ln;
+        else if(!ln.empty()){
+            if(ln.rfind("cpp-tiff: a GPU write compressed its zstd strips on the CPU", 0) == 0) hostNotes++;
+            std::printf("stderr: %s\n", ln.c_str());
+        }
+    }
+    return last;
+}
+// (the queries count at the end of a profile line: "...; <n> free-memory queries so far")
+unsigned long long queriesOf(const std::string &ln){
+    const size_t p = ln.find(" free-memory queries so far");
+    if(p == std::string::npos) return 0;
+    size_t b = ln.rfind("; ", p);
+    return b == std::string::npos ? 0 : std::strtoull(ln.c_str() + b + 2, nullptr, 10);
+}
+std::string howOf(const std::string &ln){
+    const size_t p = ln.find(" bytes, ", ln.find("(free memory "));
+    if(p == std::string::npos) return "";
+    const size_t e = ln.find(')', p);
+    return ln.substr(p + 8, e - p - 8);
+}
+bool fileExists(const std::string &p){ struct stat st; return !stat(p.c_str(), &st); }
+std::string fileBytes(const std::string &p){
+    std::string s;
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if(!f) return s;
+    char buf[1 << 16];
+    size_t n;
+    while((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+}
+void setEnv(const char* name, const std::string &v){ if(v.empty()) unsetenv(name); else setenv(name, v.c_str(), 1); }
+}  // namespace
+
+int main(int argc, char** argv){
+    const std::string dir = argc > 1 ? argv[1] : ".";
+    const bool hostMode = argc > 2 && std::string(argv[2]) == "host";
+    std::string why;
+    if(!gpuReadTiffAvailable(why)){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 0; }
+    A = api(&why);
+    if(!A){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 0; }
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+    ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+    auto freeNow = [&](){
+        size_t f = 0, t = 0;
+        ck(A->cuMemGetInfo(&f, &t), "cuMemGetInfo");
+        return (uint64_t)f;
+    };
+    size_t free0 = 0, totalMem = 0;
+    ck(A->cuMemGetInfo(&free0, &totalMem), "cuMemGetInfo");
+    if(free0 < 6*GiB){
+        std::printf("GPU memory tests skipped: %s of %s free (another process is using the GPU; 6 GiB needed)\n", mib(free0).c_str(), mib(totalMem).c_str());
+        return 0;
+    }
+    std::printf("GPU memory tests%s: %s of %s free\n", hostMode ? " (host)" : "", mib(free0).c_str(), mib(totalMem).c_str());
+    setenv("CPPTIFF_GPU_TIMEOUT", "20", 1);
+    const char* strictWas = std::getenv("CPPTIFF_GPU_STRICT");
+    const std::string strictRun = strictWas ? strictWas : "";
+
+    // The files (the CPU writer)
+    const uint64_t X = 1024, Y = 1024, Z = 256, slice = X*Y*2, bytes = Z*slice, ZS = 16, ZT = 64;
+    std::vector<uint16_t> data(X*Y*Z);
+    {
+        uint32_t s = 12345;
+        for(uint64_t z = 0; z < Z; z++)
+            for(uint64_t y = 0; y < Y; y++)
+                for(uint64_t x = 0; x < X; x++){
+                    s = s*1664525u + 1013904223u;
+                    data[(z*Y + y)*X + x] = (uint16_t)((z*3 + y*5 + x*7) % 3000 + ((s >> 24) & 15));
+                }
+    }
+    const std::string pZ = dir + "/gm_zstd.tif", pL = dir + "/gm_lzw.tif", pU = dir + "/gm_none.tif", pT = dir + "/gm_tiled.tif",
+                      pW = dir + "/gm_write.tif", pA = dir + "/gm_append.tif", pC = dir + "/gm_cpu.tif", errFile = dir + "/gm_stderr.txt";
+    std::vector<std::string> pS;
+    bool wrote = !writeTiffParallelHelper(pZ.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "zstd", 1, 0, 1) &&
+                 !writeTiffParallelHelper(pT.c_str(), data.data(), 16, "w", X, Y, ZT, 0, false, "zstd", 1, 256, 1) &&
+                 (hostMode || !writeTiffParallelHelper(pL.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "lzw", 1, 0, 1)) &&
+                 (hostMode || !writeTiffParallelHelper(pU.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "none", 1, 0, 1));
+    for(int i = 0; i < 8 && wrote; i++){
+        pS.push_back(dir + "/gm_small" + std::to_string(i) + ".tif");
+        wrote = !writeTiffParallelHelper(pS.back().c_str(), data.data() + (uint64_t)i*ZS*X*Y, 16, "w", X, Y, ZS, 0, false, i < 4 ? "zstd" : "lzw", 1, 0, 1);
+    }
+    const std::string pN = dir + "/gm_small_none.tif";
+    wrote = wrote && !writeTiffParallelHelper(pN.c_str(), data.data(), 16, "w", X, Y, ZS, 0, false, "none", 1, 0, 1);
+    if(!wrote){ std::printf("FAIL  the files could not be written\n"); return 1; }
+
+    // Every GPU allocation of the test's own but the fills, before the first library call
+    auto alloc = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); return p; };
+    const CUdeviceptr out1 = alloc(bytes), out2 = alloc(bytes), out3 = hostMode ? 0 : alloc(bytes), out4 = hostMode ? 0 : alloc(bytes), dW = alloc(bytes);
+    std::vector<CUdeviceptr> outS;
+    for(int i = 0; i < 8; i++) outS.push_back(alloc(ZS*slice));
+    ck(A->cuMemcpyHtoDAsync(dW, data.data(), bytes, nullptr), "cuMemcpyHtoDAsync");
+    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    // (a second GPU, for C4)
+    int ndev = 0;
+    CUcontext ctx1 = nullptr;
+    CUdeviceptr out1S = 0;
+    if(!hostMode && A->cuDeviceGetCount && !A->cuDeviceGetCount(&ndev) && ndev >= 2){
+        CUdevice d1 = 0;
+        ck(A->cuDeviceGet(&d1, 1), "cuDeviceGet");
+        ck(A->cuDevicePrimaryCtxRetain(&ctx1, d1), "cuDevicePrimaryCtxRetain");
+        ck(A->cuCtxSetCurrent(ctx1), "cuCtxSetCurrent");
+        out1S = alloc(ZS*slice);
+        ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+    }
+    std::vector<uint8_t> back(bytes);
+    // (an output compared with the data: z slices from slice z0)
+    auto right = [&](CUdeviceptr out, uint64_t z, uint64_t z0 = 0, CUcontext c = nullptr){
+        if(c) ck(A->cuCtxSetCurrent(c), "cuCtxSetCurrent");
+        ck(A->cuMemcpyDtoHAsync(back.data(), out, z*slice, nullptr), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        if(c) ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        return !std::memcmp(back.data(), data.data() + z0*X*Y, z*slice);
+    };
+    auto blank = [&](CUdeviceptr out, uint64_t n){
+        ck(A->cuMemsetD8Async(out, 0xab, n, nullptr), "cuMemsetD8Async");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    };
+    // (allocations that leave about target bytes of the device free: blocks from 1 GiB down to 1 MiB)
+    auto fillTo = [&](uint64_t target){
+        std::vector<CUdeviceptr> blocks;
+        for(uint64_t step = GiB; step >= MiB; ){
+            CUdeviceptr p = 0;
+            if(freeNow() < target + step || A->cuMemAlloc(&p, step)){ step /= 2; continue; }
+            blocks.push_back(p);
+        }
+        return blocks;
+    };
+    // (next to nothing free: all of it taken, then the last block freed)
+    auto fillAll = [&](){
+        std::vector<CUdeviceptr> b = fillTo(0);
+        if(!b.empty()){ ck(A->cuMemFree(b.back()), "cuMemFree"); b.pop_back(); }
+        return b;
+    };
+    auto unfill = [&](std::vector<CUdeviceptr> &blocks){
+        for(CUdeviceptr p : blocks) A->cuMemFree(p);
+        blocks.clear();
+    };
+    // (what a short call's error says: its sizes, what gives memory back, nothing left running)
+    auto sized = [&](const std::string &err, const char* what){
+        const bool read = !std::strcmp(what, "read");
+        return has(err, (std::string("Not enough GPU memory for this ") + what + " (").c_str()) &&
+               (has(err, " MiB more needed, ") || has(err, " MiB needed; the driver reported ")) && has(err, " MiB free") && has(err, "torch.cuda.empty_cache()") && !has(err, "cuMemAlloc") && !has(err, "its work may still") &&
+               err.rfind(read ? "GPU: Not enough" : "GPU: GPU write of \"", 0) == 0;
+    };
+    const char* strictWords = "CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host";
+
+    // stderr to a file for the whole run (CPPTIFF_GPU_PROFILE's lines)
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    errPath = errFile;
+    std::fflush(stderr);
+    const int savedErr = dup(2);
+    FILE* ef = std::fopen(errPath.c_str(), "w");
+    if(!ef){ std::printf("FAIL  cannot write %s\n", errPath.c_str()); return 1; }
+    dup2(fileno(ef), 2);
+
+    std::string err, line;
+    auto read = [&](const std::string &p, CUdeviceptr out, uint64_t z){
+        blank(out, z*slice);
+        err.clear();
+        const uint8_t r = gpuReadTiff({GpuTiffRead{p, {}, (void*)(uintptr_t)out}}, false, nullptr, 8, err);
+        line = lastLine();
+        return r;
+    };
+    auto readZ = [&](){ return read(pZ, out1, Z); };
+    auto write = [&](const std::string &p, const char* comp, const char* mode, bool flip = false){
+        err.clear();
+        const uint8_t r = gpuWriteTiff(p.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, comp, mode, flip, 0, nullptr, 8, err);
+        line = lastLine();
+        return r;
+    };
+    // (a written file read back on the CPU: slices from = data's 0..Z after `before` slices of data's start; MATLAB's
+    // layout read back in it)
+    auto readsBack = [&](const std::string &p, uint64_t before = 0, bool flip = false){
+        void* b = flip ? readTiffParallelWrapper(p.c_str()) : readTiffParallelWrapperNoXYFlip(p.c_str());
+        bool same = b != nullptr;
+        if(same && before) same = !std::memcmp(b, data.data(), before*slice);
+        if(same) same = !std::memcmp((uint8_t*)b + before*slice, data.data(), bytes);
+        std::free(b);
+        return same;
+    };
+    auto short_ = [&](){ return has(line, "| short of GPU memory"); };
+
+    // E1
+    gpuReleaseTiffBuffers();
+    uint64_t f = freeNow();
+    uint8_t r = readZ();
+    const uint64_t needR = f - freeNow();
+    const bool nvRead = has(line, "MB for nvCOMP") && !has(line, " 0.0 MB for nvCOMP");
+    check(!r && right(out1, Z) && needR > 16*MiB && !short_(), "E1 a read of the zstd stack at ease keeps " + mib(needR) + (r ? ": " + err : "") +
+          (short_() ? " (its line says short)" : ""));
+    gpuReleaseTiffBuffers();
+    f = freeNow();
+    std::remove(pW.c_str());
+    r = write(pW, "zstd", "w");
+    const uint64_t needW = f - freeNow();
+    const bool nvWrite = has(line, "zstd on the GPU");
+    // (a zstd write compressed on the host keeps its tables only: a few MiB)
+    check(!r && readsBack(pW) && (needW > 16*MiB || !nvWrite) && !short_(), "E1 a zstd write at ease keeps " + mib(needW) + (nvWrite ? " (zstd on the GPU)" : " (zstd on the host)") +
+          (r ? ": " + err : ""));
+    gpuReleaseTiffBuffers();
+    // R1, R2 (and P1 right after R1)
+    for(const double frac : {0.6, 0.3}){
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needR*frac));
+        const uint64_t fb = freeNow();
+        const auto t0 = std::chrono::steady_clock::now();
+        r = readZ();
+        const double dt = since(t0);
+        unfill(blocks);
+        const bool ok = !r && right(out1, Z);
+        if(ok && !short_()) note(std::string(frac > 0.5 ? "R1" : "R2") + ": the read did not run short (" + (nvRead ? "with" : "without") + " nvCOMP): " + line.substr(line.find("parts of at most")));
+        check(ok && (short_() || !nvRead), std::string(frac > 0.5 ? "R1" : "R2") + " a read with " + std::to_string(frac) + " of what it keeps free (" + mib(fb) + ") gives the data in " +
+              secs(dt) + (r ? ": " + err : ok ? "" : ": DIFFERENT data"));
+        if(frac > 0.5){
+            // P1: everything unfilled, no release: the first read, whose buffers R1 made of the bytes asked for one part
+            // in flight, grows them and asks; the second asks nothing and is at ease (in host mode, under
+            // CPPTIFF_GPU_KEEP_MB=64, a read decoded on the host lets its pinned staging go as it ends and pins it again,
+            // asking each time: only that both are at ease and right)
+            const bool wasShort = short_();
+            r = readZ();
+            const std::string l1 = line;
+            const bool ok1 = !r && right(out1, Z) && !has(l1, "| short of GPU memory");
+            r = readZ();
+            const bool ok2 = !r && right(out1, Z);
+            if(!wasShort) note("P1: R1 did not run short, so the first read after it need not grow (it says \"" + howOf(l1) + "\")");
+            const bool asksNothing = howOf(line) == "as last asked" && queriesOf(line) == queriesOf(l1);
+            if(hostMode && !asksNothing) note("P1 (host): the second read asks too (" + howOf(line) + "): its pinned staging is pinned anew each call under CPPTIFF_GPU_KEEP_MB=64");
+            check(ok1 && ok2 && (!wasShort || howOf(l1) == "asked") && (asksNothing || hostMode) && !short_(),
+                  "P1 after R1: the first read at ease (" + howOf(l1) + "), the second asks nothing (" + howOf(line) + ", queries " + std::to_string(queriesOf(l1)) +
+                  " then " + std::to_string(queriesOf(line)) + ") and is at ease" + (r ? ": " + err : ""));
+        }
+        gpuReleaseTiffBuffers();
+    }
+    // R3: the least free memory the read works with (lo too little, hi enough), halved down to 4 MiB apart
+    uint64_t lo = 0, hi = (uint64_t)((double)needR*0.3);
+    while(hi - lo > 4*MiB){
+        const uint64_t mid = lo + (hi - lo)/2;
+        std::vector<CUdeviceptr> blocks = fillTo(mid);
+        const bool fits = !readZ() && right(out1, Z);
+        unfill(blocks);
+        gpuReleaseTiffBuffers();
+        (fits ? hi : lo) = mid;
+    }
+    {
+        std::vector<CUdeviceptr> blocks = fillTo(hi + hi/2);
+        const uint64_t fb = freeNow();
+        const auto t0 = std::chrono::steady_clock::now();
+        r = readZ();
+        const double dt = since(t0);
+        unfill(blocks);
+        check(!r && right(out1, Z), "R3 the least free memory the read worked with: " + mib(hi) + " (of the " + mib(needR) + " it keeps at ease); with " + mib(fb) +
+              " free it gives the data in " + secs(dt) + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // R4: next to nothing
+    {
+        std::vector<CUdeviceptr> blocks = fillAll();
+        const uint64_t fb = freeNow();
+        r = readZ();
+        const uint64_t fa = freeNow();
+        unfill(blocks);
+        if(!r) check(right(out1, Z), "R4 a read with " + mib(fb) + " free works where its smallest part fits" + std::string(nvRead ? " (with nvCOMP)" : " (without nvCOMP)") +
+                     " and gives the data");
+        else check(sized(err, "read") && has(err, ", for its smallest part") && has(err, "cpp-tiff freed its own kept GPU buffers first") && fa + MiB >= fb,
+                   "R4 a read with " + mib(fb) + " free fails with its sizes and keeps nothing (" + mib(fb) + " free before, " + mib(fa) + " after): " + err.substr(0, 200));
+        r = readZ();
+        check(!r && right(out1, Z), "R4 the read after it, at ease, gives the data" + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // R5: the LZW, uncompressed and tiled files with 0.3 of what each keeps
+    for(const auto &fz : std::vector<std::pair<std::string, uint64_t>>{{pL, Z}, {pU, Z}, {pT, ZT}}){
+        if(hostMode && fz.first != pT) continue;
+        gpuReleaseTiffBuffers();
+        f = freeNow();
+        r = read(fz.first, out1, fz.second);
+        const uint64_t need = f - freeNow();
+        bool ok = !r && right(out1, fz.second);
+        gpuReleaseTiffBuffers();
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)need*0.3));
+        const uint64_t fb = freeNow();
+        r = read(fz.first, out1, fz.second);
+        unfill(blocks);
+        ok = ok && !r && right(out1, fz.second);
+        check(ok, "R5 " + fz.first.substr(fz.first.rfind('/') + 1) + " (keeps " + mib(need) + ") with " + mib(fb) + " free gives the data" + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // I1: a zstd write's buffers kept, and next to nothing else free: the read frees them
+    {
+        f = freeNow();
+        std::remove(pW.c_str());
+        const uint8_t w = write(pW, "zstd", "w");
+        const uint64_t kept = f - freeNow();
+        std::vector<CUdeviceptr> blocks = fillAll();
+        const uint64_t fb = freeNow();
+        r = readZ();
+        unfill(blocks);
+        if(kept < hi + hi/2) note("I1 left out: the write kept " + mib(kept) + ", less than 1.5 times the least the read works with (" + mib(hi) + ")");
+        else check(!w && !r && right(out1, Z), "I1 a read with " + mib(fb) + " free and " + mib(kept) + " of a write's buffers kept frees them and gives the data" +
+                   (w ? ": the write: " + err : r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // B1: the batch
+    {
+        auto batch = [&](){
+            std::vector<GpuTiffRead> rd;
+            for(int i = 0; i < 8; i++){ blank(outS[i], ZS*slice); rd.push_back(GpuTiffRead{pS[i], {}, (void*)(uintptr_t)outS[i]}); }
+            err.clear();
+            const uint8_t b = gpuReadTiff(rd, false, nullptr, 8, err);
+            line = lastLine();
+            return b;
+        };
+        auto batchRight = [&](){
+            bool ok = true;
+            for(int i = 0; i < 8; i++) ok = ok && right(outS[i], ZS, (uint64_t)i*ZS);
+            return ok;
+        };
+        gpuReleaseTiffBuffers();
+        f = freeNow();
+        r = batch();
+        const uint64_t need = f - freeNow();
+        bool ok = !r && batchRight();
+        gpuReleaseTiffBuffers();
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)need*0.3));
+        uint64_t fb = freeNow();
+        r = batch();
+        unfill(blocks);
+        ok = ok && !r && batchRight();
+        check(ok, "B1 a batch of 8 files (keeps " + mib(need) + ") with " + mib(fb) + " free gives the data" + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+        blocks = fillAll();
+        fb = freeNow();
+        r = batch();
+        unfill(blocks);
+        if(!r) check(batchRight(), "B1 the batch with " + mib(fb) + " free works where its smallest part fits, and gives the data");
+        else check(sized(err, "read") && has(err, ", or read fewer files at a time"), "B1 the batch with " + mib(fb) + " free fails with its sizes, ending \"or read fewer "
+                   "files at a time\": " + err.substr(0, 160) + "..." + err.substr(err.size() > 60 ? err.size() - 60 : 0));
+        gpuReleaseTiffBuffers();
+    }
+    // W1: a zstd write with 0.6 of what it keeps
+    {
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needW*0.6));
+        const uint64_t fb = freeNow();
+        std::remove(pW.c_str());
+        const auto t0 = std::chrono::steady_clock::now();
+        r = write(pW, "zstd", "w");
+        const double dt = since(t0);
+        unfill(blocks);
+        check(!r && readsBack(pW), "W1 a zstd write with 0.6 of what it keeps free (" + mib(fb) + ") writes the data in " + secs(dt) + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // W2 (strict, when nvCOMP compresses) and W5 (not strict): a write to a new name and one appended to a file, next to
+    // nothing free
+    const std::string appendBase = fileBytes(pS[0]);
+    for(const bool strict : {true, false}){
+        if(!strict && (!nvWrite || hostMode)){ note("W5 not run: zstd writes are not compressed by nvCOMP here"); break; }
+        if(strict && nvWrite) setEnv("CPPTIFF_GPU_STRICT", "1");
+        else if(!strict) setEnv("CPPTIFF_GPU_STRICT", "");
+        const char* name = strict ? "W2" : "W5";
+        for(const bool append : {false, true}){
+            const std::string p = append ? pA : pW;
+            std::remove(p.c_str());
+            if(append){ FILE* af = std::fopen(p.c_str(), "wb"); if(af){ std::fwrite(appendBase.data(), 1, appendBase.size(), af); std::fclose(af); } }
+            std::vector<CUdeviceptr> blocks = fillAll();
+            const uint64_t fb = freeNow();
+            const auto t0 = std::chrono::steady_clock::now();
+            r = write(p, "zstd", append ? "a" : "w");
+            const double dt = since(t0);
+            const uint64_t fa = freeNow();
+            unfill(blocks);
+            const std::string what = std::string(name) + " a zstd write " + (append ? "appended to a file" : "to a new file") + " with " + mib(fb) + " free";
+            if(strict && nvWrite){
+                const bool untouched = append ? fileBytes(p) == appendBase : !fileExists(p);
+                check(r && sized(err, "write") && has(err, strictWords) && untouched && fa + MiB >= fb,
+                      what + " under CPPTIFF_GPU_STRICT=1 fails with its sizes and the strict words, the file " + (untouched ? "untouched" : "TOUCHED") +
+                      ", nothing kept (" + mib(fa) + " free after): " + (r ? err.substr(0, 160) + "..." + err.substr(err.size() > 100 ? err.size() - 100 : 0) : "it worked"));
+            }
+            else if(strict){
+                // (without nvCOMP, or in host mode: works, or fails with its sizes without the strict words)
+                const bool ok = r ? sized(err, "write") && !has(err, strictWords) : readsBack(p, append ? ZS : 0);
+                check(ok, what + (r ? " fails with its sizes: " + err.substr(0, 160) : " works and reads back") + " (" + secs(dt) + ")");
+            }
+            else{
+                const bool ok = !r && readsBack(p, append ? ZS : 0);
+                check(ok && has(line, "zstd on the host") && has(line, "short of GPU memory: zstd strips compressed on the host") && fb <= fa + 8*MiB && hostNotes == 1,
+                      what + ": compressed on the host in " + secs(dt) + ", said once on stderr (" + std::to_string(hostNotes) + ") and in its profile line, " + mib(fb - std::min(fb, fa)) +
+                      " kept" + (r ? ": " + err : ok ? "" : ": DIFFERENT"));
+                if(!append){
+                    // (the file against the CPU writer's: no bar, the answer printed)
+                    std::remove(pC.c_str());
+                    writeTiffParallelHelper(pC.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "zstd", 1, 0, 1);
+                    note(std::string("W5 the host route's file is ") + (fileBytes(p) == fileBytes(pC) ? "byte for byte" : "NOT byte for byte") + " the CPU writer's");
+                }
+            }
+            gpuReleaseTiffBuffers();
+        }
+        if(!strict){
+            std::remove(pW.c_str());
+            r = write(pW, "zstd", "w");
+            check(!r && readsBack(pW) && has(line, "zstd on the GPU") && !short_(), "W5 a zstd write at ease after them is compressed on the GPU again" + (r ? ": " + err : ""));
+            gpuReleaseTiffBuffers();
+        }
+        setEnv("CPPTIFF_GPU_STRICT", strictRun);
+    }
+    // W6: a zstd write in MATLAB's layout, CPPTIFF_GPU_STRICT unset: next to nothing (fails), 64 MiB (works)
+    {
+        setEnv("CPPTIFF_GPU_STRICT", "");
+        for(const bool little : {true, false}){
+            std::vector<CUdeviceptr> blocks = little ? fillAll() : fillTo(64*MiB);
+            const uint64_t fb = freeNow();
+            std::remove(pW.c_str());
+            const auto t0 = std::chrono::steady_clock::now();
+            r = write(pW, "zstd", "w", true);
+            const double dt = since(t0);
+            unfill(blocks);
+            if(little)
+                check(r && sized(err, "write") && !has(err, strictWords) && !fileExists(pW),
+                      "W6 a zstd write in MATLAB's layout with " + mib(fb) + " free fails with its sizes, without the strict words, the file not made: " +
+                      (r ? err.substr(0, 200) : "it worked"));
+            else check(!r && readsBack(pW, 0, true) && has(line, "on the host"), "W6 a zstd write in MATLAB's layout with " + mib(fb) + " free writes on the host in " +
+                       secs(dt) + (r ? ": " + err : "") + " | " + line.substr(line.find("parts of at most") == std::string::npos ? 0 : line.find("parts of at most")));
+            gpuReleaseTiffBuffers();
+        }
+        setEnv("CPPTIFF_GPU_STRICT", strictRun);
+    }
+    // W3: an LZW write in MATLAB's layout with 0.1 of what it keeps
+    {
+        gpuReleaseTiffBuffers();
+        f = freeNow();
+        std::remove(pW.c_str());
+        r = write(pW, "lzw", "w", true);
+        const uint64_t need = f - freeNow();
+        bool ok = !r && readsBack(pW, 0, true);
+        gpuReleaseTiffBuffers();
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)need*0.1));
+        const uint64_t fb = freeNow();
+        std::remove(pW.c_str());
+        r = write(pW, "lzw", "w", true);
+        unfill(blocks);
+        ok = ok && !r && readsBack(pW, 0, true);
+        check(ok, "W3 an LZW write in MATLAB's layout (keeps " + mib(need) + ") with " + mib(fb) + " free writes the data" + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // W4: packed strips with no GPU memory, 0.6 of needW free
+    if(!hostMode && nvWrite){
+        std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needW*0.6));
+        setenv("CPPTIFF_GPU_TEST_FAIL", "packalloc:0", 1);
+        std::remove(pW.c_str());
+        r = write(pW, "zstd", "w");
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        unfill(blocks);
+        check(!r && readsBack(pW), "W4 a zstd write with 0.6 of what it keeps free whose packed strips get no GPU memory writes the data" + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+    // C1 to C4: calls at once
+    if(!hostMode){
+        auto atOnce = [&](const std::vector<std::pair<std::string, CUdeviceptr>> &calls, uint64_t level, const char* name){
+            std::vector<CUdeviceptr> blocks = fillTo(level);
+            const uint64_t fb = freeNow();
+            for(const auto &cl : calls) blank(cl.second, bytes);
+            std::vector<std::string> errs(calls.size());
+            std::vector<uint8_t> rs(calls.size(), 1);
+            std::atomic<int> doneN{0};
+            std::vector<std::thread> ths;
+            for(size_t i = 0; i < calls.size(); i++)
+                ths.emplace_back([&, i](){
+                    ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                    rs[i] = gpuReadTiff({GpuTiffRead{calls[i].first, {}, (void*)(uintptr_t)calls[i].second}}, false, nullptr, 4, errs[i]);
+                    doneN++;
+                });
+            const auto t0 = std::chrono::steady_clock::now();
+            while(doneN.load() < (int)calls.size() && since(t0) < 120) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if(doneN.load() < (int)calls.size()){
+                std::printf("FAIL  %s: %d of %zu reads at once still running after 120 s: hung\n", name, (int)calls.size() - doneN.load(), calls.size());
+                std::fflush(stdout);
+                std::_Exit(1);
+            }
+            for(auto &t : ths) t.join();
+            lastLine();
+            unfill(blocks);
+            std::string seen;
+            bool ok = true;
+            for(size_t i = 0; i < calls.size(); i++){
+                const bool good = !rs[i] && right(calls[i].second, Z);
+                ok = ok && good;
+                seen += good ? " ok" : rs[i] ? " [" + errs[i].substr(0, 160) + "]" : " [DIFFERENT data]";
+            }
+            check(ok, std::string(name) + " " + std::to_string(calls.size()) + " reads at once with " + mib(fb) + " free, in " + secs(since(t0)) + ":" + seen);
+            gpuReleaseTiffBuffers();
+        };
+        atOnce({{pZ, out1}, {pZ, out2}}, needR + needR*15/100, "C1");
+        // (the least free memory the LZW file's read works with too, found as R3 found the zstd stack's: without nvCOMP
+        // an LZW read's smallest part can need more than a zstd one's, and four take turns with 1.3 times the larger)
+        uint64_t loL = 0, hiL = std::max<uint64_t>(hi*4, GiB);
+        while(hiL - loL > 4*MiB){
+            const uint64_t mid = loL + (hiL - loL)/2;
+            std::vector<CUdeviceptr> blocks = fillTo(mid);
+            const bool fits = !read(pL, out1, Z) && right(out1, Z);
+            unfill(blocks);
+            gpuReleaseTiffBuffers();
+            (fits ? hiL : loL) = mid;
+        }
+        const uint64_t least2 = std::max(hi, hiL);
+        note("C2: the least free memory the LZW file's read works with: " + mib(hiL) + " (the zstd stack's " + mib(hi) + ")");
+        atOnce({{pZ, out1}, {pZ, out2}, {pL, out3}, {pL, out4}}, least2 + least2*3/10, "C2");
+        // C3: another thread reads a small file on this GPU with 2 ms gaps, from before the device is filled; the main
+        // thread reads with a zstd write's buffers kept and next to nothing free
+        for(const bool second : {false}){
+            const char* name = second ? "C4" : "C3";
+            const CUcontext oc = second ? ctx1 : ctx;
+            const CUdeviceptr oo = second ? out1S : outS[1];
+            std::remove(pW.c_str());
+            const uint8_t w = write(pW, "zstd", "w");
+            std::string oerr;
+            ck(A->cuCtxSetCurrent(oc), "cuCtxSetCurrent");
+            uint8_t o = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)oo}}, false, nullptr, 2, oerr);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> blocks = fillAll();
+            const uint64_t fb = freeNow();
+            std::atomic<bool> stop{false};
+            std::atomic<int> calls{0}, bad{0};
+            std::string firstBad;
+            std::thread other([&](){
+                ck(A->cuCtxSetCurrent(oc), "cuCtxSetCurrent");
+                while(!stop.load()){
+                    std::string e;
+                    if(gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)oo}}, false, nullptr, 2, e)){ if(!bad++) firstBad = e; }
+                    calls++;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const auto t0 = std::chrono::steady_clock::now();
+            r = readZ();
+            const double dt = since(t0);
+            stop = true;
+            other.join();
+            lastLine();
+            unfill(blocks);
+            const bool mainOk = !r ? right(out1, Z) : sized(err, "read") && has(err, "while other GPU reads or writes were under way");
+            const bool otherOk = !o && !bad && right(oo, ZS, 0, oc);
+            check(!w && mainOk && otherOk && dt <= 30, std::string(name) + " a read with " + mib(fb) + " free and a write's buffers kept, beside a thread reading " +
+                  (second ? "on the second GPU" : "on this GPU") + " with 2 ms gaps (" + std::to_string(calls.load()) + " calls, " + std::to_string(bad.load()) + " failed" +
+                  (bad ? ": " + firstBad.substr(0, 160) : "") + "): " + (r ? err.substr(0, 200) : mainOk ? "it gives the data" : "DIFFERENT data") + " in " + secs(dt));
+            gpuReleaseTiffBuffers();
+        }
+        // (rounds of the main read of Z on this GPU with a zstd write's buffers kept and next to nothing free, beside
+        // threads reading the small file back to back, no gaps: one on the second GPU when dev1, and n0 on this one; each
+        // thread's calls, failures and longest call per round, and the main read's)
+        struct Beside { int calls = 0, bad = 0; double longest = 0, seconds = 0; std::vector<double> roundLongest; std::string firstBad; };
+        struct Rounds { int good = 0; double mainLongest = 0; std::vector<double> mainTimes; std::string firstErr; Beside dev1; std::vector<Beside> dev0; };
+        auto median = [](std::vector<double> v){ if(v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size()/2]; };
+        auto freeOn = [&](CUcontext cx){
+            ck(A->cuCtxSetCurrent(cx), "cuCtxSetCurrent");
+            const uint64_t f = freeNow();
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            return f;
+        };
+        auto besideRounds = [&](int n, bool dev1, int n0){
+            Rounds R;
+            R.dev0.resize(n0);
+            for(int round = 0; round < n; round++){
+                // (idle buffers the read must free: a zstd write's, or where zstd is compressed on the host and keeps only
+                // its tables, an LZW read's at ease)
+                std::remove(pW.c_str());
+                const uint64_t fw = freeNow();
+                const uint8_t w = nvWrite ? write(pW, "zstd", "w") : read(pL, out2, Z);
+                const uint64_t keptW = fw > freeNow() ? fw - freeNow() : 0;
+                // (each thread's slots warmed before the device is filled)
+                std::vector<std::pair<CUcontext, CUdeviceptr>> where;
+                if(dev1) where.push_back({ctx1, out1S});
+                for(int i = 0; i < n0; i++) where.push_back({ctx, outS[1 + i]});
+                for(const auto &wo : where){
+                    std::string e;
+                    ck(A->cuCtxSetCurrent(wo.first), "cuCtxSetCurrent");
+                    if(gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)wo.second}}, false, nullptr, 2, e) && R.firstErr.empty()) R.firstErr = "warm-up: " + e;
+                    ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                }
+                // (next to nothing free, or where the write keeps less than 1.5 times the least the read works with, as a
+                // zstd write on the host does, that much with the write's buffers: the read must free them all the same)
+                std::vector<CUdeviceptr> blocks = keptW >= hi + hi/2 ? fillAll() : fillTo(hi + hi/2 - keptW);
+                std::atomic<bool> stop{false};
+                std::vector<Beside> got(where.size());
+                std::vector<std::thread> ths;
+                for(size_t i = 0; i < where.size(); i++)
+                    ths.emplace_back([&, i](){
+                        ck(A->cuCtxSetCurrent(where[i].first), "cuCtxSetCurrent");
+                        const auto ts = std::chrono::steady_clock::now();
+                        while(!stop.load()){
+                            std::string e;
+                            const auto t0 = std::chrono::steady_clock::now();
+                            if(gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)where[i].second}}, false, nullptr, 2, e)){ if(!got[i].bad++) got[i].firstBad = e; }
+                            got[i].longest = std::max(got[i].longest, since(t0));
+                            got[i].calls++;
+                        }
+                        got[i].seconds = since(ts);
+                    });
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                const auto t0 = std::chrono::steady_clock::now();
+                r = readZ();
+                const double dt = since(t0);
+                stop = true;
+                for(auto &t : ths) t.join();
+                lastLine();
+                unfill(blocks);
+                const bool ok = !w && !r && right(out1, Z);
+                if(ok) R.good++;
+                else if(R.firstErr.empty()) R.firstErr = "round " + std::to_string(round) + ": " + (w ? "the keeper: " + err : r ? err : "DIFFERENT data");
+                R.mainLongest = std::max(R.mainLongest, dt);
+                R.mainTimes.push_back(dt);
+                for(size_t i = 0; i < where.size(); i++){
+                    Beside &b = (dev1 && i == 0) ? R.dev1 : R.dev0[i - (dev1 ? 1 : 0)];
+                    b.calls += got[i].calls;
+                    b.bad += got[i].bad;
+                    b.seconds += got[i].seconds;
+                    b.longest = std::max(b.longest, got[i].longest);
+                    b.roundLongest.push_back(got[i].longest);
+                    if(b.firstBad.empty()) b.firstBad = got[i].firstBad;
+                    if(!right(where[i].second, ZS, 0, where[i].first)){ b.bad++; if(b.firstBad.empty()) b.firstBad = "DIFFERENT data"; }
+                }
+                gpuReleaseTiffBuffers();
+            }
+            return R;
+        };
+        // C4: two GPUs: a thread reads the small file on the second back to back, no gaps; this GPU has a zstd write's
+        // buffers kept and next to nothing else free, and the main thread reads Z here, 10 rounds. Calls on another GPU neither
+        // hold back this GPU's frees nor are waited for: the rounds' median no longer than twice the same read's alone (the
+        // median of 3), and the longest round within twice that and 0.1 s; the second
+        // GPU's reads right; after gpuReleaseTiffBuffers both GPUs' free memory back at its start (within 2 MiB)
+        if(!ctx1) note("one GPU: C4 not run");
+        else{
+            // (the second GPU's context set up by the library first: loading its kernels takes memory it keeps)
+            {
+                std::string e;
+                ck(A->cuCtxSetCurrent(ctx1), "cuCtxSetCurrent");
+                gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)out1S}}, false, nullptr, 2, e);
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            }
+            gpuReleaseTiffBuffers();
+            const uint64_t s0 = freeNow(), s1 = freeOn(ctx1);
+            const Rounds alone = besideRounds(3, false, 0);
+            const double aloneMid = median(alone.mainTimes);
+            const Rounds R = besideRounds(10, true, 0);
+            gpuReleaseTiffBuffers();
+            const uint64_t e0 = freeNow(), e1 = freeOn(ctx1);
+            auto near = [](uint64_t a, uint64_t b){ return (a > b ? a - b : b - a) <= 2*MiB; };
+            check(alone.good == 3 && R.good == 10 && median(R.mainTimes) <= 2*aloneMid && R.mainLongest <= 2*aloneMid + 0.1 && !R.dev1.bad && near(s0, e0) && near(s1, e1),
+                  "C4 a read with next to nothing free and a write's buffers kept, beside a thread reading back to back on the second GPU: it gives the "
+                  "data in " + std::to_string(R.good) + " of 10 rounds, the median " + secs(median(R.mainTimes)) + ", the longest " + secs(R.mainLongest) +
+                  " (alone, the median of 3: " + secs(aloneMid) +
+                  "); the second GPU's " + std::to_string(R.dev1.calls) + " reads, " + std::to_string(R.dev1.bad) + " failed, the longest " +
+                  secs(R.dev1.longest) + "; free after the release: this GPU " + mib(e0) + " (" + mib(s0) + " before), the second " + mib(e1) + " (" +
+                  mib(s1) + ")" + (R.firstErr.empty() ? "" : "; " + R.firstErr.substr(0, 200)) + (R.dev1.firstBad.empty() ? "" : "; " + R.dev1.firstBad.substr(0, 200)));
+        }
+        // C7: a read whose slots hold an earlier read's buffers, first short of memory while another call is under way
+        // in its context (it frees nothing, goes on with one part in flight, in smaller parts) and short again once that
+        // call has ended, for a strip bigger than what is then free: before it gives up, the slot it no longer uses lets
+        // its GPU buffers go, and the read works. The other call is held on its stream by a host function the test
+        // releases (cuLaunchHostFunc), at 6 times after the read began, so that its end falls between the read's
+        // shortfalls in some of them. (CPPTIFF_GPU_PART_MAX_MB=448)
+        {
+            typedef CUresult (*LaunchHostFunc)(CUstream, void (*)(void*), void*);
+            void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+            const LaunchHostFunc launchHost = drv ? (LaunchHostFunc)dlsym(drv, "cuLaunchHostFunc") : nullptr;
+            // (H: one LZW strip of zeros that decodes to 512 MiB, which the GPU decodes whole: a part of its own, which no cut
+            // makes smaller)
+            const std::string pH = dir + "/gm_onestrip.tif";
+            bool hOk = false;
+            {
+                std::vector<uint16_t> zeros((size_t)16384*16384, 0);
+                TIFF* t = TIFFOpen(pH.c_str(), "w8");
+                hOk = t && TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 16384u) && TIFFSetField(t, TIFFTAG_IMAGELENGTH, 16384u) &&
+                      TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16) && TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+                      TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, 16384u) && TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_LZW) &&
+                      TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) && TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) &&
+                      TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT) &&
+                      TIFFWriteEncodedStrip(t, 0, zeros.data(), (tmsize_t)bytes) == (tmsize_t)bytes && TIFFWriteDirectory(t);
+                if(t) TIFFClose(t);
+            }
+            if(!launchHost) note("C7 not run: the driver has no cuLaunchHostFunc");
+            else{
+                CUstream s2 = nullptr;
+                ck(A->cuStreamCreate(&s2, 1), "cuStreamCreate");
+                // (a host function in s2's order that returns once its flag is set, or after 30 s, noting that it gave up, so
+                // that a read that waits for the held call fails the timing instead of hanging: the stream's work after it waits)
+                struct Gate { std::atomic<bool> open{false}, gaveUp{false}; };
+                auto hold = [&](Gate &gt){
+                    ck(launchHost(s2, [](void* p){
+                        Gate* g = static_cast<Gate*>(p);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        while(!g->open.load()){
+                            if(std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)){ g->gaveUp = true; return; }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    }, &gt), "cuLaunchHostFunc");
+                };
+                int goodC7 = 0;
+                std::string seenC7;
+                const double at[] = {0.02, 0.05, 0.1, 0.15, 0.25, 0.4};
+                for(const double releaseAt : at){
+                    gpuReleaseTiffBuffers();
+                    // (the context's first two slots warmed by a 32 MiB read, held on s2 while the next two are warmed by
+                    // the 512 MiB LZW read at ease, in parts of 256 MiB decoded)
+                    Gate gx;
+                    std::atomic<bool> xIn{false};
+                    std::string ex;
+                    std::thread x([&](){
+                        ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                        hold(gx);
+                        xIn = true;
+                        gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)outS[1]}}, false, (void*)s2, 2, ex);
+                    });
+                    while(!xIn.load()) std::this_thread::yield();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    const uint8_t w0 = read(pL, out1, Z);
+                    gx.open = true;
+                    x.join();
+                    lastLine();
+                    setenv("CPPTIFF_GPU_PART_MAX_MB", "448", 1);
+                    std::vector<CUdeviceptr> blocks = fillTo(8*MiB);
+                    // (the other call: held on s2 until releaseAt after the main read began)
+                    Gate g2;
+                    std::atomic<bool> t2In{false};
+                    std::string e2;
+                    uint8_t r2 = 1;
+                    double t2End = 0;
+                    auto tStart = std::chrono::steady_clock::now();
+                    std::thread t2([&](){
+                        ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                        hold(g2);
+                        t2In = true;
+                        r2 = gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)outS[1]}}, false, (void*)s2, 2, e2);
+                        t2End = since(tStart);
+                    });
+                    while(!t2In.load()) std::this_thread::yield();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // (it has taken its slots)
+                    blank(out1, bytes);
+                    blank(out2, bytes);
+                    tStart = std::chrono::steady_clock::now();
+                    std::thread opener([&](){ std::this_thread::sleep_for(std::chrono::duration<double>(releaseAt)); g2.open = true; });
+                    err.clear();
+                    r = gpuReadTiff({GpuTiffRead{pU, {}, (void*)(uintptr_t)out1}, GpuTiffRead{pH, {}, (void*)(uintptr_t)out2}}, false, nullptr, 8, err);
+                    const double dt = since(tStart);
+                    opener.join();
+                    t2.join();
+                    line = lastLine();
+                    unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+                    unfill(blocks);
+                    bool zero = false;
+                    {
+                        ck(A->cuMemcpyDtoHAsync(back.data(), out2, bytes, nullptr), "cuMemcpyDtoHAsync");
+                        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                        zero = std::all_of(back.begin(), back.end(), [](uint8_t v){ return v == 0; });
+                    }
+                    const bool ok = hOk && ex.empty() && !w0 && !r && right(out1, Z) && zero && !r2 && right(outS[1], ZS) &&
+                                    !gx.gaveUp && !g2.gaveUp;
+                    goodC7 += ok;
+                    const size_t sh = line.find(" | short of GPU memory");
+                    seenC7 += " [the other call let go at " + secs(releaseAt) + ", ended at " + secs(t2End) + "; the read " + secs(dt) + ": " +
+                              (gx.gaveUp || g2.gaveUp ? std::string("a held call was let go by its 30 s limit (a read waited for it); ") : std::string()) +
+                              (r ? err.substr(0, 160) : ok ? "OK" : "DIFFERENT data, or the other call failed: " + e2 + ex) +
+                              (sh != std::string::npos ? line.substr(sh, 60) : "") + "]";
+                    gpuReleaseTiffBuffers();
+                }
+                check(goodC7 == 6, "C7 a read with little free memory whose second slot holds an earlier read's buffers, short beside another call "
+                      "and again after it, for a 512 MiB strip: right in " + std::to_string(goodC7) + " of 6 timings:" + seenC7);
+            }
+            std::remove(pH.c_str());
+        }
+    }
+    lastLine();
+    if(nvWrite && !hostMode) check(hostNotes == 1, "the note of a zstd write compressed on the host is on stderr once in the run (" + std::to_string(hostNotes) + ")");
+    std::fflush(stderr);
+    dup2(savedErr, 2);
+    std::fclose(ef);
+    for(CUdeviceptr p : {out1, out2, out3, out4, dW}) if(p) A->cuMemFree(p);
+    for(CUdeviceptr p : outS) A->cuMemFree(p);
+    if(ctx1){
+        A->cuCtxSetCurrent(ctx1);
+        A->cuMemFree(out1S);
+        A->cuCtxSetCurrent(ctx);
+    }
+    for(const std::string &p : {pZ, pL, pU, pT, pW, pA, pC}) std::remove(p.c_str());
+    for(const std::string &p : pS) std::remove(p.c_str());
+    std::remove(pN.c_str());
+    std::printf("%d of %d GPU memory checks passed\n", total - failures, total);
+    return failures ? 1 : 0;
+}

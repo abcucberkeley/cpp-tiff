@@ -2,6 +2,7 @@
 // Case "clean": the parent never touched CUDA before forking; the child must read and write on the GPU (LZW
 // decoded on the GPU, LZW encoded on the host by a team of >= 2 threads, zstd on the GPU), with threads 1, 4 and 0,
 // and beside a CUDA graph capture of another thread of the child (the calls handed to its thread for parallel regions).
+// The clean case's child also reads short of GPU memory (its own allocations filling the GPU).
 // Case "cudaparent": the parent used CUDA (context, allocation, a GPU read) before forking; CUDA cannot be used in
 // such a child, so every call must end with an error that says so (no hang).
 // Case "nothreads": the child can start no thread (RLIMIT_NPROC 0): the calls of more than one thread, which run on a
@@ -312,6 +313,49 @@ int main(int argc, char** argv){
             say("child: the capture beside them: " + (capWhy.empty() ? std::string("valid") : capWhy) + "; the data read: " + (same ? "equal to the data" : "DIFFERENT"));
             if(gbuf) C->cuMemFree(gbuf);
             if(d3) C->cuMemFree(d3);
+        }
+        // Short of GPU memory in the child (its own allocations fill the GPU): the LZW file read with 4 threads (handed to
+        // the child's thread) with half of what that read keeps free gives the data (its smallest part, of 8 MiB, needs
+        // more than 0.3 of it: 17 of 56 MiB was too little on a 12 GB GPU); with next to nothing free, the sized error (or
+        // the data)
+        if(cudaOk){
+            auto freeNow = [&](){ size_t f = 0, t = 0; C->cuMemGetInfo(&f, &t); return (uint64_t)f; };
+            auto fillTo = [&](uint64_t target){
+                std::vector<CUdeviceptr> blocks;
+                for(uint64_t step = (uint64_t)1 << 30; step >= ((uint64_t)1 << 20); ){
+                    CUdeviceptr p = 0;
+                    if(freeNow() < target + step || C->cuMemAlloc(&p, step)){ step /= 2; continue; }
+                    blocks.push_back(p);
+                }
+                return blocks;
+            };
+            auto readLzw = [&](std::string &err){
+                C->cuMemsetD8Async(d, 0xab, a.size()*2, nullptr);
+                C->cuStreamSynchronize(nullptr);
+                const uint8_t r = gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)d}}, false, nullptr, 4, err);
+                std::vector<uint16_t> h(a.size());
+                return !r && !C->cuMemcpyDtoHAsync(h.data(), d, h.size()*2, nullptr) && !C->cuStreamSynchronize(nullptr) && h == a;
+            };
+            gpuReleaseTiffBuffers();
+            std::string err;
+            const uint64_t f0 = freeNow();
+            const bool atEase = readLzw(err);
+            const uint64_t keeps = f0 - freeNow();
+            gpuReleaseTiffBuffers();
+            for(const bool little : {false, true}){
+                std::vector<CUdeviceptr> blocks = fillTo(little ? 0 : keeps/2);
+                if(little && !blocks.empty()){ C->cuMemFree(blocks.back()); blocks.pop_back(); }
+                const uint64_t fb = freeNow();
+                err.clear();
+                const bool ok = readLzw(err);
+                for(CUdeviceptr p : blocks) C->cuMemFree(p);
+                const bool good = little ? ok || (err.find("Not enough GPU memory for this read (") != std::string::npos && err.find("cuMemAlloc") == std::string::npos)
+                                         : atEase && ok;
+                if(!good) bad++;
+                say(std::string("child: an LZW read of 4 threads (keeps ") + std::to_string(keeps >> 20) + " MiB at ease) with " + std::to_string(fb >> 20) +
+                    " MiB free: " + (ok ? "OK, equal to the data" : "error: " + err.substr(0, 200)) + (good ? "" : "  <- WRONG"));
+                gpuReleaseTiffBuffers();
+            }
         }
         if(!cudaOk){
             // (a read and a write of 4 threads given the per-thread default stream, handed to another thread here: CUDA

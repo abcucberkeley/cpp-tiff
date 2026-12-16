@@ -17,10 +17,15 @@
 #include <memory>
 #include <cstdlib>
 #include <chrono>
+#include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
 #include "gpu/gpucommon.h"
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 using namespace ctcuda;
 
@@ -326,7 +331,7 @@ int main(){
             freeOrKeep(&t, c, dev, host, false);
             check(left(c) == "111111" && freedHost.empty(), "no trim without trimPinned (slots left " + left(c) + ")");
             {
-                CallInFlight other, self;
+                CallInFlight other, self; other.enter(c); self.enter(c);
                 std::vector<uint64_t> host2{0x30000};
                 freeOrKeep(&t, c, dev, host2, true);
                 check(left(c) == "111111" && freedHost.empty() && c.laterHost.size() == 1,
@@ -489,7 +494,7 @@ int main(){
         check(order == "dhq" && freeMemoryKnown(c) == (uint64_t)6 << 30, "a call that frees asks once, after its frees (" + order + ")");
         order.clear();
         {
-            CallInFlight other, self;
+            CallInFlight other, self; other.enter(c); self.enter(c);
             dev = {0x9100};
             freeOrKeep(&t, c, dev, host, false, 0, true);
             check(order == "q" && c.laterDev.size() == 1, "a call that allocated while another is under way keeps its buffers for later and asks once (" + order + ")");
@@ -617,6 +622,641 @@ int main(){
         askFreeMemory(&t, c);
         forgetFreeMemory(c);
         check(freeMemoryKnown(c) == 0 && freeMemoryAsked() == q0 + 5, "forgetFreeMemory forgets the figure, asking nothing");
+    }
+    // Short of GPU memory (a stand-in device: allocations beyond its capacity fail with CUDA_ERROR_OUT_OF_MEMORY, frees
+    // give their bytes back, cuMemGetInfo answers what is left and counts; the order of allocations (a), frees (f),
+    // queries (q), pinned frees (h) and failed allocations (x) logged)
+    {
+        static uint64_t capacity = 0, used = 0, nextAddr = 0x1000000;
+        static std::map<uint64_t, uint64_t> live;
+        static std::string log;
+        Api t{};
+        t.cuStreamQuery = query;
+        t.cuMemAlloc = +[](CUdeviceptr* p, size_t n) -> CUresult {
+            if(used + n > capacity){ log += 'x'; return (CUresult)2; }
+            *p = (CUdeviceptr)nextAddr;
+            nextAddr += n + 0x1000;
+            live[(uint64_t)*p] = n;
+            used += n;
+            log += 'a';
+            return 0;
+        };
+        t.cuMemFree = +[](CUdeviceptr p) -> CUresult {
+            auto it = live.find((uint64_t)p);
+            if(it != live.end()){ used -= it->second; live.erase(it); }
+            log += 'f';
+            return 0;
+        };
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { log += 'q'; *f = (size_t)(capacity - used); *tot = (size_t)capacity; return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { log += 'h'; return 0; };
+        const size_t mb = (size_t)1 << 20;
+        // (a device of cap bytes with used of them taken by others, nothing of the library's on it, the log empty)
+        auto device = [&](uint64_t cap, uint64_t taken){ capacity = cap; used = taken; live.clear(); log.clear(); };
+        auto give = [&](size_t n){ CUdeviceptr p = 0; t.cuMemAlloc(&p, n); return p; };
+        const int lost0 = lostSlotCount(), calls0 = callsInFlightCount();
+        // M1 grownBytes
+        check(grownBytes(1, false) == mb && grownBytes(1, true) == 16 && grownBytes(8*mb, false) == 10*mb && grownBytes(8*mb, true) == 8*mb,
+              "M1 grownBytes: a quarter more (1 MiB at least) at ease, the bytes asked (16 at least) once exact");
+        // M2 reserveDevice at ease
+        {
+            Ctx c;
+            Slot s;
+            std::vector<uint64_t> dev, host;
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            device((uint64_t)1 << 30, 0);
+            s.comp = give(4*mb);
+            s.compBytes = 4*mb;
+            log.clear();
+            Want w[2] = {{&s.comp, &s.compBytes, 2*mb, grownBytes(2*mb, false)}, {&s.dec, &s.decBytes, 0, 0}};
+            const bool grew = reserveDevice(&t, c, w, 2, false, exact, fc, dev, host, freedIdle);
+            check(!grew && log.empty() && !exact, "M2a reserveDevice with nothing to grow: false, no driver call (" + log + ")");
+            Want w2[2] = {{&s.comp, &s.compBytes, 8*mb, grownBytes(8*mb, false)}, {&s.dec, &s.decBytes, 16*mb, grownBytes(16*mb, false)}};
+            const bool grew2 = reserveDevice(&t, c, w2, 2, false, exact, fc, dev, host, freedIdle);
+            check(grew2 && log == "qaa" && s.compBytes == 10*mb && s.decBytes == 20*mb && fc.known && fc.bytes == ((uint64_t)1 << 30) - 4*mb - 30*mb &&
+                  dev.size() == 1 && !exact, "M2b two buffers that grow, the free memory not known: one query, made with their quarter, the count lowered by them, "
+                  "the outgrown buffer let go (" + log + ")");
+            log.clear();
+            Want w3 = {&s.work, &s.workBytes, 4*mb, grownBytes(4*mb, false)};
+            const bool grew3 = reserveDevice(&t, c, &w3, 1, false, exact, fc, dev, host, freedIdle);
+            check(grew3 && log == "a" && s.workBytes == 5*mb, "M2b a second reservation that fits the call's count asks nothing (" + log + ")");
+            // (room for the exact bytes only)
+            Slot e;
+            FreeCount fe;
+            bool ex = false;
+            device((uint64_t)1 << 30, ((uint64_t)1 << 30) - 9*mb);
+            Want we = {&e.comp, &e.compBytes, 8*mb, grownBytes(8*mb, false)};
+            bool threw = false;
+            try{ reserveDevice(&t, c, &we, 1, false, ex, fe, dev, host, freedIdle); } catch(const NoGpuMemory&){ threw = true; }
+            check(!threw && ex && e.compBytes == 8*mb && log == "qa", "M2c room for the exact bytes only: exact set, the buffer made of them (" + log + ")");
+            // (no room)
+            Slot n0;
+            FreeCount fn;
+            bool exn = false;
+            device((uint64_t)1 << 30, ((uint64_t)1 << 30) - 5*mb);
+            Want wn[2] = {{&n0.comp, &n0.compBytes, 4*mb, grownBytes(4*mb, false)}, {&n0.dec, &n0.decBytes, 4*mb, grownBytes(4*mb, false)}};
+            uint64_t needB = 0, freeB = 1;
+            threw = false;
+            try{ reserveDevice(&t, c, wn, 2, false, exn, fn, dev, host, freedIdle); }
+            catch(const NoGpuMemory &x){ threw = true; needB = x.need; freeB = x.freeB; }
+            check(threw && needB == 8*mb && freeB == 5*mb && log == "q" && !n0.comp && !n0.dec,
+                  "M2d no room: NoGpuMemory with the exact bytes (" + std::to_string(needB >> 20) + " MiB) and the free memory (" + std::to_string(freeB >> 20) +
+                  " MiB), nothing made (" + log + ")");
+            // (the call's count too high: the allocation decides)
+            Slot h;
+            FreeCount fh;
+            fh.known = true;
+            fh.bytes = (uint64_t)1 << 30;
+            bool exh = false;
+            device((uint64_t)1 << 30, ((uint64_t)1 << 30) - 12*mb);
+            Want wh[2] = {{&h.comp, &h.compBytes, 8*mb, grownBytes(8*mb, false)}, {&h.dec, &h.decBytes, 8*mb, grownBytes(8*mb, false)}};
+            needB = 0; freeB = 1;
+            threw = false;
+            try{ reserveDevice(&t, c, wh, 2, false, exh, fh, dev, host, freedIdle); }
+            catch(const NoGpuMemory &x){ threw = true; needB = x.need; freeB = x.freeB; }
+            check(threw && needB == 10*mb && freeB == 0 && h.compBytes == 10*mb && h.comp && !h.dec && !fh.known && log == "ax",
+                  "M2e a count higher than the device has: the failed allocation throws NoGpuMemory(its bytes, 0), the buffer made before it kept, the count "
+                  "forgotten (" + log + ")");
+            // (a driver without cuMemGetInfo: the allocations decide)
+            Api u = t;
+            u.cuMemGetInfo = nullptr;
+            Slot g;
+            FreeCount fg;
+            bool exg = false;
+            device((uint64_t)1 << 30, 0);
+            Want wg = {&g.comp, &g.compBytes, 8*mb, grownBytes(8*mb, false)};
+            const bool grewG = reserveDevice(&u, c, &wg, 1, false, exg, fg, dev, host, freedIdle);
+            Slot g2;
+            device((uint64_t)1 << 30, ((uint64_t)1 << 30) - 4*mb);
+            Want wg2 = {&g2.comp, &g2.compBytes, 8*mb, grownBytes(8*mb, false)};
+            threw = false;
+            try{ reserveDevice(&u, c, &wg2, 1, false, exg, fg, dev, host, freedIdle); } catch(const NoGpuMemory &x){ threw = x.freeB == 0; }
+            check(grewG && g.compBytes == 10*mb && threw && !fg.known, "M2f a driver without cuMemGetInfo: the allocations decide");
+        }
+        // M3 reserveDevice tight and makeRoom: the buffers that are too small and the idle slots' GPU buffers freed before the
+        // query and the allocations, pinned buffers and busy, set-aside and dead slots untouched
+        {
+            Ctx c;
+            device((uint64_t)1 << 30, 0);
+            auto readSlot = [&](bool busy, bool lost, bool dead){
+                c.slots.emplace_back(new Slot());
+                Slot &s = *c.slots.back();
+                s.comp = give(8*mb); s.compBytes = 8*mb;
+                s.dec = give(8*mb); s.decBytes = 8*mb;
+                s.host = (uint8_t*)(uintptr_t)0x50000; s.hostBytes = 8*mb;
+                s.busy = busy; s.lost = lost; s.dead = dead;
+                return &s;
+            };
+            Slot* idle = readSlot(false, false, false);
+            Slot* busy = readSlot(true, false, false);
+            Slot* dead = readSlot(false, false, true);
+            c.writeSlots.emplace_back(new WriteSlot());
+            WriteSlot* widle = c.writeSlots.back().get();
+            widle->in = give(4*mb); widle->inBytes = 4*mb;
+            widle->out = give(4*mb); widle->outBytes = 4*mb;
+            widle->tab = (uint8_t*)(uintptr_t)0x60000; widle->tabBytes = mb;
+            Slot own;
+            own.busy = true;
+            own.comp = give(16*mb); own.compBytes = 16*mb;
+            const uint64_t ownOld = (uint64_t)own.comp;
+            std::vector<uint64_t> dev, host;
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            fc.known = true;
+            fc.bytes = 1;
+            log.clear();
+            {
+                CallInFlight self; self.enter(c);
+                Want w = {&own.comp, &own.compBytes, 64*mb, grownBytes(64*mb, false)};
+                reserveDevice(&t, c, &w, 1, true, exact, fc, dev, host, freedIdle);
+            }
+            const size_t q = log.find('q');
+            check(q != std::string::npos && log.find('f') < q && log.find('a') > q && std::count(log.begin(), log.end(), 'f') == 5 &&
+                  log.find('h') == std::string::npos && freedIdle && exact && own.compBytes == 64*mb && !idle->comp && !idle->dec && idle->host &&
+                  !widle->in && !widle->out && widle->tab && busy->comp && dead->comp && !live.count(ownOld),
+                  "M3 tight, alone: the buffer too small and the idle slots' GPU buffers (read and write) freed before the query, then the buffer made of "
+                  "the bytes asked; pinned buffers, a busy and a dead slot untouched (" + log + ")");
+            // (beside another call under way: nothing freed, the buffers kept for later)
+            idle->comp = give(8*mb); idle->compBytes = 8*mb;
+            Slot own2;
+            own2.comp = give(16*mb); own2.compBytes = 16*mb;
+            log.clear();
+            freedIdle = true;
+            {
+                CallInFlight self, other; self.enter(c); other.enter(c);
+                Want w = {&own2.comp, &own2.compBytes, 32*mb, grownBytes(32*mb, false)};
+                reserveDevice(&t, c, &w, 1, true, exact, fc, dev, host, freedIdle);
+            }
+            check(log.find('f') == std::string::npos && !freedIdle && idle->comp && c.laterDev.size() == 1 && own2.compBytes == 32*mb,
+                  "M3 tight beside another call: nothing freed, the outgrown buffer kept in the context for later, freedIdle false (" + log + ")");
+            // (with a slot set aside: nothing freed)
+            Ctx elsewhere;
+            elsewhere.slots.emplace_back(new Slot());
+            Slot &sa = *elsewhere.slots.back();
+            sa.stream = streamAnswering(600);
+            sa.busy = true;
+            setAside(&t, elsewhere, sa);
+            log.clear();
+            {
+                CallInFlight self; self.enter(c);
+                const bool made = makeRoom(&t, c, dev, host);
+                check(!made && log.empty() && idle->comp && lostSlotCount() == lost0 + 1, "M3 makeRoom while a slot is set aside: nothing freed (" + log + ")");
+            }
+            sa.stream = streamAnswering(0);
+            lostWorkPendingLocked(&t, elsewhere);
+            // (beside a call that waits for room: freed)
+            log.clear();
+            {
+                CallInFlight self; self.enter(c);
+                std::atomic<bool> inside{false};
+                std::thread waiter([&](){
+                    CallInFlight other; other.enter(c);
+                    RoomTurn rt;
+                    inside = true;
+                    rt.wait(c, 5);
+                });
+                const auto t0 = std::chrono::steady_clock::now();
+                while(c.callsWaiting.load() < 1 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const bool made = makeRoom(&t, c, dev, host);
+                check(made && !idle->comp && log.find('f') != std::string::npos && freesNow(c),
+                      "M3 makeRoom beside a call that waits for room: the frees are made (" + log + ")");
+                self.end();
+                waiter.join();
+            }
+            check(lostSlotCount() == lost0 && callsInFlightCount() == calls0, "M3 the counts back to where they were");
+        }
+        // M4 dropDevice: the GPU buffers let go, the pinned ones, the stream and the events kept
+        {
+            Slot s;
+            s.comp = 0x10; s.dec = 0x20; s.temp = 0x30; s.work = 0x40;
+            s.compBytes = s.decBytes = s.tempBytes = s.workBytes = mb;
+            s.host = (uint8_t*)(uintptr_t)0x50; s.small = (uint8_t*)(uintptr_t)0x60;
+            s.stream = (CUstream)(uintptr_t)0x70; s.done = (CUevent)(uintptr_t)0x80;
+            std::vector<uint64_t> dev;
+            dropDevice(s, dev);
+            WriteSlot w;
+            w.in = 0x11; w.out = 0x21; w.temp = 0x31; w.work = 0x41; w.packed = 0x51;
+            w.inBytes = w.outBytes = w.tempBytes = w.workBytes = w.packedBytes = mb;
+            w.host = (uint8_t*)(uintptr_t)0x61; w.tab = (uint8_t*)(uintptr_t)0x71; w.res = (uint8_t*)(uintptr_t)0x81;
+            w.stream = (CUstream)(uintptr_t)0x91; w.done = (CUevent)(uintptr_t)0xA1; w.sharedDone = (CUevent)(uintptr_t)0xB1;
+            std::vector<uint64_t> wdev;
+            dropDevice(w, wdev);
+            check(!s.comp && !s.dec && !s.temp && !s.work && !s.compBytes && !s.decBytes && !s.tempBytes && !s.workBytes && dev.size() == 4 &&
+                  s.host && s.small && s.stream && s.done && !w.in && !w.out && !w.temp && !w.work && !w.packed && !w.inBytes && !w.packedBytes &&
+                  wdev.size() == 5 && w.host && w.tab && w.res && w.stream && w.done && w.sharedDone,
+                  "M4 dropDevice (read and write slots): the GPU buffers in dev, pointers and sizes 0, pinned buffers, stream and events kept");
+            w.host = w.tab = w.res = nullptr;   // (stand-in addresses: the destructor frees only enc)
+        }
+        // M5 freeOrKeep with idle; freesNow
+        {
+            Ctx c;
+            device((uint64_t)1 << 30, 0);
+            c.slots.emplace_back(new Slot());
+            Slot &s = *c.slots.back();
+            s.comp = give(8*mb); s.compBytes = 8*mb;
+            std::vector<uint64_t> dev{(uint64_t)give(mb)}, host;
+            freeOrKeep(&t, c, dev, host, false, 0, false, false);
+            const bool kept = s.comp != 0;
+            dev = {(uint64_t)give(mb)};
+            freeOrKeep(&t, c, dev, host, false, 0, false, true);
+            check(kept && !s.comp && !s.compBytes && live.empty(), "M5 freeOrKeep: an idle slot's GPU buffers stay without idle, and are freed with the call's with it");
+            const bool f0 = freesNow(c);
+            bool f1 = false, f2 = true;
+            {
+                CallInFlight one; one.enter(c);
+                f1 = freesNow(c);
+                {
+                    CallInFlight two; two.enter(c);
+                    f2 = freesNow(c);
+                }
+            }
+            check(f0 && f1 && !f2, "M5 freesNow: true with no call or one under way, false with two");
+        }
+        // M6 RoomTurn
+        {
+            Ctx m6;
+            {
+                CallInFlight self, stays; self.enter(m6); stays.enter(m6);
+                RoomTurn rt;
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool got = rt.wait(m6, 0.2);
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                check(!got && dt >= 0.2 && m6.callsWaiting.load() == 0, "M6 RoomTurn::wait(0.2) beside a call that stays: false after " + std::to_string(dt) +
+                      " s, no call counted as waiting after");
+            }
+            {
+                CallInFlight self; self.enter(m6);
+                std::thread ends([&](){ CallInFlight other; other.enter(m6); std::this_thread::sleep_for(std::chrono::milliseconds(50)); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                RoomTurn rt;
+                const bool got = rt.wait(m6, 5);
+                ends.join();
+                check(got, "M6 RoomTurn::wait beside a call that ends after 50 ms: its turn");
+            }
+            {
+                // (two waiters and no other call: one gets its turn, the other only once the first's RoomTurn is gone)
+                std::atomic<int> turns{0};
+                std::chrono::steady_clock::time_point gotAt[2], releasedAt[2];
+                bool got[2] = {false, false};
+                std::atomic<int> ready{0};
+                auto waiter = [&](int i){
+                    CallInFlight self; self.enter(m6);
+                    ready++;
+                    while(ready.load() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    {
+                        RoomTurn rt;
+                        got[i] = rt.wait(m6, 5);
+                        gotAt[i] = std::chrono::steady_clock::now();
+                        turns++;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        releasedAt[i] = std::chrono::steady_clock::now();
+                    }
+                };
+                std::thread a(waiter, 0), b(waiter, 1);
+                a.join();
+                b.join();
+                const int first = gotAt[0] < gotAt[1] ? 0 : 1;
+                check(got[0] && got[1] && gotAt[1 - first] >= releasedAt[first] && m6.callsWaiting.load() == 0,
+                      "M6 two waiters and no other call: both get their turn, the second only after the first's RoomTurn is gone");
+            }
+            {
+                const int before = callsInFlightCount();
+                CallInFlight cf;
+                cf.end();
+                cf.end();
+                check(callsInFlightCount() == before, "M6 CallInFlight::end() twice counts the call off once");
+            }
+            check(callsInFlightCount() == calls0, "M6 the count of calls back to where it was");
+        }
+        // M7 noMemoryText
+        {
+            const std::string want = "Not enough GPU memory for this read (57 MiB more needed, 17 MiB free, for its smallest part): cpp-tiff freed its own "
+                                     "kept GPU buffers first; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until "
+                                     "torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays "
+                                     "that are no longer needed)";
+            const std::string r = noMemoryText("read", 57*mb, 17*mb, true, true, false);
+            const std::string busyT = noMemoryText("read", 57*mb, 17*mb, false, true, false);
+            const std::string notSmallest = noMemoryText("read", 57*mb, 17*mb, true, false, false);
+            const std::string several = noMemoryText("read", 57*mb, 17*mb, true, true, true);
+            const std::string w = noMemoryText("write", 57*mb - 5, 17*mb + 5, true, true, true);
+            Ctx elsewhere;
+            elsewhere.slots.emplace_back(new Slot());
+            Slot &sa = *elsewhere.slots.back();
+            sa.stream = streamAnswering(600);
+            sa.busy = true;
+            setAside(&t, elsewhere, sa);
+            const std::string lostT = noMemoryText("read", 57*mb, 17*mb, false, true, false);
+            sa.stream = streamAnswering(0);
+            lostWorkPendingLocked(&t, elsewhere);
+            check(r == want, "M7 noMemoryText of a read that freed: \"" + r + "\"");
+            check(busyT.find("cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees them "
+                             "between calls); free GPU memory") != std::string::npos &&
+                  lostT.find("cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run; free") != std::string::npos &&
+                  notSmallest.find("(57 MiB more needed, 17 MiB free): ") != std::string::npos && several == want + ", or read fewer files at a time" &&
+                  w.rfind("Not enough GPU memory for this write (57 MiB more needed, 17 MiB free, for its smallest part): ", 0) == 0 &&
+                  w.find(", or write on the CPU from a copy of the data in host memory") == w.size() - std::strlen(", or write on the CPU from a copy of the data in host memory") &&
+                  w.find("fewer files") == std::string::npos &&
+                  noMemoryText("read", 5*mb - 3, 5*mb + 7, true, true, false).find(
+                      "(5 MiB needed; the driver reported 5 MiB free but could not allocate it, for its smallest part): ") != std::string::npos,
+                  "M7 noMemoryText's variants: not freed beside other calls, with a slot set aside, not its smallest part, several files, a write, an allocation that failed with enough reported free");
+            bool any = false;
+            for(const std::string &x : {r, busyT, notSmallest, several, w, lostT}) any = any || saysWorkMayRun(x) || isGpuText(x);
+            check(!any, "M7 none of them says that work may still run, nor has the GPU prefix (it is thrown as GpuFail)");
+        }
+        // M8 growDeviceLater: out of memory without failed throws NoGpuMemory (a GpuFail); another error a GpuFail naming
+        // cuMemAlloc; exact makes the bytes asked
+        {
+            device((uint64_t)1 << 30, ((uint64_t)1 << 30) - 2*mb);
+            CUdeviceptr p = 0;
+            size_t have = 0;
+            std::vector<uint64_t> later;
+            bool noMem = false, gpu = false;
+            uint64_t n = 0;
+            try{ growDeviceLater(&t, p, have, 8*mb, later); }
+            catch(const NoGpuMemory &x){ noMem = true; n = x.need; }
+            try{ growDeviceLater(&t, p, have, 8*mb, later); } catch(const GpuFail&){ gpu = true; }
+            Api e = t;
+            e.cuMemAlloc = +[](CUdeviceptr*, size_t) -> CUresult { return (CUresult)1; };
+            bool other = false, otherNoMem = false;
+            try{ growDeviceLater(&e, p, have, 8*mb, later); }
+            catch(const NoGpuMemory&){ otherNoMem = true; }
+            catch(const GpuFail &x){ other = std::string(x.what()).find("cuMemAlloc") != std::string::npos; }
+            device((uint64_t)1 << 30, 0);
+            const bool grew = growDeviceLater(&t, p, have, 8*mb + 3, later, nullptr, true);
+            check(noMem && n == 10*mb && gpu && other && !otherNoMem && grew && have == 8*mb + 3,
+                  "M8 growDeviceLater: out of memory throws NoGpuMemory (" + std::to_string(n >> 20) + " MiB), still a GpuFail; another error a GpuFail naming "
+                  "cuMemAlloc; exact makes the bytes asked");
+        }
+#if !defined(_WIN32)
+        // M9 noteHostForMemory: one line, once
+        {
+            std::string why0;
+            const bool noted0 = nvcompNoted(&why0);
+            std::fflush(stderr);
+            FILE* tf = std::tmpfile();
+            const int saved = dup(2);
+            if(tf) dup2(fileno(tf), 2);
+            noteHostForMemory(123*mb - 7, 45*mb + 9);
+            noteHostForMemory(1, 1);
+            std::fflush(stderr);
+            dup2(saved, 2);
+            close(saved);
+            std::string text;
+            if(tf){
+                std::rewind(tf);
+                char buf[1024];
+                size_t k;
+                while((k = std::fread(buf, 1, sizeof buf, tf)) > 0) text.append(buf, k);
+                std::fclose(tf);
+            }
+            std::string why1;
+            const bool noted1 = nvcompNoted(&why1);
+            check(std::count(text.begin(), text.end(), '\n') == 1 &&
+                  text.find("cpp-tiff: a GPU write compressed its zstd strips on the CPU, since the GPU had too little memory for nvCOMP's compressor "
+                            "(123 MiB more needed, 45 MiB free); CPPTIFF_GPU_STRICT=1 makes such writes fail instead") == 0 && noted0 == noted1 && why0 == why1,
+                  "M9 noteHostForMemory says it once, with both sizes, and leaves nvcompNoted as it was: \"" + text + "\"");
+        }
+#endif
+    }
+    // X1 to X4, X6: calls under way, the frees and the turn per context (two Ctx, A and B, with stand-in tables; "a call
+    // in X" = a CallInFlight that entered X)
+    {
+        using clk = std::chrono::steady_clock;
+        auto secs = [](clk::time_point t0){ return std::chrono::duration<double>(clk::now() - t0).count(); };
+        const int p0 = callsInFlightCount();
+        // X1 CallInFlight
+        {
+            Ctx A;
+            bool ok = true;
+            {
+                CallInFlight cf;
+                ok = ok && callsInFlightCount() == p0 + 1 && A.callsInFlight.load() == 0;
+                cf.enter(A);
+                ok = ok && A.callsInFlight.load() == 1;
+                cf.enter(A);
+                ok = ok && A.callsInFlight.load() == 1;
+                cf.end();
+                ok = ok && A.callsInFlight.load() == 0 && callsInFlightCount() == p0;
+            }
+            ok = ok && A.callsInFlight.load() == 0 && callsInFlightCount() == p0;
+            { CallInFlight never; ok = ok && callsInFlightCount() == p0 + 1; }
+            check(ok && callsInFlightCount() == p0 && A.callsInFlight.load() == 0,
+                  "X1 CallInFlight: counted in the process when made, in A from enter (once), both lowered once by end; one that never entered lowers only the process's");
+        }
+        // X2 freesNow per context
+        {
+            static Api t{};
+            t.cuStreamQuery = query;
+            Ctx A, B;
+            bool ok;
+            {
+                CallInFlight a1, b1; a1.enter(A); b1.enter(B);
+                ok = freesNow(A) && freesNow(B);
+                CallInFlight a2; a2.enter(A);
+                ok = ok && !freesNow(A) && freesNow(B);
+            }
+            bool withWaiter = false;
+            {
+                CallInFlight a1; a1.enter(A);
+                std::atomic<bool> go{false};
+                std::thread w([&](){ CallInFlight cf; cf.enter(A); RoomTurn rt; go = true; rt.wait(A, 0.3); });
+                const auto t0 = clk::now();
+                while(A.callsWaiting.load() < 1 && secs(t0) < 5) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                withWaiter = freesNow(A);
+                a1.end();
+                w.join();
+            }
+            B.slots.emplace_back(new Slot());
+            Slot &sa = *B.slots.back();
+            sa.stream = streamAnswering(600);
+            sa.busy = true;
+            setAside(&t, B, sa);
+            const bool setAsideInB = !freesNow(A);
+            sa.stream = streamAnswering(0);
+            lostWorkPendingLocked(&t, B);
+            check(ok && withWaiter && setAsideInB && lostSlotCount() == 0,
+                  "X2 freesNow: a call in A and one in B: true for both; a second in A: false for A, true for B; a waiting call in A does not count; "
+                  "a slot set aside in B makes it false for A (on purpose)");
+        }
+        // X3 freeOrKeep at the end of a call in A beside calls in B (frees now) and in A (kept for later)
+        {
+            static int frees = 0;
+            Api t{};
+            t.cuMemFree = +[](CUdeviceptr) -> CUresult { frees++; return 0; };
+            Ctx A, B;
+            frees = 0;
+            {
+                CallInFlight self, other; self.enter(A); other.enter(B);
+                std::vector<uint64_t> dev{0x77}, host;
+                freeOrKeep(&t, A, dev, host);
+            }
+            const bool freedBesideB = frees == 1 && A.laterDev.empty();
+            {
+                CallInFlight self, other; self.enter(A); other.enter(A);
+                std::vector<uint64_t> dev{0x78}, host;
+                freeOrKeep(&t, A, dev, host);
+            }
+            check(freedBesideB && frees == 1 && A.laterDev.size() == 1, "X3 freeOrKeep in A: frees now beside a call in B, keeps for later beside another call in A");
+            A.laterDev.clear();
+        }
+        // X4 RoomTurn per context
+        {
+            Ctx A, B;
+            std::atomic<bool> stop{false};
+            std::thread busyB([&](){ while(!stop.load()){ CallInFlight cf; cf.enter(B); std::this_thread::sleep_for(std::chrono::milliseconds(2)); } });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            double tA = 0;
+            bool gotA = false;
+            {
+                CallInFlight cf; cf.enter(A);
+                RoomTurn rt;
+                const auto t0 = clk::now();
+                gotA = rt.wait(A, 5);
+                tA = secs(t0);
+            }
+            stop = true;
+            busyB.join();
+            bool stays = true;
+            double tStay = 0;
+            {
+                CallInFlight self, other; self.enter(A); other.enter(A);
+                RoomTurn rt;
+                const auto t0 = clk::now();
+                stays = rt.wait(A, 0.2);
+                tStay = secs(t0);
+            }
+            // (waiters in A and in B, each alone in its context and holding its turn for 200 ms: both get their turns at once,
+            // neither held by the other's; the bars leave room for timers of 15.6 ms, as Windows' default)
+            bool both[2] = {false, false};
+            std::thread wa([&](){ CallInFlight cf; cf.enter(A); RoomTurn rt; both[0] = rt.wait(A, 5); std::this_thread::sleep_for(std::chrono::milliseconds(200)); });
+            std::thread wb([&](){ CallInFlight cf; cf.enter(B); RoomTurn rt; both[1] = rt.wait(B, 5); std::this_thread::sleep_for(std::chrono::milliseconds(200)); });
+            const auto t1 = clk::now();
+            wa.join();
+            wb.join();
+            const double tBoth = secs(t1);
+            check(gotA && tA < 0.2 && !stays && tStay >= 0.2 && both[0] && both[1] && tBoth < 0.39,
+                  "X4 RoomTurn in A: its turn in " + std::to_string(tA) + " s beside back-to-back calls in B; false after " + std::to_string(tStay) +
+                  " s beside another call in A; waiters in A and B both get their turns at once (" + std::to_string(tBoth) + " s for both)");
+        }
+        // X6 releaseBuffers: back at once while a call is under way in A or in B; else A's and B's buffers freed, each with
+        // its own context current
+        {
+            static CUcontext current = nullptr;
+            static std::vector<std::pair<uintptr_t, uintptr_t>> freed;   // (context current, address)
+            static uintptr_t nextAddr = 0;
+            Api x{};
+            x.cuStreamQuery = query;
+            x.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 0; return 0; };
+            x.cuDeviceGetAttribute = +[](int* v, int what, CUdevice) -> CUresult { *v = what == 75 ? 7 : what == 76 ? 0 : 80; return 0; };
+            x.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { *p = (CUdeviceptr)(((uintptr_t)current << 8) | ++nextAddr); return 0; };
+            x.cuMemFree = +[](CUdeviceptr p) -> CUresult { freed.push_back({(uintptr_t)current, (uintptr_t)p}); return 0; };
+            x.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+            x.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr p) -> CUresult { *(unsigned long long*)v = (unsigned long long)p; return 0; };
+            x.cuModuleLoadDataEx = +[](CUmodule* m, const void*, unsigned, int*, void**) -> CUresult { *m = (CUmodule)(uintptr_t)0x6000; return 0; };
+            x.cuModuleGetFunction = +[](CUfunction* f, CUmodule, const char*) -> CUresult { *f = (CUfunction)(uintptr_t)0x7000; return 0; };
+            x.cuCtxPushCurrent = +[](CUcontext c) -> CUresult { current = c; return 0; };
+            x.cuCtxPopCurrent = +[](CUcontext* c) -> CUresult { if(c) *c = current; current = nullptr; return 0; };
+            current = (CUcontext)(uintptr_t)0xA1;
+            Ctx* A = nullptr;
+            Ctx* B = nullptr;
+            try{ A = &context(&x, current); } catch(const Fail&){}
+            current = (CUcontext)(uintptr_t)0xB1;
+            try{ B = &context(&x, current); } catch(const Fail&){}
+            current = nullptr;
+            bool ok = A && B;
+            if(ok){
+                for(Ctx* c : {A, B}){
+                    c->slots.emplace_back(new Slot());
+                    c->slots.back()->comp = (CUdeviceptr)(((uintptr_t)c->ctx << 8) | 0xF1);
+                    c->slots.back()->compBytes = 1;
+                    c->writeSlots.emplace_back(new WriteSlot());
+                    c->writeSlots.back()->in = (CUdeviceptr)(((uintptr_t)c->ctx << 8) | 0xF2);
+                    c->writeSlots.back()->inBytes = 1;
+                }
+                for(Ctx* c : {A, B}){
+                    CallInFlight cf; cf.enter(*c);
+                    freed.clear();
+                    releaseBuffers(&x);
+                    ok = ok && freed.empty() && A->slots.back()->comp && B->slots.back()->comp;
+                }
+                freed.clear();
+                releaseBuffers(&x);
+                int own = 0;
+                for(const auto &f : freed) own += (f.second >> 8) == f.first;
+                ok = ok && freed.size() == 4 && own == 4 && !A->slots.back()->comp && !B->slots.back()->comp && !A->writeSlots.back()->in;
+            }
+            check(ok, "X6 releaseBuffers: nothing while a call is under way in A or in B; else A's and B's buffers freed, each with its own context current (" +
+                  std::to_string(freed.size()) + " frees)");
+        }
+        check(callsInFlightCount() == p0, "X the process's count back to where it was");
+    }
+    // M12 a call's slot setup short of GPU memory (setupWithRoom, a stand-in cuStreamCreate): an out-of-memory error is
+    // taken as a shortage, room made (the call's own slots' GPU buffers and the idle ones freed when it is alone, else after
+    // a wait for the other calls) and the setup tried once more; twice out of memory: the sized error, the call keeping no
+    // buffer; another error is thrown as before, not retried
+    {
+        static std::string log;
+        static std::vector<CUresult> answers;
+        Api t{};
+        t.cuStreamQuery = query;
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { log += 'f'; return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { log += 'h'; return 0; };
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)3 << 20; *tot = (size_t)1 << 30; return 0; };
+        t.cuStreamCreate = +[](CUstream* s, unsigned) -> CUresult {
+            const CUresult r = answers.empty() ? (CUresult)0 : answers.front();
+            if(!answers.empty()) answers.erase(answers.begin());
+            log += r ? 'X' : 'S';
+            if(!r) *s = (CUstream)(uintptr_t)0x4321;
+            return r;
+        };
+        auto run = [&](std::vector<CUresult> a, bool otherCall, std::string &err, bool &noMemory, double &secs){
+            Ctx c;
+            c.slots.emplace_back(new Slot());
+            c.slots.back()->comp = 0x100; c.slots.back()->compBytes = 1;   // (an idle slot's GPU buffer)
+            Slot own;
+            own.busy = true;
+            own.dec = 0x200; own.decBytes = 1;
+            answers = a;
+            log.clear();
+            err.clear();
+            noMemory = false;
+            bool freedIdle = false, memChanged = false;
+            std::vector<uint64_t> dev, host;
+            CallInFlight self; self.enter(c);
+            std::thread other;
+            std::atomic<bool> started{false};
+            if(otherCall) other = std::thread([&](){ CallInFlight cf; cf.enter(c); started = true; std::this_thread::sleep_for(std::chrono::milliseconds(60)); });
+            while(otherCall && !started.load()) std::this_thread::yield();
+            RoomTurn turn;
+            const auto t0 = std::chrono::steady_clock::now();
+            try{
+                setupWithRoom(&t, c, [&](){ CUstream s = nullptr; ckSetup(&t, t.cuStreamCreate(&s, 1), "cuStreamCreate"); },
+                              [&](std::vector<uint64_t> &d){ dropDevice(own, d); }, turn, 5, "read", false, dev, host, freedIdle, noMemory, memChanged);
+            }
+            catch(const std::exception &e){ err = e.what(); }
+            secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if(other.joinable()) other.join();
+            return std::make_pair(memChanged, !c.slots.back()->comp && !own.dec);
+        };
+        std::string err;
+        bool noMemory = false;
+        double secs = 0;
+        auto r1 = run({(CUresult)2}, false, err, noMemory, secs);
+        check(err.empty() && log.find('X') == 0 && log.rfind('S') == log.size() - 1 && log.find('f') != std::string::npos && log.find('f') < log.find('S') &&
+              r1.first && r1.second && !noMemory, "M12 a slot setup out of memory once, alone: room made (the call's and the idle slots' GPU buffers freed), "
+              "then the setup tried again and done (" + log + ")");
+        auto r2 = run({(CUresult)2}, true, err, noMemory, secs);
+        check(err.empty() && log.rfind('S') == log.size() - 1 && secs >= 0.04 && r2.second && !noMemory,
+              "M12 the same beside another call: it waits for that call's end (" + std::to_string(secs) + " s), frees, and the setup is done (" + log + ")");
+        run({(CUresult)2, (CUresult)2}, false, err, noMemory, secs);
+        check(log == std::string("X") + std::string(std::count(log.begin(), log.end(), 'f'), 'f') + "X" && noMemory && isGpuText(err) &&
+              err.find("Not enough GPU memory for this read (3 MiB free, for its setup): cpp-tiff freed its own kept GPU buffers first") != std::string::npos &&
+              !saysWorkMayRun(err), "M12 out of memory twice: the sized error, the call keeping nothing: \"" + err.substr(0, 110) + "...\" (" + log + ")");
+        run({(CUresult)1}, false, err, noMemory, secs);
+        check(log == "X" && !noMemory && err.find("cuStreamCreate") != std::string::npos && err.find("Not enough") == std::string::npos,
+              "M12 another error of the setup is thrown as before, not tried again: \"" + err + "\"");
+        check(callsInFlightCount() == 0, "M12 the counts back to 0");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

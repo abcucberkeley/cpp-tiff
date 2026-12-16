@@ -1191,6 +1191,306 @@ print('RESULT', r1, r2, bool(np.array_equal(t2.cpu().numpy(), want)), bool(np.ar
     return good
 
 
+def test_gpu_memory(tmp, have_torch):
+    """GPU reads and writes with too little free GPU memory, in a process of its own that fills the GPU with raw CUDA
+    allocations (CuPy's runtime, no pool), on a 256 MiB stack in zstd: reads with 0.99 to 0.05 of what one takes at ease,
+    and with 4 MiB, give the same values, in smaller parts, or (below half of it) raise cpptiff.GpuError
+    (work_may_still_run False) that says what they need, what is free and what gives memory back, keeping no GPU memory,
+    and the read after is right; a read frees the library's own kept buffers (a write's) rather than fail; two reads at
+    once with room for little more than one both work, and four with room for little more than one read's smallest
+    parts take turns and all work; memory that CuPy's pool (and PyTorch's cache) holds is named in the error, and the
+    read works once it is emptied; a write with 0.6 of what it takes works, and with 4 MiB too (its zstd strips
+    compressed on the host when nvCOMP compresses them at ease), keeping no GPU memory, while with CPPTIFF_GPU_STRICT=1
+    it fails as a read does and makes no file; read_tiff(gpu=True) with next to nothing free raises GpuError from CuPy's
+    own allocation; at the end gpu_release_buffers() gives back everything. Skipped, with a note, with less than 6 GiB of
+    the GPU free."""
+    import json
+    import subprocess
+    code = r"""
+import json, os, sys, threading
+import numpy as np, cupy, cpptiff
+tmp, have_torch = sys.argv[1], sys.argv[2] == '1'
+MiB = 1 << 20
+SHAPE = (128, 1024, 1024)
+res = {}
+
+def free():
+    cupy.cuda.Device().synchronize()
+    return cupy.cuda.runtime.memGetInfo()[0]
+
+if free() < 6 * 1024 * MiB:
+    print(json.dumps({'skip': f'{free() >> 20} MiB of GPU memory free'}))
+    sys.exit(0)
+
+def fill_to(target):
+    # raw allocations that leave about target bytes of the device free (blocks from 1 GiB down to 1 MiB)
+    blocks, step = [], 1 << 30
+    while step >= MiB:
+        if free() < target + step:
+            step //= 2
+            continue
+        try:
+            blocks.append(cupy.cuda.runtime.malloc(step))
+        except cupy.cuda.runtime.CUDARuntimeError:
+            step //= 2
+    return blocks
+
+def unfill(blocks):
+    for p in blocks:
+        cupy.cuda.runtime.free(p)
+    blocks.clear()
+
+def reset():
+    cpptiff.gpu_release_buffers()
+    cupy.get_default_memory_pool().free_all_blocks()
+    if have_torch:
+        import torch
+        torch.cuda.empty_cache()
+
+def sized(e, what):
+    # the error of a call the GPU lacks the memory for: sizes, what gives memory back, nothing left running
+    m = str(e)
+    return (f'Not enough GPU memory for this {what} (' in m and (what != 'read' or m.startswith(f'GPU: Not enough GPU memory for this read ('))
+            and (' MiB more needed, ' in m or ' MiB needed; the driver reported ' in m) and ' MiB free' in m and 'torch.cuda.empty_cache()' in m and 'free_all_blocks()' in m
+            and 'cuMemAlloc' not in m and e.work_may_still_run is False)
+
+x = np.arange(SHAPE[0], dtype=np.uint32)[:, None, None] * 3 + np.arange(SHAPE[1], dtype=np.uint32)[None, :, None] * 5 + \
+    np.arange(SHAPE[2], dtype=np.uint32)[None, None, :] * 7
+ref = (x % 3000).astype(np.uint16) + np.random.default_rng(1).integers(0, 16, SHAPE, dtype=np.uint8)
+src = os.path.join(tmp, 'gpu_mem_src.tif')
+cpptiff.write_tiff(src, ref, 'zstd')
+out = cupy.empty(SHAPE, dtype=np.uint16)
+data = cupy.asarray(ref)
+# (the context, the kernels and nvCOMP loaded, CuPy's own kernels too, before memory is counted)
+small = cupy.empty((4, 1024, 1024), dtype=np.uint16)
+cpptiff.read_tiff(src, [0, 4], out=small)
+cpptiff.write_tiff(os.path.join(tmp, 'gpu_mem_w0.tif'), small, 'zstd')
+out.fill(0xabab)
+cupy.asnumpy(small)
+reset()
+f_start = free()
+nvcomp = cpptiff.gpu_nvcomp_version()[0] is not None
+
+def read_ok():
+    out.fill(0xabab)
+    cpptiff.read_tiff(src, out=out)
+    return bool(np.array_equal(cupy.asnumpy(out), ref))
+
+def write_ok(tag, check=True):
+    p = os.path.join(tmp, f'gpu_mem_{tag}.tif')
+    if os.path.exists(p):
+        os.remove(p)
+    try:
+        cpptiff.write_tiff(p, data, 'zstd')
+        return bool(np.array_equal(cpptiff.read_tiff(p), ref))
+    finally:
+        if os.path.exists(p):
+            os.remove(p)
+
+# what a read and a write take at ease (their kept buffers, from none)
+f = free()
+good = read_ok()
+need_r = f - free()
+reset()
+f = free()
+good = write_ok('ease') and good
+need_w = f - free()
+reset()
+# (a zstd write compressed on the CPU, without nvCOMP, keeps only its tables: a few MiB)
+res['at ease'] = [good and need_r > 16 * MiB and (need_w > 16 * MiB or not nvcomp), f'read {need_r >> 20} MiB, write {need_w >> 20} MiB']
+
+# reads at levels of free memory: right values, or (below half of it) the sized error and no memory kept
+bad = []
+for frac in (0.99, 0.75, 0.5, 0.3, 0.15, 0.05, 0):
+    blocks = fill_to(int(need_r * frac) if frac else 4 * MiB)
+    f = free()
+    try:
+        if not read_ok():
+            bad.append(f'{frac}: wrong values')
+    except cpptiff.GpuError as e:
+        if frac >= 0.5 or not sized(e, 'read'):
+            bad.append(f'{frac}: {str(e)[:200]}')
+        if f - free() > 2 * MiB:
+            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept after the failure')
+    unfill(blocks)
+    if not read_ok():
+        bad.append(f'{frac}: the next read is wrong')
+    reset()
+res['reads short of memory'] = [not bad, str(bad)]
+
+# a read with a write's buffers kept and 32 MiB free besides: the library frees them
+f = free()
+good = write_ok('kept')
+kept = f - free()
+blocks = fill_to(32 * MiB)
+why = ''
+try:
+    good = read_ok() and good
+    why = '' if good else 'wrong values'
+except cpptiff.GpuError as e:
+    good, why = False, str(e)[:200]
+unfill(blocks)
+reset()
+res['kept buffers freed'] = [good or kept < need_r * 0.3, why if kept >= need_r * 0.3 else f'left out: the write kept {kept >> 20} MiB']
+
+# reads at once: two with room for little more than one at ease, and four with room for little more than one's
+# smallest parts (the least free memory one read works with, found by halving, and 1.3 times that: they take turns)
+def at_once(outs, level):
+    blocks = fill_to(level)
+    got = [None] * len(outs)
+    bar = threading.Barrier(len(outs))
+
+    def one(i, o):
+        bar.wait()
+        try:
+            o.fill(0xabab)
+            cpptiff.read_tiff(src, out=o)
+            got[i] = 'ok' if np.array_equal(cupy.asnumpy(o), ref) else 'wrong values'
+        except Exception as e:
+            got[i] = str(e)[:200]
+
+    ths = [threading.Thread(target=one, args=(i, o), daemon=True) for i, o in enumerate(outs)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(180)
+    if any(t.is_alive() for t in ths):
+        res['reads at once'] = [False, f'hung with {level >> 20} MiB free: {got}']
+        print(json.dumps(res))
+        os._exit(0)
+    unfill(blocks)
+    reset()
+    return got
+
+more = [cupy.empty_like(out) for _ in range(3)]
+two = at_once([out, more[0]], int(need_r * 1.15))
+lo, hi = 2 * MiB, need_r
+while hi - lo > 8 * MiB:
+    mid = (lo + hi) // 2 // (2 * MiB) * 2 * MiB
+    blocks = fill_to(mid)
+    try:
+        fits = read_ok()
+    except cpptiff.GpuError:
+        fits = False
+    unfill(blocks)
+    reset()
+    lo, hi = (lo, mid) if fits else (mid, hi)
+four = at_once([out] + more, max(int(hi * 1.3), 8 * MiB))
+res['reads at once'] = [two == ['ok'] * 2 and four == ['ok'] * 4, f'two: {two}; least {hi >> 20} MiB; four with {int(hi * 1.3) >> 20} MiB free: {four}']
+del more
+reset()
+
+# memory in CuPy's pool (and PyTorch's cache): the error says what empties it, and the read works after that (as
+# little left free as the search above found too little for a read)
+def cache(make, empty, name):
+    big = make(int((free() - lo) // (2 * MiB) * 2 * MiB))
+    del big
+    try:
+        # (without nvCOMP the read's smallest part may fit)
+        good, why = read_ok() and not nvcomp, f'it worked with {lo >> 20} MiB free'
+    except cpptiff.GpuError as e:
+        good, why = sized(e, 'read'), str(e)[:300]
+    empty()
+    good = read_ok() and good
+    reset()
+    return good, f'{name}: {why}'
+
+goods, whys = [], []
+g, w = cache(lambda n: cupy.empty(n, dtype=np.uint8), lambda: cupy.get_default_memory_pool().free_all_blocks(), 'CuPy')
+goods.append(g); whys.append(w)
+if have_torch:
+    import torch
+    g, w = cache(lambda n: torch.empty(n, dtype=torch.uint8, device='cuda'), torch.cuda.empty_cache, 'PyTorch')
+    goods.append(g); whys.append(w)
+res["the caller's cache"] = [all(goods), '; '.join(whys)]
+
+# writes: with 0.6 of what one takes at ease, and with 4 MiB (on the host when nvCOMP compresses at ease), they work,
+# keeping no more than 8 MiB; with CPPTIFF_GPU_STRICT=1 and 4 MiB a write that nvCOMP compresses fails with its sizes
+bad = []
+for frac in (0.6, 0):
+    blocks = fill_to(int(need_w * frac) if frac else 4 * MiB)
+    f = free()
+    try:
+        if not write_ok('short'):
+            bad.append(f'{frac}: wrong values')
+        elif not frac and f - free() > 8 * MiB:
+            bad.append(f'{frac}: {(f - free()) >> 20} MiB kept')
+    except cpptiff.GpuError as e:
+        bad.append(f'{frac}: {str(e)[:200]}')
+    unfill(blocks)
+    reset()
+if nvcomp:
+    blocks = fill_to(4 * MiB)
+    f = free()
+    p = os.path.join(tmp, 'gpu_mem_strict.tif')
+    os.environ['CPPTIFF_GPU_STRICT'] = '1'
+    try:
+        cpptiff.write_tiff(p, data, 'zstd')
+        bad.append('strict: it worked')
+    except cpptiff.GpuError as e:
+        if not sized(e, 'write') or 'CPPTIFF_GPU_STRICT is set' not in str(e):
+            bad.append(f'strict: {str(e)[:300]}')
+        if f - free() > 2 * MiB:
+            bad.append(f'strict: {(f - free()) >> 20} MiB kept after the failure')
+    finally:
+        del os.environ['CPPTIFF_GPU_STRICT']
+    if os.path.exists(p):
+        bad.append('strict: the file was made')
+        os.remove(p)
+    unfill(blocks)
+    reset()
+if not write_ok('after'):
+    bad.append('the write after is wrong')
+res['writes short of memory'] = [not bad, str(bad)]
+
+# read_tiff(gpu=True) with next to nothing free: CuPy's own allocation fails first, as GpuError
+blocks = fill_to(0)
+if blocks:
+    cupy.cuda.runtime.free(blocks.pop())
+try:
+    a = cpptiff.read_tiff(src, gpu=True)
+    good, why = bool(np.array_equal(cupy.asnumpy(a), ref)), 'it worked'
+    del a
+except cpptiff.GpuError as e:
+    good, why = e.work_may_still_run is False, str(e)[:200]
+except Exception as e:
+    good, why = False, f'{type(e).__name__}: {str(e)[:200]}'
+unfill(blocks)
+reset()
+res['gpu=True'] = [good, why]
+
+reset()
+f_end = free()
+res['all given back'] = [abs(f_start - f_end) <= 2 * MiB, f'{(f_start - f_end) >> 20} MiB less free than at the start']
+print(json.dumps(res))
+"""
+    label = "GPU reads and writes short of GPU memory"
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_TIMEOUT', 'CPPTIFF_GPU_PART_MAX_MB', 'CPPTIFF_GPU_WRITE_PART_MB',
+                                                             'PYTORCH_CUDA_ALLOC_CONF')}
+    try:
+        child = subprocess.run([sys.executable, "-c", code, tmp, "1" if have_torch else "0"], env=env, capture_output=True, text=True, timeout=900)
+        r = json.loads(child.stdout.strip().splitlines()[-1])
+    except subprocess.TimeoutExpired as e:
+        check(False, f"{label}: the child gave no answer in 900 s: {str(e.stderr or '')[-800:]}")
+        print(f"{label}  FAIL")
+        return
+    except (ValueError, IndexError):
+        check(False, f"{label}: the child failed ({child.returncode}): {child.stderr[-800:]}")
+        print(f"{label}  FAIL")
+        return
+    if 'skip' in r:
+        print(f"{label}  skipped (needs 6 GiB of GPU memory free: {r['skip']})")
+        return
+    before = len(_failures)
+    for name in ('at ease', 'reads short of memory', 'kept buffers freed', 'reads at once', "the caller's cache", 'writes short of memory',
+                 'gpu=True', 'all given back'):
+        v = r.get(name)
+        if not check(bool(v and v[0]), f"{label}: {name}: {v if v else 'not run'}"):
+            print(f"  {name}: {v if v else 'not run'}")
+    notes = '; '.join(f'{k}: {v[1]}' for k, v in r.items() if k in ('at ease', 'reads at once') or 'left out' in str(v[1]))
+    print(f"{label} ({notes})  {'OK' if len(_failures) == before else 'FAIL'}")
+
+
 def main():
     rng = np.random.default_rng(1234567)
     tmp = tempfile.mkdtemp()
@@ -2052,6 +2352,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         print(f"GPU errors (cpptiff.GpuError: timeouts{', strict' if nv is None else ''}, CuPy's out of memory; a damaged file not) OK")
         test_gpu_capture(tmp, torch is not None)
         test_gpu_read_streams(tmp, torch is not None)
+        test_gpu_memory(tmp, torch is not None)
     else:
         # (nothing kept: freeing is nothing)
         if not gpu_ok:

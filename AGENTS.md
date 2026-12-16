@@ -92,9 +92,9 @@ int main(){
 | `OMP_NUM_THREADS` | default threads per call (Python, C++, MATLAB on macOS and Windows); else every CPU |
 | `CPPTIFF_NVCOMP_LIBRARY` | path of a libnvcomp file to load (else the `gpu` extra's package is found) |
 | `CPPTIFF_NVCOMP` | `0`: never load nvCOMP; zstd and deflate are then done on the CPU |
-| `CPPTIFF_GPU_STRICT` | `1`: GPU reads and writes fail instead of doing zstd/deflate on the CPU for want of nvCOMP |
-| `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work (default 30 + 1 per 50 MB; `0`: no limit) |
-| `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU) |
+| `CPPTIFF_GPU_STRICT` | `1`: GPU reads and writes fail instead of doing zstd/deflate on the CPU for want of nvCOMP, and zstd writes instead of compressing on the CPU for want of GPU memory |
+| `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work, and for other calls when short of GPU memory (default 30 + 1 per 50 MB; `0`: no limit) |
+| `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU; smaller when GPU memory is short) |
 | `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | `1`: print where each GPU read's or write's time went (stderr) |
@@ -124,8 +124,10 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
   `maxNumCompThreads` and ignores `OMP_NUM_THREADS`; on macOS and Windows it is the reverse.
 - Python calls release the GIL and run at once from several threads. Forked children (multiprocessing, PyTorch
   DataLoader) work: import `cpptiff` before forking; give each thread or worker a share of the CPUs (`num_threads`).
-- GPU calls keep GPU and pinned buffers (several GB after big zstd writes); `gpu_release_buffers()` frees them. Calls
-  that allocate (the first, a bigger file, after a release) can wait seconds beside big GPU frees elsewhere: `README.md`.
+- GPU calls keep GPU and pinned buffers (several GB after big zstd reads and writes); `gpu_release_buffers()` frees them.
+  Short of GPU memory a call frees the library's idle ones and works in smaller parts before it raises `GpuError`
+  ("... Not enough GPU memory ..."). Calls that allocate (the first, a bigger file, after a release) can wait seconds
+  beside big GPU frees elsewhere: `README.md`.
 
 ### Limits and pitfalls
 
@@ -202,7 +204,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpuwarm*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
 | GPU work set aside after timeouts (~6 min) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |

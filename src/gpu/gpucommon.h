@@ -95,9 +95,14 @@ struct Ctx {
     std::atomic<int> lostCount{0};
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
-    // (buffers calls outgrew while a slot was set aside somewhere or another call was under way, GPU and pinned host
-    // memory: freed once neither is so, see freeOrKeep)
+    // (buffers calls outgrew while a slot was set aside somewhere or another call was under way in this context, GPU
+    // and pinned host memory: freed once neither is so, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
+    // The GPU reads and writes under way in this context (CallInFlight::enter); those of them that wait for the others'
+    // end for want of GPU memory, and the lock of the one that then goes on (RoomTurn). Per context, since a free waits
+    // for the GPU work of its own context only: calls in other contexts do not hold this context's frees back.
+    std::atomic<int> callsInFlight{0}, callsWaiting{0};
+    std::mutex roomTurnM;
     // The GPU's free memory as cuMemGetInfo last reported it to the library in this context (0: none kept), which calls
     // size their parts by (see askFreeMemory): asked when a call allocates or frees, not by a call whose kept buffers
     // are big enough, since the query waits behind other processes' driver calls on any GPU of the machine. memM
@@ -113,7 +118,10 @@ struct Ctx {
 // failedCtxs); c must be current. First, under the
 // contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside may still run in any context of the
 // process (lostWorkAnywhere): every GPU read and write calls it before any allocation, free or queued work, since a
-// free (cuMemFree, cuMemFreeHost) waits for the GPU's work, of every context, and that work may never end.
+// free (cuMemFree, cuMemFreeHost) waits for the GPU work of its own context, on every stream of it (not for another
+// context's, on the same GPU or another: measured with NVIDIA's driver 580), and that work may never end; the check is
+// made for every context all the same, see lostWorkAnywhere (the net should a driver wait for other contexts' work too,
+// and it also guards the setup of a new context, which was not measured).
 Ctx& context(const Api* a, CUcontext c);
 
 // nvCOMP's alignments in c, once nvCOMP is loaded (nvcomp)
@@ -172,34 +180,149 @@ void setAside(const Api* a, Ctx &c, WriteSlot &s, CUstream alsoOn = nullptr);
 // Waits for nothing (cuStreamQuery).
 bool lostWorkPendingLocked(const Api* a, Ctx &c);
 
-// The slots set aside in every context (whose work may still run), and the GPU reads and writes under way
+// The slots set aside in every context (whose work may still run), and the GPU reads and writes under way in the process
 int lostSlotCount();
 int callsInFlightCount();
 
-// A GPU read or write under way, from its start to its end (see freeOrKeep, releaseBuffers)
+// A GPU read or write under way: counted in the process from its start (releaseBuffers' test), and in its context from
+// enter (freesNow, RoomTurn: the calls whose GPU work a free in that context would wait for), both to its end. enter:
+// once, before the call takes a slot or queues anything in c. end(): no longer under way, its GPU work done for good (a
+// tiled write, whose CPU writing then holds back no other call's frees), once only (the destructor calls it)
 struct CallInFlight {
     CallInFlight();
     ~CallInFlight();
+    void enter(Ctx &c);
+    void end();
     CallInFlight(const CallInFlight&) = delete;
     CallInFlight& operator=(const CallInFlight&) = delete;
+private:
+    bool counted = true;
+    Ctx* in = nullptr;
 };
 
 // A buffer of a call's slot grown to at least need bytes (GPU memory, pinned host memory; the pinned one keeping its
 // first keep bytes): the one it outgrew is not freed now but put in later, which freeOrKeep frees once the call's GPU
 // work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end.
-// Both return whether the buffer had to grow (false: it was big enough). growDeviceLater with failed: a cuMemAlloc that
-// fails stores its error there and returns true, throwing nothing (p and have are then 0, the old buffer in later);
-// without it, it throws GpuFail.
+// Both return whether the buffer had to grow (false: it was big enough). growDeviceLater makes it of grownBytes(need,
+// exact) (exact: a call short of GPU memory). With failed: a cuMemAlloc that fails stores its error there and returns
+// true, throwing nothing (p and have are then 0, the old buffer in later); without it, one that fails for want of
+// memory (CUDA_ERROR_OUT_OF_MEMORY) throws NoGpuMemory(its bytes, 0), and other errors GpuFail.
 bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
-                     CUresult* failed = nullptr);
+                     CUresult* failed = nullptr, bool exact = false);
 // The size of the pinned buffer growPinnedLater makes for need bytes (a quarter more, 1 MiB at least)
 size_t pinnedSizeFor(const size_t need);
 bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
                      const size_t keep = 0);
 
+// Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free
+// (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the
+// calls' "again"), and fails with noMemoryText when that is not enough either.
+struct NoGpuMemory : GpuFail {
+    uint64_t need, freeB;
+    NoGpuMemory(uint64_t n, uint64_t f) : GpuFail("Not enough GPU memory"), need(n), freeB(f){}
+};
+
+// The bytes a GPU buffer for need bytes is made with: a quarter more (1 MiB at least), so that calls that each need a
+// little more than the last do not make their buffers anew each time; exact (a call short of GPU memory): need (16
+// bytes at least)
+size_t grownBytes(size_t need, bool exact);
+
+// A call's count of the GPU's free memory, for the checks before its buffers are made: what it last asked of the
+// driver, less what it has allocated since (known false: not asked in this call, or changed by frees since)
+struct FreeCount { bool known = false; uint64_t bytes = 0; };
+
+// A GPU buffer a part needs: p of *have bytes, need of them asked (0: not needed), made of make bytes when it must
+// grow and memory is at ease (a call short of memory makes it of need bytes, 16 at least)
+struct Want { CUdeviceptr* p; size_t* have; size_t need; size_t make; };
+
+// Whether the frees of freeOrKeep and makeRoom in c would be made now: no slot is set aside anywhere and no other call
+// is under way in c (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn). Only a
+// hint, unless made under the contexts' lock. othersUnderWay: whether calls other than the caller (and those that wait)
+// are under way in c.
+bool freesNow(const Ctx &c);
+bool othersUnderWay(const Ctx &c);
+
+// A slot's GPU buffers let go into dev, for freeOrKeep or makeRoom to free (its pinned host memory, its stream and its
+// events stay: pinning again takes far longer than making GPU buffers again); for a slot the call holds with none of
+// its work queued, or an idle one under its context's lock
+void dropDevice(Slot &s, std::vector<uint64_t> &dev);
+void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev);
+
+// Where a call short of GPU memory makes room, with none of its GPU work queued (c current): the buffers in dev and
+// host, those c kept for later and the GPU buffers of every slot of c that no call holds, reads' and writes', are
+// freed now, when no slot is set aside anywhere and no other call is under way in c but waiting ones (freeOrKeep's test and
+// locks; else dev and host are kept in c for later). Returns whether the frees were made now. Asks the driver nothing:
+// the caller asks after.
+bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host);
+
+// GPU buffers of a call's slot made together, before any of the GPU work that uses them is queued. Returns false, with
+// no driver call, when none of the n must grow (every part of a warm call); true when it allocated. tight (a call
+// short of GPU memory, none of its GPU work queued): the buffers that are too small are let go first and makeRoom is
+// called (freedIdle: whether it freed). Then the bytes to allocate are counted against fc; the driver is asked
+// (askFreeMemory) only when fc is not known or says they do not fit. If they fit with their quarter (make) they are
+// made so; if only the exact bytes fit, exact is set and they are made exactly, as they are once exact or tight is
+// set; if not even those, NoGpuMemory(the exact bytes, the free memory) is thrown before any is made. An allocation
+// that fails for want of memory all the same throws NoGpuMemory(its bytes, 0): the buffers made before it stay.
+// Outgrown buffers go to dev.
+bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle);
+
+// The turn of a call that found too little GPU memory even for its smallest part while other calls were under way in its
+// context: it waits (wait(c, ...)), with none of its GPU work queued and its slots' GPU buffers let go, until every other
+// call in c has ended or waits too, and then goes on alone in c (calls in other contexts are neither waited for nor
+// held); the others that wait go on one by one as it ends, in no set order. A call that
+// has its turn keeps it to its end (the object outlives the call's frees and ends before its CallInFlight). Calls
+// that find the memory they need never come here.
+struct RoomTurn {
+    bool held = false;
+    Ctx* ctx = nullptr;
+    RoomTurn() = default;
+    ~RoomTurn();
+    RoomTurn(const RoomTurn&) = delete;
+    RoomTurn& operator=(const RoomTurn&) = delete;
+    // Waits up to seconds (0: no limit) for the other calls in c; false when they were still under way then
+    bool wait(Ctx &c, double seconds);
+};
+
+// The error (without CPPTIFF_GPU_ERROR_PREFIX: throw it as GpuFail) of a read or write ("read", "write") that the GPU
+// lacks the memory for: what is needed more, what is free, whether the library freed its own idle buffers first
+// (freed; if not, why: other calls under way, or a slot set aside), and what gives memory back. smallest: its parts
+// were cut down to the smallest (false: memory a smaller part would not help with). several: a read of several files.
+// setup: the call's slot setup had no room (see setupWithRoom): "(<freeB> MiB free, for its setup)", need not said.
+std::string noMemoryText(const char* what, uint64_t need, uint64_t freeB, bool freed, bool smallest, bool several, bool setup = false);
+
+// For a call's slot setup (its streams, events and pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY throws
+// NoGpuMemory(0, 0), which setupWithRoom takes as a shortage
+void ckSetup(const Api* a, CUresult r, const char* what);
+
+// A call's slot setup (setup: the streams, events and the pinned check buffer it makes before its first reservation,
+// with ckSetup; nothing of its part work queued), short of GPU memory like a reservation: when setup runs out of memory,
+// what it made stays in the slots (they keep their streams and events for later calls) and room is made as for a part:
+// the call's own slots' GPU buffers (dropOwn) and the library's idle ones freed when no other call is under way, else,
+// once, a wait for the other calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still
+// has no room the call fails (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text. Other errors of setup
+// are thrown as they are. what: "read" or "write"; several: a read of several files.
+template <typename Setup, typename Drop>
+void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &turn, double timeout, const char* what, bool several,
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory, bool &memChanged){
+    try{ setup(); return; }
+    catch(const NoGpuMemory&){}
+    memChanged = true;
+    dropOwn(dev);
+    freedIdle = makeRoom(a, c, dev, host);
+    if(!freedIdle && turn.wait(c, timeout)) freedIdle = makeRoom(a, c, dev, host);
+    try{
+        setup();
+        return;
+    }
+    catch(const NoGpuMemory&){}
+    noMemory = true;
+    throw GpuFail(noMemoryText(what, 0, askFreeMemory(a, c), freedIdle, false, several, true));
+}
+
 // At a call's end (c current), once its GPU work has ended or its slots are set aside: the buffers it let go (dev,
-// host) freed, with those c kept before, unless a slot is set aside anywhere or another call is under way (a free waits
-// for the GPU's work, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends
+// host) freed, with those c kept before, unless a slot is set aside anywhere or another call is under way in c (a free
+// waits for the GPU work of its context, theirs too, which may be stuck: then they are kept in c, and freed by a later call in c that ends
 // alone with none set aside, or by releaseBuffers). The check is made under the contexts' lock, which every call takes
 // in context() before any of its GPU work, and c's lock, which is held through the frees, so that a call in c that
 // starts meanwhile waits for a slot until they are done, while calls on other GPUs go on (the contexts' lock is let go
@@ -210,9 +333,11 @@ bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // parts grew stay, as 1.8.2 kept every one. keepUpTo (soloPinnedKeep's): the buffers up to this many bytes, and never
 // more than keptPinnedCap(), stay too. Then, after both locks are let go: when the call allocated (changed) or this
 // freed anything, the free memory is asked again and kept (askFreeMemory), or forgotten while a slot is set aside
-// anywhere (its work may still run); a context found reset asks nothing.
+// anywhere (its work may still run); a context found reset asks nothing. Calls that wait for the others' end for want
+// of GPU memory (RoomTurn) do not count as under way here. idle (a call that failed for want of GPU memory): when the
+// frees are made now, the GPU buffers of c's idle slots, reads' and writes', are freed with them.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
-                uint64_t keepUpTo = 0, bool changed = false);
+                uint64_t keepUpTo = 0, bool changed = false, bool idle = false);
 
 // The pinned buffer a read keeps for a part of one unit (strip or tile), staging staging bytes, as it ends alone (the
 // keepUpTo of freeOrKeep): where that unit is decoded on the host and alone stages more than the read's parts may
@@ -311,6 +436,11 @@ void* streamForHandOff(void* stream, const char* what);
 // deflate strips on the CPU instead: called when a read or write does so for that reason only
 // (what: what goes to the CPU, by default "GPU reads and writes decode and encode zstd and deflate strips")
 void noteNoNvcomp(const std::string &why, const char* what = nullptr);
+
+// Prints, once in a process, that a GPU write compressed its zstd strips on the CPU because the GPU had too little
+// memory for nvCOMP's compressor (need more bytes needed, freeB free), and that CPPTIFF_GPU_STRICT=1 makes such writes
+// fail instead. nvcompNoted stays as it was: nvCOMP is there.
+void noteHostForMemory(uint64_t need, uint64_t freeB);
 
 // Whether a GPU read or write of the process has gone to the CPU for want of nvCOMP (noteNoNvcomp), and why
 bool nvcompNoted(std::string* why);

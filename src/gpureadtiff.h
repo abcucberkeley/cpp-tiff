@@ -31,8 +31,8 @@
 // stream before the call is done, 0 for no limit; by default 30 plus 1 per 50 MB of the read's outputs:
 // nvCOMP can hang on damaged data; it bounds the read's own GPU work, not the caller's work queued before the call,
 // CUDA's setup on a process's first GPU read or write (loading the kernels, first allocations) nor freeing, at the
-// read's end, the buffers it outgrew, which waits for the device's other GPU work and is not done while another GPU
-// call is under way or the work of a call that timed out may run (they are kept for later then); each of a read's
+// read's end, the buffers it outgrew, which waits for the other GPU work in the read's CUDA context and is not done
+// while another GPU call is under way in it or the work of a call that timed out may run (they are kept for later then); each of a read's
 // waits has a limit of its own, the host's work between them is not timed, and after an error the read waits for its
 // GPU work once more, up to the limit); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
 // two pinned staging buffers for the next read only up to half of this many MB, fractions taken, by default 1024 or an
@@ -48,7 +48,8 @@
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory, the free memory found when the
 // library's buffers in that context last changed: a call asks the driver for it only when it has to allocate, as the
 // query waits behind other processes' driver calls on any GPU of the machine (see gpuReleaseTiffBuffers);
-// CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries); CPPTIFF_GPU_LZW=0 (LZW
+// CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries; a read short of GPU memory
+// cuts its parts below it, see gpuReleaseTiffBuffers); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
 // decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression or not running
 // on this GPU or under this driver (a CUDA 13 build), fails instead; reads that go to the
@@ -59,9 +60,11 @@
 // The start of the error of a GPU read or write (gpuwritetiff.h) that failed because the GPU path could not run, where
 // the same file read or written on the CPU may well work: no NVIDIA driver or GPU, a GPU older than compute capability
 // 7.0, a child made by fork() after the parent used CUDA, a CUDA error, too little GPU or pinned host memory, the
-// kernels not loading, nvCOMP failing to run, the call's GPU work not finished within CPPTIFF_GPU_TIMEOUT or a wait for
+// kernels not loading, nvCOMP failing to run, too little GPU memory even for a call's smallest part ("Not enough GPU
+// memory for this read (...", see gpuReleaseTiffBuffers), the call's GPU work not finished within CPPTIFF_GPU_TIMEOUT or a wait for
 // it that ended in a CUDA error ("its work may still write into out"; a write's "... read the data"), the work of an
-// earlier call that timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP, and a stream that cannot be
+// earlier call that timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP, or for a zstd write without
+// the GPU memory for nvCOMP's compressor, and a stream that cannot be
 // followed beside a CUDA graph capture (see gpuReadTiff). The rest of the message
 // is as before. Errors about the data (a damaged strip, a file that cannot be read) and the arguments do not have it,
 // but damaged data that makes nvCOMP fail with a CUDA error or hang comes back as such a failure. Python raises
@@ -73,7 +76,8 @@
 // a read or write whose memory is on an older GPU fails saying so); if not, why. nvCOMP is not needed for this (see above): without it
 // (or with a version other than 5 or 6) zstd and deflate are decoded, and zstd compressed, on the host, which the
 // first such read or write in a process says once on stderr ("cpp-tiff: nvCOMP is not available (why), ..."), and
-// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead); gpuTiffNvcompVersion tells whether it is in use
+// CPPTIFF_GPU_PROFILE shows (CPPTIFF_GPU_STRICT fails instead, as it does for a zstd write that would compress on the host
+// for want of GPU memory, gpuwritetiff.h); gpuTiffNvcompVersion tells whether it is in use
 // ("turned off by CPPTIFF_NVCOMP=0" when that turned it off).
 bool gpuReadTiffAvailable(std::string &why);
 
@@ -106,6 +110,22 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // such a call ends; a call whose buffers fit asks nothing. The driver answers that query, and every allocation and free,
 // one process at a time for the whole machine: beside a process that frees and allocates much GPU memory such calls can
 // wait for seconds, so do not call this in a loop (README.md).
+// GPU memory: a read or write short of GPU memory (its next part has no room for its GPU buffers, which a call makes
+// together before that part's host work and before any of its GPU work is queued) lets its GPU work so far end, goes on
+// with one part in flight (a read), frees the library's own kept GPU buffers that no call is using (when no other GPU
+// read or write is under way on that GPU, in its CUDA context, and no slot is set aside: those frees wait for the GPU
+// work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its
+// limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
+// memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
+// still has no room, it waits once for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
+// are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT; calls that other threads keep starting
+// meanwhile can make it fail all the same), and tries again; then it fails with "Not enough GPU memory for this read
+// (<n> MiB more needed, <n> MiB free, for its smallest part): ..." (after CPPTIFF_GPU_ERROR_PREFIX; "(<n> MiB needed; the
+// driver reported <n> MiB free but could not allocate it, ..." where the driver's free memory could not be had), which says whether
+// the library freed its own kept buffers first and what gives memory back, with none of its GPU work left running and
+// none of its GPU buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A
+// call whose setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the
+// same way and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)".
 void gpuReleaseTiffBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's

@@ -39,7 +39,8 @@ std::vector<std::unique_ptr<Ctx>> ctxs;
 // (the slots set aside in every context: changed under their context's lock, or under the contexts' lock when a
 // context found reset drops them, see markStale)
 std::atomic<int> lostSlots{0};
-// (the GPU reads and writes under way: see CallInFlight)
+// (the GPU reads and writes under way in the process: see CallInFlight; releaseBuffers' test. Each context counts its
+// own, and those of them that wait for room: Ctx::callsInFlight, Ctx::callsWaiting)
 std::atomic<int> callsInFlight{0};
 // (the contexts whose setup failed, and why, under ctxMutex: a failure that will recur for good, others for a few
 // seconds, so that calls on a GPU another library has filled do not each load the kernels again, under the contexts'
@@ -381,8 +382,25 @@ const char* const lostWorkText = "the GPU is still running the work of an earlie
 
 int lostSlotCount(){ return lostSlots.load(); }
 int callsInFlightCount(){ return callsInFlight.load(); }
+bool freesNow(const Ctx &c){ return lostSlots.load() <= 0 && c.callsInFlight.load() - c.callsWaiting.load() <= 1; }
+bool othersUnderWay(const Ctx &c){ return c.callsInFlight.load() - c.callsWaiting.load() > 1; }
 CallInFlight::CallInFlight(){ callsInFlight++; }
-CallInFlight::~CallInFlight(){ callsInFlight--; }
+void CallInFlight::enter(Ctx &c){ if(counted && !in){ in = &c; c.callsInFlight++; } }
+void CallInFlight::end(){ if(counted){ counted = false; if(in) in->callsInFlight--; callsInFlight--; } }
+CallInFlight::~CallInFlight(){ end(); }
+
+size_t grownBytes(const size_t need, const bool exact){
+    return exact ? std::max<size_t>(need, 16) : std::max<size_t>(need + need/4, 1 << 20);
+}
+
+void dropDevice(Slot &s, std::vector<uint64_t> &dev){
+    for(CUdeviceptr* p : {&s.comp, &s.dec, &s.temp, &s.work}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
+    s.compBytes = s.decBytes = s.tempBytes = s.workBytes = 0;
+}
+void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
+    for(CUdeviceptr* p : {&s.in, &s.out, &s.temp, &s.work, &s.packed}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
+    s.inBytes = s.outBytes = s.tempBytes = s.workBytes = s.packedBytes = 0;
+}
 
 namespace {
 // The idle slots' buffers of a context (c current, c.m held), and those kept for later, freed
@@ -534,7 +552,7 @@ uint64_t keptPinnedCap(){
 namespace {
 // The frees of freeOrKeep (see there), under its locks; whether any were made now, and whether c was found reset
 void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
-                      uint64_t keepUpTo, bool &freed, bool &stale){
+                      uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -561,7 +579,7 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         host.clear();
         return;
     }
-    if(lostSlots.load() > 0 || callsInFlight.load() > 1){
+    if(!freesNow(c)){
         c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
         c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
         dev.clear();
@@ -580,6 +598,11 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
             s->hostBytes = 0;
         }
     }
+    if(idle){
+        for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
+        for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
+    }
+    now = true;
     // (the frees under c's lock alone: they wait for c's GPU work, and calls on other GPUs go on)
     g.unlock();
     // (for tests, CPPTIFF_GPU_TEST_FAIL=freedelay:0: frees that take 4 s, as behind other GPU work)
@@ -593,9 +616,9 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
 }  // namespace
 
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo,
-                bool changed){
-    bool freed = false, stale = false;
-    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale);
+                bool changed, bool idle){
+    bool freed = false, stale = false, now = false;
+    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now);
     // (the free memory asked again, with neither lock held, when the call allocated or this freed: the figure the next
     // call sizes its parts by is then the one its own query would have had. While a slot is set aside anywhere its work
     // may still run, and the figure is forgotten instead: the next call asks)
@@ -604,21 +627,135 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     else askFreeMemory(a, c);
 }
 
-bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later, CUresult* failed){
+bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
+    bool freed = false, stale = false, now = false;
+    freeOrKeepLocked(a, c, dev, host, false, 0, freed, stale, true, now);
+    return now && !stale;
+}
+
+bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later, CUresult* failed,
+                     const bool exact){
     if(need <= have) return false;
     if(p) later.push_back((uint64_t)p);
     p = 0;
     have = 0;
-    const size_t n = std::max<size_t>(need+need/4, 1 << 20);
+    const size_t n = grownBytes(need, exact);
     const CUresult r = a->cuMemAlloc(&p, n);
     if(r && failed){
         p = 0;
         *failed = r;
         return true;
     }
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+        p = 0;
+        throw NoGpuMemory(n, 0);
+    }
     ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
     have = n;
     return true;
+}
+
+bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle){
+    bool grows = false;
+    for(size_t i = 0; i < n; i++) grows = grows || w[i].need > *w[i].have;
+    if(!grows) return false;
+    if(tight){
+        // (the buffers that are too small let go first, and freed with the idle slots' when no other call is under
+        // way: none of the call's GPU work is queued)
+        for(size_t i = 0; i < n; i++){
+            if(w[i].need <= *w[i].have || !*w[i].p) continue;
+            dev.push_back((uint64_t)*w[i].p);
+            *w[i].p = 0;
+            *w[i].have = 0;
+        }
+        freedIdle = makeRoom(a, c, dev, host);
+        fc.known = false;
+        exact = true;
+    }
+    uint64_t more = 0, least = 0;
+    for(size_t i = 0; i < n; i++){
+        if(w[i].need <= *w[i].have) continue;
+        least += grownBytes(w[i].need, true);
+        more += exact ? grownBytes(w[i].need, true) : std::max(w[i].make, w[i].need);
+    }
+    if(!fc.known || more > fc.bytes){
+        const uint64_t f = askFreeMemory(a, c);
+        fc.known = f != 0;
+        fc.bytes = f;
+        // (a driver that does not say: the allocations decide)
+        if(f && more > f){
+            if(least > f) throw NoGpuMemory(least, f);
+            exact = true;
+        }
+    }
+    for(size_t i = 0; i < n; i++){
+        if(w[i].need <= *w[i].have) continue;
+        const size_t bytes = exact ? grownBytes(w[i].need, true) : std::max(w[i].make, w[i].need);
+        if(*w[i].p) dev.push_back((uint64_t)*w[i].p);
+        *w[i].p = 0;
+        *w[i].have = 0;
+        const CUresult r = a->cuMemAlloc(w[i].p, bytes);
+        if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+            *w[i].p = 0;
+            fc.known = false;
+            throw NoGpuMemory(bytes, 0);
+        }
+        ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+        *w[i].have = bytes;
+        fc.bytes -= std::min<uint64_t>(fc.bytes, bytes);
+    }
+    return true;
+}
+
+RoomTurn::~RoomTurn(){ if(held) ctx->roomTurnM.unlock(); }
+bool RoomTurn::wait(Ctx &c, const double seconds){
+    ctx = &c;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto late = [&](){ return seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds; };
+    if(!held){
+        c.callsWaiting++;
+        for(;;){
+            if(c.callsInFlight.load() - c.callsWaiting.load() <= 0 && c.roomTurnM.try_lock()){ held = true; break; }
+            if(late()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        c.callsWaiting--;
+        if(!held) return false;
+    }
+    // (its turn: calls that began meanwhile end, or come to wait for this one)
+    while(c.callsInFlight.load() - c.callsWaiting.load() > 1){
+        if(late()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void ckSetup(const Api* a, const CUresult r, const char* what){
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(0, 0);
+    ck(a, r, what);
+}
+
+std::string noMemoryText(const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest, const bool several,
+                         const bool setup){
+    const bool read = !std::strcmp(what, "read");
+    // (an allocation can fail although the driver reported enough free memory, as another process or pool took it
+    // meanwhile: said so, rather than more needed than free)
+    const std::string needMiB = std::to_string((need + ((1 << 20) - 1)) >> 20), freeMiB = std::to_string(freeB >> 20);
+    std::string t = std::string("Not enough GPU memory for this ")+what+" ("+
+                    (setup ? freeMiB+" MiB free, for its setup"
+                           : (need <= freeB ? needMiB+" MiB needed; the driver reported "+freeMiB+" MiB free but could not allocate it"
+                                            : needMiB+" MiB more needed, "+freeMiB+" MiB free")+
+                             (smallest ? ", for its smallest part" : ""))+"): ";
+    t += freed ? "cpp-tiff freed its own kept GPU buffers first"
+       : lostSlots.load() > 0 ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
+       : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
+         "them between calls)";
+    t += "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
+         "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
+    if(read && several) t += ", or read fewer files at a time";
+    if(!read) t += ", or write on the CPU from a copy of the data in host memory";
+    return t;
 }
 
 uint64_t soloPinnedKeep(bool decodedOnHost, size_t units, uint64_t staging, uint64_t partLimit, uint64_t cap){
@@ -814,6 +951,17 @@ void noteNoNvcomp(const std::string &why, const char* what){
     // (the reason says how to get an nvCOMP that works, but when nvCOMP was turned off)
     std::fprintf(stderr, "cpp-tiff: nvCOMP is not available (%s), so %s on the CPU, which can be much slower; CPPTIFF_GPU_STRICT=1 "
                  "makes them fail instead\n", why.c_str(), what ? what : "GPU reads and writes decode and encode zstd and deflate strips");
+}
+
+void noteHostForMemory(const uint64_t need, const uint64_t freeB){
+    // (once a process, as noteNoNvcomp's note)
+    static std::atomic<long> saidBy{0};
+    const long me = thisProcess();
+    long was = saidBy.load();
+    if(was == me || !saidBy.compare_exchange_strong(was, me)) return;
+    std::fprintf(stderr, "cpp-tiff: a GPU write compressed its zstd strips on the CPU, since the GPU had too little memory for nvCOMP's "
+                 "compressor (%llu MiB more needed, %llu MiB free); CPPTIFF_GPU_STRICT=1 makes such writes fail instead\n",
+                 (unsigned long long)((need + ((1 << 20) - 1)) >> 20), (unsigned long long)(freeB >> 20));
 }
 
 bool nvcompNoted(std::string* why){

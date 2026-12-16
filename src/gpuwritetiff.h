@@ -21,8 +21,16 @@
 // as the library last asked it, as for reads (gpureadtiff.h)); CPPTIFF_GPU_PROFILE (each write prints where its time
 // went to stderr, the limit, that free memory and the process's queries); CPPTIFF_GPU_TIMEOUT (as for reads);
 // CPPTIFF_GPU_WRITE_HOST=1 (for tests: zstd strips are compressed on the host too); CPPTIFF_GPU_STRICT=1 (a
-// write whose zstd strips would be compressed on the host for want of nvCOMP fails instead; writes on the host for
-// other reasons, such as tiles, still go); CPPTIFF_NVCOMP=0 (as for reads).
+// write whose zstd strips would be compressed on the host for want of nvCOMP, or of GPU memory for nvCOMP's compressor
+// (below), fails instead; writes on the host for other reasons, such as tiles, still go); CPPTIFF_NVCOMP=0 (as for
+// reads).
+// GPU memory: a write short of GPU memory makes room and cuts its parts as a read does (gpureadtiff.h, at
+// gpuReleaseTiffBuffers), down to 8 MB or one strip, before its writer starts. nvCOMP's compressor needs its own GPU
+// memory however small the part (about 380 MiB on a 12 GB GPU), so a zstd write that cannot have it compresses its
+// strips on the host instead, as a write without nvCOMP does (the same values; said once in a process on stderr, and by
+// CPPTIFF_GPU_PROFILE), unless CPPTIFF_GPU_STRICT=1, with which it fails ("... Not enough GPU memory for this write
+// (...); CPPTIFF_GPU_STRICT is set: ..."). A write that fails for want of GPU memory has not touched the file (a new one
+// is not made, one appended to is unchanged). Packed zstd strips that find no GPU memory are copied back one by one.
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

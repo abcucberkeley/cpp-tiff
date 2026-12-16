@@ -153,8 +153,8 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     work, not the work queued on stream before it, CUDA's setup on the process's
     first GPU read or write (loading the kernels, first allocations) nor
     freeing, at the read's end, the buffers it outgrew (not done while another
-    GPU call is under way or the work of one that timed out may run), which can
-    wait while other work fills the GPU. GPU reads run beside CUDA graph
+    GPU call is under way on that GPU or the work of one that timed out may
+    run), which can wait while other work fills the GPU. GPU reads run beside CUDA graph
     captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
     them valid; one whose stream (by default out's library's current stream) is
     being captured, or is the legacy default stream while a stream that is not
@@ -212,7 +212,10 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     anything with __cuda_array_interface__) is written from the GPU: zstd strips
     are compressed there (with nvCOMP: pip install "cpp-tiff[gpu]"), and the file
     reads as the CPU writer's (LZW and uncompressed files are the CPU writer's,
-    byte for byte; without nvCOMP zstd strips are compressed on the CPU). The GPU
+    byte for byte; without nvCOMP zstd strips are compressed on the CPU, and so
+    are they, with the same values, when the GPU has too little memory for
+    nvCOMP's compressor, unless CPPTIFF_GPU_STRICT=1, which makes such a write
+    raise GpuError instead, with the file untouched). The GPU
     work goes on stream (a PyTorch or CuPy stream, or a CUDA stream handle; by
     default the current stream of the data's library, on the data's device,
     where the work that made the data most likely went, or for other GPU memory
@@ -734,8 +737,8 @@ def gpu_available():
     nvCOMP (pip install "cpp-tiff[gpu]") is not needed for this: GPU reads and writes load it when they first have
     zstd or deflate strips to decompress, or zstd strips to compress, and without it (or with a version other than 5
     or 6) do those on the CPU, which the first such read or write in a process says once on stderr
-    (CPPTIFF_GPU_STRICT=1 makes them fail instead, CPPTIFF_GPU_PROFILE=1 shows it); gpu_nvcomp_version() tells whether
-    it is in use."""
+    (CPPTIFF_GPU_STRICT=1 makes them fail instead, as it does zstd writes that would compress on the CPU for want of
+    GPU memory; CPPTIFF_GPU_PROFILE=1 shows it); gpu_nvcomp_version() tells whether it is in use."""
     _find_nvcomp()
     return pybind11_gpu_available()
 
@@ -752,8 +755,9 @@ def gpu_nvcomp_version():
     tried once, so the answer stays the same for the process. With None, zstd and deflate strips are decoded, and zstd
     strips compressed, on the CPU (GPU reads and writes still work, often much more slowly), and the first read or
     write in the process that does so prints one line saying so to stderr ("cpp-tiff: nvCOMP is not available
-    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead (and only those: reads and writes that
-    go to the CPU for other reasons, such as damaged data, still do)."""
+    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead, and zstd writes that would compress
+    on the CPU for want of GPU memory for nvCOMP's compressor (and only those: reads and writes that go to the CPU for
+    other reasons, such as damaged data, still do)."""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 
@@ -768,7 +772,8 @@ def gpu_release_buffers():
     "its work may still write into out" or "its work may still read the data") are not freed but used again once that
     work ends; while it runs, this frees nothing and returns at once too. A GPU call that starts while it frees waits
     for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
-    makes) stay allocated for the life of the process."""
+    makes) stay allocated for the life of the process. Reads and writes short of GPU memory free the library's idle
+    buffers themselves (when no other GPU read or write is under way on that GPU) before they work in smaller parts or fail."""
     pybind11_gpu_release_buffers()
 
 
@@ -947,10 +952,13 @@ _GPU_ERROR_PREFIX = 'GPU: '
 class GpuError(RuntimeError):
     """A GPU read or write (read_tiff, read_tiff_batch or write_tiff with GPU memory) that failed because the GPU path
     could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the
-    parent used CUDA, a CUDA error, too little GPU or pinned host memory, nvCOMP failing to run, its GPU work not
+    parent used CUDA, a CUDA error, too little GPU or pinned host memory (for GPU memory: after the library freed its
+    idle buffers and tried smaller parts, a zstd write having compressed on the CPU instead unless CPPTIFF_GPU_STRICT=1;
+    the message, "GPU: Not enough GPU memory for this read (...", says what is needed, what is free and what gives
+    memory back), nvCOMP failing to run, its GPU work not
     finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
     timed out still running, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
-    driver among them), a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or the
+    driver among them) or for a zstd write without the GPU memory for nvCOMP, a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or the
     legacy default stream while a stream that is not non-blocking is being captured, a call's default stream, the
     current stream of out's or the data's library, a stream an out's __cuda_array_interface__ names that a batch would
     wait for, the stream given to a gpu=True read, on which its CuPy array would be made, and the stream given to a write
