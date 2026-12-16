@@ -800,7 +800,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     int one = 0;
     uint64_t tightCap = 0;
     FreeCount fc;
-    double tAll = 0;
+    double tAll = 0, tGate = 0;   // (tGate: the time it waited at its entry for a call short of GPU memory)
     bool done = false;
     // (why GPU work of the call's may still run as it returns, when it may: its error then says so first; lostAny says
     // so even where the text could not be made, as for want of host memory)
@@ -820,6 +820,17 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         // allocates, frees or queues anything, which could wait for that work; it queued nothing, so its outputs are
         // untouched)
         Ctx* found = &context(a, ctx);
+        // (while a call short of GPU memory waits in this context for its calls under way to end, this one waits here,
+        // not yet counted in it, until that call has made its room or this one's time limit has passed; then the
+        // context is looked up again, in case it was reset meanwhile)
+        if(roomWantedNow(*found)){
+            const auto tg = std::chrono::steady_clock::now();
+            waitAtGate(*found, gateSeconds(0));
+            tGate = secondsSince(tg);
+            // (a capture begun on its stream meanwhile is refused before anything is recorded there)
+            checkCallerStream(a, s, "read");
+            found = &context(a, ctx);
+        }
         Ctx &c = *found;
         // (counted in c from here: before it takes a slot, sets anything up or queues anything in c)
         inFlight.enter(c);
@@ -1253,8 +1264,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             Slot &sl = *slots[k];
             // (every GPU buffer of the part made before its host work: a part that finds no room is tried again, in
             // smaller parts or after room was made, with nothing of it done or queued)
-            try{ reservePart(parts[pi], sl); }
-            catch(const NoGpuMemory &e){ again(e, pi, k); continue; }
+            try{ reservePart(parts[pi], sl); turn.madeRoom(); }
+            catch(const NoGpuMemory &e){ turn.madeRoom(); again(e, pi, k); continue; }
             // (after the reservation: again plans the parts from pi on anew)
             Part &p = parts[pi];
             bool decodes = false;
@@ -1365,8 +1376,9 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 try{
                     const Want w = {&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)};
                     memChanged |= reserveDevice(a, c, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle);
+                    turn.madeRoom();
                 }
-                catch(const NoGpuMemory &e){ again(e, pi, k); continue; }
+                catch(const NoGpuMemory &e){ turn.madeRoom(); again(e, pi, k); continue; }
             }
             // (the pinned buffer kept for a part of one unit: only parts that are queued count, not attempts given up)
             hostKeep = std::max(hostKeep, soloPinnedKeep(decodes, p.end - p.begin, p.staging, soloStagingMax, keptPinnedCap()));
@@ -1519,13 +1531,14 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             std::fprintf(stderr, "cpp-tiff GPU read: %zu reads in %zu parts; %.1f MB stored as is, %.1f MB for nvCOMP (%.1f MB decoded), "
                          "%.1f MB for the GPU's LZW decoder (%.1f MB decoded), %.1f MB decoded on the host; %zu read on the CPU instead. "
                          "Info %.3f s, plan %.3f s, host reads and decoding %.3f s, waiting for the GPU %.3f s, CPU reads %.3f s; %.3f s in "
-                         "all; parts of at most %llu bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s\n", reads.size(),
+                         "all; parts of at most %llu bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s%s\n", reads.size(),
                          nParts, bRaw/1e6, bGpu/1e6, bGpuOut/1e6, bLzw/1e6, bLzwOut/1e6, bHost/1e6, (size_t)nCpu, tInfo, tPlan, tFill,
                          tWait, tCpu, tAll, (unsigned long long)partLimit, (unsigned long long)freeUsed, freeHow,
                          (unsigned long long)freeMemoryAsked(),
                          tight ? " | short of GPU memory: one part at a time, in smaller parts where needed"
                                : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
-                         tight && tightCap ? (" (down to "+std::to_string(tightCap)+" bytes)").c_str() : "");
+                         tight && tightCap ? (" (down to "+std::to_string(tightCap)+" bytes)").c_str() : "",
+                         tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "");
         return 0;
     }
     // (GPU work that may still write into the outputs: said first, whatever the error was; a failure of the GPU path

@@ -607,6 +607,9 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     g.unlock();
     // (for tests, CPPTIFF_GPU_TEST_FAIL=freedelay:0: frees that take 4 s, as behind other GPU work)
     if(testHook("freedelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(4));
+    // (CPPTIFF_GPU_TEST_FAIL=roomdelay:0: the frees of a call short of GPU memory (idle) take 1 s, so that calls that
+    // start meanwhile meet the entry gate)
+    if(idle && testHook("roomdelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(1));
     freed = !dev.empty() || !host.empty();
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
@@ -708,9 +711,28 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     return true;
 }
 
-RoomTurn::~RoomTurn(){ if(held) ctx->roomTurnM.unlock(); }
+bool roomWantedNow(const Ctx &c){ return c.roomWanted.load(std::memory_order_relaxed) > 0; }
+void waitAtGate(const Ctx &c, const double seconds){
+    const auto t0 = std::chrono::steady_clock::now();
+    while(c.roomWanted.load() > 0){
+        if(seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+double gateSeconds(const uint64_t bytes){
+    const double dflt = 30.0 + (double)bytes/50e6;
+    const double t = gpuTimeout(dflt);
+    return t > 0 ? t : dflt;
+}
+void RoomTurn::lower(){ wanting = false; ctx->roomWanted--; }
+RoomTurn::~RoomTurn(){
+    madeRoom();
+    if(held) ctx->roomTurnM.unlock();
+}
 bool RoomTurn::wait(Ctx &c, const double seconds){
     ctx = &c;
+    // (the gate up from now until the call has tried again: madeRoom)
+    if(!wanting){ wanting = true; c.roomWanted++; }
     const auto t0 = std::chrono::steady_clock::now();
     auto late = [&](){ return seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds; };
     if(!held){
@@ -721,11 +743,17 @@ bool RoomTurn::wait(Ctx &c, const double seconds){
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         c.callsWaiting--;
-        if(!held) return false;
+        if(!held){
+            madeRoom();
+            return false;
+        }
     }
     // (its turn: calls that began meanwhile end, or come to wait for this one)
     while(c.callsInFlight.load() - c.callsWaiting.load() > 1){
-        if(late()) return false;
+        if(late()){
+            madeRoom();
+            return false;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;

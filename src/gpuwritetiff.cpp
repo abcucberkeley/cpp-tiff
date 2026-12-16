@@ -188,7 +188,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     // but CPPTIFF_GPU_WRITE_HOST, or copied to the host whole for the CPU writer)
     const bool strict = envOn("CPPTIFF_GPU_STRICT"), noCpu = envOn("CPPTIFF_GPU_TEST_NO_CPU");
     const auto tStart = std::chrono::steady_clock::now();
-    double tGpu = 0, tWriter = 0, tEncode = 0;
+    double tGpu = 0, tWriter = 0, tEncode = 0, tGate = 0;   // (tGate: the time it waited at its entry for a call short of GPU memory)
     const uint64_t es = bits/8;
     Strips g;
     g.x = x; g.y = y; g.spp = samples; g.es = es;
@@ -301,6 +301,17 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // (an earlier call's work that timed out still running, in any context: this call fails at once, before it
         // allocates, frees or queues anything, which could wait for that work; it queued nothing)
         Ctx* found = &context(a, ctx);
+        // (while a call short of GPU memory waits in this context for its calls under way to end, this one waits here,
+        // not yet counted in it, until that call has made its room or this one's time limit has passed; then the
+        // context is looked up again, in case it was reset meanwhile)
+        if(roomWantedNow(*found)){
+            const auto tg = std::chrono::steady_clock::now();
+            waitAtGate(*found, gateSeconds(totalBytes));
+            tGate = secondsSince(tg);
+            // (a capture begun on its stream meanwhile is refused before anything is recorded there)
+            checkCallerStream(a, s, "write");
+            found = &context(a, ctx);
+        }
         Ctx &c = *found;
         // (counted in c from here: before it takes a slot, sets anything up or queues anything in c)
         inFlight.enter(c);
@@ -565,9 +576,11 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                                {&slots[1]->work, &slots[1]->workBytes, w1, w1 ? grownBytes(w1, false) : 0}};
             try{
                 memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle);
+                turn.madeRoom();
                 break;
             }
             catch(const NoGpuMemory &e){
+                turn.madeRoom();
                 const bool first = !tight;
                 tight = exact = memChanged = true;
                 uint64_t need = e.need, freeB = e.freeB;
@@ -978,13 +991,14 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         const double total = secondsSince(tStart);
         std::fprintf(stderr, "cpptiff GPU write %s: %.1f MB, %s, %zu parts: %.3f s (waiting for the GPU %.3f s, for the writer "
                      "%.3f s, compressing on the host %.3f s); buffers kept: %.0f MB on the GPU, %.0f MB pinned; parts of at most %llu "
-                     "bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s\n", name.c_str(),
+                     "bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s\n", name.c_str(),
                      totalBytes/1e6, how == OnGpu ? "zstd on the GPU" : how == OnHost ? (comp+" on the host").c_str() : "uncompressed",
                      nParts, total, tGpu, tWriter, tEncode, gpuBytes/1e6, pinnedBytes/1e6, (unsigned long long)partLimit,
                      (unsigned long long)freeUsed, freeHow, (unsigned long long)freeMemoryAsked(),
                      hostForMemory ? " | short of GPU memory: zstd strips compressed on the host"
                      : tight ? " | short of GPU memory: idle buffers freed, in smaller parts where needed"
-                     : exact ? " | short of GPU memory: buffers of the bytes asked" : "");
+                     : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
+                     tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "");
     }
     return 0;
 }

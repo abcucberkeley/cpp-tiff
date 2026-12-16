@@ -1258,6 +1258,186 @@ int main(){
               "M12 another error of the setup is thrown as before, not tried again: \"" + err + "\"");
         check(callsInFlightCount() == 0, "M12 the counts back to 0");
     }
+    // M10 the entry gate's functions
+    {
+        Ctx g;
+        using clk = std::chrono::steady_clock;
+        auto secs = [](clk::time_point t0){ return std::chrono::duration<double>(clk::now() - t0).count(); };
+        const bool rest = roomWantedNow(g);
+        auto t0 = clk::now();
+        waitAtGate(g, 5);
+        const double atRest = secs(t0);
+        check(!rest && atRest < 0.005, "M10 at rest the gate is down and waitAtGate(g, 5) returns at once (" + std::to_string(atRest) + " s)");
+        // (a thread inside RoomTurn::wait(5) beside a call that stays: the gate up; a gated call let through by its own
+        // limit, and one released within 50 ms of madeRoom, in one run, and of the RoomTurn's end, in another)
+        for(const bool byDestructor : {false, true}){
+            std::atomic<bool> stay{true}, release{false};
+            std::atomic<int> phase{0};
+            clk::time_point releasedAt;
+            std::thread stays([&](){ CallInFlight cf; cf.enter(g); while(stay.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
+            std::thread waiter([&](){
+                CallInFlight cf; cf.enter(g);
+                std::unique_ptr<RoomTurn> rt(new RoomTurn());
+                phase = 1;
+                rt->wait(g, 5);
+                phase = 2;
+                while(!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                releasedAt = clk::now();
+                if(byDestructor) rt.reset();
+                else rt->madeRoom();
+                phase = 3;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            });
+            t0 = clk::now();
+            while(!roomWantedNow(g) && secs(t0) < 5) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool up = roomWantedNow(g);
+            t0 = clk::now();
+            bool threw = false;
+            try{ waitAtGate(g, 0.2); } catch(...){ threw = true; }
+            const double limited = secs(t0);
+            stay = false;   // (the waiter gets its turn, and holds the gate up until it has tried again)
+            while(phase.load() < 2 && secs(t0) < 10) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool stillUp = roomWantedNow(g);
+            std::thread gated([&](){ waitAtGate(g, 10); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            release = true;
+            gated.join();
+            const double after = std::chrono::duration<double>(clk::now() - releasedAt).count();
+            waiter.join();
+            stays.join();
+            check(up && limited >= 0.2 && limited < 1 && !threw && stillUp && after < 0.1 && !roomWantedNow(g),
+                  std::string("M10 beside a call waiting for room the gate is up; a gated call leaves after its own limit (") + std::to_string(limited) +
+                  " s), throwing nothing; one blocked until the waiting call " + (byDestructor ? "ends" : "calls madeRoom") + " leaves " +
+                  std::to_string(after) + " s after it");
+        }
+        {
+            // (a RoomTurn that gives up lowers the counter; two waits of one RoomTurn raise it once)
+            CallInFlight self, stays; self.enter(g); stays.enter(g);
+            RoomTurn rt;
+            const bool g1 = rt.wait(g, 0.05);
+            const bool downAfterGiveUp = !roomWantedNow(g);
+            bool upInside = false;
+            std::thread probe([&](){
+                const auto t1 = clk::now();
+                while(secs(t1) < 0.5 && !upInside) upInside = roomWantedNow(g);
+            });
+            const bool g2 = rt.wait(g, 0.1);
+            probe.join();
+            check(!g1 && !g2 && downAfterGiveUp && upInside && !roomWantedNow(g),
+                  "M10 a RoomTurn whose wait gives up lowers the counter; while it waits again the gate is up, and down after");
+        }
+        check(!roomWantedNow(g) && g.callsWaiting.load() == 0, "M10 at the end the gate is down and no call waits");
+    }
+    // M11 the sequence without a GPU: thread B makes calls of 2 ms back to back, each through the gate; thread A, under
+    // way, waits for room: it gets its turn within 100 ms, finds itself alone (freesNow), B makes no call until A has
+    // tried again (madeRoom), and goes on after; 20 rounds
+    {
+        Ctx g;
+        using clk = std::chrono::steady_clock;
+        std::atomic<bool> stop{false};
+        std::atomic<int> bCalls{0};
+        std::thread b([&](){
+            while(!stop.load()){
+                if(roomWantedNow(g)) waitAtGate(g, 5);
+                CallInFlight cf; cf.enter(g);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                bCalls++;
+            }
+        });
+        int good = 0;
+        double longest = 0;
+        std::string bad;
+        for(int round = 0; round < 20; round++){
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CallInFlight cf; cf.enter(g);
+            RoomTurn rt;
+            const auto t0 = clk::now();
+            const bool got = rt.wait(g, 5);
+            const double waited = std::chrono::duration<double>(clk::now() - t0).count();
+            longest = std::max(longest, waited);
+            const bool alone = freesNow(g);
+            const int n0 = bCalls.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const bool held = bCalls.load() == n0;
+            rt.madeRoom();
+            const auto t1 = clk::now();
+            while(bCalls.load() == n0 && clk::now() - t1 < std::chrono::seconds(1)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool goesOn = bCalls.load() > n0;
+            if(got && waited < 0.1 && alone && held && goesOn) good++;
+            else if(bad.empty()) bad = " (round " + std::to_string(round) + ": turn " + std::to_string(got) + " in " + std::to_string(waited) + " s, alone " +
+                                   std::to_string(alone) + ", B held " + std::to_string(held) + ", B on after " + std::to_string(goesOn) + ")";
+        }
+        stop = true;
+        b.join();
+        check(good == 20, "M11 a call waiting for room beside back-to-back calls through the gate: its turn, alone, the other held until it tried "
+              "again, in " + std::to_string(good) + " of 20 rounds (longest wait " + std::to_string(longest) + " s)" + bad);
+    }
+    // X5 the gate per context: while a call in A waits for room, the gate of B stays down and B's calls through it go on
+    // (no round over 50 ms), while the same loop in A makes no round until A's waiter has tried again (madeRoom)
+    {
+        using clk = std::chrono::steady_clock;
+        Ctx A, B;
+        std::atomic<bool> stop{false};
+        std::atomic<int> roundsA{0}, roundsB{0};
+        std::atomic<double> longestB{0};
+        auto loop = [&](Ctx &c, std::atomic<int> &rounds, bool timeIt){
+            while(!stop.load()){
+                const auto t0 = clk::now();
+                if(roomWantedNow(c)) waitAtGate(c, 5);
+                { CallInFlight cf; cf.enter(c); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+                const double d = std::chrono::duration<double>(clk::now() - t0).count();
+                if(timeIt && d > longestB.load()) longestB = d;
+                rounds++;
+            }
+        };
+        CallInFlight self; self.enter(A);
+        CallInFlight stays; stays.enter(A);   // (a call in A that stays under way, so that the waiter waits)
+        std::atomic<int> phase{0};   // (the waiter: 1 its turn; main: 2 madeRoom now)
+        std::thread waiter([&](){
+            RoomTurn rt;   // (made, waited and ended on this thread: it holds A's turn lock)
+            rt.wait(A, 5);
+            phase = 1;
+            while(phase.load() != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            rt.madeRoom();
+            phase = 3;
+            while(phase.load() != 4) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        const auto t0 = clk::now();
+        while(!roomWantedNow(A) && std::chrono::duration<double>(clk::now() - t0).count() < 5) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool downInB = !roomWantedNow(B);
+        // (B's loop alone first, 0.3 s: its rounds, which a sleep of 2 ms makes about 150, or about 19 with the 15.6 ms
+        // timer Windows has by default)
+        int alone = 0;
+        {
+            std::atomic<int> n{0};
+            std::thread t([&](){ loop(B, n, false); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            stop = true;
+            t.join();
+            stop = false;
+            alone = n.load();
+        }
+        std::thread lb([&](){ loop(B, roundsB, true); }), la([&](){ loop(A, roundsA, false); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const int a0 = roundsA.load(), b0 = roundsB.load();
+        stays.end();                          // (the waiter gets its turn, the gate stays up until madeRoom)
+        while(phase.load() != 1 && std::chrono::duration<double>(clk::now() - t0).count() < 10) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const int a1 = roundsA.load();
+        phase = 2;
+        while(phase.load() != 3 && std::chrono::duration<double>(clk::now() - t0).count() < 10) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const int a2 = roundsA.load();
+        phase = 4;
+        waiter.join();
+        stop = true;
+        lb.join();
+        la.join();
+        check(downInB && b0 >= alone/2 && longestB.load() < 0.1 && a0 == 0 && a1 == 0 && a2 > 0,
+              "X5 while a call in A waits for room: B's gate down, B's calls go on (" + std::to_string(b0) + " rounds in 0.3 s, alone " + std::to_string(alone) + ", the longest " +
+              std::to_string(longestB.load()) + " s); A's calls wait at A's gate (" + std::to_string(a0) + ", " + std::to_string(a1) + " rounds) until "
+              "its madeRoom, then go on (" + std::to_string(a2) + ")");
+    }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;
 }

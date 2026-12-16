@@ -99,9 +99,10 @@ struct Ctx {
     // and pinned host memory: freed once neither is so, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
     // The GPU reads and writes under way in this context (CallInFlight::enter); those of them that wait for the others'
-    // end for want of GPU memory, and the lock of the one that then goes on (RoomTurn). Per context, since a free waits
-    // for the GPU work of its own context only: calls in other contexts do not hold this context's frees back.
-    std::atomic<int> callsInFlight{0}, callsWaiting{0};
+    // end for want of GPU memory, and the lock of the one that then goes on (RoomTurn); and the calls that wait for
+    // room and have not yet tried again (the entry gate: roomWantedNow). Per context, since a free waits for the GPU
+    // work of its own context only: calls in other contexts neither hold this context's frees back nor wait at its gate.
+    std::atomic<int> callsInFlight{0}, callsWaiting{0}, roomWanted{0};
     std::mutex roomTurnM;
     // The GPU's free memory as cuMemGetInfo last reported it to the library in this context (0: none kept), which calls
     // size their parts by (see askFreeMemory): asked when a call allocates or frees, not by a call whose kept buffers
@@ -272,17 +273,39 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bo
 // call in c has ended or waits too, and then goes on alone in c (calls in other contexts are neither waited for nor
 // held); the others that wait go on one by one as it ends, in no set order. A call that
 // has its turn keeps it to its end (the object outlives the call's frees and ends before its CallInFlight). Calls
-// that find the memory they need never come here.
+// that find the memory they need never come here. While it waits, and until madeRoom (called once the call's next
+// reservation has ended: its buffers made, or too little memory again), new calls in c wait at their entry (waitAtGate), so
+// that the calls under way end and the waiting call, alone, frees the library's idle buffers and makes its own before
+// they take the memory freed.
 struct RoomTurn {
     bool held = false;
+    bool wanting = false;   // (it raised the gate's counter, see roomWantedNow)
     Ctx* ctx = nullptr;
     RoomTurn() = default;
     ~RoomTurn();
     RoomTurn(const RoomTurn&) = delete;
     RoomTurn& operator=(const RoomTurn&) = delete;
-    // Waits up to seconds (0: no limit) for the other calls in c; false when they were still under way then
+    // Waits up to seconds (0: no limit) for the other calls in c; false when they were still under way then (the gate's
+    // counter lowered again)
     bool wait(Ctx &c, double seconds);
+    // The call has tried again after its wait: new calls no longer wait at their entry for it (a test of one bool of the
+    // call's own when it did not wait)
+    void madeRoom(){ if(wanting) lower(); }
+private:
+    void lower();
 };
+
+// The entry gate, per context. roomWantedNow(c): whether a call short of GPU memory in c waits for the calls under way
+// there to end, or has not yet tried again after that wait (see RoomTurn): one relaxed atomic load. waitAtGate(c, s):
+// before a call counts as under way in c, when roomWantedNow(c), waits until no call in c wants room any more, or s
+// seconds have passed (0: no limit), so that the calls under way end and the waiting call, alone, frees the library's
+// idle buffers and makes its own; then the call goes on as before. It never fails a call and makes no CUDA call. The
+// call's limit at the gate is gateSeconds(bytes): CPPTIFF_GPU_TIMEOUT, or 30 s plus 1 per 50 MB of the call's bytes
+// when known (a write's data; a read's files are not opened yet: 0, so 30 s), and that default too where
+// CPPTIFF_GPU_TIMEOUT is 0: the gate always has a limit (the waiting call's own wait has none then).
+bool roomWantedNow(const Ctx &c);
+void waitAtGate(const Ctx &c, double seconds);
+double gateSeconds(uint64_t bytes);
 
 // The error (without CPPTIFF_GPU_ERROR_PREFIX: throw it as GpuFail) of a read or write ("read", "write") that the GPU
 // lacks the memory for: what is needed more, what is free, whether the library freed its own idle buffers first
@@ -313,9 +336,10 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
     if(!freedIdle && turn.wait(c, timeout)) freedIdle = makeRoom(a, c, dev, host);
     try{
         setup();
+        turn.madeRoom();
         return;
     }
-    catch(const NoGpuMemory&){}
+    catch(const NoGpuMemory&){ turn.madeRoom(); }
     noMemory = true;
     throw GpuFail(noMemoryText(what, 0, askFreeMemory(a, c), freedIdle, false, several, true));
 }

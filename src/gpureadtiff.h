@@ -34,7 +34,8 @@
 // read's end, the buffers it outgrew, which waits for the other GPU work in the read's CUDA context and is not done
 // while another GPU call is under way in it or the work of a call that timed out may run (they are kept for later then); each of a read's
 // waits has a limit of its own, the host's work between them is not timed, and after an error the read waits for its
-// GPU work once more, up to the limit); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
+// GPU work once more, up to the limit; it also bounds a call's wait at its start while another call short of GPU memory
+// waits for room, see gpuReleaseTiffBuffers: 30 s by default for a read there, and 30 s with 0 too); CPPTIFF_GPU_KEEP_MB (a read that decodes strips on the host keeps each of its
 // two pinned staging buffers for the next read only up to half of this many MB, fractions taken, by default 1024 or an
 // eighth of the memory the process may use, whichever is less, as cpp-zarr's CPPZARR_KEEP_MB; such a read's parts stage
 // at most 3/8 of it and at least 64 MB, so that its own buffers stay under half of it (with a cap under about 171 MB,
@@ -118,14 +119,16 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
 // memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
 // still has no room, it waits once for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
-// are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT; calls that other threads keep starting
-// meanwhile can make it fail all the same), and tries again; then it fails with "Not enough GPU memory for this read
-// (<n> MiB more needed, <n> MiB free, for its smallest part): ..." (after CPPTIFF_GPU_ERROR_PREFIX; "(<n> MiB needed; the
-// driver reported <n> MiB free but could not allocate it, ..." where the driver's free memory could not be had), which says whether
-// the library freed its own kept buffers first and what gives memory back, with none of its GPU work left running and
-// none of its GPU buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A
-// call whose setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the
-// same way and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)".
+// are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT), and tries again (while it waits, a GPU
+// read or write that starts on that GPU meanwhile waits before it begins, until that call has made its room or the new
+// call's own time limit has passed (30 s by default, and also where CPPTIFF_GPU_TIMEOUT is 0), and then runs as usual:
+// it never fails for it); then it fails with "Not enough GPU memory for this read (<n> MiB more needed, <n> MiB free,
+// for its smallest part): ..." (after CPPTIFF_GPU_ERROR_PREFIX; "(<n> MiB needed; the driver reported <n> MiB free but
+// could not allocate it, ..." where the driver's free memory could not be had), which says whether the library freed
+// its own kept buffers first and what gives memory back, with none of its GPU work left running and none of its GPU
+// buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A call whose
+// setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
+// and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)".
 void gpuReleaseTiffBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's

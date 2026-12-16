@@ -23,7 +23,10 @@
 //   C1 two reads at once with 1.15 x needR free; C2 four (two zstd, two LZW) with 1.3 x the larger of R3's least and the
 //   LZW file's; C3 a thread reading
 //   a small file with 2 ms gaps beside a read with a write's buffers kept and next to nothing free (right data, or the
-//   error saying other calls were under way); C4 C3 with the other thread on a second GPU (when two are visible).
+//   error saying other calls were under way); C4 (two GPUs) a thread reading back to back on the second GPU beside 10
+//   such reads on this one, none slowed, both GPUs' memory given back; C5 C3
+//   with no gaps, 10 rounds: the other thread's calls wait at the entry gate while the read makes room, and it always works;
+//   C6 (two GPUs) C4 with a second thread on this GPU and the frees made slow: only this GPU's calls wait at its gate.
 // host (CPPTIFF_NVCOMP=0 CPPTIFF_GPU_LZW=0 CPPTIFF_GPU_KEEP_MB=64, set by CTest): every strip decoded on the host;
 // E1, R1 to R4, P1, I1, B1, W1 to W3 and W6.
 // Every call's data is compared; a call short of memory may be slow, never wrong. CPPTIFF_GPU_TIMEOUT is 20 here.
@@ -863,6 +866,89 @@ int main(int argc, char** argv){
             }
             std::remove(pH.c_str());
         }
+        // C6: C4 with a second no-gap thread reading on this GPU, and the frees of a call short of memory made to take 1 s
+        // (CPPTIFF_GPU_TEST_FAIL=roomdelay:0), 10 rounds: the main read right in every round; the second GPU's thread at no
+        // gate and waited for by nobody (at least half its calls a second alone, none over 0.5 s); this GPU's other thread
+        // waits at this GPU's gate through the frees (a call of 0.9 s or more in every round), its reads all right
+        if(!hostMode && ctx1){
+            // (the second GPU's loop alone, 2 s: its calls a second)
+            double base = 0;
+            {
+                std::atomic<bool> stop{false};
+                int n = 0;
+                std::thread t([&](){
+                    ck(A->cuCtxSetCurrent(ctx1), "cuCtxSetCurrent");
+                    std::string e;
+                    gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)out1S}}, false, nullptr, 2, e);
+                    const auto ts = std::chrono::steady_clock::now();
+                    while(!stop.load()){ gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)out1S}}, false, nullptr, 2, e); n++; }
+                    base = n/since(ts);
+                });
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                stop = true;
+                t.join();
+            }
+            setenv("CPPTIFF_GPU_TEST_FAIL", "roomdelay:0", 1);
+            const Rounds R = besideRounds(10, true, 1);
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            const double rate1 = R.dev1.seconds > 0 ? R.dev1.calls/R.dev1.seconds : 0;
+            int heldRounds = 0;
+            for(double l : R.dev0[0].roundLongest) heldRounds += l >= 0.9;
+            check(R.good == 10 && rate1 >= base/2 && R.dev1.longest < 0.5 && !R.dev1.bad && heldRounds == 10 && !R.dev0[0].bad,
+                  "C6 beside a thread on the second GPU and one on this GPU, the frees taking 1 s: the main read gives the data in " + std::to_string(R.good) +
+                  " of 10 rounds; the second GPU's thread " + std::to_string((int)rate1) + " calls a second (alone " + std::to_string((int)base) +
+                  "), the longest " + secs(R.dev1.longest) + ", " + std::to_string(R.dev1.bad) + " failed; this GPU's other thread held 0.9 s or more in " +
+                  std::to_string(heldRounds) + " of 10 rounds (the longest " + secs(R.dev0[0].longest) + "), " + std::to_string(R.dev0[0].bad) + " failed" +
+                  (R.firstErr.empty() ? "" : "; " + R.firstErr.substr(0, 200)) + (R.dev0[0].firstBad.empty() ? "" : "; " + R.dev0[0].firstBad.substr(0, 200)));
+        }
+        else if(!hostMode) note("one GPU: C6 not run");
+    }
+    // C5: C3 with no gaps (the other thread's reads back to back, each through the entry gate), 10 rounds: the main read
+    // gives the data in every round, as the other thread waits at the gate while it makes room
+    if(!hostMode){
+        int good = 0, otherBad = 0, otherCalls = 0;
+        double longest = 0, mainLongest = 0;
+        std::string firstErr;
+        for(int round = 0; round < 10; round++){
+            std::remove(pW.c_str());
+            const uint8_t w = write(pW, "zstd", "w");
+            std::string oerr;
+            const uint8_t o = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, oerr);
+            std::vector<CUdeviceptr> blocks = fillAll();
+            std::atomic<bool> stop{false};
+            std::atomic<int> calls{0}, bad{0};
+            double slowest = 0;
+            std::string firstBad;
+            std::thread other([&](){
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                while(!stop.load()){
+                    std::string e;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if(gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, e)){ if(!bad++) firstBad = e; }
+                    slowest = std::max(slowest, since(t0));
+                    calls++;
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const auto t0 = std::chrono::steady_clock::now();
+            r = readZ();
+            const double dt = since(t0);
+            stop = true;
+            other.join();
+            lastLine();
+            unfill(blocks);
+            const bool ok = !w && !o && !r && right(out1, Z) && !bad && right(outS[1], ZS);
+            if(ok) good++;
+            else if(firstErr.empty()) firstErr = "round " + std::to_string(round) + ": " + (w ? "the write: " + err : o ? "the warm-up: " + oerr : r ? err : bad ? "the other thread: " + firstBad : "DIFFERENT data");
+            otherBad += bad.load();
+            otherCalls += calls.load();
+            longest = std::max(longest, slowest);
+            mainLongest = std::max(mainLongest, dt);
+            gpuReleaseTiffBuffers();
+        }
+        check(good == 10, "C5 a read with next to nothing free and a write's buffers kept, beside a thread reading back to back: it gives the data in " +
+              std::to_string(good) + " of 10 rounds (longest " + secs(mainLongest) + "); the other thread's " + std::to_string(otherCalls) + " reads, " +
+              std::to_string(otherBad) + " failed, the longest " + secs(longest) + (firstErr.empty() ? "" : "; " + firstErr.substr(0, 300)));
     }
     lastLine();
     if(nvWrite && !hostMode) check(hostNotes == 1, "the note of a zstd write compressed on the host is on stderr once in the run (" + std::to_string(hostNotes) + ")");
