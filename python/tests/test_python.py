@@ -2292,6 +2292,168 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
             del os.environ['CPPTIFF_GPU_TIMEOUT']
         time.sleep(3)
         check(np.array_equal(cupy.asnumpy(cpptiff.read_tiff(big_p, gpu=True)), big_a), "GPU read after a timed-out read")
+        # What a GPU read or write keeps when it ends in an exception: the memory its GPU work may still use, for the life
+        # of the process, only when that work may still run. The interrupts are made deterministic by standing in for
+        # the binding (cpptiffwrappers' module global): the real binding runs, and a KeyboardInterrupt is raised as it
+        # returns, which is where a Ctrl-C that came while the call ran (the GIL released) is raised, at the first
+        # bytecode after it; in place of its RuntimeError when the call failed, as one that comes in the wrapper's
+        # handler. (cpptiffwrappers._in_gpu_calls: the calls under way, empty once each has ended)
+        under_way = lambda: len(getattr(cpptiffwrappers, '_in_gpu_calls', {}))
+        real_read, real_write = cpptiffwrappers.pybind11_read_tiff_gpu, cpptiffwrappers.pybind11_write_tiff_gpu
+
+        def interrupted(real, on_error, run=True):
+            def call(*args):
+                if run:
+                    try:
+                        real(*args)
+                    except RuntimeError:
+                        if not on_error:
+                            raise
+                        raise KeyboardInterrupt from None
+                raise KeyboardInterrupt
+            return call
+
+        def interrupt(f):
+            try:
+                f()
+            except KeyboardInterrupt:
+                return 'KeyboardInterrupt'
+            except BaseException as e:
+                return f'{type(e).__name__}: {str(e)[:120]}'
+            return 'returned'
+        small_p = gpu_files[2]
+        small_a = cpptiff.read_tiff(small_p)
+        pool = cupy.get_default_memory_pool()
+        # (a) 20 reads refused by the binding's own checks (an out of the wrong data type or shape) and 20 32 MB
+        # writes refused by the library (a tile size that is not a multiple of 16, a folder under a file): no
+        # array kept, nothing left under way, and the outs' and data's GPU memory given back to CuPy's pool
+        not_dir = os.path.join(tmp, "gw_not_a_folder.txt")
+        open(not_dir, 'w').close()
+        n0, used0 = len(kept), pool.used_bytes()
+        wrong = []
+        for i in range(20):
+            out = (cupy.empty(small_a.shape, dtype=cupy.float32) if i % 2 == 0 else
+                   cupy.empty((small_a.shape[0] + 1,) + small_a.shape[1:], dtype=small_a.dtype))
+            try:
+                cpptiff.read_tiff(small_p, out=out)
+                wrong.append(f'read {i} did not fail')
+            except Exception as e:
+                if not isinstance(e, ValueError):
+                    wrong.append(f'read {i}: {type(e).__name__} {str(e)[:120]}')
+            del out
+        for i in range(20):
+            g = cupy.ones((16, 1024, 1024), dtype=cupy.uint16)
+            try:
+                if i % 2 == 0:
+                    cpptiff.write_tiff(os.path.join(tmp, "gw_bad.tif"), g, 'zstd', tile=17)
+                else:
+                    cpptiff.write_tiff(os.path.join(not_dir, "sub", "gw_bad.tif"), g, 'lzw')
+                wrong.append(f'write {i} did not fail')
+            except Exception as e:
+                if not isinstance(e, (RuntimeError, ValueError)) or getattr(e, 'work_may_still_run', False):
+                    wrong.append(f'write {i}: {type(e).__name__} {str(e)[:120]}')
+            del g
+        check(not wrong and len(kept) == n0 and under_way() == 0 and pool.used_bytes() <= used0,
+              f"20 bad GPU reads and 20 bad GPU writes keep nothing: {wrong[:3]}, kept {len(kept) - n0}, under way "
+              f"{under_way()}, CuPy pool in use {pool.used_bytes() - used0} bytes more")
+        # (b) A KeyboardInterrupt as a call that worked returns: nothing kept, and the read's out holds the file
+        n0 = len(kept)
+        got = []
+        try:
+            cpptiffwrappers.pybind11_read_tiff_gpu = interrupted(real_read, False)
+            out = cupy.zeros(small_a.shape, dtype=small_a.dtype)
+            got.append(interrupt(lambda: cpptiff.read_tiff(small_p, out=out)))
+            got.append(np.array_equal(cupy.asnumpy(out), small_a))
+            got.append(interrupt(lambda: cpptiff.read_tiff(small_p, gpu=True)))
+            cpptiffwrappers.pybind11_write_tiff_gpu = interrupted(real_write, False)
+            got.append(interrupt(lambda: cpptiff.write_tiff(os.path.join(tmp, "gw_int.tif"), cupy.asarray(small_a), 'zstd')))
+            got.append(interrupt(lambda: cpptiff.write_tiff(os.path.join(tmp, "gw_int.tif"), cupy.asarray(small_a)[:, :, ::-1], 'lzw')))
+        finally:
+            cpptiffwrappers.pybind11_read_tiff_gpu, cpptiffwrappers.pybind11_write_tiff_gpu = real_read, real_write
+        check(got == ['KeyboardInterrupt', True, 'KeyboardInterrupt', 'KeyboardInterrupt', 'KeyboardInterrupt'] and
+              len(kept) == n0 and under_way() == 0,
+              f"a KeyboardInterrupt as a GPU read or write that worked returns keeps nothing: {got}, kept {len(kept) - n0}, "
+              f"under way {under_way()}")
+        # (c) A Ctrl-C that comes while the binding runs, made deterministic: the stand-in marks SIGINT pending
+        # (PyErr_SetInterrupt) and then calls the real binding, with no bytecode between them (both called from C by map),
+        # so that the KeyboardInterrupt is raised at the first bytecode after the binding returns or raises, as a real
+        # Ctrl-C is: for a binding that raises, on entering the wrapper's handler, which then does not run. Its
+        # __context__ is the binding's error. A plain failure (CPPTIFF_GPU_TEST_FAIL's part:0 and writepart:0, once a
+        # part's GPU work is queued, its work then waited for) keeps nothing and leaves nothing under way; a 1 ms timeout
+        # keeps the read's array, and the write's data and its copy; a call that works keeps nothing.
+        import ctypes, functools, operator
+
+        def pending_interrupt(real):
+            return lambda *a: list(map(operator.methodcaller('__call__'),
+                                       [ctypes.pythonapi.PyErr_SetInterrupt, functools.partial(real, *a)]))
+
+        def interrupted_by(f):
+            # ('KeyboardInterrupt' or what else ended f, the text of the error it interrupted ('' if none))
+            try:
+                f()
+            except KeyboardInterrupt as e:
+                return 'KeyboardInterrupt', str(e.__context__ or '')
+            except BaseException as e:
+                return f'{type(e).__name__}: {str(e)[:120]}', ''
+            return 'returned', ''
+        g_big = cupy.zeros((8, 2048, 4096), dtype=cupy.uint16)[:, :, ::2]
+        g_small = cupy.asarray(small_a)
+        out = cupy.zeros(small_a.shape, dtype=small_a.dtype)
+        got = []
+        try:
+            cpptiffwrappers.pybind11_read_tiff_gpu = pending_interrupt(real_read)
+            cpptiffwrappers.pybind11_write_tiff_gpu = pending_interrupt(real_write)
+            for name, env, call, phrase, more in (
+                    ('plain read error', {'CPPTIFF_GPU_TEST_FAIL': 'part:0'},
+                     lambda: cpptiff.read_tiff(small_p, out=out), 'a failure for tests', 0),
+                    ('plain write error', {'CPPTIFF_GPU_TEST_FAIL': 'writepart:0'},
+                     lambda: cpptiff.write_tiff(os.path.join(tmp, "gw_int.tif"), g_small, 'zstd'), 'a failure for tests', 0),
+                    ('timed-out read', {'CPPTIFF_GPU_TIMEOUT': '0.001'},
+                     lambda: cpptiff.read_tiff(big_p, gpu=True), 'its work may still write into out', 1),
+                    ('timed-out write', {'CPPTIFF_GPU_TIMEOUT': '0.001'},
+                     lambda: cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd'), 'its work may still read the data', 2),
+                    ('read that works', {}, lambda: cpptiff.read_tiff(small_p, out=out), '', 0),
+                    ('write that works', {}, lambda: cpptiff.write_tiff(os.path.join(tmp, "gw_int.tif"), g_small, 'zstd'), '', 0)):
+                n0 = len(kept)
+                os.environ.update(env)
+                try:
+                    r, said = interrupted_by(call)
+                finally:
+                    for k_ in env:
+                        del os.environ[k_]
+                plain = phrase == 'a failure for tests'
+                good = (r == 'KeyboardInterrupt' and (phrase in said if phrase else said == '') and
+                        (not plain or 'may still' not in said) and len(kept) - n0 == more and under_way() == 0)
+                if more == 1:
+                    good = good and isinstance(kept[-1], cupy.ndarray) and kept[-1].shape == big_a.shape
+                if more == 2:
+                    good = good and kept[n0] is g_big and kept[n0 + 1] is not g_big
+                if name == 'read that works':
+                    good = good and np.array_equal(cupy.asnumpy(out), small_a)
+                got.append((name, good, r, said[:100], len(kept) - n0, under_way()))
+                if more:
+                    time.sleep(3)
+                # (an entry left under way, at the tree this fixes, cleared so that the next case is checked alone)
+                getattr(cpptiffwrappers, '_in_gpu_calls', {}).clear()
+        finally:
+            cpptiffwrappers.pybind11_read_tiff_gpu, cpptiffwrappers.pybind11_write_tiff_gpu = real_read, real_write
+        check(all(g_[1] for g_ in got), "a Ctrl-C while a GPU read or write runs keeps only what work that may still run uses: "
+              + '; '.join(f'{g_[0]}: {"ok" if g_[1] else "WRONG"} ({g_[2]}, "{g_[3]}", kept {g_[4]}, under way {g_[5]})' for g_ in got))
+        del out
+        # (d) A KeyboardInterrupt before the binding stored an outcome (here: before it ran): kept, as nothing says the
+        # work is not under way
+        n0 = len(kept)
+        out = cupy.zeros(small_a.shape, dtype=small_a.dtype)
+        try:
+            cpptiffwrappers.pybind11_read_tiff_gpu = interrupted(real_read, False, run=False)
+            r = interrupt(lambda: cpptiff.read_tiff(small_p, out=out))
+        finally:
+            cpptiffwrappers.pybind11_read_tiff_gpu = real_read
+        check(r == 'KeyboardInterrupt' and len(kept) == n0 + 1 and kept[-1] is out and under_way() == 0,
+              f"a KeyboardInterrupt before a GPU read's outcome is known keeps its out: {r}, kept {len(kept) - n0}, "
+              f"under way {under_way()}")
+        del out
+        check(np.array_equal(cupy.asnumpy(cpptiff.read_tiff(big_p, gpu=True)), big_a), "GPU read after the interrupted calls")
         os.remove(big_p)
         # The nvCOMP in use: (version, '') or (None, why); CPPTIFF_TEST_NVCOMP_VERSION, when set, says which to expect
         # ('none', or a version such as 6.1.0)

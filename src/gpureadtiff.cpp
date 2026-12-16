@@ -741,21 +741,34 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
         uint8_t r = 1;
+        // (whether the call on the child's thread began: an exception out of it, which it does not throw, may have left
+        // GPU work queued, and its error then says so, as gpuReadTiff's own errors do)
+        bool began = false;
         try{
             void* const s = streamForHandOff(stream, "read");
             std::string why;
-            if(!cpptiff_fork::onRegionThread([&]{ r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString); }, &why)){
+            if(!cpptiff_fork::onRegionThread([&]{ began = true; r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString); }, &why)){
                 errString = "GPU read: "+why;
                 return 1;
             }
         }
         catch(const std::exception &e){
+            if(began){
+                errString = gpuText(std::string("could not confirm that the GPU finished this read (")+e.what()+"); its work may still write into out");
+                return 1;
+            }
             // (a failure of the GPU path, as CUDA unusable in this child, keeps CPPTIFF_GPU_ERROR_PREFIX in front)
             std::string m = e.what();
             const bool gpu = isGpuText(m);
             if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
             errString = "GPU read: "+m;
             if(gpu) errString = gpuText(errString);
+            return 1;
+        }
+        CPPTIFF_RETHROW_FORCED_UNWIND
+        catch(...){
+            errString = began ? gpuText("could not confirm that the GPU finished this read; its work may still write into out")
+                              : std::string("GPU read: an unknown exception");
             return 1;
         }
         return r;
@@ -1555,6 +1568,12 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     }
     catch(const std::exception &e){
         errString = std::string("GPU read: ")+e.what();
+    }
+    CPPTIFF_RETHROW_FORCED_UNWIND
+    catch(...){
+        // (nothing else is thrown, but should something be, its error still says first that GPU work may still write
+        // into the outputs, below, rather than the exception leaving the call without that)
+        errString = "GPU read: an unknown exception";
     }
     if(done){
         if(profile)

@@ -14,6 +14,13 @@
 #include <vector>
 #include "cudaapi.h"
 #include "../gpureadtiff.h"
+#if defined(__linux__) && defined(__GLIBCXX__)
+#include <cxxabi.h>
+// Rethrows glibc's forced unwinding (pthread_cancel, pthread_exit) ahead of a catch(...), which must not swallow it
+#define CPPTIFF_RETHROW_FORCED_UNWIND catch(abi::__forced_unwind&){ throw; }
+#else
+#define CPPTIFF_RETHROW_FORCED_UNWIND
+#endif
 
 // (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
 #if defined(__GNUC__) && !defined(_WIN32)

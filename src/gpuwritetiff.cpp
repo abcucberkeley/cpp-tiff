@@ -143,10 +143,14 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     // uncompressed strips need none, and a tiled write's CPU writer takes that route itself)
     if(comp != "none" && cpptiff_fork::needRegionThreadFor(std::max(2, threadsGiven > 0 ? threadsGiven : omp_get_max_threads()))){
         uint8_t r = 1;
+        // (whether the call on the child's thread began: an exception out of it, which it does not throw, may have left
+        // GPU work queued, and its error then says so, as gpuWriteTiff's own errors do)
+        bool began = false;
         try{
             void* const s = streamForHandOff(stream, "write");
             std::string why;
             if(!cpptiff_fork::onRegionThread([&]{
+                   began = true;
                    r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
                                     s, threadsGiven, errString);
                }, &why)){
@@ -155,12 +159,22 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             }
         }
         catch(const std::exception &e){
+            if(began){
+                errString = gpuText(std::string("could not confirm that the GPU finished this write (")+e.what()+"); its work may still read the data");
+                return 1;
+            }
             // (a failure of the GPU path, as CUDA unusable in this child, keeps CPPTIFF_GPU_ERROR_PREFIX in front)
             std::string m = e.what();
             const bool gpu = isGpuText(m);
             if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
             errString = "GPU write of \""+name+"\": "+m;
             if(gpu) errString = gpuText(errString);
+            return 1;
+        }
+        CPPTIFF_RETHROW_FORCED_UNWIND
+        catch(...){
+            errString = began ? gpuText("could not confirm that the GPU finished this write; its work may still read the data")
+                              : "GPU write of \""+name+"\": an unknown exception";
             return 1;
         }
         return r;
@@ -1041,15 +1055,20 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         }
         finish(false);
     }
-    catch(const std::exception &e){
+    CPPTIFF_RETHROW_FORCED_UNWIND
+    catch(...){
         failed = true;
         finish(true);
+        // (the exception: every one thrown is a std::exception, but should another be, its error still says first that
+        // GPU work may still read the data, below, rather than the exception leaving the call without that)
+        const std::exception* e = nullptr;
+        try{ throw; } catch(const std::exception &x){ e = &x; } catch(...){}
         // (the writer's message, once its thread has ended: it may have been setting it when this thread saw it fail)
-        const bool writers = dynamic_cast<const WriterFailed*>(&e) != nullptr;
-        std::string m = writers && !writerWhy.empty() ? writerWhy : std::string(e.what());
+        const bool writers = e && dynamic_cast<const WriterFailed*>(e) != nullptr;
+        std::string m = writers && !writerWhy.empty() ? writerWhy : e ? std::string(e->what()) : std::string("an unknown exception");
         // (GPU memory for something other than the buffers made before the writer started, which smaller parts do not help
         // with: none is expected)
-        if(const NoGpuMemory* nm = dynamic_cast<const NoGpuMemory*>(&e)) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra));
+        if(const NoGpuMemory* nm = e ? dynamic_cast<const NoGpuMemory*>(e) : nullptr) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra));
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }

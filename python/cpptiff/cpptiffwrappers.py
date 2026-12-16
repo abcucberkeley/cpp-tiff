@@ -143,7 +143,8 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     and do not reuse it. Failures of the GPU path itself (these, no GPU, CUDA and
     nvCOMP errors, and others: see GpuError) raise cpptiff.GpuError, whose
     work_may_still_run says whether out may still be written. cpp-tiff keeps a reference to such outs itself (gpu=True's
-    too), for the life of the process. That work runs on cpp-tiff's own streams
+    too), for the life of the process, and also when a KeyboardInterrupt or SystemExit comes as the read runs or
+    returns, unless the read had worked, or failed without saying so, by then. That work runs on cpp-tiff's own streams
     (the read queues nothing on stream but an event, and for a file read on the
     CPU instead, its copy, which the read waits for with no limit). Until it ends, GPU reads
     and writes on that GPU begun after the read returned fail at once with "the GPU is still
@@ -228,7 +229,9 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     as for read_tiff; later GPU calls on that GPU then fail at once until that work ends)
     means that its GPU work may still read the data: keep it
     alive and unchanged (cpp-tiff keeps a reference to it, and to a copy it made
-    of it, for the life of the process). Failures of the GPU path itself raise cpptiff.GpuError (see
+    of it, for the life of the process, and also when a KeyboardInterrupt or
+    SystemExit comes as the write runs or returns, unless the write had worked,
+    or failed without saying so, by then). Failures of the GPU path itself raise cpptiff.GpuError (see
     read_tiff; a __cuda_array_interface__ naming a stream that is not None or a
     positive integer among them). Data the wrapper copies first (not contiguous in the order
     asked for, or CuPy data not in this machine's byte order) is copied on its
@@ -866,14 +869,19 @@ def _read_gpu(requests, order, num_threads, stream):
     for (file_name, z_range, _), out in zip(requests, outs):
         ptr, typestr, shape, _, _ = _cuda_array(out)
         reqs.append((file_name, list(z_range or []), ptr, typestr, list(shape)))
+    # (the read's GPU work may still write into the outs after an error that says so: kept for the life of the process,
+    # so that no pool hands their memory on, the arrays made here for gpu=True included. Held in _in_gpu_calls from
+    # before the call; the binding keeps them or not and removes the entry as it returns or raises: see _gpu_call_ended.
+    # Everything that raises before the library runs is done first)
+    threads = _threads(num_threads)
+    outcome = [None]
+    _in_gpu_calls[id(outcome)] = (outcome, outs)
     try:
-        pybind11_read_tiff_gpu(reqs, order, _threads(num_threads), handle)
-    except RuntimeError as e:
-        # (the read's GPU work may still write into the outs: kept for the life of the process, so that no pool hands
-        # their memory on, the arrays made here for gpu=True included)
-        if _WORK_MAY_RUN[0] in str(e):
-            _kept_after_lost_work.extend(outs)
-        _raise_gpu_error(e)
+        pybind11_read_tiff_gpu(reqs, order, threads, handle, (outcome, outs, _kept_after_lost_work, _in_gpu_calls))
+    except BaseException as e:
+        _gpu_call_ended(e, outcome, outs)
+        if isinstance(e, RuntimeError):
+            _raise_gpu_error(e)
         raise
     return outs
 
@@ -946,6 +954,30 @@ def _gpu_copy_call(a, order, relaxed=False):
 # waiting for it), and the memory that work may still use, kept for the life of the process
 _WORK_MAY_RUN = ('its work may still write into out', 'its work may still read the data')
 _kept_after_lost_work = []
+
+# The GPU reads and writes under way, by the id of their outcome list: (that list, the memory their GPU work may use).
+# Each call enters itself before the library runs. The binding (GpuBook in cpptiff.cpp), under the GIL with no bytecode
+# between it and its return or raise, adds that memory to _kept_after_lost_work when the call's error says its work may
+# still run, and removes the entry once its outcome is stored, or when its own checks refuse the call before the library
+# runs; a KeyboardInterrupt that came while the call ran is raised only after that, at the first bytecode (for a call
+# that raises, on entering the wrapper's handler, which then does not run). An entry left here keeps its memory for the
+# life of the process.
+_in_gpu_calls = {}
+
+
+def _gpu_call_ended(e, outcome, keep):
+    # A GPU read or write that raised e, when the binding did not settle it (see _in_gpu_calls). outcome[0]: None (the
+    # library was not called: the binding was not reached, or refused the call), False (it was, and its outcome could not
+    # be stored, as for want of memory: unknown), else stored, and settled by the binding. Unknown, or None with a
+    # KeyboardInterrupt or SystemExit, which may have come at any point: keep is kept for the life of the process.
+    # An Exception with None (the binding's own checks, before anything ran) keeps nothing: a loop that catches bad
+    # calls' errors keeps nothing.
+    said = outcome[0]
+    if said is False or (said is None and not isinstance(e, Exception)):
+        _kept_after_lost_work.extend(keep)
+    # (also when settled: the binding's removal can fail for want of memory, and the pop is then a no-op)
+    _in_gpu_calls.pop(id(outcome), None)
+
 
 # The start of the library's errors of a GPU read or write that failed because the GPU path could not run
 # (CPPTIFF_GPU_ERROR_PREFIX in gpureadtiff.h)
@@ -1167,13 +1199,18 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         spp = shape[-1] if rgb else 1
         y, x = (shape[-3], shape[-2]) if rgb else (shape[-2], shape[-1])
         z = shape[0] if (rgb and ndims == 4) or (not rgb and ndims == 3) else 1
+    # (the write's GPU work may still read the data after an error that says so: the data given and any copy made of it
+    # here kept for the life of the process, so that no pool hands their memory on; held as a read's outs are, see
+    # _read_gpu)
+    threads = _threads(num_threads)
+    keep = [given] if data is given else [given, data]
+    outcome = [None]
+    _in_gpu_calls[id(outcome)] = (outcome, keep)
     try:
-        pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile,
-                                _threads(num_threads), handle)
-    except RuntimeError as e:
-        # (the write's GPU work may still read the data: the data given and any copy made of it here kept for the life
-        # of the process, so that no pool hands their memory on)
-        if _WORK_MAY_RUN[1] in str(e):
-            _kept_after_lost_work.extend([given] if data is given else [given, data])
-        _raise_gpu_error(e)
+        pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile, threads, handle,
+                                (outcome, keep, _kept_after_lost_work, _in_gpu_calls))
+    except BaseException as e:
+        _gpu_call_ended(e, outcome, keep)
+        if isinstance(e, RuntimeError):
+            _raise_gpu_error(e)
         raise
