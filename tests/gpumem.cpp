@@ -34,7 +34,11 @@
 //   (nvCOMP's start, which would fail there for good, is not tried; also a file with the horizontal predictor and a
 //   big-endian one), a second read at once asks the driver nothing, and with the memory back, a second later, the read
 //   is nvCOMP's; N1s the same with CPPTIFF_GPU_STRICT=1 fails saying why; N1a a lending caller (a scratch, keep false)
-//   with the start's room but not its buffers' gets the sized error; N7 a batch of an LZW and a zstd file there: the LZW
+//   with the start's room but not its buffers' gets the sized error; N1b a lending caller with 40 MiB free gets the
+//   sized error with the give-back words once, then the host, and none while a slot is set aside in another context;
+//   N1k the same with keep true (a small call) gets the words too;
+//   N9 a lending caller's setup short of memory (a test hook) gets the setup's give-back words at most once a second,
+//   with keep true too, never without a scratch or beside set-aside work; N7 a batch of an LZW and a zstd file there: the LZW
 //   file on the GPU, the zstd file on the host; N8 a deflate file's first read with 8 MiB free: on the host; N10 a read
 //   whose buffers and the start do not fit together where the start alone would: the CPU route naming the combined
 //   need and no short second (strict: the sized error); N11 a codec found failed to start after the guard (startlost):
@@ -220,9 +224,14 @@ int main(int argc, char** argv){
     int ndev = 0;
     CUcontext ctx1 = nullptr;
     CUdeviceptr out1S = 0;
+    // (the second GPU's device, for the cases that run beside set-aside work on this one: N1b, N9)
+    CUdevice devSecond = 0;
+    bool haveSecond = false;
     if(!hostMode && A->cuDeviceGetCount && !A->cuDeviceGetCount(&ndev) && ndev >= 2){
         CUdevice d1 = 0;
         ck(A->cuDeviceGet(&d1, 1), "cuDeviceGet");
+        devSecond = d1;
+        haveSecond = true;
         ck(A->cuDevicePrimaryCtxRetain(&ctx1, d1), "cuDevicePrimaryCtxRetain");
         ck(A->cuCtxSetCurrent(ctx1), "cuCtxSetCurrent");
         out1S = alloc(ZS*slice);
@@ -1051,8 +1060,8 @@ int main(int argc, char** argv){
             gpuReleaseTiffBuffers();
             auto strictAs = [&](const char* v){ if(v && *v) setenv("CPPTIFF_GPU_STRICT", v, 1); else unsetenv("CPPTIFF_GPU_STRICT"); };
             // (a new context, current from here: an output and the data of ZV slices in it)
-            auto fresh = [&](CUcontext &cx, CUdeviceptr &o, CUdeviceptr &src){
-                ck(create(&cx, 0, dev), "cuCtxCreate");
+            auto fresh = [&](CUcontext &cx, CUdeviceptr &o, CUdeviceptr &src, bool second = false){
+                ck(create(&cx, 0, second ? devSecond : dev), "cuCtxCreate");
                 o = alloc(ZV*slice);
                 src = alloc(ZV*slice);
                 ck(A->cuMemcpyHtoDAsync(src, data.data(), ZV*slice, nullptr), "cuMemcpyHtoDAsync");
@@ -1158,6 +1167,242 @@ int main(int argc, char** argv){
                       !has(e1, "gives that back to the device") && !has(e1, "its work may still"),
                       "N1a a lending call's first zstd read with " + mib(f) + " free (the start's room, not its buffers'): " + (r1 ? e1.substr(0, 200) : std::string("it worked")));
                 done(cx);
+            }
+            // N1b: a caller that lends (keep false, no block), 40 MiB free: the sized error with the give-back words, once;
+            // the call again: right on the host; and in another new context while a slot is set aside in a third (a read
+            // timed out behind a spinning kernel there): no words, the host at once
+            {
+                const char* const words = "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory from the GPU itself: "
+                                          "a caller whose allocator caches GPU memory gives that back to the device and calls once more (asked once "
+                                          "for this GPU)";
+                auto lread = [&](const std::string &pf, CUdeviceptr o){
+                    GpuTiffScratch sc;
+                    err.clear();
+                    blank(o, ZV*slice);
+                    const uint8_t r = gpuReadTiff({GpuTiffRead{pf, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
+                    line = lastLine();
+                    return r;
+                };
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
+                const uint8_t r1 = lread(pV, o);
+                const std::string e1 = err;
+                const uint8_t r2 = lread(pV, o);
+                const bool ok2 = !r2 && right(o, ZV) && has(line, "nvCOMP's start short of GPU memory") && !byNvcomp();
+                const std::string e2 = err;
+                unfill(blocks);
+                done(cx);
+                check(r1 && has(e1, "GPU: Not enough GPU memory for this read (") && has(e1, words) && !has(e1, "its work may still") && ok2,
+                      "N1b a lending call's first zstd read with 40 MiB free: " + (r1 ? "the sized error" + std::string(has(e1, words) ? " with" : " WITHOUT") +
+                      " the give-back words" : std::string("it worked")) + "; the call again: " + (ok2 ? std::string("right, on the host") : "WRONG: " + e2.substr(0, 160)));
+                // (a slot set aside in context cxA: a kernel there fills every multiprocessor for 8 s on a stream of its own,
+                // hog, and a read on another stream of cxA times out (CPPTIFF_GPU_TIMEOUT=0.05) with its work queued behind
+                // it. The read must not be on hog: the time limit does not count the wait behind the caller's own work on
+                // the call's stream, so such a read would not time out until the kernel ends)
+                static const char* ptx = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
+                    " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+                    "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+                const char* const lostText = "the GPU is still running the work of an earlier call that timed out";
+                CUcontext cxA = nullptr;
+                CUdeviceptr oA = 0, srcA = 0;
+                fresh(cxA, oA, srcA);
+                CUmodule mod = nullptr;
+                CUfunction spin = nullptr;
+                CUstream hog = nullptr, own = nullptr;
+                ck(A->cuModuleLoadDataEx(&mod, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+                ck(A->cuModuleGetFunction(&spin, mod, "spin"), "cuModuleGetFunction");
+                ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+                ck(A->cuStreamCreate(&own, 1), "cuStreamCreate");
+                int sms = 0;
+                A->cuDeviceGetAttribute(&sms, 16 /* multiprocessors */, dev);
+                const uint8_t rA0 = read(pV, oA, ZV);
+                auto spinFor = [&](unsigned long long ns){
+                    void* args[] = {&ns};
+                    ck(A->cuLaunchKernel(spin, 32*(unsigned)std::max(sms, 1), 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
+                };
+                auto readA = [&](CUstream st){
+                    ck(A->cuCtxSetCurrent(cxA), "cuCtxSetCurrent");
+                    err.clear();
+                    const uint8_t r = gpuReadTiff({GpuTiffRead{pV, {}, (void*)(uintptr_t)oA}}, false, (void*)st, 8, err);
+                    lastLine();
+                    return r;
+                };
+                // (the timed-out read: an LZW file, decoded by the library's own kernels, queued without a wait; nvCOMP's
+                // zstd decompression would wait for the kernel inside nvCOMP, outside the time limit)
+                ck(A->cuCtxSetCurrent(cxA), "cuCtxSetCurrent");
+                const CUdeviceptr oL = alloc(ZS*slice);
+                auto readL = [&](){
+                    ck(A->cuCtxSetCurrent(cxA), "cuCtxSetCurrent");
+                    err.clear();
+                    const uint8_t r = gpuReadTiff({GpuTiffRead{pS[4], {}, (void*)(uintptr_t)oL}}, false, (void*)own, 8, err);
+                    lastLine();
+                    return r;
+                };
+                const uint8_t rL0 = readL();
+                spinFor(12000000000ull);
+                const auto tSpin = std::chrono::steady_clock::now();
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                setenv("CPPTIFF_GPU_TIMEOUT", "0.05", 1);
+                const auto tRead = std::chrono::steady_clock::now();
+                const uint8_t rA = readL();
+                const double readSecs = since(tRead);
+                const std::string eA = err;
+                unsetenv("CPPTIFF_GPU_TIMEOUT");
+                // (the premise, checked: a read in cxA now fails at once with the lost-work text)
+                const uint8_t pre = readA(own);
+                const bool preLost = pre && has(err, lostText);
+                // (N9's set-aside case: a lending call's setup short of GPU memory in another new context, while that work
+                // is pending: the setup's error without the give-back words)
+                std::vector<CUcontext> later;
+                auto setupIn = [&](bool second){
+                    CUcontext cxC = nullptr;
+                    CUdeviceptr oC = 0, srcC = 0;
+                    fresh(cxC, oC, srcC, second);
+                    setenv("CPPTIFF_GPU_TEST_FAIL", "setupoom:0", 1);
+                    const uint8_t rC = lread(pV, oC);
+                    const std::string eC = err;
+                    unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                    // (while the work is pending, the context kept to after it: destroying a context, and the frees of
+                    // gpuReleaseTiffBuffers, wait for that kernel)
+                    if(second){ ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); later.push_back(cxC); }
+                    else done(cxC);
+                    return std::make_pair(rC, eC);
+                };
+                // (N1b's: in another new context, a lending call's first zstd read with 40 MiB free)
+                auto startIn = [&](bool second){
+                    CUcontext cxB = nullptr;
+                    CUdeviceptr oB = 0, srcB = 0;
+                    fresh(cxB, oB, srcB, second);
+                    std::vector<CUdeviceptr> blocksB = fillTo(40*MiB);
+                    const uint8_t rB = lread(pV, oB);
+                    const std::string eB = err;
+                    const bool host = !rB && right(oB, ZV) && has(line, "nvCOMP's start short of GPU memory") && !byNvcomp();
+                    unfill(blocksB);
+                    if(second){ ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); later.push_back(cxB); }
+                    else done(cxB);
+                    return std::make_tuple(rB, eB, host);
+                };
+                // (the cases run on the second GPU: any GPU work of another context on this one waits for the kernel,
+                // which holds every multiprocessor, so there they could only run once the work has ended)
+                const auto sC = haveSecond ? setupIn(true) : std::make_pair((uint8_t)0, std::string());
+                const auto sB = haveSecond ? startIn(true) : std::make_tuple((uint8_t)0, std::string(), false);
+                // (the premise again, after the cases: the work still pending, else the kernel was too short for them)
+                const double casesEnd = since(tSpin);
+                const uint8_t post = readA(own);
+                const bool postLost = post && has(err, lostText);
+                const std::string postErr = err;
+                // (the kernel ended and the read's work after it: the guard opens again without anything touching cxA
+                // first; then cxA reads again)
+                ck(A->cuCtxSetCurrent(cxA), "cuCtxSetCurrent");
+                ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+                ck(A->cuStreamSynchronize(own), "cuStreamSynchronize");
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                for(CUcontext cx : later) done(cx);
+                const auto aC = setupIn(false);
+                const auto aB = startIn(false);
+                const uint8_t rA2 = readA(own);
+                // (the clock rule: a read on the kernel's own stream with a limit of 1 us returns no sooner than the
+                // kernel's end, 2 s later)
+                spinFor(2000000000ull);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                setenv("CPPTIFF_GPU_TIMEOUT", "0.000001", 1);
+                const auto tHog = std::chrono::steady_clock::now();
+                readA(hog);
+                const double hogSecs = since(tHog);
+                unsetenv("CPPTIFF_GPU_TIMEOUT");
+                ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+                ck(A->cuStreamSynchronize(own), "cuStreamSynchronize");
+                // (the streams and the module go with the context)
+                done(cxA);
+                strictAs(strictRun.c_str());
+                const bool setAside = !rA0 && !rL0 && rA && has(eA, "its work may still write into out");
+                const std::string why = !setAside ? "the read did NOT time out: " + eA.substr(0, 80)
+                                      : !preLost ? "the premise does NOT hold: a read in cxA did not fail with the lost-work text"
+                                      : !postLost ? "the set-aside work ended during the cases (the kernel too short?; the read timed out after " +
+                                                    secs(readSecs) + "): " + secs(casesEnd) +
+                                                    " into the kernel's 12 s, a read there " + (post ? "failed: " + postErr.substr(0, 100) : std::string("worked")) : "";
+                if(!haveSecond) note("N9 and N1b beside set-aside work not run: they need a second GPU (on this one another context's GPU work "
+                                     "waits for the kernel that holds the set-aside work)");
+                else check(why.empty() && sC.first && has(sC.second, "for its setup") && !has(sC.second, "gives that back to the device"),
+                      "N9 a lending call's setup short of GPU memory while a slot is set aside in another context: " +
+                      (why.empty() ? sC.second.substr(0, 120) + (has(sC.second, "gives that back") ? " WITH the give-back words" : " (no give-back words)") : why));
+                if(haveSecond) check(why.empty() && std::get<2>(sB) && !has(std::get<1>(sB), "gives that back"),
+                      "N1b with a slot set aside in another context: a lending call's first zstd read in a new context with 40 MiB free: " +
+                      (why.empty() ? (std::get<2>(sB) ? std::string("right, on the host at once, no words") : "WRONG: " + std::get<1>(sB).substr(0, 200)) : why));
+                check(aC.first && has(aC.second, "gives that back to the device") && std::get<0>(aB) && has(std::get<1>(aB), "gives that back to the device") && !rA2,
+                      "N1b/N9 once that work has ended, nothing touching that context first: the setup's words " +
+                      std::string(has(aC.second, "gives that back") ? "said" : "NOT said") + ", the start's words " +
+                      (has(std::get<1>(aB), "gives that back") ? "said" : "NOT said") + "; then the context reads again: " + (rA2 ? "NO: " + err.substr(0, 100) : std::string("yes")));
+                check(hogSecs > 1.5, "N1b the clock rule: a read on the kernel's own stream with a limit of 1 us returned after " + secs(hogSecs) +
+                      " (the kernel's 2 s), not before the caller's own work on its stream was done");
+            }
+            // N1k (Z1): the same with a scratch with keep true and no block (a small call's): the sized error with the
+            // give-back words, once; the call again: right on the host
+            {
+                const char* const words = "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory from the GPU itself: "
+                                          "a caller whose allocator caches GPU memory gives that back to the device and calls once more (asked once "
+                                          "for this GPU)";
+                auto kread = [&](CUdeviceptr o){
+                    GpuTiffScratch sc;
+                    sc.keep = true;
+                    err.clear();
+                    blank(o, ZV*slice);
+                    const uint8_t r = gpuReadTiff({GpuTiffRead{pV, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
+                    line = lastLine();
+                    return r;
+                };
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
+                const uint8_t r1 = kread(o);
+                const std::string e1 = err;
+                const uint8_t r2 = kread(o);
+                const bool ok2 = !r2 && right(o, ZV) && has(line, "nvCOMP's start short of GPU memory") && !byNvcomp();
+                const std::string e2 = err;
+                unfill(blocks);
+                done(cx);
+                check(r1 && has(e1, "GPU: Not enough GPU memory for this read (") && has(e1, words) && ok2,
+                      "N1k a small call's (keep true) first zstd read with 40 MiB free: " + (r1 ? "the sized error" + std::string(has(e1, words) ? " with" : " WITHOUT") +
+                      " the give-back words" : std::string("it worked")) + "; the call again: " + (ok2 ? std::string("right, on the host") : "WRONG: " + e2.substr(0, 160)));
+            }
+            // N9: a setup short of GPU memory (CPPTIFF_GPU_TEST_FAIL=setupoom:0: every step of a new context's slot setup
+            // taken as short) of a call lent memory (a scratch with keep false, and one with keep true): the setup's error
+            // with the give-back words, once a second (the next call at once: without them; 1.1 s later: with them); a call
+            // with no scratch: without them (the case beside set-aside work is in N1b's)
+            {
+                const char* const setupWords = "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and "
+                                               "calls once more (asked at most once a second for this GPU)";
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                setenv("CPPTIFF_GPU_TEST_FAIL", "setupoom:0", 1);
+                std::string e[5];
+                uint8_t r[5];
+                for(int i = 0; i < 5; i++){
+                    // (a second apart from the call before it: but the second call, made at once)
+                    if(i >= 2) std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                    GpuTiffScratch sc;
+                    sc.keep = i == 3;
+                    err.clear();
+                    r[i] = gpuReadTiff({GpuTiffRead{pV, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, i == 4 ? nullptr : &sc);
+                    lastLine();
+                    e[i] = err;
+                }
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                done(cx);
+                bool allSetup = true;
+                for(int i = 0; i < 5; i++) allSetup = allSetup && r[i] && has(e[i], "for its setup");
+                check(allSetup && has(e[0], setupWords) && !has(e[1], "gives that back") && has(e[2], setupWords) && has(e[3], "gives that back") &&
+                      !has(e[4], "gives that back"),
+                      "N9 a lending call's setup short of GPU memory: the words " + std::string(has(e[0], "gives that back") ? "said" : "NOT said") +
+                      "; at once again: " + (has(e[1], "gives that back") ? "said AGAIN" : "not said") + "; 1.1 s later: " +
+                      (has(e[2], "gives that back") ? "said" : "NOT said") + "; keep true, a second later: " + (has(e[3], "gives that back") ? "said" : "NOT said") +
+                      "; no scratch, a second later: " + (has(e[4], "gives that back") ? "said" : "not said") + " (" + e[0].substr(0, 120) + ")");
             }
             // N10 (A1): the device filled to nvCOMP's start + 44 MiB, a context's first zstd read whose one strip (64 MiB
             // decoded) needs more than 44 MiB of buffers, the start alone having room: not strict, right on the host, the

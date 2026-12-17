@@ -449,9 +449,22 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         if(how == OnGpu && c.nvComp.load() == NvNotUsed && !testHook("nvstart", 0)){
             const uint64_t startNeed = nvStartNeed(c, false);
             // (within the second after a start was found short in c: short, the driver not asked, see nvShortFor)
-            const bool shortNow = nvShortNow(c);
-            uint64_t f = shortNow ? std::max<uint64_t>(1, std::min<uint64_t>(c.nvShortFree.load(std::memory_order_relaxed), startNeed - 1))
-                                  : askFreeMemory(a, c);
+            // (but not for a caller that lends while it may still be asked to give its cache back: see giveBackKinds)
+            // (a call passed lent memory, keep or not, see giveBackKinds)
+            const bool lending = scratch != nullptr;
+            // (in the short second, see shortSecondRule: a call that lends and was not asked yet goes through; one asked
+            // already asks the free memory once, nvCOMP where it holds the start, else the host at once, no room made; a
+            // call that lends nothing takes the host, the driver not asked)
+            const int rule = nvShortNow(c) ? shortSecondRule(c, lending, 2) : ShortGoThrough;
+            bool shortNow = rule == ShortHost;
+            uint64_t f = 0;
+            if(rule == ShortHost) f = std::max<uint64_t>(1, std::min<uint64_t>(c.nvShortFree.load(std::memory_order_relaxed), startNeed - 1));
+            else if(rule == ShortAsk){
+                const uint64_t q = askFreeMemory(a, c);
+                if(startFits(q, startNeed)) f = q ? q : startNeed;
+                else{ shortNow = true; f = q; }
+            }
+            else f = askFreeMemory(a, c);
             if(!shortNow && f && f < startNeed){
                 memChanged = true;
                 freedIdle = makeRoom(a, c, laterDev, laterHost);
@@ -467,6 +480,15 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 }
             }
             if(f && f < startNeed){
+                // (b) a caller that lends, asked once a context to give its allocator's cache back: the sized error with
+                // the give-back words, the short second not started
+                const bool want[3] = {false, false, true};
+                const std::string kinds = giveBackKinds(c, lending, want);
+                if(!kinds.empty()){
+                    noMemory = true;
+                    throw GpuFail(noMemoryText(&c, "write", startNeed, f, freedIdle, false, false, false, startNeed, false, true, 0)+
+                                  giveBackWords(kinds));
+                }
                 if(strict){
                     noMemory = true;
                     throw GpuFail(noMemoryText(&c, "write", startNeed, f, freedIdle, false, false, false, startNeed) +
@@ -600,7 +622,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 if(!sl->sharedDone){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->sharedDone = e; }
             }
         }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); }, turn, timeout, "write", false,
-           laterDev, laterHost, freedIdle, noMemory, memChanged);
+           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr);
         // The buffers the parts share, in the first slot: the strips gathered, nvCOMP's output and its temporary memory,
         // each sized once for the biggest part. Kept a pair for each slot, they held 17.6 GB of a B200's memory after
         // a write of zstd strips (nvCOMP's temporary memory is about twice a part); shared, a part's GPU work waits for

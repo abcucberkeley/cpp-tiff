@@ -863,7 +863,9 @@ bool RoomTurn::wait(Ctx &c, const double seconds){
 }
 
 void ckSetup(const Api* a, const CUresult r, const char* what){
-    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(0, 0);
+    // (CPPTIFF_GPU_TEST_FAIL=setupoom:0, for the tests: every setup step taken as short of GPU memory; what it made is
+    // lost, a few streams or events a call)
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */ || testHook("setupoom", 0)) throw NoGpuMemory(0, 0);
     ck(a, r, what);
 }
 
@@ -1145,6 +1147,40 @@ bool nvShortNow(const Ctx &c){
     const int64_t until = c.nvShortUntil.load(std::memory_order_relaxed);
     if(!until) return false;
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < until;
+}
+
+std::string giveBackWords(const std::string &kinds){
+    return "; nvCOMP's "+kinds+" has not started on this GPU, and its start takes memory from the GPU itself: a caller whose "
+           "allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
+}
+
+std::string setupGiveBack(Ctx &c, const bool scratch){
+    if(!scratch || setAsideAnywhere()) return "";
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t was = c.setupAskedAt.load();
+    if(was && now - was < 1000000000) return "";
+    if(!c.setupAskedAt.compare_exchange_strong(was, now)) return "";
+    return "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and "
+           "calls once more (asked at most once a second for this GPU)";
+}
+
+int shortSecondRule(const Ctx &c, const bool lending, const int k){
+    if(!lending) return ShortHost;
+    if(!c.nvGiveBackAsked[k].load() && !setAsideAnywhere()) return ShortGoThrough;
+    return ShortAsk;
+}
+
+std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
+    if(!lending || !(want[0] || want[1] || want[2]) || setAsideAnywhere()) return "";
+    static const char* const names[3] = {"zstd decompressor", "deflate decompressor", "zstd compressor"};
+    bool ask = false;
+    std::string kinds;
+    for(int k = 0; k < 3; k++){
+        if(!want[k]) continue;
+        if(!c.nvGiveBackAsked[k].exchange(true)) ask = true;
+        kinds += std::string(kinds.empty() ? "" : " and ")+names[k];
+    }
+    return ask ? kinds : "";
 }
 
 std::string nvStartShortWhy(const uint64_t need, const uint64_t start, const uint64_t freeB){

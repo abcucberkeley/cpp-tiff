@@ -23,8 +23,15 @@
 //      says its work may still write into out; gpuReleaseTiffBuffers() then leaves the block readable and writable; once
 //      the work has ended, reads work again with the same block
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
-//      MiB free on the device: right, decoded on the host (nvCOMP's start needs memory free on the device, beside the
-//      block, and is not tried); with the memory back, a second later, the read is right and nvCOMP's
+//      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
+//      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
+//      words; with the memory back, a second later, the read is right and nvCOMP's
+//   X1n (n5) in X1's context, the memory back: a zstd write lent a block of the needed that the host-routed write X1w
+//      reported (the host route's) runs right on the GPU, with no failure, wait or shortness, and reports more needed
+//   X1c (C1) in another new context, with 40 MiB free: a lent read gets the give-back words, then a read that lends
+//      nothing finds the start short and starts the short second; the memory given back (the wrapper's give-back), the
+//      lent read again within that second plans nvCOMP's start, which it now has room for: right, and nvCOMP's
+//   X1p gpuTiffLastCallPrimary: 1 after a read in the device's primary context, 0 after one in a context of its own
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
 //      0's strips copied back one by one): the file reads right each time
@@ -736,11 +743,62 @@ int main(int argc, char** argv){
             std::vector<CUdeviceptr> fill = fillTo(40*MiB);
             const uint64_t fb = freeNow();
             ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            // (the first call: the sized error with the give-back words, the start not tried; the same call again: right on
+            // the host; a third: on the host, no words)
             GpuTiffScratch s = scratchOf(b, s0.needed, false);
+            const uint8_t r0 = read(pV, o, 2*slice, &s);
+            const std::string e0 = err;
+            const bool ok0 = r0 && has(e0, "GPU: Not enough GPU memory for this read (") && has(e0, "MiB of it for nvCOMP's start on this GPU)") &&
+                             has(e0, "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory from the GPU itself: a "
+                                     "caller whose allocator caches GPU memory gives that back to the device and calls once more (asked once for "
+                                     "this GPU)") && !has(e0, "its work may still");
+            s = scratchOf(b, s0.needed, false);
             const uint8_t r1 = read(pV, o, 2*slice, &s);
             const std::string e1 = err, l1 = line.text;
             const bool ok1 = !r1 && right(o, data.data(), 2*slice) && has(l1, "nvCOMP's start short of GPU memory: its strips decoded on the host") &&
                              line.nvMB == 0;
+            s = scratchOf(b, s0.needed, false);
+            const uint8_t r1c = read(pV, o, 2*slice, &s);
+            const bool ok1c = !r1c && right(o, data.data(), 2*slice) && line.nvMB == 0;
+            note("X1 the give-back error, whole: " + e0);
+            // (X1w: the context's first zstd write, lent nothing (keep false), with 3 MiB free: the sized error with the
+            // compressor's give-back words; the same write again: compressed on the host, the file right)
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> more = fillTo(3*MiB);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            const std::string pX = pW + ".x1w.tif";
+            uint64_t wNeeded = 0;
+            auto wr1 = [&](CUdeviceptr blk = 0, uint64_t blkBytes = 0){
+                std::remove(pX.c_str());
+                err.clear();
+                GpuTiffScratch sw = scratchOf(blk, blkBytes, false);
+                const uint8_t r = gpuWriteTiff(pX.c_str(), (const void*)(uintptr_t)o, X, Y, 2, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err, &sw);
+                wNeeded = sw.needed;
+                line = lastLine();
+                return r;
+            };
+            const uint8_t w0 = wr1();
+            const std::string ew = err;
+            const uint8_t w1 = wr1();
+            const std::string ew1 = err, lw1 = line.text;
+            const uint64_t hostNeeded = wNeeded;
+            bool wRight = false;
+            if(!w1){
+                void* rb = readTiffParallelWrapperNoXYFlip(pX.c_str());
+                wRight = rb && !std::memcmp(rb, data.data(), 2*slice);
+                std::free(rb);
+            }
+            std::remove(pX.c_str());
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(more);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            note("X1w the write's give-back error, whole: " + ew);
+            check(w0 && has(ew, "Not enough GPU memory for this write (") && has(ew, "; nvCOMP's zstd compressor has not started on this GPU, and its start "
+                  "takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and calls once more (asked "
+                  "once for this GPU)") && !w1 && wRight && has(lw1, "zstd on the host"),
+                  "X1w the context's first zstd write, lent (keep false), 3 MiB free: " + (w0 ? std::string("the sized error with the words") : "it worked") +
+                  "; again: " + (w1 ? "FAILED: " + ew1.substr(0, 160) : std::string(wRight ? "the file right" : "the file WRONG") +
+                  (has(lw1, "zstd on the host") ? ", on the host" : ", NOT on the host: " + lw1.substr(0, 120))));
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
             unfill(fill);
             ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
@@ -749,8 +807,33 @@ int main(int argc, char** argv){
             s = scratchOf(b, s0.needed, false);
             const uint8_t r2 = read(pV, o, 2*slice, &s);
             const bool ok2 = !r2 && right(o, data.data(), 2*slice) && line.nvMB > 0;
-            check(ok1 && ok2, "X1 a new context's first zstd read lent " + mib(s0.needed) + ", with " + mib(fb) + " free: " +
+            // X1n (n5): the write the route check sent to the host reported the host route's needed; the next one, lent a
+            // block of that size, too little for the GPU route, runs right on the GPU, the parts the block cannot hold on
+            // the slots' own buffers (no failure, no run once more, no wait, nothing short of GPU memory), and reports the
+            // GPU route's needed, more than that
+            {
+                const CUdeviceptr bh = hostNeeded ? alloc(hostNeeded) : 0;
+                const uint8_t wn = wr1(bh, hostNeeded);
+                const std::string en = err, ln = line.text;
+                const uint64_t gpuNeeded = wNeeded;
+                bool nRight = false;
+                if(!wn){
+                    void* rb = readTiffParallelWrapperNoXYFlip(pX.c_str());
+                    nRight = rb && !std::memcmp(rb, data.data(), 2*slice);
+                    std::free(rb);
+                }
+                std::remove(pX.c_str());
+                if(bh) A->cuMemFree(bh);
+                const bool clean = !has(ln, "short of GPU memory") && !has(ln, "waited") && en.empty();
+                check(!wn && nRight && has(ln, "zstd on the GPU") && clean && gpuNeeded > hostNeeded,
+                      "X1n the write after a host-routed one (needed " + mib(hostNeeded) + "), lent that: " +
+                      (wn ? "FAILED: " + en.substr(0, 160) : std::string(nRight ? "right" : "WRONG") + (has(ln, "zstd on the GPU") ? ", on the GPU" : ", NOT on the GPU") +
+                      (clean ? "" : ", NOT clean: " + ln.substr(0, 160)) + "; needed " + mib(gpuNeeded)));
+            }
+            check(ok0 && ok1 && ok1c && ok2, "X1 a new context's first zstd read lent " + mib(s0.needed) + ", with " + mib(fb) + " free: \"" +
+                  e0.substr(0, 90) + "..." + (e0.size() > 200 ? e0.substr(e0.size() - 110) : std::string()) + "\"; the call again: " +
                   (r1 ? "\"" + e1.substr(0, 200) + "\"" : ok1 ? std::string("right, decoded on the host") : "WRONG: " + l1.substr(0, 160)) +
+                  "; a third: " + (ok1c ? "right, on the host" : "WRONG: " + err.substr(0, 160)) +
                   "; with the memory back, 1.1 s later: " + (ok2 ? "right, nvCOMP's" : "WRONG: " + err));
             A->cuMemFree(o);
             A->cuMemFree(b);
@@ -760,6 +843,51 @@ int main(int argc, char** argv){
         }
     }
     else note("X1 not run: zstd reads do not use nvCOMP here");
+    // X1c: a short second started by a call that lends nothing, between another call's give-back words and its call again
+    if(nvRead){
+        NoStrict ns;
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        GpuTiffScratch s0 = scratchOf(0, 0, false);
+        read(pV, out1, 2*slice, &s0);
+        CUcontext nc = nullptr;
+        if(!create || !destroy || create(&nc, 0, dev)) note("X1c not run: no cuCtxCreate");
+        else{
+            const CUdeviceptr o = alloc(2*slice), o2 = alloc(2*slice), b = alloc(s0.needed);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(40*MiB);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            GpuTiffScratch s = scratchOf(b, s0.needed, false);
+            const uint8_t ra = read(pV, o, 2*slice, &s);
+            const std::string ea = err;
+            const bool words = ra && has(ea, "gives that back to the device and calls once more");
+            // (a call that lends nothing: no words for it; the start found short, the short second begun)
+            const uint8_t rb = read(pV, o2, 2*slice, nullptr);
+            const std::string lb = line.text;
+            const bool bHost = !rb && right(o2, data.data(), 2*slice) && line.nvMB == 0;
+            // (the give-back: the memory back on the device; the lent call again at once, within the short second)
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            s = scratchOf(b, s0.needed, false);
+            const uint8_t ra2 = read(pV, o, 2*slice, &s);
+            const std::string la2 = line.text;
+            const bool aNv = !ra2 && right(o, data.data(), 2*slice) && line.nvMB > 0;
+            check(words && bHost && aNv, std::string("X1c a lent read's give-back words, then a read lending nothing starts the short second, then the lent "
+                  "read again with the memory back: ") + (words ? "the words" : "NO words: " + ea.substr(0, 160)) + "; the other read " +
+                  (bHost ? "on the host" : "NOT on the host: " + lb.substr(0, 120)) + "; the lent read again " +
+                  (aNv ? "right, nvCOMP's" : ra2 ? "FAILED: " + err.substr(0, 160) : "on the host or WRONG: " + la2.substr(0, 160)));
+            A->cuMemFree(o);
+            A->cuMemFree(o2);
+            A->cuMemFree(b);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(nc);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        }
+    }
 
     // X1p: gpuTiffLastCallPrimary, 1 after a read in the device's primary context, 0 after one in a context of its own
     // (cuCtxCreate)

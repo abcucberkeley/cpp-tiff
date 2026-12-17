@@ -1016,6 +1016,15 @@ def _lend_alloc(m, n, device, stream):
     return held, int(held.ptr)
 
 
+def _lend_total(m, device):
+    # The bytes device holds in all, as allocator m's library says (caches_back asks for that much)
+    if m == 'torch':
+        import torch
+        return int(torch.cuda.mem_get_info(device)[1])
+    import cupy
+    return int(cupy.cuda.Device(device).mem_info[1])
+
+
 def _lend_free(m, held):
     # A block of _lend_alloc back to allocator m (CuPy's goes back to its pool as held is let go)
     if m == 'torch':
@@ -1075,6 +1084,10 @@ _lend_turns = {}
 _lend_lenders = {}
 _lend_boot = {}
 _lend_unlendable = set()
+# (device, kinds) of each give-back the wrapper made (nvCOMP's start short of GPU memory: see _lent_call), once each
+_lend_gave_back = set()
+# (device: when the wrapper last made the setup's give-back there, for a call whose setup found no room)
+_lend_setup_gave = {}
 _lend_gpus = []
 _lend_gen = itertools.count(1)
 
@@ -1105,6 +1118,8 @@ def _lend_forked():
     del _lend_kept[:]
     _lend_idle.clear()
     _lend_short.clear()
+    _lend_gave_back.clear()
+    _lend_setup_gave.clear()
 
 
 if hasattr(os, 'register_at_fork'):
@@ -1384,14 +1399,15 @@ class _Lend:
     # from, its first first; frm: the one take asks; by: the one that gave its block. want: the block a lent call asks
     # for (0: none, a first call of its kind); turn, queued: its GPU's line, and whether it is in it; waited: whether it
     # has waited in line (a capture may have begun since the wrapper's checks: recheck runs them again); small: its key
-    # in _lend_small
+    # in _lend_small; give_back: its run once more first makes its allocators give their caches back (caches_back)
     __slots__ = ('mode', 'ptr', 'bytes', 'held', 'device', 'stream', 'key', 'asked', 'refusals', 'want', 'turn', 'queued',
                  'seconds', 'check_capture', 'recheck', 'own', 'chain', 'frm', 'by', 'waited', 'room', 'small', 'nbytes',
-                 'thread', 'expires', 'done')
+                 'thread', 'expires', 'done', 'give_back')
 
     def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None):
         # (small: the call's key in _lend_small, as _lent_call made it; CPPTIFF_GPU_LEND=0 is _lent_call's to look at)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
+        self.give_back = None
         self.asked, self.refusals, self.nbytes, self.stream = [], 0, nbytes, 0
         self.want, self.turn, self.queued, self.seconds = 0, None, False, None
         self.check_capture, self.recheck = check_capture, recheck
@@ -1584,6 +1600,13 @@ class _Lend:
                     want = 0
                 if whole:
                     if not others or late:
+                        gen, self.give_back = self.give_back, None
+                        if (gen is not None and not others and gen == _lend_losses[0] and self.device not in _lend_lost and
+                                not _sibling_lost(None)):
+                            # (nvCOMP's start short of GPU memory: the caches given back to the device first; never once
+                            # work was lost on a GPU since the library said its words, nor beside another lent call under
+                            # way, whose work could be lost meanwhile)
+                            self.caches_back()
                         # (what it needed, asked of each of its allocators: a refusal gives that one's cache back)
                         if want:
                             for m in self.chain:
@@ -1681,13 +1704,17 @@ class _Lend:
                     with t.cond:
                         t.cond.notify_all()
 
-    def again(self, needed):
+    def again(self, needed, give_back=None):
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block or with none, the line held to its end
+        # use it); it runs once more with that block or with none, the line held to its end. give_back: before that, at
+        # the head of the line, each allocator gives its cache on that GPU back to the device (caches_back)
         self.give()
         self.mode, self.asked = 0, []
+        # (give_back: None, or the count of losses taken before the binding call that returned the words, for line_up to
+        # compare: a loss after it, while the words came back, keeps the give-back from being made)
+        self.give_back = give_back
         t = self.turn
         if t is None:
             t = self.turn = _lend_turn(self.device)
@@ -1697,6 +1724,27 @@ class _Lend:
             with t.cond:
                 t.cond.notify_all()
         self.line_up(0 if _lend_paused(self.device) else (max(int(needed), 1) + (1 << 20) - 1) >> 20 << 20, whole=True)
+
+    def caches_back(self):
+        # Each allocator the call borrows from, asked once for as much as the device holds in all, which it must refuse:
+        # it gives what it caches on that GPU back to the device first, where nvCOMP's start finds it (a refusal frees
+        # only that GPU's cache, and waits for no other GPU's work). Asked once for each start of nvCOMP and GPU in a
+        # process, and never while work may still run on a GPU of the process (the library's own check, which asks)
+        for m in self.chain:
+            if self.capturing(m):
+                continue
+            # (its cache there emptied: the count of blocks given back to it there too, see _lend_idle)
+            _lend_idle_clear(m, self.device)
+            mode = pybind11_gpu_relax_capture_mode()
+            try:
+                held, _ = _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream)
+            except Exception:
+                continue
+            finally:
+                pybind11_gpu_restore_capture_mode(mode)
+            # (given after all: handed back at once)
+            _lend_free(m, held)
+            del held
 
     def take_any(self, sizes):
         # The first block of sizes the allocator gives, on the call's stream; False when it gives none
@@ -1784,6 +1832,9 @@ class _Lend:
 # A "Not enough GPU memory" error of the library with no work left running: a read's starts with it, a write's has the
 # file's name first ("GPU: GPU write of "<file>": Not enough GPU memory for this write (...")
 _NO_MEMORY = re.compile(r'GPU: (?:GPU write of ".*": )?Not enough GPU memory for this (?:read|write) \(', re.S)
+# (the library's words asking a caller that lends to give its allocator's cache back for nvCOMP's start, and their kinds)
+_GIVE_BACK = 'gives that back to the device and calls once more'
+_GIVE_BACK_KINDS = re.compile(r"; nvCOMP's ([a-z0-9 ]+) has not started on this GPU")
 
 
 def _work_may_run(err):
@@ -1859,14 +1910,21 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
     # here as a new RuntimeError of its text, after the run once more with what the allocators refused and lent.
     last = [None]
     lend = None
+    # (the count of losses before the binding call whose words a give-back answers, see again; for a small call that
+    # failed inline, taken here, after that call returned: a loss on another GPU in the few bytecodes between its return
+    # and this count is missed, the same known limit as a pause recorded after the binding returns; a loss on its own GPU
+    # is caught by the pause test at the head of the line)
+    gen = [_lend_losses[0]]
     try:
         lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small)
         if got is None:
             if lend.mode == 0:
                 lend.admit()
+            gen[0] = _lend_losses[0]
             got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
             lend.learn(got[1])
             got = _lend_refused_scratch(run, keep, lend, mem, got, last)
+        got = _lend_give_back(run, keep, lend, mem, got, last, started, gen)
         note = ''
         if got[0] and lend.mode >= 0 and _NO_MEMORY.match(got[0]) and not _work_may_run(got[0]):
             # (the call got past the library's check of set-aside work: blocks kept after lost work on its GPU go back
@@ -1875,9 +1933,11 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
             if _lend_kept or _lend_lost:
                 _lend_worked(mem, lend.device, started, _ran_primary(last[0]))
             lend.again(got[1])
+            gen[0] = _lend_losses[0]
             got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
             lend.learn(got[1])
             got = _lend_refused_scratch(run, keep, lend, mem, got, last)
+            got = _lend_give_back(run, keep, lend, mem, got, last, started, gen)
             if got[0] and lend.mode >= 0:
                 note = lend.note()
         d = lend.device if lend.device is not None else _lend_device(mem)
@@ -1893,6 +1953,42 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
                 lend.give(_outcome_lost(last[0]), _outcome_said(last[0]), _ran_primary(last[0]))
             finally:
                 lend.leave()
+
+
+def _lend_give_back(run, keep, lend, mem, got, last, started, gen):
+    # The library's words asking the call to give its allocators' caches back for nvCOMP's start (said once a start and
+    # GPU) or for its setup (once a second and GPU): the call made again at once, every time, not counted as its run once
+    # more and never seen by its caller; the caches given back first (in its turn, at the head of the line) when the
+    # wrapper has not made that give-back for that GPU and start before (the library says the words only while no GPU of
+    # the process has work that may still run), else none (the call made again then does that codec's work on the CPU)
+    n = 0
+    while got[0] and lend.mode >= 0 and _GIVE_BACK in got[0] and not _work_may_run(got[0]) and n < 3:
+        n += 1
+        m = _GIVE_BACK_KINDS.search(got[0])
+        what = (lend.device, m.group(1) if m else '')
+        if _lend_kept or _lend_lost:
+            _lend_worked(mem, lend.device, started, _ran_primary(last[0]))
+        # (a codec's start: once a GPU and process; the setup's (no codec named): once a second and GPU)
+        now = time.monotonic()
+        fresh = what not in _lend_gave_back if m else now - _lend_setup_gave.get(lend.device, -2.0) >= 1.0
+        # (no test of _lend_lost here: the library says the words only when it has asked every CUDA context with
+        # set-aside work whether that work has ended and none is pending, while an entry of _lend_lost can be stale, a GPU
+        # that lost work and was never called again, and would keep every GPU from the give-back)
+        # (but none while cpp-zarr's calls in this process have lost work on any GPU, as the library's own check covers
+        # any GPU of cpp-tiff's: the call made again then takes the CPU route, see the short second in gpureadtiff.cpp)
+        if fresh and not _sibling_lost(None):
+            if m:
+                _lend_gave_back.add(what)
+            else:
+                _lend_setup_gave[lend.device] = now
+            lend.again(got[1], give_back=gen[0])
+        else:
+            lend.again(got[1])
+        gen[0] = _lend_losses[0]
+        got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
+        lend.learn(got[1])
+        got = _lend_refused_scratch(run, keep, lend, mem, got, last)
+    return got
 
 
 def _lent_slow_read(reqs, order, threads, handle, outs, nbytes, small, failed, stream, started):

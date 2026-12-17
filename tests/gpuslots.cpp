@@ -1020,6 +1020,23 @@ int main(){
             check(both.find("100 MiB free of the 56 MiB") == std::string::npos && both.find("100 MiB free of the 136 MiB they need together, 56 MiB of it") != std::string::npos,
                   "V6 the reason where the start alone has room but not beside the call's buffers names the combined need: \"" + both.substr(0, 150) + "...\"");
         }
+        // V7 (C1) the short second's rules (shortSecondRule): a lending call not yet asked for the give-back goes
+        // through, and is asked once (giveBackKinds); after that, a lending call asks the free memory once (ShortAsk),
+        // nvCOMP where it holds the start (startFits: a failed query, 0, counts as room); a call that lends nothing takes
+        // the host without asking (ShortHost); each codec on its own
+        {
+            Ctx here;
+            const bool want[3] = {true, false, false};
+            const int r0 = shortSecondRule(here, true, 0);
+            const std::string k1 = giveBackKinds(here, true, want);
+            const std::string k2 = giveBackKinds(here, true, want);
+            const int r1 = shortSecondRule(here, true, 0), rd = shortSecondRule(here, true, 1), rn = shortSecondRule(here, false, 0);
+            const bool fits = startFits(0, 56) && startFits(56, 56) && startFits(80, 56) && !startFits(40, 56);
+            check(r0 == ShortGoThrough && k1 == "zstd decompressor" && k2.empty() && r1 == ShortAsk && rd == ShortGoThrough && rn == ShortHost && fits,
+                  "V7 the short second: a lending call before the give-back " + std::to_string(r0) + " (0: through), the words \"" + k1 + "\" then \"" +
+                  k2 + "\", after it " + std::to_string(r1) + " (1: asks once), deflate's still " + std::to_string(rd) + ", a call lending nothing " +
+                  std::to_string(rn) + " (2: host); startFits " + (fits ? "right" : "WRONG"));
+        }
         // M4 dropDevice: the GPU buffers let go, the pinned ones, the stream and the events kept
         {
             Slot s;

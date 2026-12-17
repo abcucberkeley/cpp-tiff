@@ -267,6 +267,7 @@ for nth in (1, 2):
                                          f"{r5} MiB after the 5th read, {r20} MiB after the 20th, the data {'right' if right else 'wrong'}")
 
 # (vi) two GPUs: work set aside on GPU 0 holds up GPU 0 only
+two_gpus = cupy.cuda.runtime.getDeviceCount() >= 2
 if cupy.cuda.runtime.getDeviceCount() < 2:
     print('note  (vi) skipped: it needs two GPUs', flush=True)
 else:
@@ -417,6 +418,47 @@ else:
     with S:
         dt, m = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
     check(refused(m) and not any(t[2] for t in taken), f"(vii) a read right after: no block asked or lent ({taken}): {m[:80]}")
+    # (vii) the give-back's guard, with two GPUs: while that work is pending on GPU 0, eight threads' small reads on GPU 1
+    # whose new slots' setup is made to fail (CPPTIFF_GPU_TEST_FAIL=setupoom:0) make no give-back (the library says no
+    # words while any context has set-aside work) and release nothing kept on GPU 0; once the work there has ended, the
+    # same burst makes the give-back (once a second)
+    if two_gpus:
+        def still_lost():
+            # (the premise, after the burst: GPU 0's work still pending)
+            with S:
+                return refused(attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))[1])
+        backs = [0]
+        _cb = wr._Lend.caches_back
+        def counted(self):
+            backs[0] += 1
+            return _cb(self)
+        wr._Lend.caches_back = counted
+        def burst():
+            errs = []
+            def one(i):
+                with D1:
+                    o = cupy.empty(small.shape, small.dtype)
+                    try:
+                        cpptiff.read_tiff(ps, out=o)
+                    except Exception as e:
+                        errs.append(str(e)[:80])
+            th = [threading.Thread(target=one, args=(i,)) for i in range(8)]
+            [t.start() for t in th]
+            [t.join(60) for t in th]
+            return errs
+        kept0 = [k for k in wr._kept_after_lost_work]
+        lk0 = [e for e in wr._lend_kept if e[1] == 0]
+        os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'setupoom:0'
+        wr._lend_setup_gave.clear()
+        e1 = burst()
+        os.environ.pop('CPPTIFF_GPU_TEST_FAIL', None)
+        same = len(wr._kept_after_lost_work) == len(kept0) and all(a is b for a, b in zip(wr._kept_after_lost_work, kept0)) and \
+            [e for e in wr._lend_kept if e[1] == 0] == lk0
+        check(backs[0] == 0 and same and still_lost(),
+              f"(vii) while GPU 0's work is pending, GPU 1's setups short of memory make no give-back ({backs[0]}) and nothing kept on GPU 0 "
+              f"is released ({'unchanged' if same else 'CHANGED'}); {len(e1)} of 8 failed for their setup")
+        # (the test's own references to what was kept let go: they would hold the block)
+        del kept0, lk0
     spin_stream.synchronize()
     taken.clear()
     used0 = cupy.get_default_memory_pool().used_bytes()
@@ -428,6 +470,16 @@ else:
     check(m == '' and still == 0 and block[2] != 0 and back >= block[1],
           f"(vii) the first read that works there gives the kept block back: kept {still} time(s) after it, CuPy's pool's used "
           f"memory down by {back >> 20} MiB (the block {block[1] >> 20} MiB)")
+    if two_gpus:
+        backs[0] = 0
+        time.sleep(1.1)
+        wr._lend_setup_gave.clear()
+        os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'setupoom:0'
+        e2 = burst()
+        os.environ.pop('CPPTIFF_GPU_TEST_FAIL', None)
+        wr._Lend.caches_back = _cb
+        check(backs[0] >= 1, f"(vii) once GPU 0's work has ended, GPU 1's setups short of memory make the give-back ({backs[0]}; "
+                             f"{len(e2)} of 8 failed)")
     taken.clear()
     with S:
         dt2, m2 = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))

@@ -146,6 +146,12 @@ struct Ctx {
     // fails); and the need and free memory last seen short, for the reason given
     std::atomic<int64_t> nvShortUntil{0};
     std::atomic<uint64_t> nvShortNeed{0}, nvShortFree{0};
+    // Whether a caller that lends was asked to give its allocator's cache back to the device for nvCOMP's start here
+    // (giveBackWords), once a context for each: zstd's decompressor, deflate's, the compressor (see shortSecondRule)
+    std::atomic<bool> nvGiveBackAsked[3]{};
+    // When (steady-clock nanoseconds) a call here last asked its caller to give GPU memory back for its setup
+    // (setupGiveBack): at most once a second
+    std::atomic<int64_t> setupAskedAt{0};
 };
 
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
@@ -193,6 +199,31 @@ struct NvStartGuard {
 // they need together, S MiB of it for nvCOMP's first use there, ...); it is tried again once that much is free"). noteHostDecodeForMemory: said once a process on stderr when a read decodes its zstd or deflate strips (codecs)
 // on the CPU for that reason (nvcompNoted stays as it was: nvCOMP is there)
 void nvShortFor(Ctx &c, double seconds, uint64_t need, uint64_t freeB);
+// The words a call that lends gets, appended to noMemoryText's, when nvCOMP's start (kinds: "zstd decompressor", ...,
+// joined by " and ") is short of GPU memory in its context and a caller's cache could hold it (said once a context and
+// kind): "; nvCOMP's <kinds> has not started on this GPU, and its start takes memory from the GPU itself: a caller whose
+// allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)". The Python
+// wrapper matches "gives that back to the device and calls once more"
+std::string giveBackWords(const std::string &kinds);
+// Case b of a call short of GPU memory for nvCOMP's start: a call that lends (lending), no context with set-aside work,
+// and the give-back not yet asked in c for one of the kinds (0 zstd's decompressor, 1 deflate's, 2 the compressor) of
+// want: those kinds marked asked, and their names; empty when the call is not to ask
+std::string giveBackKinds(Ctx &c, bool lending, const bool want[3]);
+// What a call does about nvCOMP's start of codec k (0 zstd's decompressor, 1 deflate's, 2 the compressor), not started
+// in c, while the short second (nvShortNow) is on there: ShortGoThrough, a call that lends whose caller has not been
+// asked for the give-back for k in c, with no set-aside work in any context: as outside the short second (it gets the
+// words once); ShortAsk, any other call that lends: the free memory asked once, nvCOMP planned where it holds the start
+// (startFits: the call made again after a give-back), else the CPU route at once, with no room made, no ladder and no
+// sized error (so its caller does not run it once more); ShortHost, a call that lends nothing: the CPU route, the
+// driver not asked
+enum : int { ShortGoThrough = 0, ShortAsk = 1, ShortHost = 2 };
+int shortSecondRule(const Ctx &c, bool lending, int k);
+inline bool startFits(uint64_t freeB, uint64_t start){ return !freeB || freeB >= start; }
+// The setup's give-back (a call whose slot setup has no room, see setupWithRoom): for a caller that passed GPU memory
+// lent (GpuTiffScratch, keep or not) while no context has set-aside work, at most once a second a context, the words
+// appended to the setup's error: "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU
+// memory gives that back to the device and calls once more (asked at most once a second for this GPU)"; else empty
+std::string setupGiveBack(Ctx &c, bool scratch);
 bool nvShortNow(const Ctx &c);
 std::string nvStartShortWhy(uint64_t need, uint64_t start, uint64_t freeB);
 void noteHostDecodeForMemory(const std::string &why, const char* codecs);
@@ -552,11 +583,13 @@ void ckSetupHost(const Api* a, CUresult r, const char* what);
 // the call's own slots' GPU buffers (dropOwn) and the library's idle ones freed when no other call is under way, else,
 // once, a wait for the other calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still
 // has no room the call fails (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text (its pinned host
-// memory's, when that is what had no room: ckSetupHost). Other errors of setup are thrown as they are. what: "read" or
+// memory's, when that is what had no room: ckSetupHost), and for a caller that passed lent memory (scratch) the
+// setup's give-back words (setupGiveBack). Other errors of setup are thrown as they are. what: "read" or
 // "write"; several: a read of several files.
 template <typename Setup, typename Drop>
 void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &turn, double timeout, const char* what, bool several,
-                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory, bool &memChanged){
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory, bool &memChanged,
+                   bool scratch = false){
     try{ setup(); return; }
     catch(const NoGpuMemory&){}
     memChanged = true;
@@ -571,7 +604,9 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
     }
     catch(const NoGpuMemory &e){ pinned = e.host; turn.madeRoom(); }
     noMemory = true;
-    throw GpuFail(noMemoryText(&c, what, 0, pinned ? 0 : askFreeMemory(a, c), freedIdle, false, several, true, 0, pinned));
+    // (a caller that lends can give its allocator's cache back for the setup: setupGiveBack)
+    throw GpuFail(noMemoryText(&c, what, 0, pinned ? 0 : askFreeMemory(a, c), freedIdle, false, several, true, 0, pinned) +
+                  (pinned ? std::string() : setupGiveBack(c, scratch)));
 }
 
 // At a call's end (c current), once its GPU work has ended or its slots are set aside: the buffers it let go (dev,

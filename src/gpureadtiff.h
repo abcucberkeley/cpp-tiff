@@ -149,7 +149,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // short it decodes that codec's strips on the host (a zstd write compresses them there), said once a process on stderr
 // ("cpp-tiff: a GPU read decoded its zstd strips on the CPU, since GPU memory is too short for nvCOMP's start on this
 // GPU (...)") and in CPPTIFF_GPU_PROFILE's line; nvCOMP is not called, and, where the start alone has no room, for a
-// second the calls in that context do the same without asking the driver, then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
+// second the calls in that context do the same without asking the driver (a call passed lent memory asks it once, and
+// plans nvCOMP where its start now has room), then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
 // ("... its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP's start on this
 // GPU ... (CPPTIFF_GPU_STRICT)"). A call lent GPU memory (GpuTiffScratch, keep false) where the device has the start's
 // room but not the call's buffers beside it fails with the sized error instead, as its caller can lend it more. Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
@@ -276,6 +277,19 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 // 7. One block serves one call at a time. The layout inside it is the library's own and can change.
 // 8. Pinned host memory, streams and events stay the library's. nvCOMP's start on a GPU (see gpuReleaseTiffBuffers)
 //    needs its reserve free on the device, beside the block: no block can give it.
+// 9. A call with a GpuTiffScratch, keep or not, whose nvCOMP start in its context finds too little GPU memory, while no
+//    context of the process has a call's set-aside work, fails once for each codec and context with the sized error
+//    and these words after it: "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory
+//    from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and calls once more
+//    (asked once for this GPU)" ("deflate decompressor", "zstd compressor" for the others, joined by " and "). The
+//    caller is expected to give the GPU memory its allocator caches back to the device and call again; a call made
+//    again without that decodes those strips on the CPU (a write compresses them there), as every other call does.
+//    Where the device has the start's room but not the buffers of a call with keep false beside it, the sized error
+//    comes without those words: lending the call more is the answer. A call with a GpuTiffScratch (keep or not) whose slot setup (its
+//    streams and events, made at a slot's first use) finds no GPU memory, while no context has set-aside work, gets the
+//    setup's error with "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives
+//    that back to the device and calls once more (asked at most once a second for this GPU)" after it, at most once a
+//    second for each context.
 struct GpuTiffScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
