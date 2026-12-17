@@ -2751,7 +2751,8 @@ def test_lend_line():
     (3b); a write whose block the wrapper gave back to that allocator takes it without asking, and the count of such blocks
     (6b) is emptied by a refusal, also after the user emptied the cache behind it; PyTorch's cache asked with one call of
     unflattened statistics (6a). Kept blocks released (P12): by a call begun after the block was
-    kept, on a tensor, also one that failed short of memory, and not by one begun before or on interface-only memory."""
+    kept, on a tensor, also one that failed short of memory, and not by one begun before or on interface-only memory;
+    a tensor out kept after lost work let go the same way, one known only by its interface kept."""
     import json
     import subprocess
     code = r"""
@@ -3567,6 +3568,28 @@ res['run once more after lost work'] = {'paused': paused6, 'calls': k6.n['seen']
                                         'ok': paused6 and e6 == '' and len(k6.n['seen']) == 2 and k6.n['seen'][0][:2] == (0, False)
                                         and k6.n['seen'][1][:2] == (0, True) and 6 not in wr._lend_lost and used['torch'] == 0}
 wr._lend_lost.clear(); del wr._lend_kept[:]
+# 8c. (outs and data) the out of a call whose work may still run, a tensor, kept by the binding: entered for release
+# (allocator None: let go, not freed) and let go by a call begun after it that worked there; an out known only by its
+# interface stays kept
+reset(10 * NEED)
+m_out, m_cai = T(0), Cai()
+k8c = len(wr._kept_after_lost_work)
+lent('lost out', m_out, lost=True)
+lent('lost cai', m_cai, lost=True, nb=3 * MiB + 7)
+entered = [e for e in wr._lend_kept if e[3] is m_out and e[2] is None]
+gen = wr._lend_kept_gen[0]
+c = make_call('after out', 0.0)
+wr._lend_lost.pop(0, None)
+wr._lent_call(c, T(0), 'r', 64 * MiB, 0, [1], None, None, False, None, gen)
+res['outs released'] = {'entered': len(entered), 'out still kept': any(k is m_out for k in wr._kept_after_lost_work),
+                        'interface-only still kept': any(k is m_cai for k in wr._kept_after_lost_work),
+                        'ok': len(entered) == 1 and not any(k is m_out for k in wr._kept_after_lost_work)
+                        and any(k is m_cai for k in wr._kept_after_lost_work) and used['torch'] == 0}
+for h in kept_blocks():
+    free(h.m, h)
+wr._kept_after_lost_work.clear()
+del wr._lend_kept[:]
+wr._lend_lost.clear()
 # 9. who lends to memory known only by its interface
 reset(10 * NEED, 10 * NEED)
 devs = {'n': 0}
@@ -3787,6 +3810,77 @@ for how, lend0 in [(h, False) for h in want_outs] + [('interrupt-lost', True), (
     wr._lend_off = None
 wr.pybind11_read_tiff_gpu, wr.pybind11_write_tiff_gpu, wr._find_nvcomp = _rb, _wb, _nv
 res['outs kept'] = {'got': outs, 'ok': all(v[1] == want_outs[k.split(' ')[1]] for k, v in outs.items())}
+# 14d. (N3) an interrupt raised as a call whose error says its work may still run returns: lending paused on its GPU all
+# the same, on the slow path (a lent call), the inline small path (lend 1) and the inline path of memory that found no
+# allocator (lend -1)
+wr._lend_lost.clear(); del wr._lend_kept[:]
+n3 = {}
+reset(10 * NEED)
+try:
+    lent('n3 slow', T(), ends='interrupt', lost=True)
+except KeyboardInterrupt:
+    pass
+n3['slow'] = 0 in wr._lend_lost and wr._gpu_lost_work(0)
+wr._lend_lost.clear(); del wr._lend_kept[:]
+wr._kept_after_lost_work[:] = [h for h in wr._kept_after_lost_work if not isinstance(h, Held)]
+used['torch'] = 0
+# (R11: an interrupt with the outcome not known, the library entered: paused too, as cpp-zarr's wrapper does)
+try:
+    lent('n3 unknown', T(), ends='entered')
+except KeyboardInterrupt:
+    pass
+n3['unknown'] = wr._gpu_lost_work(0)
+wr._lend_lost.clear(); del wr._lend_kept[:]
+wr._kept_after_lost_work[:] = [h for h in wr._kept_after_lost_work if not isinstance(h, Held)]
+used['torch'] = 0
+for name, mk in (('small', CaiR), ('no allocator', Mem)):
+    wr.pybind11_read_tiff_gpu = binding('interrupt-lost')
+    try:
+        wr._read_gpu([(fname, [], mk())], 'C', 1, None)
+    except KeyboardInterrupt:
+        pass
+    wr.pybind11_read_tiff_gpu = _rb
+    n3[name] = 0 in wr._lend_lost
+    wr._lend_lost.clear(); del wr._lend_kept[:]
+    wr._kept_after_lost_work[:] = []
+    wr._in_gpu_calls.clear()
+# (R7 A, B: the same order as cpp-zarr's b1, an interrupt raised at the binding's call site once the library stored
+# "work may still run": _gpu_lost_work True after it; with CPPTIFF_GPU_LEND=0 too, and False once a call begun after it
+# on PyTorch memory works there)
+os.environ['CPPTIFF_GPU_LEND'] = '0'
+wr._lend_off = None
+wr.pybind11_read_tiff_gpu = binding('interrupt-lost')
+try:
+    wr._read_gpu([(fname, [], Mem())], 'C', 1, None)
+except KeyboardInterrupt:
+    pass
+wr.pybind11_read_tiff_gpu = _rb
+os.environ.pop('CPPTIFF_GPU_LEND')
+wr._lend_off = None
+n3['LEND=0 lost'] = wr._gpu_lost_work(0)
+wr._kept_after_lost_work[:] = []
+wr._in_gpu_calls.clear()
+reset(10 * NEED)
+lent('n3 after', T(), hold=0.0)
+n3['after a call that works'] = wr._gpu_lost_work(0)
+wr._lend_lost.clear(); del wr._lend_kept[:]
+used['torch'] = 0
+res['interrupt as a lost call returns'] = {'got': n3, 'ok': n3 == {'slow': True, 'unknown': True, 'small': True, 'no allocator': True, 'LEND=0 lost': True,
+                                                                     'after a call that works': False}}
+# 14e. (R12 I-5) the out of a call lost in another context (outcome item 3 False) stays kept for life: a later call in
+# the primary context that works lets go only the out of a call lost in the primary context
+i5o = {}
+for name, pl in (('lost elsewhere', False), ('lost in the primary context', True)):
+    reset(10 * NEED)
+    wr._lend_lost.clear(); del wr._lend_kept[:]
+    m5 = T()
+    lent('i5o lost', m5, hold=0.0, lost=True, primary=pl)
+    lent('i5o after', T(), hold=0.0, primary=True)
+    i5o[name] = any(h is m5 for h in wr._kept_after_lost_work)
+    wr._lend_lost.clear(); del wr._lend_kept[:]
+    wr._kept_after_lost_work[:] = [h for h in wr._kept_after_lost_work if not isinstance(h, Held) and h is not m5]
+    used['torch'] = 0
+res['out of a call lost in another context kept'] = {'got': i5o, 'ok': i5o == {'lost elsewhere': True, 'lost in the primary context': False}}
 # 14b. (M9) the registry entry made before the binding (the fail-safe keep): a binding that raises KeyboardInterrupt
 # before it stores an outcome, and the wrapper's handler (_gpu_call_ended) interrupted at once, as an interrupt raised
 # when its except block is entered: the out (or the data) is still held, in _in_gpu_calls, at each place that makes
@@ -5020,7 +5114,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         print(f"GPU writes checked{' (and from PyTorch tensors)' if torch is not None else ''}")
         # A read and a write whose GPU work outlasts CPPTIFF_GPU_TIMEOUT (1 ms, 64 MB of LZW; 64 MB of zstd from a
         # strided array, which is copied first): the error says that the work may still use the memory, and the arrays
-        # cpp-tiff made (gpu=True's, the write's copy) are kept for the life of the process
+        # cpp-tiff made (gpu=True's, the write's copy) are kept, the data too, until a later call on that GPU has worked
         big_a = (np.arange(8*2048*2048) % 3001).astype(np.uint16).reshape(8, 2048, 2048)
         big_p = os.path.join(tmp, "gpu_timeout.tif")
         cpptiff.write_tiff(big_p, big_a, 'lzw')
@@ -5040,6 +5134,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                 return [k for k in real_kept if not is_block(k)][i]
         kept = KeptView()
         n0 = len(kept)
+        timed_out = []
         # (the limit restored however the calls end)
         os.environ['CPPTIFF_GPU_TIMEOUT'] = '0.001'
         try:
@@ -5047,6 +5142,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                 cpptiff.read_tiff(big_p, gpu=True)
                 check(False, "GPU read with a timeout of 1 ms: did not fail")
             except RuntimeError as e:
+                timed_out.extend(kept[n0:])
                 check('its work may still write into out' in str(e) and len(kept) == n0 + 1 and isinstance(kept[-1], cupy.ndarray) and
                       isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
                       f"GPU read with a timeout of 1 ms keeps its array: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n0})")
@@ -5056,6 +5152,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                 cpptiff.write_tiff(os.path.join(tmp, "gw_timeout.tif"), g_big, 'zstd')
                 check(False, "GPU write with a timeout of 1 ms: did not fail")
             except RuntimeError as e:
+                timed_out.extend(kept[n1:])
                 check('its work may still read the data' in str(e) and len(kept) == n1 + 2 and kept[n1] is g_big and kept[n1 + 1] is not g_big and
                       isinstance(e, cpptiff.GpuError) and e.work_may_still_run and str(e).startswith('GPU: '),
                       f"GPU write with a timeout of 1 ms keeps the data and its copy: {type(e).__name__} {str(e)[:120]} (kept {len(kept) - n1})")
@@ -5075,8 +5172,14 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
             del os.environ['CPPTIFF_GPU_TIMEOUT']
         time.sleep(3)
         check(np.array_equal(cupy.asnumpy(cpptiff.read_tiff(big_p, gpu=True)), big_a), "GPU read after a timed-out read")
-        # What a GPU read or write keeps when it ends in an exception: the memory its GPU work may still use, for the life
-        # of the process, only when that work may still run. The interrupts are made deterministic by standing in for
+        # (that read worked on that GPU: the arrays kept for the timed-out calls before it are let go)
+        still = sum(1 for t in timed_out if any(k is t for k in real_kept))
+        check(len(timed_out) >= 3 and still == 0,
+              f"the arrays kept for the timed-out read and write ({len(timed_out)}) let go once a later read there worked: {still} still kept")
+        del timed_out
+        # What a GPU read or write keeps when it ends in an exception: the memory its GPU work may still use, until a later
+        # call on that GPU gets past that work (for the life of the process when the outcome is not known), only when that
+        # work may still run. The interrupts are made deterministic by standing in for
         # the binding (cpptiffwrappers' module global): the real binding runs, and a KeyboardInterrupt is raised as it
         # returns, which is where a Ctrl-C that came while the call ran (the GIL released) is raised, at the first
         # bytecode after it; in place of its RuntimeError when the call failed, as one that comes in the wrapper's

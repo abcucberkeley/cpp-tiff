@@ -152,7 +152,9 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     and do not reuse it. Failures of the GPU path itself (these, no GPU, CUDA and
     nvCOMP errors, and others: see GpuError) raise cpptiff.GpuError, whose
     work_may_still_run says whether out may still be written. cpp-tiff keeps a reference to such outs itself (gpu=True's
-    too, and the GPU memory it lent the read), for the life of the process, and also when a KeyboardInterrupt or SystemExit comes as the read runs or
+    too, and the GPU memory it lent the read), until a GPU read or write on that GPU begun after it, run in that GPU's
+    primary CUDA context (PyTorch's, CuPy's), has got past that work, when the read ran there too (it worked, or failed for want of GPU memory; outs of a read lost in another context, and outs known only by their __cuda_array_interface__: for the life of
+    the process), and also when a KeyboardInterrupt or SystemExit comes as the read runs or
     returns, unless the read had worked, or failed without saying so, by then. That work runs on cpp-tiff's own streams
     (the read queues nothing on stream but an event, and for a file read on the
     CPU instead, its copy, which the read waits for with no limit). Until it ends, GPU reads
@@ -238,7 +240,8 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     as for read_tiff; later GPU calls on that GPU then fail at once until that work ends)
     means that its GPU work may still read the data: keep it
     alive and unchanged (cpp-tiff keeps a reference to it, to a copy it made
-    of it and to the GPU memory it lent the write, for the life of the process, and also when a KeyboardInterrupt or
+    of it and to the GPU memory it lent the write, until a GPU read or write on that GPU begun after it, run in that
+    GPU's primary CUDA context (PyTorch's, CuPy's), has got past that work, when the write ran there too (else for the life of the process), as for read_tiff, and also when a KeyboardInterrupt or
     SystemExit comes as the write runs or returns, unless the write had worked,
     or failed without saying so, by then). Failures of the GPU path itself raise cpptiff.GpuError (see
     read_tiff; a __cuda_array_interface__ naming a stream that is not None or a
@@ -803,8 +806,8 @@ _lend_torch_native = []
 _lend_off = None
 # (the bytes of an element by NumPy type string)
 _ITEMSIZE = {}
-# The blocks kept after lost work, for their release (see _lend_release): [generation, device, allocator, what holds it],
-# and the generation of the last one kept
+# The blocks kept after lost work, and the outs and data of PyTorch and CuPy kept then (allocator None), for their
+# release (see _lend_release): [generation, device, allocator, what holds it], and the generation of the last one kept
 _lend_kept = []
 _lend_kept_gen = [0]
 # (the types of memory known only by its interface whose calls found no allocator to lend, PyTorch and CuPy not
@@ -914,6 +917,27 @@ def _lend_worked(mem, device, started, primary=False):
         _lend_release(device, started)
 
 
+def _lend_kept_memory(keep, primary=False):
+    # The outs or data (and the wrapper's copies) of a call whose error says its work may still run, kept by the binding:
+    # those of PyTorch or CuPy entered for release as the blocks are (_lend_worked), let go rather than freed, when the
+    # lost call ran in its device's primary context (primary: _ran_primary of its outcome), the only context whose
+    # set-aside work a later primary-context call's passage proves ended; memory of a call lost in another context, and
+    # memory known only by its interface, stay kept for the life of the process (never raises)
+    if not primary:
+        return
+    try:
+        for obj in keep:
+            if type(obj).__module__.split('.')[0] not in ('torch', 'cupy') or not any(k is obj for k in _kept_after_lost_work):
+                continue
+            d = _lend_device(obj)
+            if d is None:
+                continue
+            _lend_kept_gen[0] += 1
+            _lend_kept.append((_lend_kept_gen[0], d, None, obj))
+    except Exception:
+        pass
+
+
 def _kept_forget(obj):
     # One entry of obj taken out of _kept_after_lost_work, the last, if there is one: the search and the deletion under
     # one lock, so that two threads cannot delete the same index or one another's entry
@@ -925,13 +949,15 @@ def _kept_forget(obj):
 
 
 def _lend_release(device, started):
-    # The blocks kept on device up to generation started, back to their allocators (never raises)
+    # The blocks kept on device up to generation started, back to their allocators, and the outs and data kept there up
+    # to it let go (allocator None) (never raises)
     for entry in [e for e in _lend_kept if e[1] == device and e[0] <= started]:
         try:
             _lend_kept.remove(entry)
             held = entry[3]
             _kept_forget(held)
-            _lend_free(entry[2], held)
+            if entry[2] is not None:
+                _lend_free(entry[2], held)
         except Exception:
             pass
 _lend_cupy_streams = {}
@@ -1910,6 +1936,7 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
     # here as a new RuntimeError of its text, after the run once more with what the allocators refused and lent.
     last = [None]
     lend = None
+    settled = False
     # (the count of losses before the binding call whose words a give-back answers, see again; for a small call that
     # failed inline, taken here, after that call returned: a loss on another GPU in the few bytecodes between its return
     # and this count is missed, the same known limit as a pause recorded after the binding returns; a loss on its own GPU
@@ -1940,17 +1967,33 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
             got = _lend_give_back(run, keep, lend, mem, got, last, started, gen)
             if got[0] and lend.mode >= 0:
                 note = lend.note()
-        d = lend.device if lend.device is not None else _lend_device(mem)
+        settled = True
         if got[0]:
-            if _work_may_run(got[0]) and d is not None:
-                _lend_lose(d)
+            if _work_may_run(got[0]):
+                if lend.device is not None:
+                    _lend_lose(lend.device)
+                else:
+                    _lend_lose_mem(mem)
+                _lend_kept_memory(keep, _ran_primary(last[0]))
             raise RuntimeError(got[0] + note)
         if _lend_lost or _lend_kept:
-            _lend_worked(mem, d, started, _ran_primary(last[0]))
+            # (_lend_worked looks the device up only when it needs it)
+            _lend_worked(mem, lend.device, started, _ran_primary(last[0]))
     finally:
         if lend is not None:
             try:
-                lend.give(_outcome_lost(last[0]), _outcome_said(last[0]), _ran_primary(last[0]))
+                said = _outcome_said(last[0])
+                if not settled and _outcome_lost(last[0]):
+                    # (an interrupt raised as a call whose error says its work may still run returned, or as its outcome was
+                    # not known yet: lending paused there all the same, as cpp-zarr's wrapper does; the outs or data entered
+                    # for release only where the library said so)
+                    if lend.device is not None:
+                        _lend_lose(lend.device)
+                    else:
+                        _lend_lose_mem(mem)
+                    if said:
+                        _lend_kept_memory(keep, _ran_primary(last[0]))
+                lend.give(_outcome_lost(last[0]), said, _ran_primary(last[0]))
             finally:
                 lend.leave()
 
@@ -2100,7 +2143,7 @@ def gpu_release_buffers():
     "its work may still write into out" or "its work may still read the data") are not freed but used again once that
     work ends; while it runs, this leaves that GPU's buffers as they are and frees those of the other GPUs. A GPU call
     that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
-    makes) stay allocated for the life of the process. Reads and writes short of GPU memory free the library's idle
+    makes) stay allocated until a GPU call on that GPU gets past that work (see read_tiff). Reads and writes short of GPU memory free the library's idle
     buffers themselves (when no other GPU read or write is under way on that GPU) before they work in smaller parts or fail."""
     pybind11_gpu_release_buffers()
 
@@ -2205,7 +2248,8 @@ def _read_gpu(requests, order, num_threads, stream):
     for i, ((file_name, z_range, _), out) in enumerate(zip(requests, outs)):
         ptr, typestr, shape, _, _ = arrs[i] if arrs[i] is not None else _cuda_array(out)
         reqs.append((file_name, list(z_range or []), ptr, typestr, list(shape)))
-    # (the read's GPU work may still write into the outs after an error that says so: kept for the life of the process,
+    # (the read's GPU work may still write into the outs after an error that says so: kept until a later call on that GPU
+    # gets past that work (_lend_kept_memory), for the life of the process when an interrupt skips that,
     # so that no pool hands their memory on, the arrays made here for gpu=True included. Held in _in_gpu_calls from
     # before the call; the binding keeps them or not and removes the entry as it returns or raises: see _gpu_call_ended.
     # Everything that raises before the library runs is done first)
@@ -2221,6 +2265,8 @@ def _read_gpu(requests, order, num_threads, stream):
     nbytes, small, failed, started = 0, None, None, None
     if off:
         lend = -1
+        if _lend_kept or _lend_lost:
+            started = _lend_kept_gen[0]
     else:
         if len(reqs) == 1:
             nbytes = math.prod(shape) * (_ITEMSIZE.get(typestr) or _itemsize(typestr))
@@ -2240,6 +2286,19 @@ def _read_gpu(requests, order, num_threads, stream):
             pybind11_read_tiff_gpu(reqs, order, threads, handle, (outcome, outs, _kept_after_lost_work, _in_gpu_calls), lend)
         except BaseException as e:
             _gpu_call_ended(e, outcome, outs)
+            if outcome[0] is False:
+                # (the library entered and its outcome not known: lending paused there, as for lost work)
+                _lend_lose_mem(outs[0])
+            if type(outcome[0]) is str and (lend == -1 or not isinstance(e, RuntimeError)):
+                # (the outs or data kept after an error that says work may still run, for their release, and lending
+                # paused on its GPU, also when an interrupt is raised as the call returns; a call that failed for want of
+                # GPU memory got past the library's check of set-aside work, as one that worked)
+                if _work_may_run(outcome[0]):
+                    # (lending paused on its GPU, as on the slow path; with CPPTIFF_GPU_LEND=0 too, for _gpu_lost_work)
+                    _lend_lose_mem(outs[0])
+                    _lend_kept_memory(outs, outcome[3] is True)
+                elif (_lend_kept or _lend_lost) and _NO_MEMORY.match(outcome[0]):
+                    _lend_worked(outs[0], None, started, outcome[3] is True)
             if lend == 1 and isinstance(e, RuntimeError) and type(outcome[0]) is str:
                 # (a small call's own error from the library: the slow path's, for its run once more)
                 failed = (outcome[0], outcome[1], outcome[2])
@@ -2253,6 +2312,8 @@ def _read_gpu(requests, order, num_threads, stream):
                     _lend_grew(small, outcome[1])
                 if _lend_lost or _lend_kept:
                     _lend_worked(outs[0], None, started, outcome[3] is True)
+            elif _lend_kept or _lend_lost:
+                _lend_worked(outs[0], None, started, outcome[3] is True)
             return outs
     try:
         _lent_slow_read(reqs, order, threads, handle, outs, nbytes, small, failed, stream, started)
@@ -2386,7 +2447,8 @@ class GpuError(RuntimeError):
     'GPU: '.
     work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work may
     still write into out" or "its work may still read the data"): that work may still write into out (a read) or read
-    the data (a write), which cpptiff then keeps alive for the life of the process; a caller must not reuse that out or
+    the data (a write), which cpptiff then keeps alive until GPU calls on that GPU get past that work (see read_tiff); a
+    caller must not reuse that out or
     change that data, so that a retry on the CPU needs a new output. False otherwise."""
 
     def __init__(self, message):
@@ -2586,7 +2648,8 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         y, x = (shape[-3], shape[-2]) if rgb else (shape[-2], shape[-1])
         z = shape[0] if (rgb and ndims == 4) or (not rgb and ndims == 3) else 1
     # (the write's GPU work may still read the data after an error that says so: the data given and any copy made of it
-    # here kept for the life of the process, so that no pool hands their memory on, and the GPU memory lent to it; held as
+    # here kept until a later call on that GPU gets past that work (as a read's outs), so that no pool hands their memory
+    # on meanwhile, and the GPU memory lent to it; held as
     # a read's outs are, see _read_gpu. GPU memory is lent for the data the write takes, after the copy and its wait)
     threads = _threads(num_threads)
     keep = [given] if data is given else [given, data]
@@ -2597,6 +2660,8 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
     nbytes, small, failed, started = 0, None, None, None
     if off:
         lend = -1
+        if _lend_kept or _lend_lost:
+            started = _lend_kept_gen[0]
     else:
         nbytes = x * y * z * spp * (_ITEMSIZE.get(typestr) or _itemsize(typestr))
         small = ('w', type(data), nbytes.bit_length())
@@ -2613,6 +2678,18 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
                                     (outcome, keep, _kept_after_lost_work, _in_gpu_calls), lend)
         except BaseException as e:
             _gpu_call_ended(e, outcome, keep)
+            if outcome[0] is False:
+                # (the library entered and its outcome not known: lending paused there, as for lost work)
+                _lend_lose_mem(data)
+            if type(outcome[0]) is str and (lend == -1 or not isinstance(e, RuntimeError)):
+                # (the outs or data kept after an error that says work may still run, for their release, and lending
+                # paused on its GPU, also when an interrupt is raised as the call returns; a call that failed for want of
+                # GPU memory got past the library's check of set-aside work, as one that worked)
+                if _work_may_run(outcome[0]):
+                    _lend_lose_mem(data)
+                    _lend_kept_memory(keep, outcome[3] is True)
+                elif (_lend_kept or _lend_lost) and _NO_MEMORY.match(outcome[0]):
+                    _lend_worked(data, None, started, outcome[3] is True)
             if lend == 1 and isinstance(e, RuntimeError) and type(outcome[0]) is str:
                 failed = (outcome[0], outcome[1], outcome[2])
             else:
@@ -2625,6 +2702,8 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
                     _lend_grew(small, outcome[1])
                 if _lend_lost or _lend_kept:
                     _lend_worked(data, None, started, outcome[3] is True)
+            elif _lend_kept or _lend_lost:
+                _lend_worked(data, None, started, outcome[3] is True)
             return
 
     def recheck():
