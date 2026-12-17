@@ -794,8 +794,13 @@ int main(int argc, char** argv){
             }
             if(!launchHost) note("C7 not run: the driver has no cuLaunchHostFunc");
             else{
-                CUstream s2 = nullptr;
+                CUstream s2 = nullptr, s3 = nullptr;
                 ck(A->cuStreamCreate(&s2, 1), "cuStreamCreate");
+                // (the test's own reads on s3, a non-blocking stream of their own, and its outputs cleared before a call is
+                // held: work on the legacy default stream can wait while another stream holds kernels that cannot start,
+                // as the held calls' slot streams do, and the scene would then not form; cpp-zarr's gate test lost its
+                // scene so in 2 of 144 runs)
+                ck(A->cuStreamCreate(&s3, 1), "cuStreamCreate");
                 // (a host function in s2's order that returns once its flag is set, or after 30 s, noting that it gave up, so
                 // that a read that waits for the held call fails the timing instead of hanging: the stream's work after it waits)
                 struct Gate { std::atomic<bool> open{false}, gaveUp{false}; };
@@ -816,6 +821,7 @@ int main(int argc, char** argv){
                     gpuReleaseTiffBuffers();
                     // (the context's first two slots warmed by a 32 MiB read, held on s2 while the next two are warmed by
                     // the 512 MiB LZW read at ease, in parts of 256 MiB decoded)
+                    blank(out1, Z*slice);
                     Gate gx;
                     std::atomic<bool> xIn{false};
                     std::string ex;
@@ -827,13 +833,16 @@ int main(int argc, char** argv){
                     });
                     while(!xIn.load()) std::this_thread::yield();
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    const uint8_t w0 = read(pL, out1, Z);
+                    err.clear();
+                    const uint8_t w0 = gpuReadTiff({GpuTiffRead{pL, {}, (void*)(uintptr_t)out1}}, false, (void*)s3, 8, err);
                     gx.open = true;
                     x.join();
                     lastLine();
                     setenv("CPPTIFF_GPU_PART_MAX_MB", "448", 1);
                     std::vector<CUdeviceptr> blocks = fillTo(8*MiB);
-                    // (the other call: held on s2 until releaseAt after the main read began)
+                    // (the other call: held on s2 until releaseAt after the main read began; the outputs cleared first)
+                    blank(out1, bytes);
+                    blank(out2, bytes);
                     Gate g2;
                     std::atomic<bool> t2In{false};
                     std::string e2;
@@ -849,12 +858,10 @@ int main(int argc, char** argv){
                     });
                     while(!t2In.load()) std::this_thread::yield();
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));   // (it has taken its slots)
-                    blank(out1, bytes);
-                    blank(out2, bytes);
                     tStart = std::chrono::steady_clock::now();
                     std::thread opener([&](){ std::this_thread::sleep_for(std::chrono::duration<double>(releaseAt)); g2.open = true; });
                     err.clear();
-                    r = gpuReadTiff({GpuTiffRead{pU, {}, (void*)(uintptr_t)out1}, GpuTiffRead{pH, {}, (void*)(uintptr_t)out2}}, false, nullptr, 8, err);
+                    r = gpuReadTiff({GpuTiffRead{pU, {}, (void*)(uintptr_t)out1}, GpuTiffRead{pH, {}, (void*)(uintptr_t)out2}}, false, (void*)s3, 8, err);
                     const double dt = since(tStart);
                     opener.join();
                     t2.join();
