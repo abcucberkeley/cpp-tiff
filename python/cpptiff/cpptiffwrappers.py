@@ -531,9 +531,27 @@ def _library_key(a):
     return None
 
 
+_gpu_cuda = []
+
+
+def _gpu_driver():
+    # The NVIDIA driver's library (libcuda.so.1), for the wrapper's own lookups of memory known only by its
+    # __cuda_array_interface__, loaded once a process; None when it cannot be (no driver, or a system that names it
+    # otherwise), and then not tried again: each ctypes.CDLL that fails leaves a class it made in a reference cycle,
+    # garbage for the collector at every such call (cpp-zarr's 686111f)
+    if not _gpu_cuda:
+        import ctypes
+        try:
+            lib = ctypes.CDLL('libcuda.so.1')
+        except OSError:
+            lib = None
+        _gpu_cuda.append(lib)
+    return _gpu_cuda[0]
+
+
 def _device_of(a):
     # The CUDA device of GPU memory a: a PyTorch tensor's or a CuPy array's, else the device its pointer is on (asked of
-    # CuPy, or without CuPy of the driver: cuPointerGetAttribute)
+    # CuPy, or without CuPy of the driver: cuPointerGetAttribute; GpuError when neither can say)
     key = _library_key(a)
     if key is not None:
         return key[1]
@@ -545,9 +563,13 @@ def _device_of(a):
     if cupy is not None:
         return cupy.cuda.runtime.pointerGetAttributes(ptr).device
     import ctypes
+    lib = _gpu_driver()
+    if lib is None:
+        raise GpuError(f"{_GPU_ERROR_PREFIX}the GPU of memory known only by its __cuda_array_interface__ could not be found (the "
+                       "NVIDIA driver's library, libcuda.so.1, could not be loaded)")
     ordinal = ctypes.c_int(-1)
     # (CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, 9)
-    if ctypes.CDLL('libcuda.so.1').cuPointerGetAttribute(ctypes.byref(ordinal), 9, ctypes.c_uint64(ptr)) != 0:
+    if lib.cuPointerGetAttribute(ctypes.byref(ordinal), 9, ctypes.c_uint64(ptr)) != 0:
         raise GpuError(f"{_GPU_ERROR_PREFIX}the GPU of memory known only by its __cuda_array_interface__ could not be found")
     return ordinal.value
 

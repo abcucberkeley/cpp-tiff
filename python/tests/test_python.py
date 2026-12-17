@@ -1491,6 +1491,62 @@ print(json.dumps(res))
     print(f"{label} ({notes})  {'OK' if len(_failures) == before else 'FAIL'}")
 
 
+def test_gpu_driver_once():
+    """Without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
+    with none, and CuPy not importable): the device of memory known only by its __cuda_array_interface__, asked 200
+    times with the collector off, is a GpuError each time and leaves nothing for the collector (each ctypes.CDLL that
+    fails leaves a class it made in a reference cycle: the driver is tried once a process, here by a first call before
+    the count). No GPU, driver or CuPy is needed."""
+    import ctypes
+    import gc
+    wr = cpptiffwrappers
+
+    class Cai:
+        __cuda_array_interface__ = {'shape': (2, 3, 4), 'typestr': '<u2', 'data': (1 << 40, False), 'version': 3, 'strides': None}
+
+    cdll0 = ctypes.CDLL.__init__
+
+    def no_driver(self, name, *a, **k):
+        cdll0(self, 'libcuda_not_here.so.1' if name == 'libcuda.so.1' else name, *a, **k)
+
+    def one():
+        try:
+            wr._device_of(Cai())
+            return 'no error'
+        except cpptiff.GpuError as e:
+            return 'GpuError' if not e.work_may_still_run and "libcuda.so.1, could not be loaded" in str(e) else f'GpuError: {e}'
+        except Exception as e:
+            return f'{type(e).__name__}: {e}'[:120]
+    cached = getattr(wr, '_gpu_cuda', None)
+    saved = list(cached) if cached is not None else None
+    had_cupy = 'cupy' in sys.modules
+    was_cupy = sys.modules.get('cupy')
+    if cached is not None:
+        cached.clear()
+    sys.modules['cupy'] = None
+    ctypes.CDLL.__init__ = no_driver
+    got, unreachable = [], None
+    try:
+        gc.collect()
+        got.append(one())
+        gc.collect()
+        gc.disable()
+        got += [one() for _ in range(199)]
+        unreachable = gc.collect()
+    finally:
+        gc.enable()
+        ctypes.CDLL.__init__ = cdll0
+        if had_cupy:
+            sys.modules['cupy'] = was_cupy
+        else:
+            del sys.modules['cupy']
+        if cached is not None:
+            cached[:] = saved
+    kinds = sorted(set(got))
+    check(len(got) == 200 and kinds == ['GpuError'] and unreachable == 0,
+          f"no driver: the device of interface-only memory 200 times: {kinds[:3]}, {unreachable} objects for the collector")
+
+
 def main():
     rng = np.random.default_rng(1234567)
     tmp = tempfile.mkdtemp()
@@ -2044,6 +2100,7 @@ def main():
     # ranges and single slices, as new CuPy arrays (gpu=True) and into CuPy arrays
     # and PyTorch CUDA tensors (out=), in a batch, ImageJ stacks in both byte
     # orders and planar color; outs of the wrong type or shape refused
+    test_gpu_driver_once()
     gpu_ok, gpu_why = cpptiff.gpu_available()
     try:
         import cupy
