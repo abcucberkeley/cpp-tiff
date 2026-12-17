@@ -1130,7 +1130,8 @@ int main(){
             check(r == want, "M7 noMemoryText of a read that freed: \"" + r + "\"");
             check(busyT.find("cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees them "
                              "between calls); free GPU memory") != std::string::npos &&
-                  lostT.find("cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run; free") != std::string::npos &&
+                  lostT.find("cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run; GPU memory that "
+                             "PyTorch or CuPy cache on this GPU cannot be given back until that work ends") != std::string::npos &&
                   notSmallest.find("(57 MiB more needed, 17 MiB free): ") != std::string::npos && several == want + ", or read fewer files at a time" &&
                   w.rfind("Not enough GPU memory for this write (57 MiB more needed, 17 MiB free, for its smallest part): ", 0) == 0 &&
                   w.find(", or write on the CPU from a copy of the data in host memory") == w.size() - std::strlen(", or write on the CPU from a copy of the data in host memory") &&
@@ -1368,7 +1369,8 @@ int main(){
                   std::to_string(freed.size()) + " frees)");
             // L5, L6: work set aside in A holds up A only (a slot of A set aside whose stream stays busy, buffers in both)
             bool l5 = false, l6 = false;
-            std::string eA, tB1, tB2;
+            std::string eA, tB1, tB2, tA1, tBmid, tBd1, tBd2;
+            bool dStale = false;
             size_t n1 = 0, n2 = 0;
             if(ok){
                 for(Ctx* c : {A, B}){
@@ -1397,6 +1399,8 @@ int main(){
                 l5 = eA == gpuText(lostWorkText) && b2 == B && C && C != A && C != B && setAsideIn(*A) && !setAsideIn(*B) && !freesNow(*A) && freesNow(*B);
                 // (L7: the error of a call short of memory in B leaves out torch.cuda.empty_cache(), which would wait for A)
                 tB1 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                // (L7: a call short of memory in A itself, whose work is still pending: the advice for its own context)
+                tA1 = noMemoryText(A, "read", 57 << 20, 17 << 20, false, true, false);
                 // L6 releaseBuffers: B's buffers freed with B current and its free memory forgotten, nothing of A's
                 freed.clear();
                 releaseBuffers(&x);
@@ -1410,6 +1414,8 @@ int main(){
                                   freeMemoryKnown(*B) == 0 && freeMemoryKnown(*A) == (uint64_t)1 << 30;
                 // (once A's work has ended: its slot back to use, and its buffers freed like any other's)
                 sa.stream = streamAnswering(0);
+                // (L7: the error asks A whether its work has ended, before anything else looks at A)
+                tBmid = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
                 freed.clear();
                 releaseBuffers(&x);
                 n2 = freed.size();
@@ -1421,6 +1427,23 @@ int main(){
                 current = nullptr;
                 l6 = part && a2 == A && !sa.lost && !sa.dead && !setAsideIn(*A) && ofA2 == 2 && n2 == 2 && !sa.comp && freeMemoryKnown(*A) == 0;
                 tB2 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                // (L7: a context D with a slot set aside whose work is pending, then D destroyed (its sentinel another
+                // allocation's): it counts until then, and not after, and is marked stale)
+                current = (CUcontext)(uintptr_t)0xD1;
+                Ctx* D = nullptr;
+                try{ D = &context(&x, current); } catch(const Fail&){}
+                current = nullptr;
+                if(D){
+                    D->slots.emplace_back(new Slot());
+                    Slot &sd = *D->slots.back();
+                    sd.stream = streamAnswering(600);
+                    sd.busy = true;
+                    setAside(&x, *D, sd);
+                    tBd1 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                    D->sentinelId ^= 1;
+                    tBd2 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                    dStale = D->stale;
+                }
             }
             check(l5, "L5 work set aside in A: a call in A fails at once with the lost-work error, calls in B and in a context set up now go on (\"" + eA + "\")");
             check(l6, "L6 releaseBuffers beside work set aside in A: B's buffers freed, B current, nothing of A's (" + std::to_string(n1) +
@@ -1431,6 +1454,20 @@ int main(){
                   tB2.find("until torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back") != std::string::npos,
                   "L7 while work is set aside in A, the error of a call short of memory in B leaves out torch.cuda.empty_cache() (it frees every "
                   "GPU's cache, A's too, and waits for it); once A's work has ended it is advised again");
+            const std::string advised = "until torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back";
+            check(tBmid.find(advised) != std::string::npos,
+                  "L7 once A's work has ended, the next error of a call in B advises torch.cuda.empty_cache() again, asking A itself (before any "
+                  "call or release looks at A): \"" + tBmid.substr(tBmid.find("): ") + 3, 120) + "\"");
+            check(tBd1.find(advised) == std::string::npos && tBd2.find(advised) != std::string::npos && dStale,
+                  "L7 a context D with work set aside counts while it is pending, and not once D is destroyed (marked stale: " +
+                  std::string(dStale ? "yes" : "NO") + ")");
+            const std::string ownAdvice = "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free "
+                                          "there waits for it)";
+            check(tA1.find("another GPU's") == std::string::npos && tA1.find("another CUDA context's") == std::string::npos &&
+                  tA1.find("gives it back") == std::string::npos && tA1.find("MATLAB") == std::string::npos &&
+                  tA1.size() >= ownAdvice.size() && tA1.compare(tA1.size() - ownAdvice.size(), ownAdvice.size(), ownAdvice) == 0,
+                  "L7 a call short of memory in A while A's own work is pending is told that PyTorch's and CuPy's caches on this GPU cannot be "
+                  "given back until that work ends: \"" + tA1.substr(tA1.find("): ") + 3, 160) + "\"");
         }
         check(callsInFlightCount() == p0, "X the process's count back to where it was");
     }

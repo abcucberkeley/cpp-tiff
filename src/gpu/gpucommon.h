@@ -78,6 +78,9 @@ struct WriteSlot {
 // The kernels and reusable buffers of one CUDA context
 struct Ctx {
     CUcontext ctx = nullptr;
+    // (the driver's functions it was set up with: for asking it later whether its set-aside work has ended, see
+    // setAsideAnywhere)
+    const Api* api = nullptr;
     // A small allocation and its buffer ID: once the context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or
     // destroyed, the allocation is gone or another's, and the kernels and buffers here with it (see context)
     CUdeviceptr sentinel = 0;
@@ -256,6 +259,11 @@ bool lostWorkPendingLocked(const Api* a, Ctx &c);
 // Whether a slot of c is set aside (its work may still run): one atomic load, a hint unless made under c's lock. And
 // the GPU reads and writes under way in the process.
 bool setAsideIn(const Ctx &c);
+// Whether the work of a slot set aside may still run in any context of the process: each context with a slot set aside
+// is asked (under the contexts' lock and then its own, with it current), its slots whose work has ended go back to use,
+// and a context found destroyed or reset is marked stale and no longer counts. A process with none set aside looks at
+// each context's count only. Must not be called holding a context's lock.
+bool setAsideAnywhere();
 int callsInFlightCount();
 
 // A GPU read or write under way: counted in the process from its start (releaseBuffers' test), and in its context from

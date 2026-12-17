@@ -140,6 +140,7 @@ Ctx& context(const Api* a, CUcontext c){
         break;
     }
     std::unique_ptr<Ctx> x(new Ctx());
+    x->api = a;
     x->ctx = c;
     // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
     {
@@ -370,6 +371,37 @@ const char* const lostWorkText = "the GPU is still running the work of an earlie
                                  "cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)";
 
 bool setAsideIn(const Ctx &c){ return c.lostCount.load() > 0; }
+
+bool setAsideAnywhere(){
+    std::lock_guard<std::mutex> g(ctxMutex);
+    for(auto &x : ctxs){
+        if(x->stale || x->lostCount.load() <= 0) continue;
+        const Api* a = x->api;
+        if(!a) return true;
+        // (a sentinel that is gone or another allocation's is a context destroyed or reset, whose work went with it: looked
+        // at before the context is made current, which a destroyed one must never be; then its streams asked with it
+        // current, a push that fails taken the same way)
+        if(!stillValid(a, *x)){
+            markStale(*x);
+            continue;
+        }
+        // (pushed here, not by CtxScope, to see why a push failed: only an invalid or destroyed context (201, 709) is
+        // stale; another failure leaves the context as it is, its set-aside work counted as still pending)
+        const int pr = (int)a->cuCtxPushCurrent(x->ctx);
+        if(pr){
+            if(pr == 201 /* CUDA_ERROR_INVALID_CONTEXT */ || pr == 709 /* CUDA_ERROR_CONTEXT_IS_DESTROYED */) markStale(*x);
+            else return true;
+            continue;
+        }
+        bool lost = false;
+        try{ lost = lostWorkIn(a, *x); }
+        catch(...){ CUcontext was = nullptr; a->cuCtxPopCurrent(&was); throw; }
+        CUcontext was = nullptr;
+        a->cuCtxPopCurrent(&was);
+        if(lost) return true;
+    }
+    return false;
+}
 int callsInFlightCount(){ return callsInFlight.load(); }
 bool freesNow(const Ctx &c){ return !setAsideIn(c) && c.callsInFlight.load() - c.callsWaiting.load() <= 1; }
 bool othersUnderWay(const Ctx &c){ return c.callsInFlight.load() - c.callsWaiting.load() > 1; }
@@ -827,21 +859,22 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
                            : (need <= freeB ? needMiB+" MiB needed"+startPart+"; the driver reported "+freeMiB+" MiB free but could not allocate it"
                                             : needMiB+" MiB more needed"+startPart+", "+freeMiB+" MiB free")+
                              (smallest ? ", for its smallest part" : ""))+"): ";
+    // (the contexts with set-aside work asked first whether it has ended: see setAsideAnywhere)
+    const bool setAsideSomewhere = setAsideAnywhere();
+    const bool setAsideHere = c && setAsideIn(*c);
     t += freed ? "cpp-tiff freed its own kept GPU buffers first"
-       : c && setAsideIn(*c) ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
+       : setAsideHere ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
        : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
          "them between calls)";
     // (torch.cuda.empty_cache() frees every GPU's cache, a stuck GPU's too, and so waits for its work, which may never
     // end: not advised while work is set aside in any context of the process)
-    bool setAsideSomewhere = false;
-    {
-        std::lock_guard<std::mutex> g(ctxMutex);
-        for(const auto &x : ctxs) if(!x->stale && setAsideIn(*x)) setAsideSomewhere = true;
-    }
-    t += setAsideSomewhere
+    t += setAsideHere
+         ? "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there waits for "
+           "it)"
+         : setAsideSomewhere
          ? "; free GPU memory that other code holds: memory cached by CuPy counts as used until "
            "cupy.get_default_memory_pool().free_all_blocks(), made with this GPU current, gives it back (PyTorch's cache cannot "
-           "be given back while another GPU's work is stuck: torch.cuda.empty_cache() would wait for it) (in MATLAB, clear "
+           "be given back while another CUDA context's work is stuck: torch.cuda.empty_cache() would wait for it) (in MATLAB, clear "
            "gpuArrays that are no longer needed)"
          : "; free GPU memory that other code holds: memory cached by PyTorch or CuPy counts as used until torch.cuda.empty_cache() or "
            "cupy.get_default_memory_pool().free_all_blocks() gives it back (in MATLAB, clear gpuArrays that are no longer needed)";
