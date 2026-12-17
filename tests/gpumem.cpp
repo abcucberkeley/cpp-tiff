@@ -30,9 +30,16 @@
 //   C8 C5's scene with the free memory such that after its turn the read's planned part does not fit and a cut one does:
 //   the gate stays up until the cut part's buffers are made, and the read works in each of 10 rounds.
 //   N1 to N3, nvCOMP's start in a nearly full context (a new context of the GPU each, cuCtxCreate, where nvCOMP starts
-//   anew; a zstd file of 2 slices): N1 the context's first zstd read with 40 MiB free is short of memory (the sized
-//   error; nvCOMP's start, which would fail there for good, is not tried), and with the memory back the read is right
-//   and nvCOMP's; N2 with the reserve off (CPPTIFF_GPU_TEST_FAIL=nvstart:0) the start fails and the read says that
+//   anew; a zstd file of 2 slices): N1 the context's first zstd read with 40 MiB free decodes its strips on the host
+//   (nvCOMP's start, which would fail there for good, is not tried; also a file with the horizontal predictor and a
+//   big-endian one), a second read at once asks the driver nothing, and with the memory back, a second later, the read
+//   is nvCOMP's; N1s the same with CPPTIFF_GPU_STRICT=1 fails saying why; N1a a lending caller (a scratch, keep false)
+//   with the start's room but not its buffers' gets the sized error; N7 a batch of an LZW and a zstd file there: the LZW
+//   file on the GPU, the zstd file on the host; N8 a deflate file's first read with 8 MiB free: on the host; N10 a read
+//   whose buffers and the start do not fit together where the start alone would: the CPU route naming the combined
+//   need and no short second (strict: the sized error); N11 a codec found failed to start after the guard (startlost):
+//   a read and a write on the host (strict: they fail); N12 the write's reserve gone after the guard (startgap): on the
+//   host, and nvCOMP's a second later; N2 with the reserve off (CPPTIFF_GPU_TEST_FAIL=nvstart:0) the start fails and the read says that
 //   nvCOMP cannot start again there, then with the memory back a read is right, decoded on the host, a strict one
 //   fails saying why, and the primary context's reads are nvCOMP's as before; N3 a zstd write as the context's first
 //   use of the compressor with next to nothing free is compressed on the host, and with the memory back by nvCOMP;
@@ -91,7 +98,7 @@ std::string secs(double s){ char t[32]; std::snprintf(t, sizeof t, "%.2f s", s);
 // ---- stderr, sent to a file for the whole run: the profile lines, and the note of a zstd write sent to the host
 std::string errPath;
 long errAt = 0;
-int hostNotes = 0;
+int hostNotes = 0, readNotes = 0;
 // The last profile line written since the last call of this (empty: none), the other lines printed
 std::string lastLine(){
     std::fflush(stderr);
@@ -114,6 +121,7 @@ std::string lastLine(){
         if(ln.rfind("cpp-tiff GPU read:", 0) == 0 || ln.rfind("cpptiff GPU write", 0) == 0) last = ln;
         else if(!ln.empty()){
             if(ln.rfind("cpp-tiff: a GPU write compressed its zstd strips on the CPU", 0) == 0) hostNotes++;
+            if(ln.rfind("cpp-tiff: a GPU read decoded its ", 0) == 0) readNotes++;
             std::printf("stderr: %s\n", ln.c_str());
         }
     }
@@ -1060,32 +1068,272 @@ int main(int argc, char** argv){
             // (N1's sized error: the read's own buffers (what it needed but nvCOMP's start), and what the context's setup
             // took of the memory left by the fill; N2 fills to those + 1 MiB, so that the read's buffers fit and nvCOMP's
             // start does not, on GPUs of about 18 multiprocessors or more)
-            uint64_t n1Buffers = 0, n1Setup = 0;
-            // N1
+            // N1: a context's first zstd read with 40 MiB free, no scratch: the CPU route (decoded on the host, nvCOMP not
+            // tried), for a plain zstd file, one with the horizontal predictor and a big-endian one (each in a new context:
+            // the units changed to the host after planning must lose the GPU's predictor and byte order); a second read at
+            // once asks the driver nothing more; with the memory back, 1.1 s later: nvCOMP's. The note once a process
+            const std::string pVp = dir + "/gm_nvp.tif", pVb = dir + "/gm_nvb.tif";
+            bool madePB = true;
+            for(const int which : {0, 1}){
+                TIFF* tif = TIFFOpen((which ? pVb : pVp).c_str(), which ? "w8b" : "w8l");
+                for(uint64_t z = 0; tif && madePB && z < ZV; z++){
+                    madePB = TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)X) && TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)Y) &&
+                             TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16) && TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+                             TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT) && TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+                             TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) && TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD) &&
+                             TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 64) && (which || TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL));
+                    std::vector<uint16_t> one(64*X);
+                    for(uint64_t s0 = 0; s0 < Y/64 && madePB; s0++){
+                        // (a copy: libtiff changes the buffer it is given, by the predictor or the byte swap)
+                        std::memcpy(one.data(), data.data() + z*X*Y + s0*64*X, 64*X*2);
+                        madePB = TIFFWriteEncodedStrip(tif, (uint32_t)s0, one.data(), (tmsize_t)(64*X*2)) >= 0;
+                    }
+                    madePB = madePB && TIFFWriteDirectory(tif);
+                }
+                if(tif) TIFFClose(tif);
+                else madePB = false;
+            }
+            const int notes0 = readNotes;
+            for(const std::string &pf : {pV, pVp, pVb}){
+                if(pf != pV && !madePB){ note("N1 not run for the predictor and big-endian files: they could not be written"); continue; }
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
+                const uint64_t f = freeNow();
+                const uint8_t r1 = read(pf, o, ZV);
+                const std::string e1 = err, l1 = line;
+                const bool ok1 = !r1 && right(o, ZV) && has(l1, "nvCOMP's start short of GPU memory: its strips decoded on the host") && !byNvcomp();
+                const uint8_t r2 = read(pf, o, ZV);
+                const std::string l2 = line;
+                const bool ok2 = !r2 && right(o, ZV) && queriesOf(l2) == queriesOf(l1) && !byNvcomp();
+                unfill(blocks);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                const uint8_t r3 = read(pf, o, ZV);
+                const bool ok3 = !r3 && right(o, ZV) && byNvcomp();
+                strictAs(strictRun.c_str());
+                check(ok1 && ok2 && ok3, "N1 a context's first zstd read" + std::string(pf == pVp ? " (horizontal predictor)" : pf == pVb ? " (big-endian)" : "") +
+                      " with " + mib(f) + " free: " + (r1 ? e1.substr(0, 160) : ok1 ? std::string("right, decoded on the host") : "not right, or not on the host: " + l1.substr(0, 120)) +
+                      "; a second read at once: " + (ok2 ? "right, no query (" + std::to_string(queriesOf(l2)) + ")" : "WRONG (queries " + std::to_string(queriesOf(l1)) + " then " +
+                      std::to_string(queriesOf(l2)) + "): " + err.substr(0, 100)) + "; with the memory back after 1.1 s: " + (ok3 ? "right, nvCOMP's" : "WRONG: " + err.substr(0, 120)));
+                done(cx);
+            }
+            check(readNotes - notes0 == 1, "N1 the read's note said once in the process: " + std::to_string(readNotes - notes0) + " times");
+            // N1s: the same with CPPTIFF_GPU_STRICT=1: fails saying why, nothing left running; a CPU read of the file works
             {
                 CUcontext cx = nullptr;
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
+                strictAs("1");
                 std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
-                const uint64_t f = freeNow();
                 const uint8_t r1 = read(pV, o, ZV);
                 const std::string e1 = err;
-                {
-                    unsigned long long needM = 0, startM = 0, freeM = 0;
-                    const size_t at = e1.find("Not enough GPU memory for this read (");
-                    if(at != std::string::npos &&
-                       std::sscanf(e1.c_str() + at, "Not enough GPU memory for this read (%llu MiB more needed (%llu MiB of it for nvCOMP's start on this GPU), %llu MiB free",
-                                   &needM, &startM, &freeM) == 3 && needM > startM){
-                        n1Buffers = (needM - startM)*MiB;
-                        n1Setup = f > freeM*MiB ? f - freeM*MiB : 0;
-                    }
-                }
                 unfill(blocks);
-                const uint8_t r2 = read(pV, o, ZV);
-                const bool ok2 = !r2 && right(o, ZV) && byNvcomp();
-                check(r1 && sized(e1, "read") && has(e1, "MiB of it for nvCOMP's start on this GPU)") && ok2,
-                      "N1 a context's first zstd read with " + mib(f) + " free: " + (r1 ? e1.substr(0, 110) : std::string("it worked")) +
-                      "; with the memory back: " + (r2 ? err.substr(0, 160) : ok2 ? std::string("right, decoded by nvCOMP") : std::string("not right, or not nvCOMP's")));
+                strictAs(strictRun.c_str());
+                void* b = readTiffParallelWrapperNoXYFlip(pV.c_str());
+                const bool cpu = b && !std::memcmp(b, data.data(), ZV*slice);
+                std::free(b);
+                check(r1 && has(e1, "would be decoded on the host, since GPU memory is too short for nvCOMP's start on this GPU") &&
+                      has(e1, "(CPPTIFF_GPU_STRICT)") && !has(e1, "its work may still") && !has(e1, "Not enough GPU memory") && cpu,
+                      "N1s strict, a context's first zstd read with 40 MiB free fails: " + e1.substr(0, 220) + (cpu ? "; the CPU read works" : "; the CPU read FAILED"));
+                done(cx);
+            }
+            // N1a: a caller that lends (keep false, no block), with the start's room but not the read's buffers beside it:
+            // the sized error (its allocator can lend those buffers), not the CPU route
+            {
+                CUcontext cx = nullptr;
+                ck(create(&cx, 0, dev), "cuCtxCreate");
+                const CUdeviceptr o = alloc(bytes);
+                std::vector<CUdeviceptr> blocks = fillTo(70*MiB);
+                const uint64_t f = freeNow();
+                GpuTiffScratch sc;
+                err.clear();
+                blank(o, bytes);
+                const uint8_t r1 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
+                line = lastLine();
+                const std::string e1 = err;
+                unfill(blocks);
+                check(r1 && has(e1, "GPU: Not enough GPU memory for this read (") && has(e1, "MiB of it for nvCOMP's start on this GPU)") &&
+                      !has(e1, "gives that back to the device") && !has(e1, "its work may still"),
+                      "N1a a lending call's first zstd read with " + mib(f) + " free (the start's room, not its buffers'): " + (r1 ? e1.substr(0, 200) : std::string("it worked")));
+                done(cx);
+            }
+            // N10 (A1): the device filled to nvCOMP's start + 44 MiB, a context's first zstd read whose one strip (64 MiB
+            // decoded) needs more than 44 MiB of buffers, the start alone having room: not strict, right on the host, the
+            // reason naming the combined need (its free figure below it), and a read of 4 MiB made at once is nvCOMP's (the
+            // short second not started); strict: the sized error ("Not enough GPU memory for this read")
+            {
+                const std::string pB = dir + "/gm_onestrip.tif";
+                const uint64_t BW = 4096, BH = 8192, BB = BW*BH*2;
+                bool madeB = false;
+                if(TIFF* tif = TIFFOpen(pB.c_str(), "w8")){
+                    madeB = TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)BW) && TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)BH) &&
+                            TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16) && TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+                            TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT) && TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+                            TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) && TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD) &&
+                            TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)BH);
+                    std::vector<uint16_t> one(data.begin(), data.begin() + BW*BH);
+                    madeB = madeB && TIFFWriteEncodedStrip(tif, 0, one.data(), (tmsize_t)BB) >= 0 && TIFFWriteDirectory(tif);
+                    TIFFClose(tif);
+                }
+                int smsHere = 1;
+                A->cuDeviceGetAttribute(&smsHere, 16 /* multiprocessors */, dev);
+                const uint64_t start = 16*MiB + (uint64_t)smsHere*MiB/2;
+                if(!madeB) note("N10 not run: the one-strip file could not be written");
+                else for(const char* st : {"", "1"}){
+                    CUcontext cx = nullptr;
+                    CUdeviceptr o = 0, src = 0;
+                    fresh(cx, o, src);
+                    const CUdeviceptr oB = alloc(BB);
+                    strictAs(st);
+                    const int notes0 = readNotes;
+                    std::vector<CUdeviceptr> blocks = fillTo(start + 44*MiB);
+                    const uint64_t f = freeNow();
+                    err.clear();
+                    blank(oB, BB);
+                    const uint8_t r1 = gpuReadTiff({GpuTiffRead{pB, {}, (void*)(uintptr_t)oB}}, false, nullptr, 8, err);
+                    const std::string l1 = lastLine(), e1 = err;
+                    const bool right1 = !r1 && right(oB, BB/slice);
+                    gpuReleaseTiffBuffers();
+                    const uint8_t r2 = read(pV, o, ZV);
+                    const bool nv2 = !r2 && right(o, ZV) && byNvcomp();
+                    unfill(blocks);
+                    strictAs(strictRun.c_str());
+                    done(cx);
+                    if(!*st)
+                        check(right1 && has(l1, "nvCOMP's start short of GPU memory: its strips decoded on the host") && readNotes - notes0 <= 1 && nv2,
+                              "N10 a first zstd read of one 64 MiB strip with " + mib(f) + " free (the start alone has room): " +
+                              (r1 ? "FAILED: " + e1.substr(0, 160) : right1 ? std::string("right on the host") : "WRONG") + "; a 4 MiB read at once: " +
+                              (nv2 ? "nvCOMP's (no short second)" : "NOT nvCOMP's: " + err.substr(0, 120) + line.substr(0, 100)));
+                    else
+                        check(r1 && has(e1, "GPU: Not enough GPU memory for this read (") && !has(e1, "(CPPTIFF_GPU_STRICT)"),
+                              "N10 strict, the same read short for its buffers too: the sized error: " + e1.substr(0, 160));
+                }
+                std::remove(pB.c_str());
+            }
+            // N11 (A2, A3): CPPTIFF_GPU_TEST_FAIL=startlost:0, the codec found failed to start after the guard (as the call
+            // that waited there while another's start failed): a read is right with its strips decoded on the host, a zstd
+            // write's file is right with "zstd on the host"; with CPPTIFF_GPU_STRICT=1 both fail naming nvCOMP's start
+            for(const char* st : {"", "1"}){
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(st);
+                setenv("CPPTIFF_GPU_TEST_FAIL", "startlost:0", 1);
+                const uint8_t rr = read(pV, o, ZV);
+                const std::string er = err, lr = line;
+                const bool readOk = !rr && right(o, ZV) && !byNvcomp() && has(lr, "MB decoded on the host") && !has(lr, " 0.0 MB decoded on the host");
+                err.clear();
+                const uint8_t rw = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
+                const std::string ew = err, lw = lastLine();
+                bool wroteOk = false;
+                if(!rw){
+                    void* b = readTiffParallelWrapperNoXYFlip(pVw.c_str());
+                    wroteOk = b && !std::memcmp(b, data.data(), ZV*slice) && has(lw, "zstd on the host");
+                    std::free(b);
+                }
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                strictAs(strictRun.c_str());
+                done(cx);
+                if(!*st)
+                    check(readOk && wroteOk, "N11 a codec's start found failed after the guard: the read " +
+                          (readOk ? std::string("right on the host") : "NOT on the host or wrong: " + er.substr(0, 100) + lr.substr(0, 120)) + "; the write " +
+                          (wroteOk ? std::string("right, zstd on the host") : "NOT on the host or wrong: " + ew.substr(0, 100) + lw.substr(0, 120)));
+                else
+                    check(rr && has(er, "(CPPTIFF_GPU_STRICT)") && has(er, "could not start") && rw && has(ew, "CPPTIFF_GPU_STRICT is set") && has(ew, "could not start"),
+                          "N11 strict, the same: the read fails (" + er.substr(0, 120) + "), the write fails (" + ew.substr(0, 120) + ")");
+            }
+            // N13 (cpp-zarr's R1): the same with no start reserve held (CPPTIFF_GPU_TEST_FAIL=nvstart:0,startlost:0: the
+            // reserve off, the codec then found failed to start): the read and the write still go to the host
+            {
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0,startlost:0", 1);
+                const uint8_t rr = read(pV, o, ZV);
+                const std::string er = err, lr = line;
+                const bool readOk = !rr && right(o, ZV) && !byNvcomp() && has(lr, "MB decoded on the host") && !has(lr, " 0.0 MB decoded on the host");
+                err.clear();
+                const uint8_t rw = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
+                const std::string ew = err, lw = lastLine();
+                bool wroteOk = false;
+                if(!rw){
+                    void* b = readTiffParallelWrapperNoXYFlip(pVw.c_str());
+                    wroteOk = b && !std::memcmp(b, data.data(), ZV*slice) && has(lw, "zstd on the host");
+                    std::free(b);
+                }
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                strictAs(strictRun.c_str());
+                done(cx);
+                check(readOk && wroteOk, "N13 a codec found failed to start with no start reserve held: the read " +
+                      (readOk ? std::string("right on the host") : "NOT on the host or wrong: " + er.substr(0, 100) + lr.substr(0, 120)) + "; the write " +
+                      (wroteOk ? std::string("right, zstd on the host") : "NOT on the host or wrong: " + ew.substr(0, 100) + lw.substr(0, 120)));
+            }
+            // N12 (A3): CPPTIFF_GPU_TEST_FAIL=startgap:0, the write's look under the guard finding 1 MiB free: the write is
+            // right with "zstd on the host", nvCOMP's compressor not tried, and the next write, 1.1 s later without the hook,
+            // compresses on the GPU. nvCOMP 6 only: nvCOMP 5's compressor starts at the first compression, not at the sizing
+            // that look guards (see gpuwritetiff.cpp)
+            std::string nvVer, nvWhy;
+            if(!gpuTiffNvcompVersion(nvVer, nvWhy) || nvVer.rfind("5.", 0) == 0) note("N12 not run: nvCOMP " + nvVer + " (6 only: its sizing is its start)");
+            else{
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                setenv("CPPTIFF_GPU_TEST_FAIL", "startgap:0", 1);
+                err.clear();
+                const uint8_t w1 = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
+                const std::string e1 = err, l1 = lastLine();
+                bool ok1 = false;
+                if(!w1){
+                    void* b = readTiffParallelWrapperNoXYFlip(pVw.c_str());
+                    ok1 = b && !std::memcmp(b, data.data(), ZV*slice) && has(l1, "zstd on the host");
+                    std::free(b);
+                }
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                err.clear();
+                const uint8_t w2 = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
+                const std::string l2 = lastLine();
+                const bool ok2 = !w2 && has(l2, "zstd on the GPU");
+                strictAs(strictRun.c_str());
+                done(cx);
+                check(ok1 && ok2, "N12 the write's reserve gone after the guard (1 MiB seen): " +
+                      (ok1 ? std::string("right, zstd on the host") : "NOT on the host or wrong: " + e1.substr(0, 100) + l1.substr(0, 120)) +
+                      "; 1.1 s later: " + (ok2 ? std::string("zstd on the GPU") : "NOT on the GPU: " + err.substr(0, 100) + l2.substr(0, 120)));
+            }
+            // N7: a batch of an LZW file and a zstd file as a context's first zstd read, 40 MiB free: right, the LZW file's
+            // parts on the GPU and the zstd file's strips on the host
+            {
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                const CUdeviceptr oL = alloc(ZS*slice);
+                std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
+                err.clear();
+                blank(o, ZV*slice);
+                blank(oL, ZS*slice);
+                const uint8_t r1 = gpuReadTiff({GpuTiffRead{pS[4], {}, (void*)(uintptr_t)oL}, GpuTiffRead{pV, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err);
+                line = lastLine();
+                unfill(blocks);
+                double lzwMB = 0;
+                const size_t at = line.find(" MB for the GPU's LZW decoder");
+                if(at != std::string::npos){ size_t b0 = line.rfind(", ", at); lzwMB = std::atof(line.c_str() + b0 + 2); }
+                bool rightL = false;
+                {
+                    std::vector<uint8_t> bl(ZS*slice);
+                    ck(A->cuMemcpyDtoHAsync(bl.data(), oL, ZS*slice, nullptr), "cuMemcpyDtoHAsync");
+                    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                    rightL = !std::memcmp(bl.data(), data.data() + 4*ZS*X*Y, ZS*slice);
+                }
+                strictAs(strictRun.c_str());
+                check(!r1 && rightL && right(o, ZV) && lzwMB > 0 && has(line, "nvCOMP's start short of GPU memory"),
+                      "N7 a batch of an LZW file and a zstd file, the context's first zstd read, 40 MiB free: " +
+                      (r1 ? err.substr(0, 160) : std::string("values ") + (rightL && right(o, ZV) ? "right" : "WRONG") + ", " +
+                       std::to_string(lzwMB) + " MB for the GPU's LZW decoder; " + line.substr(0, 0)) + (has(line, "nvCOMP's start short") ? "zstd on the host" : "zstd NOT on the host"));
                 done(cx);
             }
             // N2
@@ -1095,11 +1343,9 @@ int main(int argc, char** argv){
                 fresh(cx, o, src);
                 strictAs(nullptr);
                 setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0", 1);
-                // (the read's buffers, as N1 measured them, its setup's share and 1 MiB, and 2 MiB for each of its 4
-                // buffers, which the driver makes in pages of 2 MiB: nvCOMP's start, which takes 2 MiB and 0.445 MiB a
-                // multiprocessor, finds no room; 40 MiB where N1 gave no figure)
-                const uint64_t n2Target = n1Buffers ? n1Buffers + n1Setup + MiB + 8*MiB : 40*MiB;
-                std::vector<CUdeviceptr> blocks = fillTo(n2Target);
+                // (40 MiB free: room for the read's buffers and its setup, not for nvCOMP's start, which takes 2 MiB and
+                // 0.445 MiB a multiprocessor beside them)
+                std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
                 const uint64_t f2 = freeNow();
                 const uint8_t r1 = read(pV, o, ZV);
                 const std::string e1 = err;
@@ -1120,8 +1366,7 @@ int main(int argc, char** argv){
                 check(r1 && has(e1, "nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there, ") && has(e1, cannot) &&
                       e1.rfind("GPU: ", 0) == 0 &&
                       !has(e1, "its work may still"),
-                      "N2 the reserve off, a context's first zstd read with " + mib(f2) + " free (its buffers " + mib(n1Buffers) + ", its setup " +
-                      mib(n1Setup) + "): " + (r1 ? e1.substr(0, 150) : std::string("it worked")));
+                      "N2 the reserve off, a context's first zstd read with " + mib(f2) + " free: " + (r1 ? e1.substr(0, 150) : std::string("it worked")));
                 check(ok2, "N2 with the memory back a zstd read there is right, decoded on the host" + (r2 ? ": " + e2.substr(0, 160) : ok2 ? std::string() : std::string(": not right, or nvCOMP's")));
                 check(r3 && has(e3, "its zstd decompressor could not start on this GPU (status 1000 at its first use there") && has(e3, "(CPPTIFF_GPU_STRICT)"),
                       "N2 with CPPTIFF_GPU_STRICT=1 it fails saying why: " + (r3 ? e3.substr(0, 170) : std::string("it worked")));
@@ -1151,11 +1396,20 @@ int main(int argc, char** argv){
                 const uint8_t r1 = writeV();
                 const std::string e1 = err;
                 const bool ok1 = !r1 && backV() && has(line, "zstd on the host");
+                const unsigned long long q1 = queriesOf(line);
+                // (N3b: a second zstd write within the second: short without asking the driver for the start, on the host)
+                const uint8_t r1b = writeV();
+                const bool ok1b = !r1b && backV() && has(line, "zstd on the host");
+                const unsigned long long q1b = queriesOf(line);
                 unfill(blocks);
+                // (the second over: the start is tried again)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                 const uint8_t r2 = writeV();
                 const bool ok2 = !r2 && backV() && has(line, "zstd on the GPU");
                 strictAs(strictRun.c_str());
                 check(ok1, "N3 a context's first zstd write with " + mib(f) + " free: " + (r1 ? e1.substr(0, 160) : ok1 ? std::string("compressed on the host, the file right") : std::string("not on the host, or the file wrong")));
+                check(ok1b, "N3b a second zstd write within the second: " + std::string(ok1b ? "compressed on the host, the file right" : "WRONG: " + err.substr(0, 160)) +
+                      " (free-memory queries " + std::to_string(q1) + " then " + std::to_string(q1b) + ")");
                 check(ok2, "N3 with the memory back a zstd write there is nvCOMP's" + (r2 ? ": " + err.substr(0, 160) : ok2 ? std::string(", the file right") : std::string(": not nvCOMP's, or the file wrong")));
                 done(cx);
             }
@@ -1196,6 +1450,27 @@ int main(int argc, char** argv){
                 strictAs(strictRun.c_str());
                 check(ok1, "N4 a context's first deflate read with " + mib(f) + " free is right and nvCOMP's" +
                       (r1 ? ": " + e1.substr(0, 160) : ok1 ? std::string() : std::string(": not right, or not nvCOMP's")));
+                done(cx);
+            }
+            // N8: a deflate file's first read in a context with 8 MiB free (the context set up and zstd's decompressor
+            // started first, by a zstd read at ease, whose buffers are then freed, so that making room frees nothing):
+            // right, decoded on the host
+            if(madeD){
+                CUcontext cx = nullptr;
+                CUdeviceptr o = 0, src = 0;
+                fresh(cx, o, src);
+                strictAs(nullptr);
+                const uint8_t r0 = read(pV, o, ZV);
+                gpuReleaseTiffBuffers();
+                std::vector<CUdeviceptr> blocks = fillTo(8*MiB);
+                const uint64_t f = freeNow();
+                const uint8_t r1 = read(pD, o, ZV);
+                const std::string e1 = err, l1 = line;
+                const bool ok1 = !r0 && !r1 && right(o, ZV) && has(l1, "nvCOMP's start short of GPU memory");
+                unfill(blocks);
+                strictAs(strictRun.c_str());
+                check(ok1, "N8 a context's first deflate read with " + mib(f) + " free: " + (r1 ? e1.substr(0, 160) : ok1 ? std::string("right, decoded on the host") :
+                      "not right, or not on the host: " + l1.substr(0, 120)));
                 done(cx);
             }
             std::remove(pD.c_str());

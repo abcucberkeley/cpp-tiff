@@ -998,6 +998,28 @@ int main(){
                   none.find("nvCOMP") == std::string::npos,
                   "V5 noMemoryText names nvCOMP's start's share: \"" + t.substr(0, 110) + "\"");
         }
+        // V6 the short second of a start found short of GPU memory (nvShortFor, nvShortNow) and its reason's words
+        {
+            Ctx here;
+            const uint64_t mb = (uint64_t)1 << 20;
+            const bool before = nvShortNow(here);
+            nvShortFor(here, 0.2, 56*mb, 40*mb);
+            const bool during = nvShortNow(here);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const bool after = nvShortNow(here);
+            const std::string why = nvStartShortWhy(here.nvShortNeed.load(), here.nvShortNeed.load(), here.nvShortFree.load());
+            // (a call whose buffers and the start do not fit together where the start alone would: the combined need)
+            const std::string both = nvStartShortWhy(136*mb, 56*mb, 100*mb);
+            check(!before && during && !after && why == "GPU memory is too short for nvCOMP's start on this GPU (40 MiB free of the 56 MiB its first use "
+                  "there needs once, which nvCOMP takes from the GPU itself, not from memory that PyTorch or CuPy caches); it is tried again once that "
+                  "much is free", "V6 the short second: not before, set for 0.2 s, over after it; the reason: \"" + why.substr(0, 90) + "...\"");
+            // (a need that is the start's alone, with more free than it, as the short second reports it: the start-alone form)
+            const std::string alone = nvStartShortWhy(56*mb, 56*mb, 100*mb);
+            check(alone.find("(100 MiB free of the 56 MiB its first use there needs once") != std::string::npos,
+                  "V6 a need that is the start's alone gives the start-alone reason: \"" + alone.substr(0, 120) + "...\"");
+            check(both.find("100 MiB free of the 56 MiB") == std::string::npos && both.find("100 MiB free of the 136 MiB they need together, 56 MiB of it") != std::string::npos,
+                  "V6 the reason where the start alone has room but not beside the call's buffers names the combined need: \"" + both.substr(0, 150) + "...\"");
+        }
         // M4 dropDevice: the GPU buffers let go, the pinned ones, the stream and the events kept
         {
             Slot s;

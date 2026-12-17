@@ -205,6 +205,22 @@ Ctx& context(const Api* a, CUcontext c){
         CUdevice dev = 0;
         ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
         a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
+        // (whether it is the device's primary context: its state asked first, so that no primary context is made here
+        // where none is active; one that is active retained, compared and released)
+        if(a->cuDevicePrimaryCtxGetState && a->cuDevicePrimaryCtxRelease){
+            unsigned int flags = 0;
+            int active = 0;
+            if(!a->cuDevicePrimaryCtxGetState(dev, &flags, &active)){
+                if(!active) x->primary = 0;
+                else{
+                    CUcontext p = nullptr;
+                    if(!a->cuDevicePrimaryCtxRetain(&p, dev)){
+                        x->primary = p == c ? 1 : 0;
+                        a->cuDevicePrimaryCtxRelease(dev);
+                    }
+                }
+            }
+        }
     }
     catch(const std::exception &e){
         failed = true;
@@ -1107,6 +1123,42 @@ void noteHostForMemory(const uint64_t need, const uint64_t freeB){
                  (unsigned long long)((need + ((1 << 20) - 1)) >> 20), (unsigned long long)(freeB >> 20));
 }
 
+void noteHostDecodeForMemory(const std::string &why, const char* codecs){
+    // (once a process, as the write's note)
+    static std::atomic<long> saidBy{0};
+    const long me = thisProcess();
+    long was = saidBy.load();
+    if(was == me || !saidBy.compare_exchange_strong(was, me)) return;
+    std::fprintf(stderr, "cpp-tiff: a GPU read decoded its %s strips on the CPU, since %s; CPPTIFF_GPU_STRICT=1 makes such reads fail instead\n",
+                 codecs, why.c_str());
+}
+
+void nvShortFor(Ctx &c, const double seconds, const uint64_t need, const uint64_t freeB){
+    c.nvShortNeed.store(need, std::memory_order_relaxed);
+    c.nvShortFree.store(freeB, std::memory_order_relaxed);
+    const int64_t until = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() +
+                          (int64_t)(seconds*1e9);
+    c.nvShortUntil.store(until, std::memory_order_relaxed);
+}
+
+bool nvShortNow(const Ctx &c){
+    const int64_t until = c.nvShortUntil.load(std::memory_order_relaxed);
+    if(!until) return false;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < until;
+}
+
+std::string nvStartShortWhy(const uint64_t need, const uint64_t start, const uint64_t freeB){
+    const auto mib = [](uint64_t b){ return std::to_string((b + ((1 << 20) - 1)) >> 20); };
+    // (the start alone: where the free memory is less than the start, or the need is the start's alone)
+    if(freeB < start || need == start)
+        return "GPU memory is too short for nvCOMP's start on this GPU ("+std::to_string(freeB >> 20)+" MiB free of the "+mib(start)+
+               " MiB its first use there needs once, which nvCOMP takes from the GPU itself, not from memory that PyTorch or CuPy "
+               "caches); it is tried again once that much is free";
+    return "GPU memory is too short for nvCOMP's start on this GPU beside this call's buffers ("+std::to_string(freeB >> 20)+" MiB free of "
+           "the "+mib(need)+" MiB they need together, "+mib(start)+" MiB of it for nvCOMP's first use there, which nvCOMP takes from the "
+           "GPU itself, not from memory that PyTorch or CuPy caches); it is tried again once that much is free";
+}
+
 bool nvcompNoted(std::string* why){
     if(notedBy.load(std::memory_order_acquire) != thisProcess()) return false;
     if(why) *why = notedWhy;
@@ -1140,19 +1192,36 @@ std::string oldGpuText(int cc){
            "code needs (compute capability 7.0, Volta, or newer)";
 }
 
-bool testHook(const char* where, uint64_t n){
+static thread_local const std::string* callHooks = nullptr;
+static thread_local int callPrimary = -1;
+
+void noteCallPrimary(const int primary){ callPrimary = primary; }
+
+int callPrimaryNoted(){ return callPrimary; }
+
+HookScope::HookScope() : prev(callHooks){
     const char* e = std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    if(e) hooks = e;
+    callHooks = &hooks;
+}
+
+HookScope::~HookScope(){ callHooks = prev; }
+
+bool testHook(const char* where, uint64_t n){
+    const char* e = callHooks ? callHooks->c_str() : std::getenv("CPPTIFF_GPU_TEST_FAIL");
     if(!e || !*e) return false;
     const size_t k = std::strlen(where);
-    return !std::strncmp(e, where, k) && e[k] == ':' && std::strtoull(e + k + 1, nullptr, 10) == n;
+    // (several hooks at once, separated by commas)
+    for(const char* q = e; q; q = std::strchr(q, ',') ? std::strchr(q, ',') + 1 : nullptr)
+        if(!std::strncmp(q, where, k) && q[k] == ':' && std::strtoull(q + k + 1, nullptr, 10) == n) return true;
+    return false;
 }
 
 void testFailure(const char* where, uint64_t n){
-    const char* e = std::getenv("CPPTIFF_GPU_TEST_FAIL");
-    if(!e || !*e) return;
-    const size_t k = std::strlen(where);
-    if(std::strncmp(e, where, k) || e[k] != ':') return;
-    if(std::strtoull(e + k + 1, nullptr, 10) == n) throw Fail(std::string("a failure for tests (CPPTIFF_GPU_TEST_FAIL=")+e+")");
+    // (several hooks at once, separated by commas, as testHook reads them)
+    if(!testHook(where, n)) return;
+    const char* e = callHooks ? callHooks->c_str() : std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    throw Fail(std::string("a failure for tests (CPPTIFF_GPU_TEST_FAIL=")+(e ? e : "")+")");
 }
 
 CUcontext memoryContext(const Api* a, const void* p){

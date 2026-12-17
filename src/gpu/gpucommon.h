@@ -89,6 +89,9 @@ struct Ctx {
     // 256 bytes kept, never freed, as a free could wait behind GPU work that never ends)
     CUdeviceptr unusedSentinel = 0;
     bool stale = false;
+    // Whether this context is its device's primary one (the CUDA runtime's, PyTorch's and CuPy's): 1 yes, 0 no, -1 not
+    // known; asked once, as the context is set up, without making a primary context where none is active
+    int primary = -1;
     CUmodule mod = nullptr;
     CUfunction placeC[4] = {nullptr, nullptr, nullptr, nullptr};   // (by element size: 1, 2, 4, 8 bytes)
     CUfunction placeF[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -138,6 +141,11 @@ struct Ctx {
     std::atomic<int> nvZstd{0}, nvDeflate{0}, nvComp{0};
     // (one first use at a time of each of them, see NvStartGuard: zstd's decompressor, deflate's, the compressor)
     std::mutex nvStartM[3];
+    // The short second (nvShortNow, nvShortFor): until this steady-clock time (nanoseconds), a codec not started here is
+    // taken as short of GPU memory for its start without asking the driver, its work done on the CPU (a strict call
+    // fails); and the need and free memory last seen short, for the reason given
+    std::atomic<int64_t> nvShortUntil{0};
+    std::atomic<uint64_t> nvShortNeed{0}, nvShortFree{0};
 };
 
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
@@ -175,6 +183,20 @@ struct NvStartGuard {
     void release(){ for(auto &l : held) if(l.owns_lock()) l.unlock(); }
     bool holds() const { return held[0].owns_lock() || held[1].owns_lock() || held[2].owns_lock(); }
 };
+// nvCOMP's start found too little GPU memory in c (need bytes, freeB free) after the call made room: for seconds from
+// now, calls in c do not ask again and do the work of the codecs not started there on the CPU (nvShortFor); whether that
+// second still runs (nvShortNow: one relaxed load and, when it is set, the clock). nvStartShortWhy: the reason said
+// ("GPU memory is too short for nvCOMP's start on this GPU (F MiB free of the N MiB its first use there needs once,
+// which nvCOMP takes from the GPU itself, not from memory that PyTorch or CuPy caches); it is tried again once that much
+// is free", where freeB is below start; else, for a call whose buffers and the start (start bytes), need in all, do not fit
+// together: "GPU memory is too short for nvCOMP's start on this GPU beside this call's buffers (F MiB free of the N MiB
+// they need together, S MiB of it for nvCOMP's first use there, ...); it is tried again once that much is free"). noteHostDecodeForMemory: said once a process on stderr when a read decodes its zstd or deflate strips (codecs)
+// on the CPU for that reason (nvcompNoted stays as it was: nvCOMP is there)
+void nvShortFor(Ctx &c, double seconds, uint64_t need, uint64_t freeB);
+bool nvShortNow(const Ctx &c);
+std::string nvStartShortWhy(uint64_t need, uint64_t start, uint64_t freeB);
+void noteHostDecodeForMemory(const std::string &why, const char* codecs);
+
 // Why a part of nvCOMP (what: "zstd decompressor", "deflate decompressor", "zstd compressor") is not available in a
 // context whose start of it failed, for "nvCOMP is not available (...)"; and the error of the call that met the failure
 std::string nvCannotStartWhy(const char* what);
@@ -696,8 +718,24 @@ std::string oldGpuText(int cc);
 // For tests (CPPTIFF_GPU_TEST_FAIL=<where>:<n>): throws Fail at the nth time (from 0) a read or write passes where
 // (a GPU read's "part": after queuing part n's GPU work, before its event)
 void testFailure(const char* where, uint64_t n);
-// Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n> (for tests: "writetimeout:n", a write's part n timing out)
+// Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n>, or holds it among hooks separated by commas (for tests: "writetimeout:n",
+// a write's part n timing out)
 bool testHook(const char* where, uint64_t n);
+// The context of the calling thread's last GPU read or write, as gpuTiffLastCallPrimary reports it (see Ctx::primary);
+// set by the call once it has its context, -1 before
+void noteCallPrimary(int primary);
+int callPrimaryNoted();
+// CPPTIFF_GPU_TEST_FAIL read once for a GPU read or write call: made at the call's start, on its thread, testHook and
+// testFailure there read the copy it holds and never the environment (a hook asked on another thread, with no such
+// scope, reads the environment). Tests that set the variable between calls are seen by the next call
+struct HookScope {
+    std::string hooks;
+    const std::string* prev;
+    HookScope();
+    ~HookScope();
+    HookScope(const HookScope&) = delete;
+    HookScope& operator=(const HookScope&) = delete;
+};
 
 // c current on this thread for the scope's life
 struct CtxScope {

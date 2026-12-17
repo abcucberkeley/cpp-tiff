@@ -35,7 +35,11 @@
 // is set: ..."). A write that fails for want of GPU memory has not touched the file (a new one is not made, one
 // appended to is unchanged). Packed zstd strips that find no GPU memory are copied back one by one. A GPU's first zstd
 // write is nvCOMP's compressor's start there, which is made only with 16 MiB free (else the write compresses on the
-// host, or fails if strict, as above): nvCOMP keeps a start that found no memory, see gpureadtiff.h.
+// host, or fails if strict, as above; for a second after, the writes in that context compress on the host without asking
+// the driver): nvCOMP keeps a start that found no memory, see gpureadtiff.h. With nvCOMP 5, whose compressor starts at
+// a write's first compression, after its parts are queued, a start that fails there also fails the writes then
+// compressing for the first time in that context, once, with that start's error; such a write leaves the slices it
+// finished before the error, each right, and no other (as any write cut short): write the file again.
 
 // Whether GPU writes can run here; if not, why
 bool gpuWriteTiffAvailable(std::string &why);

@@ -497,6 +497,50 @@ int main(int argc, char** argv){
         A->cuMemFree(d);
     }
 
+    // A zstd write that fails after its writer has started (CPPTIFF_GPU_TEST_FAIL=writepart:3, parts of 8 MB: four
+    // slices a part), mode "w": the file it leaves holds the slices finished before the error, each right, and no other
+    // (what README says of a write cut short; the documented outcome of a GPU write failing past its queueing)
+    {
+        total++;
+        const Case c{1024, 1024, 64, 1, 16, SAMPLEFORMAT_UINT};
+        const std::vector<uint8_t> data = make(c);
+        const CUdeviceptr d = toGpu(data);
+        const std::string pg = dir + "/gw_cut.tif";
+        std::remove(pg.c_str());
+        std::string err;
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", "8");
+        setEnv("CPPTIFF_GPU_TEST_FAIL", "writepart:3");
+        const uint8_t r = gpuWriteTiff(pg.c_str(), (void*)(uintptr_t)d, c.x, c.y, c.z, 16, 1, SAMPLEFORMAT_UINT, "zstd", "w", false, 0,
+                                       nullptr, 4, err);
+        setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+        setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
+        int dirs = -1;
+        bool right = true;
+        if(TIFF* tif = TIFFOpen(pg.c_str(), "r")){
+            dirs = 0;
+            std::vector<uint8_t> sl(c.x*c.y*2);
+            do{
+                const tmsize_t ss = TIFFStripSize(tif);
+                const tstrip_t ns = TIFFNumberOfStrips(tif);
+                tmsize_t at = 0;
+                for(tstrip_t k = 0; k < ns && right; k++){
+                    const tmsize_t got = TIFFReadEncodedStrip(tif, k, sl.data() + at, std::min<tmsize_t>(ss, (tmsize_t)sl.size() - at));
+                    right = got > 0;
+                    at += got > 0 ? got : 0;
+                }
+                right = right && std::memcmp(sl.data(), data.data() + (size_t)dirs*sl.size(), sl.size()) == 0;
+                dirs++;
+            } while(right && TIFFReadDirectory(tif));
+            TIFFClose(tif);
+        }
+        if(!r) fail("a zstd write failing at its part 3", "the write did not fail");
+        else if(dirs < 0) fail("a zstd write failing at its part 3", "no file it can open: the slices finished before part 3 should be there");
+        else if(!right || dirs >= (int)c.z) fail("a zstd write failing at its part 3", "the file holds " + std::to_string(dirs) + " slices, " + (right ? "right" : "one WRONG"));
+        else std::printf("ok    a zstd write failing at its part 3 (mode w) leaves the %d slices finished before it, each right, of %d: %s\n", dirs, (int)c.z,
+                         err.substr(0, 100).c_str());
+        A->cuMemFree(d);
+    }
+
     // The host's threads do not change the file: LZW and uncompressed writes are the CPU writer's, byte for byte, with 1,
     // 2, 3, 4 and 8 threads and the default (the calling thread's, 0), in both orders, gray and color, in parts of 1 MB
     // (so that a write's strips are compressed by a team of threads as its parts come back)

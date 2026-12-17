@@ -141,6 +141,9 @@ bool loadDriver(Api &a, std::string &why){
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
     if(ok && !get(lib, a.cuDeviceGetCount, "cuDeviceGetCount")) a.cuDeviceGetCount = nullptr;
     if(ok && !get(lib, a.cuModuleUnload, "cuModuleUnload")) a.cuModuleUnload = nullptr;
+    if(ok && !get(lib, a.cuDevicePrimaryCtxGetState, "cuDevicePrimaryCtxGetState")) a.cuDevicePrimaryCtxGetState = nullptr;
+    if(ok && !get(lib, a.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2") &&
+       !get(lib, a.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease")) a.cuDevicePrimaryCtxRelease = nullptr;
     // (stream capture: optional, see cudaapi.h; a driver without them has nothing to guard against)
     if(ok){
         if(!get(lib, a.cuThreadExchangeStreamCaptureMode, "cuThreadExchangeStreamCaptureMode")) a.cuThreadExchangeStreamCaptureMode = nullptr;

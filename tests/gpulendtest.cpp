@@ -23,8 +23,8 @@
 //      says its work may still write into out; gpuReleaseTiffBuffers() then leaves the block readable and writable; once
 //      the work has ended, reads work again with the same block
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
-//      MiB free on the device: the sized error naming nvCOMP's start (which needs memory free on the device, beside the
-//      block), the start not tried; with the memory back the read is right, and nvCOMP's
+//      MiB free on the device: right, decoded on the host (nvCOMP's start needs memory free on the device, beside the
+//      block, and is not tried); with the memory back, a second later, the read is right and nvCOMP's
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
 //      0's strips copied back one by one): the file reads right each time
@@ -738,17 +738,20 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
             GpuTiffScratch s = scratchOf(b, s0.needed, false);
             const uint8_t r1 = read(pV, o, 2*slice, &s);
-            const std::string e1 = err;
+            const std::string e1 = err, l1 = line.text;
+            const bool ok1 = !r1 && right(o, data.data(), 2*slice) && has(l1, "nvCOMP's start short of GPU memory: its strips decoded on the host") &&
+                             line.nvMB == 0;
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
             unfill(fill);
             ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            // (the short second over: the start is tried again)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
             s = scratchOf(b, s0.needed, false);
             const uint8_t r2 = read(pV, o, 2*slice, &s);
             const bool ok2 = !r2 && right(o, data.data(), 2*slice) && line.nvMB > 0;
-            check(r1 && has(e1, "Not enough GPU memory for this read (") && has(e1, "MiB of it for nvCOMP's start on this GPU") &&
-                  !has(e1, "does not let it start there again") && ok2,
-                  "X1 a new context's first zstd read lent " + mib(s0.needed) + ", with " + mib(fb) + " free: \"" + e1.substr(0, 200) +
-                  "\"; with the memory back: " + (ok2 ? "right, nvCOMP's" : "WRONG: " + err));
+            check(ok1 && ok2, "X1 a new context's first zstd read lent " + mib(s0.needed) + ", with " + mib(fb) + " free: " +
+                  (r1 ? "\"" + e1.substr(0, 200) + "\"" : ok1 ? std::string("right, decoded on the host") : "WRONG: " + l1.substr(0, 160)) +
+                  "; with the memory back, 1.1 s later: " + (ok2 ? "right, nvCOMP's" : "WRONG: " + err));
             A->cuMemFree(o);
             A->cuMemFree(b);
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
@@ -757,6 +760,32 @@ int main(int argc, char** argv){
         }
     }
     else note("X1 not run: zstd reads do not use nvCOMP here");
+
+    // X1p: gpuTiffLastCallPrimary, 1 after a read in the device's primary context, 0 after one in a context of its own
+    // (cuCtxCreate)
+    {
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        read(pU, out1, bytes, nullptr);
+        const int primaryHere = gpuTiffLastCallPrimary();
+        CUcontext pc = nullptr;
+        if(!create || !destroy || create(&pc, 0, dev)) note("X1p not run: no cuCtxCreate");
+        else{
+            const CUdeviceptr op = alloc(bytes);
+            read(pU, op, bytes, nullptr);
+            const int primaryNew = gpuTiffLastCallPrimary();
+            A->cuMemFree(op);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(pc);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            check(primaryHere == 1 && primaryNew == 0, "X1p the call's context: the primary one " + std::to_string(primaryHere) +
+                  " (1), a context of its own " + std::to_string(primaryNew) + " (0)");
+        }
+    }
 
     // X2: a zstd write lent what it needed; lent 1 MiB less; that with packalloc:0
     {

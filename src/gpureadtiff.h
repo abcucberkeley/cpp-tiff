@@ -97,6 +97,12 @@ bool gpuTiffNvcompVersion(std::string &version, std::string &why);
 // the MATLAB GPU functions, which warn after a call that went to the CPU)
 bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load);
 
+// Whether the calling thread's last GPU read or write (gpuReadTiff, gpuWriteTiff) ran in its device's primary CUDA
+// context, the one the CUDA runtime, PyTorch and CuPy use: 1 when the call chose its context and it is that one, 0 when
+// it is another, -1 when not known (the call failed before it chose one, or the driver cannot tell). A caller that pauses
+// its own use of a GPU after a call's work may still run there can end that pause at a later call that ran there
+int gpuTiffLastCallPrimary();
+
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);
 
@@ -139,8 +145,14 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP
 // 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a call that would be a context's first use of an nvCOMP
 // codec with less than 16 MiB free beyond its own buffers, and 0.5 MiB a multiprocessor more for zstd's decompressor
-// (56 MiB on a TITAN V, 70 on an A100), is short of GPU memory as above (a zstd write compresses on the host), and
-// nvCOMP starts in a later call. Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
+// (56 MiB on a TITAN V, 70 on an A100), is short of GPU memory as above: it makes room, and if the start is still
+// short it decodes that codec's strips on the host (a zstd write compresses them there), said once a process on stderr
+// ("cpp-tiff: a GPU read decoded its zstd strips on the CPU, since GPU memory is too short for nvCOMP's start on this
+// GPU (...)") and in CPPTIFF_GPU_PROFILE's line; nvCOMP is not called, and, where the start alone has no room, for a
+// second the calls in that context do the same without asking the driver, then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
+// ("... its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP's start on this
+// GPU ... (CPPTIFF_GPU_STRICT)"). A call lent GPU memory (GpuTiffScratch, keep false) where the device has the start's
+// room but not the call's buffers beside it fails with the sized error instead, as its caller can lend it more. Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
 // GPU work already under way in its context. Where its start fails all the same, the call fails with "nvCOMP's zstd
 // decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and
 // nvCOMP does not let it start there again in this process: ..." and later calls in that context do without that
