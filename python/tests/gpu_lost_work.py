@@ -19,13 +19,30 @@
 #       fail at once as in (i), and those on GPU 1, the first ones the process makes there (its context is set up
 #       then), work, give the right data, hold as much GPU memory after each step and take as long as with nothing
 #       stuck; gpu_release_buffers() frees GPU 1's buffers and leaves GPU 0's; once the kernel has ended GPU 0 works
-#       again. Work set aside holds up its own GPU (CUDA context) only.
+#       again. Work set aside holds up its own GPU (CUDA context) only. With GPU memory lent to the calls (the default:
+#       CuPy's pool lends to reads into CuPy arrays), GPU 1's calls borrow from CuPy's pool on GPU 1 while GPU 0's do not,
+#       and the library keeps no large buffer there; with CPPTIFF_GPU_LEND=0, gpu_release_buffers() frees GPU 1's buffers.
+# (vii) lending (skipped with CPPTIFF_GPU_LEND=0): a read lent a block of CuPy's pool that times out keeps that block,
+#       with its out, once each, while its work may run; CuPy's pool then gives another block for that size and
+#       stream; no call on that GPU is lent anything until a call there has worked again; that call gives the block
+#       back to the pool (its used memory down by the block); then calls are lent again.
 # The process's first GPU calls on the stuck GPU are made before the kernel: CUDA's setup (loading kernels, first allocations) can wait
 # while other work fills the GPU, which CPPTIFF_GPU_TIMEOUT does not bound.
 import os, subprocess, sys, threading, time
 import numpy as np
 import cupy
 import cpptiff
+from cpptiff import cpptiffwrappers as wr
+
+LENDING = os.environ.get('CPPTIFF_GPU_LEND') != '0'
+# (the blocks lent: (device, bytes, pointer or 0) of each take)
+taken = []
+_take = wr._Lend.take
+def take(self, n, *a):
+    r = _take(self, n, *a)
+    taken.append((self.device, n, self.ptr if r else 0))
+    return r
+wr._Lend.take = take
 
 SPIN = 40
 d = sys.argv[1]
@@ -196,6 +213,19 @@ for name, st in (('stream S', S), ('stream 0', 0)):
             dt, m = until_free(lambda: write_f(pw, g_bigF, stream=st))
             ok = m == '' and np.array_equal(cpptiff.read_tiff(pw), big)
         check(ok, f"(iv) {name}, a {kind} once the kernel and the lost work ended: {dt:.2f} s, {m[:80] or 'right'}")
+# (what CuPy's pool has in use after (i) to (iv): with lending, the blocks kept after lost work are given back once a
+# call works there, so at most one block more is in use than with CPPTIFF_GPU_LEND=0, whose figure the job passes in
+# LW_USED_LEND0_MIB from a run of that first; the pool's total also counts the blocks given back to it, free in its
+# cache, which lending leaves there by design)
+cupy.cuda.Device().synchronize()
+used_mib = cupy.get_default_memory_pool().used_bytes() >> 20
+print(f"note  after (iv): CuPy's pool holds {cupy.get_default_memory_pool().total_bytes() >> 20} MiB, "
+      f"{used_mib} MiB of it in use, {len(wr._lend_kept)} lent block(s) kept after lost work", flush=True)
+if os.environ.get('LW_USED_LEND0_MIB') and getattr(wr, '_lend_hints', None) is not None:
+    block_mib = max([max(h[1], h[2]) for h in wr._lend_hints.values()] + [0]) >> 20
+    lend0 = int(os.environ['LW_USED_LEND0_MIB'])
+    check(used_mib <= lend0 + block_mib, f"after (iv) CuPy's pool has {used_mib} MiB in use, with CPPTIFF_GPU_LEND=0 {lend0} MiB "
+          f"(at most one block, {block_mib} MiB, more)")
 
 # (v) pinned buffers of reads decoded on the host, from threads that overlap, stay one per slot: a child process with
 # CPPTIFF_NVCOMP=0 and CPPTIFF_GPU_KEEP_MB=64 (so that the slots' pinned buffers, about 40 MiB, are above the half of
@@ -267,7 +297,11 @@ else:
 
     def gpu1_calls(tag):
         # GPU 1's reads and writes from nothing kept: whether all were right, what the library held after each step,
-        # the warm calls' medians, and what a release gave back
+        # the warm calls' medians, and what a release gave back (the free memory counted with what CuPy's pool caches on
+        # GPU 1: blocks lent to the calls go back there, and are not the library's)
+        def free_on(dev):
+            with dev:
+                return cupy.cuda.runtime.memGetInfo()[0] + cupy.get_default_memory_pool().free_bytes()
         with D1:
             o_small = cupy.zeros(small.shape, small.dtype); o_big = cupy.zeros(big.shape, big.dtype)
             o_bigger = cupy.zeros(bigger.shape, bigger.dtype)
@@ -312,6 +346,7 @@ else:
     os.environ['CPPTIFF_GPU_TIMEOUT'] = '3'
     dt, m = on(D0, lambda: cpptiff.read_tiff(pb, out=o1))
     del os.environ['CPPTIFF_GPU_TIMEOUT']
+    before_vi = list(taken)
     check(2.5 < dt < 6 and 'may still write into out' in m, f"(vi) GPU 0: read 1, timeout 3 s: {dt:.2f} s, {m[:100]}")
     dt, m = on(D0, lambda: cpptiff.read_tiff(ps, out=o2))
     check(dt < 0.1 and m.startswith(LOST) and 'may still' not in m, f"(vi) GPU 0: read 2 right after: {dt:.3f} s, {m[:100]}")
@@ -319,8 +354,15 @@ else:
     with D0:
         still = not spin_stream.done
     check(ok1 and still, f"(vi) GPU 1: its first reads and writes, beside GPU 0's set-aside work, all gave the right data (the kernel still running after: {still})")
-    check(kept1 > 100 * MiB and back1 > kept1 - 100 * MiB and rel1 < 2,
-          f"(vi) GPU 1: gpu_release_buffers() freed its buffers meanwhile ({back1 / MiB:.0f} of {kept1 / MiB:.0f} MiB, {rel1:.3f} s)")
+    if LENDING:
+        lent1 = [t for t in taken if t[0] == 1 and t[2]]
+        lent0 = [t for t in taken if t[0] == 0 and t[2] and t[1] and t not in before_vi]
+        check(lent1 and not lent0 and back1 < 64 * MiB and rel1 < 2,
+              f"(vi) GPU 1: its calls lent {len(lent1)} blocks of CuPy's pool on GPU 1, none on GPU 0 meanwhile ({len(lent0)}); the library kept "
+              f"{back1 / MiB:.0f} MiB there, which gpu_release_buffers() freed in {rel1:.3f} s")
+    else:
+        check(kept1 > 100 * MiB and back1 > kept1 - 100 * MiB and rel1 < 2,
+              f"(vi) GPU 1: gpu_release_buffers() freed its buffers meanwhile ({back1 / MiB:.0f} of {kept1 / MiB:.0f} MiB, {rel1:.3f} s)")
     dt, m = on(D0, lambda: cpptiff.read_tiff(ps, out=o2))
     check(dt < 0.1 and m.startswith(LOST), f"(vi) GPU 0: a read after GPU 1's calls still fails at once: {dt:.3f} s, {m[:100]}")
     dt, m = on(D0, lambda: write_f(os.path.join(d, 'vi_w0.tif'), g_smallF))
@@ -340,6 +382,59 @@ else:
     check(all(0.7 < a / b < 1.3 for a, b in zip(warm1, warm2)),
           "(vi) GPU 1: its warm calls took their usual time beside the set-aside work (ms: " +
           ', '.join(f'{a * 1e3:.2f}/{b * 1e3:.2f}' for a, b in zip(warm1, warm2)) + ")")
+
+# (vii) lending: a lent read that times out keeps its block and its out; no lending on that GPU until a call works there
+if not LENDING:
+    print('note  (vii) skipped: CPPTIFF_GPU_LEND=0', flush=True)
+else:
+    with S:
+        o1 = cupy.empty(big.shape, big.dtype)
+        for _ in range(2):
+            cpptiff.read_tiff(pb, out=o1, stream=S)
+    S.synchronize()
+    lent = [t for t in taken if t[2]]
+    check(bool(lent), f"(vii) warm reads into a CuPy array lent blocks of CuPy's pool: {len(lent)} ({lent[-1][1] >> 20 if lent else 0} MiB)")
+    start_spinner()
+    taken.clear()
+    k0 = len(wr._kept_after_lost_work)
+    with S:
+        os.environ['CPPTIFF_GPU_TIMEOUT'] = '3'
+        dt, m = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
+        del os.environ['CPPTIFF_GPU_TIMEOUT']
+    block = taken[-1] if taken else (0, 0, 0)
+    kept = wr._kept_after_lost_work[k0:]
+    ptrs = [int(getattr(k, 'ptr', 0)) for k in kept]
+    check('may still write into out' in m and block[2] != 0 and ptrs.count(block[2]) == 1 and sum(1 for k in kept if k is o1) == 1,
+          f"(vii) a lent read that timed out: {m[:80]}; its block ({block[1] >> 20} MiB) kept {ptrs.count(block[2])} time(s), its out "
+          f"{sum(1 for k in kept if k is o1)} time(s)")
+    # (the test's own references to what was kept let go: they would hold the block)
+    del kept, ptrs
+    with S:
+        again = cupy.cuda.alloc(block[1] or 1)
+    check(int(again.ptr) != block[2], f"(vii) CuPy's pool gives another block for that size and stream ({int(again.ptr) != block[2]})")
+    del again
+    taken.clear()
+    with S:
+        dt, m = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
+    check(refused(m) and not any(t[2] for t in taken), f"(vii) a read right after: no block asked or lent ({taken}): {m[:80]}")
+    spin_stream.synchronize()
+    taken.clear()
+    used0 = cupy.get_default_memory_pool().used_bytes()
+    with S:
+        dt, m = until_free(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
+    first_lent = [t for t in taken if t[2]]
+    still = sum(1 for k in wr._kept_after_lost_work if int(getattr(k, 'ptr', 0)) == block[2])
+    back = used0 - cupy.get_default_memory_pool().used_bytes()
+    check(m == '' and still == 0 and block[2] != 0 and back >= block[1],
+          f"(vii) the first read that works there gives the kept block back: kept {still} time(s) after it, CuPy's pool's used "
+          f"memory down by {back >> 20} MiB (the block {block[1] >> 20} MiB)")
+    taken.clear()
+    with S:
+        dt2, m2 = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
+        S.synchronize()
+    check(m == '' and m2 == '' and not first_lent and any(t[2] for t in taken) and np.array_equal(cupy.asnumpy(o1), big),
+          f"(vii) once the work ended: the first read that works is lent nothing ({first_lent}), the next is lent again ({taken[-1:]}), "
+          f"the data {'right' if np.array_equal(cupy.asnumpy(o1), big) else 'WRONG'}")
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
 sys.stdout.flush()

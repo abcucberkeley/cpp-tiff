@@ -98,6 +98,7 @@ int main(){
 | `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | `1`: print where each GPU read's or write's time went (stderr) |
+| `CPPTIFF_GPU_LEND` | `0`: no GPU call borrows from PyTorch or CuPy (read at the first GPU call) |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 
 Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRITE_HOST`, `CPPTIFF_COPY_DIRECTORIES`,
@@ -124,10 +125,10 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
   `maxNumCompThreads` and ignores `OMP_NUM_THREADS`; on macOS and Windows it is the reverse.
 - Python calls release the GIL and run at once from several threads. Forked children (multiprocessing, PyTorch
   DataLoader) work: import `cpptiff` before forking; give each thread or worker a share of the CPUs (`num_threads`).
-- GPU calls keep GPU and pinned buffers (GBs after big zstd calls); `gpu_release_buffers()` frees them. Short of GPU
-  memory a call frees the library's idle ones and uses smaller parts before it raises `GpuError` ("... Not enough GPU
-  memory ..."); other calls on that GPU then wait at their start, up to their limit (reads: 30 s by default). Calls that
-  allocate (the first, a bigger file, after a release) can wait seconds beside big GPU frees elsewhere: `README.md`.
+- Python GPU calls borrow GPU buffers from PyTorch's or CuPy's allocator; other calls (and `CPPTIFF_GPU_LEND=0`) keep
+  GPU and pinned buffers (GBs after big zstd calls), which `gpu_release_buffers()` frees. Short of GPU memory calls wait
+  their turn, free idle buffers and use smaller parts before they raise `GpuError` ("... Not enough GPU memory ..."), up
+  to their limit (reads: 30 s by default). Calls that allocate can wait seconds beside big GPU frees: `README.md`.
 
 ### Limits and pitfalls
 
@@ -205,7 +206,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 | Tests | Need | Run |
 |---|---|---|
 | C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpulend`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
-| Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
+| Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | GPU work set aside after timeouts (~7 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |
 | GPU calls in forked children | CuPy | `PYTHONPATH=python python python/tests/pyfork_gpu.py <dir> clean` (and `cudaparent`) |
