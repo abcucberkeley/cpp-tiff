@@ -1,0 +1,939 @@
+// GPU reads and writes given GPU memory lent for their GPU buffers (GpuTiffScratch, gpureadtiff.h), with blocks from
+// cuMemAlloc (Linux, an NVIDIA GPU; skipped without one, and elsewhere): gpuLendTest <dir>. Reads and writes go in
+// parts of 8 MB (CPPTIFF_GPU_PART_MAX_MB=8, CPPTIFF_GPU_WRITE_PART_MB=8, set here, but for X5): several parts, two in
+// flight, laid out from both ends of a block. The files: a 128 MiB stack (64 slices of 1024 x 1024, 16 bits) in zstd,
+// LZW and uncompressed, written by the CPU writer; the writes write its data from GPU memory.
+//   L1 a read and a write with no block and keep false: the values, the device's free memory after as before (within
+//      2 MiB: the buffers they made are freed at their end); needed reported, used 0
+//   L2 5 warm reads and 5 warm writes (zstd, LZW in MATLAB's layout, none) with a block of what they needed: the values,
+//      used > 0 and needed <= bytes, the free memory as before, no allocation key of the driver risen
+//   L3 a block a third of needed: the values, needed > bytes, the free memory as before
+//   L9 a block of one part, not two, the device full: the values, nothing made of its own, no part cut (each part's
+//      place given back once its work has ended, so the block is empty for the part after)
+//   L4 keep true with no block: the device's free memory after as after a call with no scratch (the slots keep it)
+//   L5 a small keep-true read, a lent read, the small read again: the slots' buffers as they were (the profile line's
+//      "its slots hold"), and the second small read allocates nothing
+//   L6 a block of pinned host memory, and of another CUDA context (cuCtxCreate): the read and the write fail before
+//      anything is queued (out unchanged, the file not made, nothing allocated), saying why ("(GpuTiffScratch) is not ...")
+//   L7 40 warm lent calls (20 reads, 20 writes) make no allocation, free or free-memory control call of the driver:
+//      counted by this executable's own ioctl (exported, so that the driver library's calls of ioctl come here; x86-64
+//      Linux), by request and command, calibrated by 16 cuMemGetInfo calls and 8 allocations and frees (as
+//      tests/gpuwarm.cpp counts them), and by the library's own count of its queries (the profile line)
+//   L8 a lent read that times out (CPPTIFF_GPU_TIMEOUT 1 us, behind a kernel that holds every multiprocessor): its error
+//      says its work may still write into out; gpuReleaseTiffBuffers() then leaves the block readable and writable; once
+//      the work has ended, reads work again with the same block
+//   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
+//      MiB free on the device: the sized error naming nvCOMP's start (which needs memory free on the device, beside the
+//      block), the start not tried; with the memory back the read is right, and nvCOMP's
+//   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
+//      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
+//      0's strips copied back one by one): the file reads right each time
+//   X3 an LZW read decoded on the host (CPPTIFF_GPU_LZW=0) lent: the values, and warm calls allocate nothing, pinned
+//      memory included
+//   X4 a zstd write with next to nothing free and no block, which compresses on the host: its needed is at least what
+//      the same write reports at ease, and at most that and its biggest part's bytes (the GPU route's need)
+//   X5 a read of 262,144 one-row LZW strips of 1 KiB (64 slices of 4096 x 1024, 8 bits, written with libtiff), at its
+//      parts' default limit, lent what it needed: right, and warm calls allocate nothing (needed holds its statuses' buffer)
+//   X6 a tiled write with a scratch: needed 0 and used 0; a batch of 8 files lent one block: right, no allocation when
+//      warm; a big-endian file lent: right
+//   X7 a lent read in a child made by fork() after the parent used CUDA: the error a read without a block has there,
+//      needed 0
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+#include "gpureadtiff.h"
+#include "gpuwritetiff.h"
+#include "parallelreadtiff.h"
+#include "parallelwritetiff.h"
+#if defined(__linux__)
+#include <cerrno>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include "gpu/cudaapi.h"
+#include "tiffio.h"
+
+using namespace ctcuda;
+
+// ---- the driver's control calls, counted by key: (kind << 44) | (request number << 32) | command or class
+#if defined(__x86_64__)
+#define CT_COUNT_IOCTL 1
+namespace {
+std::atomic<int> countOn{0};
+const int NKeys = 4096;
+struct KeyCount { std::atomic<uint64_t> key; std::atomic<uint64_t> n; };
+KeyCount keyCounts[NKeys];
+std::atomic<unsigned long long> uvmDev{0};
+void countKey(uint64_t key){
+    const uint64_t h = (key*0x9E3779B97F4A7C15ull) >> 52;
+    for(int i = 0; i < NKeys; i++){
+        KeyCount &s = keyCounts[(h + (uint64_t)i) % NKeys];
+        uint64_t k = s.key.load();
+        if(k == 0){
+            uint64_t zero = 0;
+            k = s.key.compare_exchange_strong(zero, key) ? key : zero;
+        }
+        if(k == key){ s.n++; return; }
+    }
+}
+}  // namespace
+// (the driver library's calls of ioctl resolve to this one, the executable's; every call is forwarded unchanged)
+extern "C" int ioctl(int fd, unsigned long request, ...) noexcept {
+    va_list ap;
+    va_start(ap, request);
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+    const long r = syscall(SYS_ioctl, fd, request, arg);
+    const int err = errno;
+    if(countOn.load(std::memory_order_relaxed)){
+        // (/dev/nvidiactl: kind 255; /dev/nvidia<N>: N; /dev/nvidia-uvm: 256)
+        int kind = -1;
+        struct stat st;
+        if(!fstat(fd, &st) && S_ISCHR(st.st_mode)){
+            if(major(st.st_rdev) == 195) kind = minor(st.st_rdev) == 255 ? 255 : (int)(minor(st.st_rdev) & 0xff);
+            else if(uvmDev.load() && st.st_rdev == (dev_t)uvmDev.load()) kind = 256;
+            else if(!uvmDev.load()){
+                char path[64], link[128];
+                std::snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+                const ssize_t n = readlink(path, link, sizeof link - 1);
+                if(n > 0){
+                    link[n] = 0;
+                    if(std::strstr(link, "nvidia-uvm")){ uvmDev = (unsigned long long)st.st_rdev; kind = 256; }
+                }
+            }
+        }
+        if(kind >= 0){
+            unsigned nr = 0, sub = 0;
+            if(kind <= 255){
+                nr = (unsigned)(request & 0xff);
+                const unsigned size = (unsigned)((request >> 16) & 0x3fff);
+                const uint32_t* w = (const uint32_t*)arg;
+                if(w && nr == 0x2A && size >= 12) sub = w[2];        // (RM_CONTROL: the command)
+                else if(w && nr == 0x2B && size >= 16) sub = w[3];   // (RM_ALLOC: the class)
+            }
+            else nr = (unsigned)(request & 0xfff);
+            countKey(((uint64_t)kind << 44) | ((uint64_t)nr << 32) | sub);
+        }
+    }
+    errno = err;
+    return (int)r;
+}
+#endif
+
+namespace {
+typedef std::map<uint64_t, uint64_t> Counts;
+Counts snap(){
+    Counts m;
+#ifdef CT_COUNT_IOCTL
+    for(int i = 0; i < NKeys; i++){
+        const uint64_t k = keyCounts[i].key.load();
+        if(k) m[k] = keyCounts[i].n.load();
+    }
+#endif
+    return m;
+}
+uint64_t risen(const Counts &b, const Counts &a, const std::set<uint64_t> &keys){
+    uint64_t n = 0;
+    for(const auto &kv : b){
+        if(!keys.count(kv.first)) continue;
+        auto it = a.find(kv.first);
+        const uint64_t was = it == a.end() ? 0 : it->second;
+        if(kv.second > was) n += kv.second - was;
+    }
+    return n;
+}
+
+const Api* A = nullptr;
+int failures = 0, total = 0;
+void ck(CUresult r, const char* what){
+    if(r){ std::printf("ERROR %s: %s\n", what, errorText(A, r).c_str()); std::fflush(stdout); std::exit(2); }
+}
+void check(bool ok, const std::string &what){
+    total++;
+    std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    std::fflush(stdout);
+    if(!ok) failures++;
+}
+void note(const std::string &what){ std::printf("note  %s\n", what.c_str()); std::fflush(stdout); }
+const uint64_t MiB = (uint64_t)1 << 20, GiB = (uint64_t)1 << 30;
+std::string mib(uint64_t b){ char t[32]; std::snprintf(t, sizeof t, "%.1f MiB", (double)b/MiB); return t; }
+bool has(const std::string &s, const char* w){ return s.find(w) != std::string::npos; }
+
+// ---- the profile lines (stderr, sent to a file for the whole run)
+std::string errPath;
+long errAt = 0;
+struct Line {
+    bool found = false, lentFound = false;
+    unsigned long long queries = 0;
+    double room = 0, used = 0, needed = 0, own = 0, slots = 0, nvMB = 0;
+    std::string text;
+};
+// The profile line of the call just made (the last one written since the call before)
+Line lastLine(){
+    std::fflush(stderr);
+    Line L;
+    FILE* f = std::fopen(errPath.c_str(), "r");
+    if(!f) return L;
+    std::fseek(f, errAt, SEEK_SET);
+    std::string all;
+    char buf[8192];
+    size_t n;
+    while((n = std::fread(buf, 1, sizeof buf, f)) > 0) all.append(buf, n);
+    errAt = std::ftell(f);
+    std::fclose(f);
+    size_t at = 0;
+    while(at < all.size()){
+        size_t e = all.find('\n', at);
+        if(e == std::string::npos) e = all.size();
+        const std::string ln = all.substr(at, e - at);
+        at = e + 1;
+        const size_t p = ln.find("; parts of at most ");
+        if((ln.rfind("cpp-tiff GPU read:", 0) == 0 || ln.rfind("cpptiff GPU write", 0) == 0) && p != std::string::npos){
+            Line x;
+            x.found = true;
+            x.text = ln;
+            char how[64] = {0};
+            unsigned long long lim = 0, fr = 0;
+            std::sscanf(ln.c_str() + p, "; parts of at most %llu bytes (free memory %llu bytes, %63[^)]); %llu free-memory queries so far",
+                        &lim, &fr, how, &x.queries);
+            const size_t l = ln.find(" | lent ");
+            if(l != std::string::npos){
+                const size_t c = ln.find(": used ", l);
+                x.lentFound = std::sscanf(ln.c_str() + l, " | lent %lf", &x.room) == 1 && c != std::string::npos &&
+                              std::sscanf(ln.c_str() + c, ": used %lf, needed %lf, made its own %lf MiB; its slots hold %lf MiB",
+                                          &x.used, &x.needed, &x.own, &x.slots) == 4;
+            }
+            const size_t r = ln.find(" parts; ");
+            if(r != std::string::npos) std::sscanf(ln.c_str() + r, " parts; %*f MB stored as is, %lf MB for nvCOMP", &x.nvMB);
+            L = x;
+        }
+        else if(!ln.empty()) std::printf("stderr: %s\n", ln.c_str());
+    }
+    return L;
+}
+}  // namespace
+
+int main(int argc, char** argv){
+    const std::string dir = argc > 1 ? argv[1] : ".";
+    std::string why;
+    if(!gpuReadTiffAvailable(why)){ std::printf("GPU lending tests skipped: %s\n", why.c_str()); return 0; }
+    A = api(&why);
+    if(!A){ std::printf("GPU lending tests skipped: %s\n", why.c_str()); return 0; }
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+    ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+    int sms = 1;
+    A->cuDeviceGetAttribute(&sms, 16, dev);
+    auto freeNow = [&](){
+        size_t f = 0, t = 0;
+        ck(A->cuMemGetInfo(&f, &t), "cuMemGetInfo");
+        return (uint64_t)f;
+    };
+    size_t free0 = 0, totalMem = 0;
+    ck(A->cuMemGetInfo(&free0, &totalMem), "cuMemGetInfo");
+    if(free0 < 4*GiB){
+        std::printf("GPU lending tests skipped: %s of %s free (another process is using the GPU; 4 GiB needed)\n", mib(free0).c_str(), mib(totalMem).c_str());
+        return 0;
+    }
+    std::printf("GPU lending tests: %d multiprocessors, %s of %s free\n", sms, mib(free0).c_str(), mib(totalMem).c_str());
+    setenv("CPPTIFF_GPU_PART_MAX_MB", "8", 1);
+    setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
+    setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
+
+    // Calibration: the keys of the driver's free-memory query, and of allocations and frees (GPU and pinned memory)
+    std::set<uint64_t> freeKeys, allocKeys;
+    bool driverCounts = false;
+#ifdef CT_COUNT_IOCTL
+    countOn = 1;
+    {
+        Counts s0 = snap();
+        for(int i = 0; i < 16; i++) freeNow();
+        Counts s1 = snap();
+        for(const auto &kv : s1){
+            const uint64_t was = s0.count(kv.first) ? s0.at(kv.first) : 0;
+            const uint64_t d = kv.second - was;
+            if(d >= 16 && d % 16 == 0 && d <= 64) freeKeys.insert(kv.first);
+        }
+        s0 = snap();
+        for(int i = 0; i < 8; i++){
+            CUdeviceptr p = 0;
+            ck(A->cuMemAlloc(&p, 64*MiB), "cuMemAlloc");
+            ck(A->cuMemFree(p), "cuMemFree");
+            void* h = nullptr;
+            ck(A->cuMemHostAlloc(&h, 16*MiB, 0), "cuMemHostAlloc");
+            ck(A->cuMemFreeHost(h), "cuMemFreeHost");
+        }
+        s1 = snap();
+        for(const auto &kv : s1){
+            const uint64_t was = s0.count(kv.first) ? s0.at(kv.first) : 0;
+            if(kv.second - was >= 8 && !freeKeys.count(kv.first)) allocKeys.insert(kv.first);
+        }
+        driverCounts = !freeKeys.empty() && !allocKeys.empty();
+        std::printf("calibration: %zu free-memory keys, %zu allocation keys\n", freeKeys.size(), allocKeys.size());
+    }
+#endif
+    if(!driverCounts) note("the driver's control calls are not visible to this test: allocations counted by the free memory only");
+    std::set<uint64_t> controlKeys = freeKeys;
+    controlKeys.insert(allocKeys.begin(), allocKeys.end());
+
+    // The files (the CPU writer)
+    const uint64_t X = 1024, Y = 1024, Z = 64, slice = X*Y*2, bytes = Z*slice;
+    std::vector<uint16_t> data(X*Y*Z);
+    {
+        uint32_t s = 12345;
+        for(uint64_t i = 0; i < data.size(); i++){ s = s*1664525u + 1013904223u; data[i] = (uint16_t)((i % 3001) + ((s >> 24) & 15)); }
+    }
+    const std::string pZ = dir + "/gl_zstd.tif", pL = dir + "/gl_lzw.tif", pU = dir + "/gl_none.tif", pW = dir + "/gl_write.tif",
+                      pV = dir + "/gl_nv.tif", pT = dir + "/gl_tiled.tif", pR = dir + "/gl_rows.tif", pBE = dir + "/gl_be.tif",
+                      errFile = dir + "/gl_stderr.txt";
+    std::vector<std::string> pS;
+    bool wrote = !writeTiffParallelHelper(pZ.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "zstd", 1, 0, 1) &&
+                 !writeTiffParallelHelper(pL.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "lzw", 1, 0, 1) &&
+                 !writeTiffParallelHelper(pU.c_str(), data.data(), 16, "w", X, Y, Z, 0, false, "none", 1, 0, 1) &&
+                 !writeTiffParallelHelper(pV.c_str(), data.data(), 16, "w", X, Y, 2, 0, false, "zstd", 1, 0, 1);
+    for(int i = 0; i < 8 && wrote; i++){
+        pS.push_back(dir + "/gl_small" + std::to_string(i) + ".tif");
+        wrote = !writeTiffParallelHelper(pS.back().c_str(), data.data() + (uint64_t)i*8*X*Y, 16, "w", X, Y, 8, 0, false, i % 2 ? "lzw" : "zstd", 1, 0, 1);
+    }
+    // (X5: 64 slices of 4096 x 1024 8-bit pixels, one row a strip, LZW; X6: a big-endian zstd file, 8 slices)
+    const uint64_t RX = 1024, RY = 4096, RZ = 64;
+    std::vector<uint8_t> rows(RX*RY*RZ);
+    for(uint64_t i = 0; i < rows.size(); i++) rows[i] = (uint8_t)((i*7 + i/RX) % 251);
+    for(const int which : {0, 1}){
+        if(!wrote) break;
+        const bool big = which == 1;
+        TIFF* t = TIFFOpen((big ? pBE : pR).c_str(), big ? "wb" : "w");
+        const uint64_t x = big ? X : RX, y = big ? Y : RY, zz = big ? 8 : RZ;
+        for(uint64_t z = 0; t && wrote && z < zz; z++){
+            wrote = TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)x) && TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)y) &&
+                    TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, big ? 16 : 8) && TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+                    TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, big ? (uint32_t)64 : (uint32_t)1) &&
+                    TIFFSetField(t, TIFFTAG_COMPRESSION, big ? COMPRESSION_ZSTD : COMPRESSION_LZW) &&
+                    TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) && TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) &&
+                    TIFFSetField(t, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+            const uint64_t strips = big ? (y + 63)/64 : y, sb = (big ? 64 : 1)*x*(big ? 2 : 1);
+            std::vector<uint8_t> one(sb);
+            for(uint64_t s = 0; wrote && s < strips; s++){
+                // (a copy: libtiff swaps the bytes of a big-endian file's strips in the buffer it is given)
+                const uint8_t* src = big ? (const uint8_t*)(data.data() + z*X*Y) + s*sb : rows.data() + (z*y + s)*x;
+                std::memcpy(one.data(), src, sb);
+                wrote = TIFFWriteEncodedStrip(t, (uint32_t)s, one.data(), (tmsize_t)sb) == (tmsize_t)sb;
+            }
+            wrote = wrote && TIFFWriteDirectory(t);
+        }
+        if(t) TIFFClose(t);
+        else wrote = false;
+    }
+    if(!wrote){ std::printf("FAIL  the files could not be written\n"); return 1; }
+
+    // Every GPU allocation of the test's own but the blocks and fills, before the first library call
+    auto alloc = [&](uint64_t n){ CUdeviceptr p = 0; ck(A->cuMemAlloc(&p, n), "cuMemAlloc"); return p; };
+    const CUdeviceptr out1 = alloc(bytes), dW = alloc(bytes), outR = alloc(RX*RY*RZ), outB = alloc(8*slice);
+    std::vector<CUdeviceptr> outS;
+    for(int i = 0; i < 8; i++) outS.push_back(alloc(8*slice));
+    ck(A->cuMemcpyHtoDAsync(dW, data.data(), bytes, nullptr), "cuMemcpyHtoDAsync");
+    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    std::vector<uint8_t> back(RX*RY*RZ > bytes ? RX*RY*RZ : bytes);
+    auto right = [&](CUdeviceptr out, const void* want, uint64_t n){
+        ck(A->cuMemcpyDtoHAsync(back.data(), out, n, nullptr), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+        return !std::memcmp(back.data(), want, n);
+    };
+    auto blank = [&](CUdeviceptr out, uint64_t n){
+        ck(A->cuMemsetD8Async(out, 0xab, n, nullptr), "cuMemsetD8Async");
+        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+    };
+    auto fillTo = [&](uint64_t target){
+        std::vector<CUdeviceptr> blocks;
+        for(uint64_t step = GiB; step >= MiB; ){
+            CUdeviceptr p = 0;
+            if(freeNow() < target + step || A->cuMemAlloc(&p, step)){ step /= 2; continue; }
+            blocks.push_back(p);
+        }
+        return blocks;
+    };
+    auto unfill = [&](std::vector<CUdeviceptr> &blocks){ for(CUdeviceptr p : blocks) A->cuMemFree(p); blocks.clear(); };
+
+    // stderr to a file for the whole run (CPPTIFF_GPU_PROFILE's lines)
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    errPath = errFile;
+    std::fflush(stderr);
+    FILE* ef = std::fopen(errPath.c_str(), "w");
+    if(!ef){ std::printf("FAIL  cannot write %s\n", errPath.c_str()); return 1; }
+    dup2(fileno(ef), 2);
+
+    std::string err;
+    Line line;
+    // (a lent block of n bytes, of the test's own: 0 for none; freed by the caller)
+    auto block = [&](uint64_t n){ return n ? alloc(n) : (CUdeviceptr)0; };
+    auto scratchOf = [](CUdeviceptr b, uint64_t n, bool keep){
+        GpuTiffScratch s;
+        s.base = (void*)(uintptr_t)b;
+        s.bytes = b ? n : 0;
+        s.keep = keep;
+        return s;
+    };
+    auto read = [&](const std::string &p, CUdeviceptr out, uint64_t n, GpuTiffScratch* s){
+        blank(out, n);
+        err.clear();
+        const uint8_t r = gpuReadTiff({GpuTiffRead{p, {}, (void*)(uintptr_t)out}}, false, nullptr, 8, err, s);
+        line = lastLine();
+        return r;
+    };
+    // (the write kinds: zstd, LZW in MATLAB's layout, none)
+    struct WK { const char* comp; bool flip; };
+    const WK wks[3] = {{"zstd", false}, {"lzw", true}, {"none", false}};
+    auto write = [&](const WK &k, GpuTiffScratch* s){
+        std::remove(pW.c_str());
+        err.clear();
+        const uint8_t r = gpuWriteTiff(pW.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, k.comp, "w", k.flip, 0, nullptr, 8, err, s);
+        line = lastLine();
+        return r;
+    };
+    // (a written file read back on the CPU; MATLAB's layout read back in it)
+    auto readsBack = [&](const std::string &p, bool flip){
+        void* b = flip ? readTiffParallelWrapper(p.c_str()) : readTiffParallelWrapperNoXYFlip(p.c_str());
+        const bool same = b && !std::memcmp(b, data.data(), bytes);
+        std::free(b);
+        return same;
+    };
+    auto near = [](uint64_t a, uint64_t b){ return (a > b ? a - b : b - a) <= 2*MiB; };
+    const char* rk[3] = {"zstd", "lzw", "none"};
+    const std::string rp[3] = {pZ, pL, pU};
+
+    // Warm-up: the context set up, the kernels loaded and nvCOMP started, with no scratch; then the library's buffers freed
+    if(read(pZ, out1, bytes, nullptr) || !right(out1, data.data(), bytes) || write(wks[0], nullptr) || !readsBack(pW, false)){
+        std::printf("FAIL  the warm-up: %s\n", err.c_str());
+        return 1;
+    }
+    const bool zstdOnGpu = has(line.text, "zstd on the GPU");
+    if(read(pZ, out1, bytes, nullptr)){ std::printf("FAIL  the warm-up: %s\n", err.c_str()); return 1; }
+    const bool nvRead = line.nvMB > 0;
+    gpuReleaseTiffBuffers();
+
+    // L1
+    uint64_t needR[3] = {0, 0, 0}, needW[3] = {0, 0, 0};
+    for(int i = 0; i < 3; i++){
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        const uint64_t f0 = freeNow();
+        const uint8_t r = read(rp[i], out1, bytes, &s);
+        const uint64_t f1 = freeNow();
+        needR[i] = s.needed;
+        check(!r && right(out1, data.data(), bytes) && near(f0, f1) && s.needed > 0 && s.used == 0,
+              std::string("L1 a ") + rk[i] + " read with no block, keep false: free " + mib(f0) + " before, " + mib(f1) + " after; needed " +
+              mib(s.needed) + ", used " + mib(s.used) + (r ? ": " + err : ""));
+    }
+    for(int i = 0; i < 3; i++){
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        const uint64_t f0 = freeNow();
+        const uint8_t r = write(wks[i], &s);
+        const uint64_t f1 = freeNow();
+        needW[i] = s.needed;
+        check(!r && readsBack(pW, wks[i].flip) && near(f0, f1) && s.needed > 0 && s.used == 0,
+              std::string("L1 a ") + wks[i].comp + (wks[i].flip ? " (MATLAB's layout)" : "") + " write with no block, keep false: free " + mib(f0) +
+              " before, " + mib(f1) + " after; needed " + mib(s.needed) + (r ? ": " + err : ""));
+    }
+
+    // L2: 5 warm calls of each kind with a block of what it needed (a first lent call of each, not counted)
+    for(int i = 0; i < 3; i++){
+        const CUdeviceptr b = block(needR[i]);
+        GpuTiffScratch s = scratchOf(b, needR[i], false);
+        read(rp[i], out1, bytes, &s);
+        const uint64_t f0 = freeNow();
+        const Counts c0 = snap();
+        int good = 0;
+        uint64_t used = 0, needed = 0;
+        for(int k = 0; k < 5; k++){
+            s = scratchOf(b, needR[i], false);
+            good += !read(rp[i], out1, bytes, &s) && right(out1, data.data(), bytes);
+            used = std::max(used, s.used);
+            needed = std::max(needed, s.needed);
+        }
+        const uint64_t rose = risen(snap(), c0, allocKeys), f1 = freeNow();
+        check(good == 5 && used > 0 && needed <= needR[i] && f0 == f1 && rose == 0,
+              std::string("L2 5 warm ") + rk[i] + " reads lent " + mib(needR[i]) + ": right in " + std::to_string(good) + "; used " + mib(used) +
+              ", needed " + mib(needed) + "; free " + mib(f0) + " before, " + mib(f1) + " after; " + std::to_string(rose) + " allocation control calls" +
+              (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+    for(int i = 0; i < 3; i++){
+        const CUdeviceptr b = block(needW[i]);
+        GpuTiffScratch s = scratchOf(b, needW[i], false);
+        write(wks[i], &s);
+        const uint64_t f0 = freeNow();
+        const Counts c0 = snap();
+        int good = 0;
+        uint64_t used = 0, needed = 0;
+        for(int k = 0; k < 5; k++){
+            s = scratchOf(b, needW[i], false);
+            good += !write(wks[i], &s) && readsBack(pW, wks[i].flip);
+            used = std::max(used, s.used);
+            needed = std::max(needed, s.needed);
+        }
+        const uint64_t rose = risen(snap(), c0, allocKeys), f1 = freeNow();
+        check(good == 5 && used > 0 && needed <= needW[i] && f0 == f1 && rose == 0,
+              std::string("L2 5 warm ") + wks[i].comp + (wks[i].flip ? " (MATLAB's layout)" : "") + " writes lent " + mib(needW[i]) + ": right in " +
+              std::to_string(good) + "; used " + mib(used) + ", needed " + mib(needed) + "; free " + mib(f0) + " before, " + mib(f1) + " after; " +
+              std::to_string(rose) + " allocation control calls" + (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+
+    // L3: a block a third of needed
+    {
+        const CUdeviceptr b = block(needR[0]/3);
+        GpuTiffScratch s = scratchOf(b, needR[0]/3, false);
+        const uint64_t f0 = freeNow();
+        const uint8_t r = read(pZ, out1, bytes, &s);
+        const uint64_t f1 = freeNow();
+        check(!r && right(out1, data.data(), bytes) && s.needed > s.bytes && near(f0, f1),
+              "L3 a zstd read lent a third of what it needs (" + mib(s.bytes) + "): right, needed " + mib(s.needed) + "; free " + mib(f0) +
+              " before, " + mib(f1) + " after" + (r ? ": " + err : ""));
+        GpuTiffScratch w = scratchOf(b, needR[0]/3, false);
+        const uint64_t g0 = freeNow();
+        const uint8_t rw = write(wks[0], &w);
+        const uint64_t g1 = freeNow();
+        check(!rw && readsBack(pW, false) && near(g0, g1), "L3 a zstd write lent " + mib(w.bytes) + " (it needs " + mib(w.needed) + "): right; free " +
+              mib(g0) + " before, " + mib(g1) + " after" + (rw ? ": " + err : ""));
+        A->cuMemFree(b);
+    }
+
+    // L9: a zstd read of many parts lent a block that holds one part but not two, the device filled so that the read can
+    // make no buffers of its own: once both slots' work has ended the block is empty (checkSlot gives each part's place
+    // back), so the next part goes there whole, one part in flight: the values right, nothing made of its own, used
+    // within the block, and no part cut
+    {
+        gpuReleaseTiffBuffers();
+        const uint64_t nb = needR[0]*3/5;
+        const CUdeviceptr b = block(nb);
+        std::vector<CUdeviceptr> fill = fillTo(4*MiB);
+        GpuTiffScratch s = scratchOf(b, nb, false);
+        const uint8_t r = read(pZ, out1, bytes, &s);
+        unfill(fill);
+        const bool cut = has(line.text, "(down to");
+        check(!r && right(out1, data.data(), bytes) && line.own == 0 && s.used <= nb && !cut,
+              "L9 a zstd read lent a block of one part, not two (" + mib(nb) + " of the " + mib(needR[0]) + " two parts need), the device full: " +
+              (r ? "FAILED: " + err.substr(0, 160) : std::string(right(out1, data.data(), bytes) ? "right" : "WRONG")) + ", made its own " +
+              std::to_string(line.own) + " MiB, used " + mib(s.used) + (cut ? ", parts CUT" : ", no part cut"));
+        A->cuMemFree(b);
+    }
+
+    // L4: keep true with no block keeps what a call with no scratch keeps
+    {
+        gpuReleaseTiffBuffers();
+        uint64_t f0 = freeNow();
+        const uint8_t r0 = read(pZ, out1, bytes, nullptr);
+        const uint64_t keptNone = f0 - freeNow();
+        gpuReleaseTiffBuffers();
+        GpuTiffScratch s = scratchOf(0, 0, true);
+        f0 = freeNow();
+        const uint8_t r1 = read(pZ, out1, bytes, &s);
+        const uint64_t keptKeep = f0 - freeNow();
+        check(!r0 && !r1 && right(out1, data.data(), bytes) && near(keptNone, keptKeep) && keptKeep > 8*MiB && s.needed > 0,
+              "L4 keep true, no block: the slots keep " + mib(keptKeep) + " (no scratch: " + mib(keptNone) + "); needed " + mib(s.needed) +
+              ((r0 || r1) ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+
+    // L5: a small keep-true read, a lent read, the small read again
+    {
+        GpuTiffScratch s = scratchOf(0, 0, true);
+        read(pS[0], outS[0], 8*slice, &s);
+        read(pS[0], outS[0], 8*slice, &s);
+        const double hold0 = line.slots;
+        const CUdeviceptr b = block(needR[0]);
+        GpuTiffScratch l = scratchOf(b, needR[0], false);
+        const uint8_t rl = read(pZ, out1, bytes, &l);
+        const double hold1 = line.slots;
+        const Counts c0 = snap();
+        s = scratchOf(0, 0, true);
+        const uint8_t r2 = read(pS[0], outS[0], 8*slice, &s);
+        const uint64_t rose = risen(snap(), c0, allocKeys);
+        const double hold2 = line.slots;
+        check(!rl && !r2 && right(out1, data.data(), bytes) && right(outS[0], data.data(), 8*slice) && line.lentFound && hold0 > 0 &&
+              hold1 == hold0 && hold2 == hold0 && rose == 0,
+              "L5 a small keep-true read, a lent read, the small read again: its slots hold " + std::to_string(hold0) + ", " + std::to_string(hold1) +
+              ", " + std::to_string(hold2) + " MiB; the second small read made " + std::to_string(rose) + " allocation control calls" + (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+
+    // L6: a block of pinned host memory, and of another context
+    {
+        void* host = nullptr;
+        ck(A->cuMemHostAlloc(&host, 64*MiB, 0), "cuMemHostAlloc");
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        CUcontext other = nullptr;
+        CUdeviceptr ob = 0;
+        if(create && destroy && !create(&other, 0, dev)){
+            ck(A->cuMemAlloc(&ob, 64*MiB), "cuMemAlloc");
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        }
+        else note("L6 another context: no cuCtxCreate");
+        int good = 0, tried = 0;
+        std::string seen;
+        for(const int which : {0, 1}){
+            if(which == 1 && !ob) continue;
+            const void* base = which ? (const void*)(uintptr_t)ob : host;
+            const char* word = which ? "(GpuTiffScratch) is not on the GPU of the call's memory (another CUDA context)" : "(GpuTiffScratch) is not GPU device memory";
+            GpuTiffScratch s;
+            s.base = const_cast<void*>(base);
+            s.bytes = 64*MiB;
+            blank(out1, bytes);
+            const uint64_t f0 = freeNow();
+            err.clear();
+            const uint8_t r = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 8, err, &s);
+            lastLine();
+            std::vector<uint8_t> ab(bytes, 0xab);
+            const bool untouched = right(out1, ab.data(), bytes);
+            const bool readOk = r && untouched && has(err, word) && err.rfind("GPU read: the GPU memory lent to this read", 0) == 0 && freeNow() == f0;
+            std::remove(pW.c_str());
+            std::string werr;
+            s.base = const_cast<void*>(base);
+            const uint8_t rw = gpuWriteTiff(pW.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, werr, &s);
+            lastLine();
+            FILE* made = std::fopen(pW.c_str(), "rb");
+            if(made) std::fclose(made);
+            const bool writeOk = rw && !made && has(werr, word) && werr.rfind("GPU write of \"", 0) == 0 && has(werr, "the GPU memory lent to this write");
+            tried++;
+            good += readOk && writeOk;
+            seen += " [" + err.substr(0, 150) + " | " + werr.substr(0, 180) + "]";
+        }
+        check(tried >= 1 && good == tried, "L6 a block of pinned host memory" + std::string(ob ? " and of another context" : "") +
+              ": the read and the write fail before anything is queued, out unchanged, nothing allocated, the file not made:" + seen);
+        if(ob){
+            ck(A->cuCtxSetCurrent(other), "cuCtxSetCurrent");
+            A->cuMemFree(ob);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(other);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        }
+        A->cuMemFreeHost(host);
+    }
+
+    // L7: 40 warm lent calls make no allocation, free or free-memory control call
+    {
+        const uint64_t nb = std::max(needR[0], needW[0]);
+        const CUdeviceptr b = block(nb);
+        GpuTiffScratch s = scratchOf(b, nb, false);
+        read(pZ, out1, bytes, &s);
+        s = scratchOf(b, nb, false);
+        write(wks[0], &s);
+        const unsigned long long q0 = line.queries;
+        const Counts c0 = snap();
+        int good = 0;
+        for(int k = 0; k < 20; k++){
+            s = scratchOf(b, nb, false);
+            good += !read(pZ, out1, bytes, &s);
+            s = scratchOf(b, nb, false);
+            good += !write(wks[0], &s);
+        }
+        const uint64_t rose = risen(snap(), c0, controlKeys);
+        const unsigned long long q1 = line.queries;
+        check(good == 40 && right(out1, data.data(), bytes) && readsBack(pW, false) && rose == 0 && q1 == q0,
+              "L7 40 warm lent calls (20 zstd reads, 20 zstd writes, lent " + mib(nb) + "): " + std::to_string(good) + " worked; " + std::to_string(rose) +
+              " allocation, free and free-memory control calls of the driver" + (driverCounts ? "" : " (not visible here)") + "; the library's queries " +
+              std::to_string(q0) + " then " + std::to_string(q1) + (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+
+    // L8: a lent read that times out
+    {
+        static const char* ptx = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+        ck(A->cuModuleGetFunction(&spin, mod, "spin"), "cuModuleGetFunction");
+        CUstream hog = nullptr, sa = nullptr;
+        ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+        ck(A->cuStreamCreate(&sa, 1), "cuStreamCreate");
+        const CUdeviceptr b = block(needR[0]);
+        GpuTiffScratch s = scratchOf(b, needR[0], false);
+        read(pZ, out1, bytes, &s);
+        unsigned long long ns = 3000000000ull;
+        void* args[] = {&ns};
+        ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        setenv("CPPTIFF_GPU_TIMEOUT", "0.000001", 1);
+        s = scratchOf(b, needR[0], false);
+        err.clear();
+        const uint8_t r = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, (void*)sa, 8, err, &s);
+        setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
+        lastLine();
+        const std::string terr = err;
+        const bool timedOut = r && has(terr, "its work may still write into out");
+        gpuReleaseTiffBuffers();
+        // (the block still the test's: written and read back once the kernel, and the read's work behind it, have ended)
+        ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        ck(A->cuMemsetD8Async(b, 0x5a, needR[0], sa), "cuMemsetD8Async");
+        ck(A->cuStreamSynchronize(sa), "cuStreamSynchronize");
+        ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+        std::vector<uint8_t> bb(needR[0]);
+        ck(A->cuMemcpyDtoHAsync(bb.data(), b, needR[0], sa), "cuMemcpyDtoHAsync");
+        ck(A->cuStreamSynchronize(sa), "cuStreamSynchronize");
+        const bool blockOk = std::all_of(bb.begin(), bb.end(), [](uint8_t v){ return v == 0x5a; });
+        // (reads again once the set-aside work is seen to have ended: tried for at most 30 s)
+        uint8_t r2 = 1;
+        const auto t0 = std::chrono::steady_clock::now();
+        while(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30){
+            s = scratchOf(b, needR[0], false);
+            r2 = read(pZ, out1, bytes, &s);
+            if(!r2 || !has(err, "the GPU is still running the work of an earlier call that timed out")) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        check(timedOut && blockOk && !r2 && right(out1, data.data(), bytes),
+              "L8 a lent read that times out behind a spinning kernel: \"" + terr.substr(0, 140) + "\"; the block readable and writable after "
+              "gpuReleaseTiffBuffers(): " + (blockOk ? "yes" : "NO") + "; then reads work with the same block: " + (r2 ? err : std::string("yes")));
+        A->cuMemFree(b);
+        // (the streams and the module kept to the process's end, as tests/gpulosttest.cpp keeps its own)
+        (void)mod;
+    }
+
+    // (X1 and X4 look at what a call short of memory does without CPPTIFF_GPU_STRICT, which makes such calls fail:
+    // unset for them, as gpuMemTest does for its own, when the suite runs with it)
+    struct NoStrict {
+        std::string was;
+        bool had;
+        NoStrict(): had(std::getenv("CPPTIFF_GPU_STRICT") != nullptr){ if(had){ was = std::getenv("CPPTIFF_GPU_STRICT"); unsetenv("CPPTIFF_GPU_STRICT"); } }
+        ~NoStrict(){ if(had) setenv("CPPTIFF_GPU_STRICT", was.c_str(), 1); }
+    };
+    // X1: a new context's first zstd read, lent what it needs, with 40 MiB free
+    if(nvRead){
+        NoStrict ns;
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        // (what such a read needs, in the primary context)
+        GpuTiffScratch s0 = scratchOf(0, 0, false);
+        read(pV, out1, 2*slice, &s0);
+        CUcontext nc = nullptr;
+        if(!create || !destroy || create(&nc, 0, dev)) note("X1 not run: no cuCtxCreate");
+        else{
+            const CUdeviceptr o = alloc(2*slice), b = alloc(s0.needed);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(40*MiB);
+            const uint64_t fb = freeNow();
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            GpuTiffScratch s = scratchOf(b, s0.needed, false);
+            const uint8_t r1 = read(pV, o, 2*slice, &s);
+            const std::string e1 = err;
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            s = scratchOf(b, s0.needed, false);
+            const uint8_t r2 = read(pV, o, 2*slice, &s);
+            const bool ok2 = !r2 && right(o, data.data(), 2*slice) && line.nvMB > 0;
+            check(r1 && has(e1, "Not enough GPU memory for this read (") && has(e1, "MiB of it for nvCOMP's start on this GPU") &&
+                  !has(e1, "does not let it start there again") && ok2,
+                  "X1 a new context's first zstd read lent " + mib(s0.needed) + ", with " + mib(fb) + " free: \"" + e1.substr(0, 200) +
+                  "\"; with the memory back: " + (ok2 ? "right, nvCOMP's" : "WRONG: " + err));
+            A->cuMemFree(o);
+            A->cuMemFree(b);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(nc);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        }
+    }
+    else note("X1 not run: zstd reads do not use nvCOMP here");
+
+    // X2: a zstd write lent what it needed; lent 1 MiB less; that with packalloc:0
+    {
+        const bool gpuZstd = zstdOnGpu;
+        const CUdeviceptr b = block(needW[0]);
+        GpuTiffScratch s = scratchOf(b, needW[0], false);
+        write(wks[0], &s);
+        const Counts c0 = snap();
+        s = scratchOf(b, needW[0], false);
+        const uint8_t r1 = write(wks[0], &s);
+        const uint64_t rose1 = risen(snap(), c0, allocKeys);
+        const bool ok1 = !r1 && readsBack(pW, false) && line.own == 0 && s.needed <= needW[0];
+        const uint64_t f0 = freeNow();
+        s = scratchOf(b, needW[0] - MiB, false);
+        const uint8_t r2 = write(wks[0], &s);
+        const uint64_t f1 = freeNow();
+        const bool ok2 = !r2 && readsBack(pW, false) && near(f0, f1) && line.own > 0;
+        const double own2 = line.own;
+        setenv("CPPTIFF_GPU_TEST_FAIL", "packalloc:0", 1);
+        s = scratchOf(b, needW[0] - MiB, false);
+        const uint8_t r3 = write(wks[0], &s);
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        const bool ok3 = !r3 && readsBack(pW, false) && near(f0, freeNow());
+        check(gpuZstd ? (ok1 && rose1 == 0 && ok2 && ok3) : (ok1 && ok2 && ok3),
+              "X2 a zstd write lent what it needed (" + mib(needW[0]) + "): right, " + std::to_string(rose1) + " allocation control calls; lent 1 MiB "
+              "less: right, its own " + std::to_string(own2) + " MiB, free " + mib(f0) + " before, " + mib(f1) + " after; with packalloc:0: " +
+              (ok3 ? "right" : "WRONG") + (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+
+    // X3: an LZW read decoded on the host, lent
+    {
+        setenv("CPPTIFF_GPU_LZW", "0", 1);
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        read(pL, out1, bytes, &s);
+        const uint64_t n = s.needed;
+        const CUdeviceptr b = block(n);
+        s = scratchOf(b, n, false);
+        read(pL, out1, bytes, &s);
+        const Counts c0 = snap();
+        int good = 0;
+        for(int k = 0; k < 3; k++){
+            s = scratchOf(b, n, false);
+            good += !read(pL, out1, bytes, &s) && right(out1, data.data(), bytes);
+        }
+        const uint64_t rose = risen(snap(), c0, allocKeys);
+        unsetenv("CPPTIFF_GPU_LZW");
+        check(good == 3 && rose == 0 && has(line.text, "MB decoded on the host"),
+              "X3 3 warm LZW reads decoded on the host (CPPTIFF_GPU_LZW=0), lent " + mib(n) + ": right in " + std::to_string(good) + ", " +
+              std::to_string(rose) + " allocation control calls (pinned memory included)" + (err.empty() ? "" : ": " + err));
+        A->cuMemFree(b);
+    }
+
+    // X4: a zstd write with next to nothing free and no block
+    {
+        NoStrict ns;
+        GpuTiffScratch e = scratchOf(0, 0, false);
+        write(wks[0], &e);
+        const uint64_t atEase = e.needed;
+        gpuReleaseTiffBuffers();
+        std::vector<CUdeviceptr> fill = fillTo(0);
+        if(!fill.empty()){ A->cuMemFree(fill.back()); fill.pop_back(); }
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        const uint8_t r = write(wks[0], &s);
+        const bool onHost = has(line.text, "zstd strips compressed on the host");
+        unfill(fill);
+        check(!r && readsBack(pW, false) && s.needed >= atEase && s.needed <= atEase + 8*MiB + 8192,
+              "X4 a zstd write with next to nothing free and no block (" + std::string(onHost ? "compressed on the host" : "on the GPU") + "): needed " +
+              mib(s.needed) + ", at ease " + mib(atEase) + (r ? ": " + err : ""));
+        gpuReleaseTiffBuffers();
+    }
+
+    // X5: a read of 262,144 one-row LZW strips, at its parts' default limit
+    {
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        read(pR, outR, RX*RY*RZ, &s);
+        const uint64_t n = s.needed;
+        const CUdeviceptr b = block(n);
+        s = scratchOf(b, n, false);
+        read(pR, outR, RX*RY*RZ, &s);
+        const Counts c0 = snap();
+        s = scratchOf(b, n, false);
+        const uint8_t r = read(pR, outR, RX*RY*RZ, &s);
+        const uint64_t rose = risen(snap(), c0, allocKeys);
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "8", 1);
+        check(!r && right(outR, rows.data(), RX*RY*RZ) && rose == 0 && line.own == 0,
+              "X5 a read of 262,144 one-row LZW strips lent what it needed (" + mib(n) + "): " + (r ? err : std::string("right")) + ", " +
+              std::to_string(rose) + " allocation control calls, its own " + std::to_string(line.own) + " MiB");
+        A->cuMemFree(b);
+    }
+
+    // X6: a tiled write with a scratch; a batch of 8 files lent one block; a big-endian file lent
+    {
+        const CUdeviceptr b = block(64*MiB);
+        GpuTiffScratch s = scratchOf(b, 64*MiB, false);
+        err.clear();
+        std::remove(pT.c_str());
+        const uint8_t rt = gpuWriteTiff(pT.c_str(), (const void*)(uintptr_t)dW, X, Y, 8, 16, 1, 1, "zstd", "w", false, 256, nullptr, 8, err, &s);
+        lastLine();
+        void* tb = readTiffParallelWrapperNoXYFlip(pT.c_str());
+        const bool tiledOk = !rt && tb && !std::memcmp(tb, data.data(), 8*slice) && s.needed == 0 && s.used == 0;
+        std::free(tb);
+        A->cuMemFree(b);
+        std::vector<GpuTiffRead> batch;
+        for(int i = 0; i < 8; i++) batch.push_back(GpuTiffRead{pS[(size_t)i], {}, (void*)(uintptr_t)outS[(size_t)i]});
+        s = scratchOf(0, 0, false);
+        gpuReadTiff(batch, false, nullptr, 8, err, &s);
+        lastLine();
+        const uint64_t n = s.needed;
+        const CUdeviceptr bb = block(n);
+        s = scratchOf(bb, n, false);
+        gpuReadTiff(batch, false, nullptr, 8, err, &s);
+        lastLine();
+        for(int i = 0; i < 8; i++) blank(outS[(size_t)i], 8*slice);
+        const Counts c0 = snap();
+        s = scratchOf(bb, n, false);
+        err.clear();
+        const uint8_t rb = gpuReadTiff(batch, false, nullptr, 8, err, &s);
+        lastLine();
+        const uint64_t rose = risen(snap(), c0, allocKeys);
+        bool batchOk = !rb && rose == 0;
+        for(int i = 0; i < 8 && batchOk; i++) batchOk = right(outS[(size_t)i], data.data() + (uint64_t)i*8*X*Y, 8*slice);
+        s = scratchOf(bb, n, false);
+        const uint8_t re = read(pBE, outB, 8*slice, &s);
+        const bool beOk = !re && right(outB, data.data(), 8*slice);
+        check(tiledOk && batchOk && beOk, std::string("X6 a tiled write with a scratch: ") + (tiledOk ? "needed 0, used 0, right" : "WRONG: " + err) +
+              "; a batch of 8 files lent " + mib(n) + ": " + (batchOk ? "right, no allocation" : "WRONG (" + std::to_string(rose) + " allocation control calls)") +
+              "; a big-endian file lent: " + (beOk ? "right" : "WRONG: " + err));
+        A->cuMemFree(bb);
+    }
+
+    // X7: a lent read in a child made by fork() after the parent used CUDA
+    {
+        const CUdeviceptr b = block(needR[0]);
+        int fd[2];
+        if(pipe(fd)) note("X7 not run: no pipe");
+        else{
+            const pid_t pid = fork();
+            if(pid == 0){
+                close(fd[0]);
+                GpuTiffScratch s0 = scratchOf(0, 0, false), s = scratchOf(b, needR[0], false);
+                std::string e0, e1;
+                const uint8_t r0 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 2, e0, nullptr);
+                const uint8_t r1 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 2, e1, &s);
+                (void)s0;
+                const std::string msg = std::to_string((int)r0) + "|" + std::to_string((int)r1) + "|" + std::to_string(s.needed) + "|" + e0 + "|" + e1;
+                if(::write(fd[1], msg.data(), msg.size()) < 0){}
+                close(fd[1]);
+                _exit(0);
+            }
+            close(fd[1]);
+            std::string got;
+            char buf[4096];
+            ssize_t k;
+            while((k = ::read(fd[0], buf, sizeof buf)) > 0) got.append(buf, (size_t)k);
+            close(fd[0]);
+            int status = 0;
+            waitpid(pid, &status, 0);
+            std::vector<std::string> f;
+            size_t at = 0;
+            for(int i = 0; i < 4; i++){ const size_t e = got.find('|', at); if(e == std::string::npos) break; f.push_back(got.substr(at, e - at)); at = e + 1; }
+            f.push_back(at <= got.size() ? got.substr(at) : "");
+            const bool ok = f.size() == 5 && f[0] == "1" && f[1] == "1" && f[2] == "0" && f[3] == f[4] && !f[3].empty();
+            check(ok, "X7 a lent read in a child forked after the parent used CUDA: the error a read without a block has there, needed 0: \"" +
+                  got.substr(0, 300) + "\"");
+        }
+        A->cuMemFree(b);
+    }
+
+    std::fflush(stderr);
+    std::printf("%d of %d GPU lending checks passed\n", total - failures, total);
+    return failures ? 1 : 0;
+}
+#else
+int main(){
+    std::printf("GPU lending tests skipped: GPU reads and writes run on Linux only\n");
+    return 0;
+}
+#endif

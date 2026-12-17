@@ -118,6 +118,10 @@ fi
 for api in $own_api; do
     printf '%s\n' "$names" | grep -q "^$api(" || { echo "$lib does not export $api(...)"; bad=1; }
 done
+# (and the overloads of the GPU read and write that take GPU memory lent for the call, GpuTiffScratch in gpureadtiff.h)
+for api in 'gpuReadTiff(' 'gpuWriteTiff('; do
+    printf '%s\n' "$names" | grep -F -- "$api" | grep -qF -- 'GpuTiffScratch*)' || { echo "$lib does not export $api...GpuTiffScratch*)"; bad=1; }
+done
 # Linux and Windows: every C++ name exported is one of those functions (on macOS the library also exports four
 # functions of the C++ runtime that its list of names to keep private misses, the transaction clones of
 # std::exception's and std::bad_exception's what() and destructors, so there this is not checked)

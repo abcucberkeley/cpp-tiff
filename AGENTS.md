@@ -65,7 +65,7 @@ sz = getImageSizeMex('a.tif');                 % [y x z], color [y x z c]
 #### C++
 
 Headers `parallelreadtiff.h`, `parallelwritetiff.h`, `helperfunctions.h`, `gpureadtiff.h`, `gpuwritetiff.h` (in
-`src/`, installed under the prefix's `include`); link `-lcppTiff`. Writers return 0 on success; `free` what readers return.
+`src/`, installed under the prefix's `include`); link `-lcppTiff`. Writers return 0 on success; `free` what readers return; GPU calls can be lent GPU memory (`GpuTiffScratch`).
 
 ```cpp
 #include <cstdlib>
@@ -204,7 +204,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpulend`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch optional | the Python test line above |
 | GPU work set aside after timeouts (~7 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS) | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |

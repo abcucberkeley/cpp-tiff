@@ -406,9 +406,116 @@ double gateSeconds(uint64_t bytes);
 // setup: the call's slot setup had no room (see setupWithRoom): "(<freeB> MiB free, for its setup)", need not said.
 // startExtra: the part of need that is nvCOMP's start ("(<n> MiB of it for nvCOMP's start on this GPU)"), 0: none.
 // host (with setup): what the setup had no room for was pinned host memory (ckSetupHost): "Not enough pinned host
-// memory for this read (cuMemHostAlloc, for its setup): ...", and what gives host memory back.
+// memory for this read (cuMemHostAlloc, for its setup): ...", and what gives host memory back. lent: the call had a
+// GpuTiffScratch with keep false (in Python, a read into or a write from PyTorch or CuPy memory, which the wrapper may
+// run once more with memory from that library's allocator), and lentBytes bytes lent (0: none): ", <n> MiB lent to it"
+// inside the parentheses, and in place of the cache advice that such a caller can ask its allocator again.
 std::string noMemoryText(const Ctx* c, const char* what, uint64_t need, uint64_t freeB, bool freed, bool smallest, bool several,
-                         bool setup = false, uint64_t startExtra = 0, bool host = false);
+                         bool setup = false, uint64_t startExtra = 0, bool host = false, bool lent = false, uint64_t lentBytes = 0);
+
+// ---------------------------------------------------------------- GPU memory lent to a call (GpuTiffScratch)
+// (cpp-zarr's, with its layOut named placeLent here: gpureadtiff.cpp has a layOut of its own)
+// 4 KiB aligned (the buffers laid out in lent memory)
+inline uint64_t al4k(uint64_t n){ return (n + 4095) & ~uint64_t(4095); }
+
+// A part's GPU buffers as the call uses them: pointers and their bytes, which point into the call's lent memory, at the
+// slot's own buffers, or at buffers made for the call alone (freed at its end). The call's own: never put in a slot's
+// fields, which the library's own frees and lists reach (growDeviceLater, the later lists, dropDevice, releaseBuffers).
+struct PartBufs {
+    CUdeviceptr p[7] = {0, 0, 0, 0, 0, 0, 0};
+    size_t b[7] = {0, 0, 0, 0, 0, 0, 0};
+    // (where they are: 0 the slot's own, 1 the lent memory, 2 the call's own)
+    int from = 0;
+};
+
+// The bytes buffers of n sizes take laid out in lent memory, each 4 KiB aligned (0: a buffer not needed)
+inline uint64_t lentBytes(const size_t* need, const size_t n){
+    uint64_t t = 0;
+    for(size_t i = 0; i < n; i++) if(need[i]) t += al4k(need[i]);
+    return t;
+}
+// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0)
+inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n){
+    CUdeviceptr q = at;
+    for(size_t i = 0; i < n; i++){
+        v.p[i] = need[i] ? q : 0;
+        v.b[i] = need[i];
+        q += need[i] ? al4k(need[i]) : 0;
+    }
+    v.from = 1;
+}
+
+// The GPU memory lent to one call (GpuTiffScratch), and what the call needed: the places in flight (up to two; an owner
+// each, a read's slot (1, 2), a write's buffers its parts share (1) and the packed strips of the part packing (2)) laid
+// out in it, the first from its start and the second from its end, so that the two fit whenever their bytes do together,
+// whichever ends first
+struct Lent {
+    CUdeviceptr lo = 0, hi = 0;      // (the block's room, 4 KiB aligned inside it: none when lo == hi)
+    CUdeviceptr endLo = 0, startHi = 0;
+    uint64_t ownerLo = 0, ownerHi = 0;
+    uint64_t used = 0, needed = 0;
+    // (what each place in flight needs, laid out: the most of their sum is needed)
+    uint64_t wantOwner[2] = {0, 0}, wantBytes[2] = {0, 0};
+    void set(const void* base, const uint64_t bytes){
+        if(!base || !bytes) return;
+        const CUdeviceptr b = (CUdeviceptr)(uintptr_t)base, e = (b + bytes) & ~CUdeviceptr(4095);
+        lo = al4k(b);
+        hi = e > lo ? e : lo;
+    }
+    bool has() const { return hi > lo; }
+    uint64_t room() const { return hi - lo; }
+    // A place of owner needs n bytes (laid out): counted, beside the other place in flight, in needed
+    void want(const uint64_t owner, const uint64_t n){
+        int k = wantOwner[0] == owner ? 0 : wantOwner[1] == owner ? 1 : wantOwner[0] == 0 ? 0 : 1;
+        wantOwner[k] = owner;
+        wantBytes[k] = n;
+        // (with the alignment inside a block of any alignment: up to 4 KiB at each end)
+        needed = std::max<uint64_t>(needed, wantBytes[0] + wantBytes[1] + 8192);
+    }
+    // Where n bytes for owner go in the block, or 0 when they do not fit beside the other place in it (a place owner
+    // held before is let go first: its part has ended; what owner wants stays counted)
+    CUdeviceptr take(const uint64_t owner, const uint64_t n){
+        leave(owner);
+        if(!has() || !n) return 0;
+        const CUdeviceptr top = ownerHi ? startHi : hi, bottom = ownerLo ? endLo : lo;
+        if(!ownerLo && n <= top - lo){
+            ownerLo = owner;
+            endLo = lo + n;
+            note();
+            return lo;
+        }
+        if(!ownerHi && hi >= bottom + n){
+            ownerHi = owner;
+            startHi = hi - n;
+            note();
+            return startHi;
+        }
+        return 0;
+    }
+    // owner's place in the block let go
+    void leave(const uint64_t owner){
+        if(!owner) return;
+        if(ownerLo == owner){ ownerLo = 0; endLo = lo; }
+        if(ownerHi == owner){ ownerHi = 0; startHi = hi; }
+    }
+    // owner's part has ended: its place, and its count in needed, given back
+    void give(const uint64_t owner){
+        if(!owner) return;
+        leave(owner);
+        for(int k = 0; k < 2; k++) if(wantOwner[k] == owner){ wantOwner[k] = 0; wantBytes[k] = 0; }
+    }
+    void note(){ used = std::max<uint64_t>(used, (ownerLo ? endLo - lo : 0) + (ownerHi ? hi - startHi : 0)); }
+};
+
+// Whether lent memory (base, bytes) is GPU device memory of context ctx (made current), at its first and its last byte;
+// if not, why (said before anything of the call is queued): "is not GPU device memory", "is not GPU memory of a CUDA
+// context (...)", "is not on the GPU of the call's memory (another CUDA context)"
+bool lentMemoryOk(const Api* a, const void* base, uint64_t bytes, CUcontext ctx, std::string &why);
+
+// What CPPTIFF_GPU_PROFILE's line says of a call's lent memory (scratch null: nothing): " | lent <n> MiB[ (keep)]: used
+// <n>, needed <n>, made its own <n> MiB; its slots hold <n> MiB" (own: the buffers the call made for itself alone; slots:
+// the GPU buffers its two slots hold as it ends)
+std::string lentProfile(const GpuTiffScratch* scratch, const Lent &lent, uint64_t needed, uint64_t own, uint64_t slots);
 
 // For a call's slot setup (its streams, events and pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY throws
 // NoGpuMemory(0, 0), which setupWithRoom takes as a shortage. ckSetupHost: the same for the setup's pinned host memory

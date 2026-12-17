@@ -1549,6 +1549,46 @@ int main(){
               "M12 another error of the setup is thrown as before, not tried again: \"" + err + "\"");
         check(callsInFlightCount() == 0, "M12 the counts back to 0");
     }
+    // LE the layout of GPU memory lent to a call (GpuTiffScratch): lentBytes and placeLent (4 KiB aligned places, 0 for a
+    // buffer not needed), and Lent: a block of any alignment used 4 KiB aligned inside, two places from its two ends, a
+    // place refused beside the other, given back, needed counting both places in flight, used the most in use at once
+    {
+        const uint64_t M = (uint64_t)1 << 20;
+        const size_t need[4] = {5000, 0, 4096, 1};
+        PartBufs v;
+        placeLent(v, 0x100000, need, 4);
+        check(lentBytes(need, 4) == 8192 + 4096 + 4096 && v.p[0] == 0x100000 && v.p[1] == 0 && v.p[2] == 0x100000 + 8192 &&
+              v.p[3] == 0x100000 + 8192 + 4096 && v.b[0] == 5000 && v.b[1] == 0 && v.b[2] == 4096 && v.b[3] == 1 && v.from == 1,
+              "LE lentBytes and placeLent: 4 KiB aligned places, none for a buffer not needed");
+        Lent none;
+        none.set(nullptr, 0);
+        Lent l;
+        l.set((void*)(uintptr_t)0x1000100, 10*M + 300);
+        const bool aligned = l.has() && l.lo % 4096 == 0 && l.hi % 4096 == 0 && l.lo >= 0x1000100 && l.hi <= 0x1000100 + 10*M + 300 &&
+                             l.room() + 8192 >= 10*M + 300;
+        l.want(1, 4*M);
+        l.want(2, 4*M);
+        const CUdeviceptr a = l.take(1, 4*M), b = l.take(2, 4*M);
+        const bool ends = a == l.lo && b == l.hi - 4*M && l.used == 8*M && l.needed == 8*M + 8192;
+        // (owner 1 again with 7 MiB: its old place let go, 7 MiB does not fit beside owner 2's 4)
+        l.want(1, 7*M);
+        const CUdeviceptr c = l.take(1, 7*M);
+        const bool refused = c == 0 && l.ownerLo == 0 && l.needed == 11*M + 8192;
+        l.give(2);
+        const CUdeviceptr d = l.take(1, 7*M);
+        const bool after = d == l.lo && l.used == 8*M && l.wantBytes[0] + l.wantBytes[1] == 7*M;
+        // (the start free: whichever owner asks first takes it, the other the end; one let go, the other's place stays, and
+        // what is left beside it is all a new place can have)
+        l.give(1);
+        const CUdeviceptr e1 = l.take(2, 3*M), e2 = l.take(1, 5*M);
+        l.give(2);
+        const uint64_t left = (l.hi - 5*M) - l.lo;
+        const bool kept = e1 == l.lo && e2 == l.hi - 5*M && l.ownerLo == 0 && l.ownerHi == 1 && l.take(2, left + 4096) == 0 && l.take(2, left) == l.lo;
+        check(!none.has() && none.take(1, 1) == 0 && aligned && ends && refused && after,
+              "LE Lent: no block takes nothing; a block of any alignment used 4 KiB aligned inside; two places from its two ends, "
+              "used and needed counting both; a place refused beside the other, then had once that one is given back");
+        check(kept, "LE Lent: the start taken by whichever owner asks first, the end by the other; one let go, the other's place stays");
+    }
     // M10 the entry gate's functions
     {
         Ctx g;

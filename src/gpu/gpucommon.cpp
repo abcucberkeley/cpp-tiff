@@ -857,7 +857,8 @@ void ckSetupHost(const Api* a, const CUresult r, const char* what){
 }
 
 std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest,
-                         const bool several, const bool setup, const uint64_t startExtra, const bool host){
+                         const bool several, const bool setup, const uint64_t startExtra, const bool host, const bool lent,
+                         const uint64_t lentBytes){
     const bool read = !std::strcmp(what, "read");
     // (an allocation can fail although the driver reported enough free memory, as another process or pool took it
     // meanwhile: said so, rather than more needed than free)
@@ -869,7 +870,8 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
                      : setup ? freeMiB+" MiB free, for its setup"
                            : (need <= freeB ? needMiB+" MiB needed"+startPart+"; the driver reported "+freeMiB+" MiB free but could not allocate it"
                                             : needMiB+" MiB more needed"+startPart+", "+freeMiB+" MiB free")+
-                             (smallest ? ", for its smallest part" : ""))+"): ";
+                             (smallest ? ", for its smallest part" : ""))+
+                    (lent && lentBytes && !pinned ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     // (the contexts with set-aside work asked first whether it has ended: see setAsideAnywhere)
     const bool setAsideSomewhere = setAsideAnywhere();
     const bool setAsideHere = c && setAsideIn(*c);
@@ -879,9 +881,12 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
          "them between calls)";
     if(pinned) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
                         "locked memory)";
+    // (a call lent memory by its caller: that caller can ask its allocator again, which gives its cache back before it refuses)
+    if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
+                  "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
     // (torch.cuda.empty_cache() frees every GPU's cache, a stuck GPU's too, and so waits for its work, which may never
     // end: not advised while work is set aside in any context of the process)
-    t += setAsideHere
+    if(!lent) t += setAsideHere
          ? "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there waits for "
            "it)"
          : setAsideSomewhere
@@ -1166,6 +1171,34 @@ CUcontext memoryContext(const Api* a, const void* p){
     ck(a, a->cuDevicePrimaryCtxRetain(&c, dev), "cuDevicePrimaryCtxRetain");
     primary[ordinal] = c;
     return c;
+}
+
+bool lentMemoryOk(const Api* a, const void* base, const uint64_t bytes, CUcontext ctx, std::string &why){
+    for(const uint64_t off : {uint64_t(0), bytes - 1}){
+        const void* p = static_cast<const char*>(base) + off;
+        unsigned int mt = 0;
+        if(a->cuPointerGetAttribute(&mt, 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */, (CUdeviceptr)(uintptr_t)p) || mt != 2 /* DEVICE */){
+            why = "is not GPU device memory";
+            return false;
+        }
+        CUcontext c = nullptr;
+        try{ c = memoryContext(a, p); }
+        catch(const std::exception &e){ why = std::string("is not GPU memory of a CUDA context (")+e.what()+")"; return false; }
+        if(c != ctx){
+            why = "is not on the GPU of the call's memory (another CUDA context)";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string lentProfile(const GpuTiffScratch* scratch, const Lent &lent, const uint64_t needed, const uint64_t own, const uint64_t slots){
+    if(!scratch) return "";
+    char t[240];
+    std::snprintf(t, sizeof t, " | lent %.0f MiB%s: used %.0f, needed %.0f, made its own %.0f MiB; its slots hold %.0f MiB",
+                  (double)lent.room()/1048576.0, scratch->keep ? " (keep)" : "", (double)lent.used/1048576.0, (double)needed/1048576.0,
+                  (double)own/1048576.0, (double)slots/1048576.0);
+    return t;
 }
 
 void requireGpuMemory(const Api* a, const void* p, const std::string &what){

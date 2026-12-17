@@ -564,6 +564,7 @@ struct Part {
     uint32_t maxRows[4] = {0, 0, 0, 0}, maxTiles[4] = {0, 0, 0, 0};
     size_t tempNeed[NCodecs] = {0, 0};                // (nvCOMP's temporary memory for all its streams, when partFits asked)
     bool tempAsked[NCodecs] = {false, false};
+    uint64_t lentNeed = 0;                            // (its GPU buffers' bytes laid out in lent memory: see GpuTiffScratch)
 };
 
 int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
@@ -737,6 +738,12 @@ CPPTIFF_API void gpuTiffRestoreCaptureMode(const int mode){
 
 CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
                     std::string &errString){
+    return gpuReadTiff(reads, flipXY, stream, threadsGiven, errString, nullptr);
+}
+
+CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                    std::string &errString, GpuTiffScratch* scratch){
+    if(scratch){ scratch->needed = 0; scratch->used = 0; }
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
@@ -747,7 +754,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         try{
             void* const s = streamForHandOff(stream, "read");
             std::string why;
-            if(!cpptiff_fork::onRegionThread([&]{ began = true; r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString); }, &why)){
+            if(!cpptiff_fork::onRegionThread([&]{ began = true; r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString, scratch); }, &why)){
                 errString = "GPU read: "+why;
                 return 1;
             }
@@ -826,6 +833,19 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     bool lostAny = false;
     // (the read's context, once it is counted in it: for the error of a read that ends for want of GPU memory)
     Ctx* entered = nullptr;
+    // GPU memory lent to the read (scratch, see GpuTiffScratch): the places of the parts its slots hold in it (owners 1
+    // and 2, by slot), and what they needed; bufs: the GPU buffers of the part each slot holds (the block's, the slot's
+    // own, or the read's own); mine: the buffers the read made for itself alone, by slot (freed at its end, never put in a
+    // slot); planNeed: the most two neighbouring parts of its plan need laid out in a block; ownMade, slotsHold: for
+    // CPPTIFF_GPU_PROFILE. needed and used are set on every return (report)
+    Lent lent;
+    PartBufs bufs[2], mine[2];
+    mine[0].from = mine[1].from = 2;
+    uint64_t planNeed = 0, ownMade = 0, slotsHold = 0;
+    struct Report {
+        GpuTiffScratch* s; const Lent &l; const uint64_t &plan;
+        ~Report(){ if(s){ s->needed = std::max(plan, l.needed); s->used = l.used; } }
+    } report{scratch, lent, planNeed};
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -833,6 +853,12 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         for(const auto &r : reads)
             if(memoryContext(a, r.out) != ctx) throw Fail("the reads' outputs are on more than one GPU (CUDA context)");
         CtxScope scope(a, ctx);
+        // (lent memory that is not device memory of the outputs' context: fails here, with nothing queued)
+        if(scratch && scratch->base && scratch->bytes){
+            std::string w;
+            if(!lentMemoryOk(a, scratch->base, scratch->bytes, ctx, w)) throw Fail("GPU read: the GPU memory lent to this read (GpuTiffScratch) "+w);
+            lent.set(scratch->base, scratch->bytes);
+        }
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
         // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, s, "read");
@@ -1062,7 +1088,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; const CUevent &after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
-            const bool &memChanged; const bool &noMemory;
+            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade;
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++){
@@ -1100,11 +1126,22 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error", queuedOn[0] || queuedOn[1] || callerCopy); }
                     catch(...){}
                 }
-                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged, noMemory && !lostAny); }
+                // (the buffers the read made for itself alone go with the ones it outgrew: freed now when it ends alone, else
+                // kept in the context's list, also while a slot is set aside, whose work may still use them)
+                bool made = false;
+                for(int k = 0; k < 2; k++)
+                    for(int i = 0; i < 4; i++) if(mine[k].p[i]){
+                        try{ dev.push_back((uint64_t)mine[k].p[i]); } catch(...){ continue; }
+                        ownMade += mine[k].b[i];
+                        mine[k].p[i] = 0;
+                        mine[k].b[i] = 0;
+                        made = true;
+                    }
+                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny); }
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
-               memChanged, noMemory};
+               memChanged, noMemory, mine, ownMade};
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const Slot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->small;
@@ -1130,11 +1167,70 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             }
         }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); }, turn, timeout, "read", reads.size() > 1,
            laterDev, laterHost, freedIdle, noMemory, memChanged);
+        // (nvCOMP's temporary memory for part p's streams as planned: the most any of its codecs asks (most; 0: none),
+        // asked on sl's stream where partFits has not asked, and kept in p; returns nvCOMP's status, 0 when it could say)
+        auto tempAsk = [&](Part &p, const Slot &sl, size_t &most) -> int {
+            most = 0;
+            for(int codec = 0; codec < NCodecs; codec++){
+                if(!p.nGpu[codec]) continue;
+                if(!p.tempAsked[codec]){
+                    NvcompOpts o{};
+                    size_t temp = 0;
+                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
+                                 : a->tempSize5[codec] ? a->tempSize5[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec]) : -1;
+                    if(tr) return tr;
+                    p.tempNeed[codec] = temp;
+                    p.tempAsked[codec] = true;
+                }
+                most = std::max<size_t>({most, p.tempNeed[codec], 16});
+            }
+            return 0;
+        };
+        auto tempOf = [&](Part &p, const Slot &sl) -> size_t {
+            size_t most = 0;
+            const int tr = tempAsk(p, sl, most);
+            if(tr) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
+            return most;
+        };
+        // (the statuses' buffer of part p: every unit the GPU decodes counted)
+        auto workOf = [&](const Part &p) -> size_t {
+            const uint64_t n = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
+            return (size_t)(64 + alignUp(n*8, 64) + alignUp(n*4, 64));
+        };
+        // (with a scratch: each part's GPU buffers laid out as in a block (its lentNeed), and the most two neighbouring
+        // parts need together, with the alignment at each end of a block: planNeed keeps the most of the plans made, the
+        // read's needed when its parts are not cut; returns the current plan's, 0 where nvCOMP cannot size a part's)
+        auto planLent = [&]() -> uint64_t {
+            uint64_t most = 0, prev = 0;
+            bool sized = true;
+            for(size_t pi = 0; pi < parts.size(); pi++){
+                Part &p = parts[pi];
+                size_t temp = 0;
+                if(tempAsk(p, *slots[pi % 2], temp)) sized = false;
+                const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), temp};
+                p.lentNeed = lentBytes(need, 4);
+                most = std::max(most, prev + p.lentNeed);
+                prev = p.lentNeed;
+            }
+            if(most) planNeed = std::max(planNeed, most + 8192);
+            return sized && most ? most + 8192 : 0;
+        };
         // (whether every part fits the buffers of the slot it goes to, before any part's work is queued: if one does not,
-        // the read asks the free memory now, and plans its parts again from it)
-        if(!cold)
+        // the read asks the free memory now, and plans its parts again from it. With a scratch, a read whose lent block
+        // holds its plan and whose slots' pinned buffers hold its staging fits too: it asks nothing and allocates nothing)
+        if(!cold && !scratch)
             for(size_t pi = 0; pi < parts.size() && !cold; pi++) cold = !partFits(a, parts[pi], *slots[pi % 2]);
+        else if(!cold){
+            bool slotsFit = true, hostFits = true;
+            for(size_t pi = 0; pi < parts.size(); pi++){
+                hostFits = hostFits && parts[pi].staging <= slots[pi % 2]->hostBytes;
+                slotsFit = slotsFit && partFits(a, parts[pi], *slots[pi % 2]);
+            }
+            const uint64_t need = planLent();
+            cold = !slotsFit && !(hostFits && lent.has() && need && need <= lent.room());
+        }
         if(cold) askAgain();
+        if(scratch) planLent();
         memChanged = memChanged || cold;
         // (the part each slot last took, and the reads in it, for its check)
         long long inSlot[2] = {-1, -1};
@@ -1150,6 +1246,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 throw;
             }
             tWait += secondsSince(tw);
+            // (its GPU work done: its place in lent memory free for the parts after it)
+            lent.give((uint64_t)k + 1);
             const uint32_t bad = reinterpret_cast<const uint32_t*>(sl.small)[0];
             if(bad){
                 // (streams nvCOMP could not decompress whole, or whose checksum differs: each read with a unit in that
@@ -1158,30 +1256,6 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 for(size_t i = p.begin; i < p.end; i++) rs[units[i].read].cpu = true;
             }
             inSlot[k] = -1;
-        };
-        // (nvCOMP's temporary memory for part p's streams as planned: the most any of its codecs asks, asked on sl's
-        // stream where partFits has not asked, and kept in p; 0: none)
-        auto tempOf = [&](Part &p, const Slot &sl) -> size_t {
-            size_t most = 0;
-            for(int codec = 0; codec < NCodecs; codec++){
-                if(!p.nGpu[codec]) continue;
-                if(!p.tempAsked[codec]){
-                    NvcompOpts o{};
-                    size_t temp = 0;
-                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
-                                 : a->tempSize5[codec] ? a->tempSize5[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec]) : -1;
-                    if(tr) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
-                    p.tempNeed[codec] = temp;
-                    p.tempAsked[codec] = true;
-                }
-                most = std::max<size_t>({most, p.tempNeed[codec], 16});
-            }
-            return most;
-        };
-        // (the statuses' buffer of part p: every unit the GPU decodes counted)
-        auto workOf = [&](const Part &p) -> size_t {
-            const uint64_t n = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
-            return (size_t)(64 + alignUp(n*8, 64) + alignUp(n*4, 64));
         };
         // (whether sl's GPU buffers hold part p)
         auto deviceFits = [&](Part &p, const Slot &sl){
@@ -1201,6 +1275,62 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle,
                                         nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0));
         };
+        // (the buffers of the read itself let go, into laterDev: of slot k's parts, for freeOrKeep or makeRoom to free)
+        auto dropMine = [&](int k){
+            for(int i = 0; i < 4; i++) if(mine[k].p[i]){
+                laterDev.push_back((uint64_t)mine[k].p[i]);
+                ownMade += mine[k].b[i];
+                mine[k].p[i] = 0;
+                mine[k].b[i] = 0;
+            }
+        };
+        // Part p's GPU buffers in slot k (bufs[k]), all of them before its host work and before any of its GPU work is
+        // queued: with a scratch, laid out in the lent block when they fit it beside the other slot's part; else, with no
+        // scratch or keep, the slot's own (reservePart: grown and kept); else the slot's own when they hold the part
+        // already; else buffers of the read's own (mine, made as reservePart makes the slot's: a quarter more at ease, of
+        // the bytes asked when short; freed at its end). Where no buffer is made, a context's first use of nvCOMP's
+        // decompressor still needs its reserve free on the device (a reservation of no buffers: see reserveDevice).
+        // Throws NoGpuMemory as reservePart; the place taken is then given back by the caller.
+        auto partBuffers = [&](Part &p, Slot &sl, const int k){
+            const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), tempOf(p, sl)};
+            p.lentNeed = lentBytes(need, 4);
+            PartBufs &v = bufs[k];
+            auto slotView = [&](){
+                const CUdeviceptr q[4] = {sl.comp, sl.dec, sl.work, sl.temp};
+                const size_t b[4] = {sl.compBytes, sl.decBytes, sl.workBytes, sl.tempBytes};
+                for(int i = 0; i < 4; i++){ v.p[i] = q[i]; v.b[i] = b[i]; }
+                v.from = 0;
+            };
+            if(!scratch){
+                reservePart(p, sl);
+                slotView();
+                return;
+            }
+            lent.want((uint64_t)k + 1, p.lentNeed);
+            const uint64_t extra = nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0);
+            if(const CUdeviceptr at = lent.take((uint64_t)k + 1, p.lentNeed)){
+                placeLent(v, at, need, 4);
+                if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                return;
+            }
+            if(scratch->keep){
+                reservePart(p, sl);
+                slotView();
+                return;
+            }
+            if(deviceFits(p, sl)){
+                slotView();
+                if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                return;
+            }
+            PartBufs &m = mine[k];
+            const Want w[4] = {{&m.p[0], &m.b[0], need[0], grownBytes(need[0], false)},
+                               {&m.p[1], &m.b[1], need[1], grownBytes(need[1], false)},
+                               {&m.p[2], &m.b[2], need[2], grownBytes(need[2], false)},
+                               {&m.p[3], &m.b[3], need[3], need[3] ? grownBytes(need[3], false) : 0}};
+            memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+            v = m;
+        };
         // (the units from part pi's first on planned again in parts of at most cap bytes; false when part pi is as it was)
         auto cutFrom = [&](size_t pi, uint64_t cap){
             const size_t first = parts[pi].begin, end = parts[pi].end;
@@ -1212,13 +1342,19 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partMax/4));
         // After NoGpuMemory for part pi in slot k, none of whose work is queued: returns for the part to be tried again
         // (one part in flight, room made, a smaller part, the other calls' end), or throws the read's error
-        auto again = [&](const NoGpuMemory &e, size_t pi, int k){
+        auto again = [&](const NoGpuMemory &e, size_t pi, int k, const bool fromBufs = false){
             const bool first = !tight;
             tight = exact = memChanged = true;
             // (the read's GPU work so far ends first, each wait with the read's time limit: nothing of the read's is
             // queued after that, so that frees wait for none of it)
             checkSlot(0);
             checkSlot(1);
+            // (lent memory: with both slots' work ended the block is empty, and a part it holds goes there, one part in flight;
+            // not for a shortfall of nvCOMP's start reserve, which needs memory free on the device, not in the block, nor for
+            // the slot's temporary memory grown later, which the block does not hold: tried again there it would fail the
+            // same way, for ever)
+            if(first) one = k;
+            if(fromBufs && scratch && !e.extra && parts[pi].lentNeed && parts[pi].lentNeed <= lent.room()) return;
             uint64_t need = e.need, freeB = e.freeB;
             auto room = [&](){
                 freedIdle = makeRoom(a, c, laterDev, laterHost);
@@ -1232,7 +1368,12 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 // (room made now, when no other call is under way: the read's own slots' buffers and the idle slots'.
                 // While others are, its slots keep theirs: they could only wait in the context's list, and the parts
                 // tried again use those that fit)
-                if(freesNow(c)){ dropDevice(*slots[0], laterDev); dropDevice(*slots[1], laterDev); }
+                if(freesNow(c)){
+                    dropDevice(*slots[0], laterDev);
+                    dropDevice(*slots[1], laterDev);
+                    dropMine(0);
+                    dropMine(1);
+                }
                 room();
                 if(!freeB || need <= freeB) return;
             }
@@ -1241,8 +1382,13 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 // be made now, and room is made again, so that a read never fails holding GPU buffers of its own it does
                 // not use)
                 const Slot &other = *slots[1 - one];
-                const bool dropped = freesNow(c) && (other.comp || other.dec || other.temp || other.work);
-                if(dropped) dropDevice(*slots[1 - one], laterDev);
+                const PartBufs &otherMine = mine[1 - one];
+                const bool dropped = freesNow(c) && (other.comp || other.dec || other.temp || other.work ||
+                                                     otherMine.p[0] || otherMine.p[1] || otherMine.p[2] || otherMine.p[3]);
+                if(dropped){
+                    dropDevice(*slots[1 - one], laterDev);
+                    dropMine(1 - one);
+                }
                 if(!freedIdle || dropped){
                     room();
                     if(freedIdle && (!freeB || need <= freeB)) return;
@@ -1255,7 +1401,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             // (a smaller part: what the free memory holds of it, at most half)
             const uint64_t all = std::max(parts[pi].staging, parts[pi].decoded);
             uint64_t cap = all/2;
-            if(need > 0 && freeB > 0 && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)freeB/(double)need*0.9));
+            // (lent memory counts as room: the part goes in it whole when it fits, else in buffers of the read's own)
+            uint64_t roomB = freeB, wantB = need;
+            if(scratch && lent.room() > roomB && parts[pi].lentNeed){ roomB = lent.room(); wantB = parts[pi].lentNeed; }
+            if(wantB > 0 && roomB > 0 && roomB < wantB) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)roomB/(double)wantB*0.9));
             cap = std::max<uint64_t>(cap, minPart);
             if(!startOnly && parts[pi].end - parts[pi].begin > 1 && all > minPart && cutFrom(pi, cap)){
                 tightCap = tightCap ? std::min(tightCap, cap) : cap;
@@ -1271,6 +1420,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 if(!setAsideIn(c)){
                     dropDevice(*slots[0], laterDev);
                     dropDevice(*slots[1], laterDev);
+                    dropMine(0);
+                    dropMine(1);
                 }
                 freedIdle = makeRoom(a, c, laterDev, laterHost);
                 fc.known = false;
@@ -1282,7 +1433,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 }
             }
             noMemory = true;
-            throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, !startOnly, reads.size() > 1, false, e.extra));
+            throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, !startOnly, reads.size() > 1, false, e.extra, false,
+                                       scratch && !scratch->keep, lent.room()));
         };
 
         for(size_t pi = 0; pi < parts.size(); ){
@@ -1293,8 +1445,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             // smaller parts or after room was made, with nothing of it done or queued)
             // (the entry gate, raised by a turn, let down only once a reservation has made the part's buffers: a call that
             // starts meanwhile waits until then, cpp-zarr's 52f6ff5)
-            try{ reservePart(parts[pi], sl); turn.madeRoom(); }
-            catch(const NoGpuMemory &e){ turnDelay(turn); again(e, pi, k); continue; }
+            try{ partBuffers(parts[pi], sl, k); turn.madeRoom(); }
+            catch(const NoGpuMemory &e){ lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k, true); continue; }
             // (after the reservation: again plans the parts from pi on anew)
             Part &p = parts[pi];
             bool decodes = false;
@@ -1407,13 +1559,23 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             NvStartGuard startGuard;
             startGuard.take(c, nActive[Zstd] > 0, nActive[Deflate] > 0, false);
             const uint64_t startExtra = nvStartExtra(c, nActive[Zstd] > 0, nActive[Deflate] > 0);
-            if(tempMost > sl.tempBytes || startExtra){
+            // (the slot's own temporary memory grown and kept where its buffers are the slot's, kept (no scratch, or keep);
+            // else the read's own, which bufs then takes; the block's place is not grown)
+            PartBufs &pb = bufs[k];
+            if(tempMost > pb.b[3] || startExtra){
                 try{
-                    const Want w = {&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)};
-                    memChanged |= reserveDevice(a, c, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
+                    const bool own = pb.from == 0 && (!scratch || scratch->keep);
+                    const Want w = own ? Want{&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)}
+                                       : Want{&mine[k].p[3], &mine[k].b[3], tempMost, grownBytes(tempMost, false)};
+                    const bool grow = tempMost > pb.b[3];
+                    memChanged |= reserveDevice(a, c, grow ? &w : nullptr, grow ? 1 : 0, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
+                    if(grow){
+                        pb.p[3] = *w.p;
+                        pb.b[3] = *w.have;
+                    }
                     turn.madeRoom();
                 }
-                catch(const NoGpuMemory &e){ startGuard.release(); turnDelay(turn); again(e, pi, k); continue; }
+                catch(const NoGpuMemory &e){ startGuard.release(); lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k); continue; }
             }
             // (the pinned buffer kept for a part of one unit: only parts that are queued count, not attempts given up)
             hostKeep = std::max(hostKeep, soloPinnedKeep(decodes, p.end - p.begin, p.staging, soloStagingMax, keptPinnedCap()));
@@ -1436,10 +1598,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     if(!skip){
                         const uint32_t j = q.how == GpuZstd ? zs++ : q.how == GpuDeflate ? ds++ : ls++;
                         const uint64_t skipHead = q.how == GpuDeflate ? 2 : 0, skipTail = q.how == GpuDeflate ? 4 : 0;
-                        inPtr[j] = sl.comp + q.stage + skipHead;
+                        inPtr[j] = pb.p[0] + q.stage + skipHead;
                         inBytes[j] = q.stored - skipHead - skipTail;
                         outBytes[j] = q.decoded;
-                        outPtr[j] = sl.dec + q.decOff;
+                        outPtr[j] = pb.p[1] + q.decOff;
                     }
                 }
                 else u.src = hostBit | q.stage;
@@ -1453,8 +1615,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             // The GPU's work: the copy, the decompression and its check, the predictor, the placing (on the slot's stream)
             const CUstream ss = sl.stream;
             queuedOn[k] = true;
-            ck(a, a->cuMemcpyHtoDAsync(sl.comp, host, p.staging, ss), "cuMemcpyHtoDAsync");
-            const CUdeviceptr checkAt = sl.work, gotAt = sl.work + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
+            ck(a, a->cuMemcpyHtoDAsync(pb.p[0], host, p.staging, ss), "cuMemcpyHtoDAsync");
+            const CUdeviceptr checkAt = pb.p[2], gotAt = pb.p[2] + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
             ck(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
             ck(a, a->cuMemsetD8Async(checkAt + 4, 0xFF, 4, ss), "cuMemsetD8Async");
             uint32_t base = 0;
@@ -1463,14 +1625,14 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 if(!n) continue;
                 // (nvCOMP's temporary memory: the slot's, which holds what the part's streams ask, see above)
                 NvcompOpts o{};
-                const CUdeviceptr arrays = sl.comp + p.arraysAt;
+                const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
                 auto decompress = [&](){
                     return a->decompressAsync[codec](
                         reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
                         reinterpret_cast<const size_t*>(arrays + 8*((uint64_t)nCodecStreams + base)),
                         reinterpret_cast<const size_t*>(arrays + 8*(2*(uint64_t)nCodecStreams + base)),
                         reinterpret_cast<size_t*>(gotAt + 8*(uint64_t)base), n,
-                        reinterpret_cast<void*>(sl.temp), sl.tempBytes,
+                        reinterpret_cast<void*>(pb.p[3]), pb.b[3],
                         reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
                         reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
                 };
@@ -1495,7 +1657,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 base += n;
             }
             if(nActive[LzwKind]){
-                const CUdeviceptr arrays = sl.comp + p.arraysAt;
+                const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
                 CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
                 CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
                 CUdeviceptr gp = gotAt + 8*(uint64_t)base, sp = statusAt + 4*(uint64_t)base;
@@ -1505,16 +1667,16 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 base += n;
             }
             if(nCodecStreams){
-                CUdeviceptr st = statusAt, got = gotAt, want = sl.comp + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
+                CUdeviceptr st = statusAt, got = gotAt, want = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
                 CUdeviceptr badp = checkAt, firstp = checkAt + 4;
                 uint32_t n = nCodecStreams;
                 void* args[] = {&st, &got, &want, &n, &badp, &firstp};
                 launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
             }
             ck(a, a->cuMemcpyDtoHAsync(sl.small, checkAt, 8, ss), "cuMemcpyDtoHAsync");
-            CUdeviceptr unitsDev = sl.comp + p.unitsAt, dec = sl.dec, hostDev = sl.comp;
+            CUdeviceptr unitsDev = pb.p[0] + p.unitsAt, dec = pb.p[1], hostDev = pb.p[0];
             if(nList){
-                CUdeviceptr listDev = sl.comp + p.listAt;
+                CUdeviceptr listDev = pb.p[0] + p.listAt;
                 void* args[] = {&unitsDev, &listDev, &nList, &dec, &hostDev};
                 launch(a, c.unpredict, nList, 1, 128, 1, ss, args);
             }
@@ -1554,13 +1716,17 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         }
         tCpu = secondsSince(t0);
         tAll = secondsSince(tStart);
+        // (what its slots hold, for CPPTIFF_GPU_PROFILE's lent part: before they are given back)
+        if(scratch && profile)
+            for(const Slot* sl : slots) slotsHold += sl->compBytes + sl->decBytes + sl->workBytes + sl->tempBytes;
         done = true;
     }
     catch(const NoGpuMemory &e){
         // (GPU memory for something other than a part's buffers before its work is queued, which smaller parts do not
         // help with: none is expected, as every reservation is tried again where it is made. Give has run, with
         // noMemory unset: such a read keeps its buffers, as any other failed read does)
-        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra));
+        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra, false,
+                                         scratch && !scratch->keep, lent.room()));
     }
     catch(const Fail &e){
         errString = e.what();
@@ -1582,14 +1748,15 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             std::fprintf(stderr, "cpp-tiff GPU read: %zu reads in %zu parts; %.1f MB stored as is, %.1f MB for nvCOMP (%.1f MB decoded), "
                          "%.1f MB for the GPU's LZW decoder (%.1f MB decoded), %.1f MB decoded on the host; %zu read on the CPU instead. "
                          "Info %.3f s, plan %.3f s, host reads and decoding %.3f s, waiting for the GPU %.3f s, CPU reads %.3f s; %.3f s in "
-                         "all; parts of at most %llu bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s%s\n", reads.size(),
+                         "all; parts of at most %llu bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s%s%s\n", reads.size(),
                          nParts, bRaw/1e6, bGpu/1e6, bGpuOut/1e6, bLzw/1e6, bLzwOut/1e6, bHost/1e6, (size_t)nCpu, tInfo, tPlan, tFill,
                          tWait, tCpu, tAll, (unsigned long long)partLimit, (unsigned long long)freeUsed, freeHow,
                          (unsigned long long)freeMemoryAsked(),
                          tight ? " | short of GPU memory: one part at a time, in smaller parts where needed"
                                : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
                          tight && tightCap ? (" (down to "+std::to_string(tightCap)+" bytes)").c_str() : "",
-                         tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "");
+                         tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "",
+                         lentProfile(scratch, lent, std::max(planNeed, lent.needed), ownMade, slotsHold).c_str());
         return 0;
     }
     // (GPU work that may still write into the outputs: said first, whatever the error was; a failure of the GPU path

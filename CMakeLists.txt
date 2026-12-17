@@ -394,6 +394,21 @@ if(BUILD_TESTS)
     target_include_directories(gpuSlotTest PRIVATE ${SRC_DIR})
     target_link_libraries(gpuSlotTest PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpuslots COMMAND gpuSlotTest)
+    # GPU reads and writes given GPU memory lent for their buffers (GpuTiffScratch: tests/gpulendtest.cpp; Linux with an
+    # NVIDIA GPU, skipped elsewhere): the values, what they needed and used, the device's free memory, the slots' buffers
+    # left as they were, blocks refused, a timeout, nvCOMP's start beside a block, and warm lent calls making no
+    # allocation, free or free-memory call of the driver (counted by the test's own ioctl, which the executable exports,
+    # as tests/gpuwarm.cpp counts them)
+    add_executable(gpuLendTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpulendtest.cpp ${SRC_DIR}/gpu/cudaapi.cpp)
+    set_target_properties(gpuLendTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(gpuLendTest PROPERTIES ENABLE_EXPORTS ON)
+    endif()
+    target_include_directories(gpuLendTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+    target_link_libraries(gpuLendTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpulend)
+    add_test(NAME gpulend COMMAND gpuLendTest ${CMAKE_CURRENT_BINARY_DIR}/gpulend)
+    set_tests_properties(gpulend PROPERTIES RUN_SERIAL TRUE)
     # Linux and macOS: a program that loaded the library and unloaded it again forks cleanly, three times over
     # (tests/forkunload.cpp): the handlers the library runs around fork() (src/forksafety.h) go with it
     if(NOT WIN32)

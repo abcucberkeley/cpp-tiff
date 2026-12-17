@@ -81,7 +81,8 @@ static pybind11::array wrapBuffer(void* data, const pybind11::dtype& dt, const u
 // binding's return or raise (a KeyboardInterrupt that came while the call ran, the GIL released, is raised at the first
 // bytecode after it: when the binding raises, that is the wrapper's handler's first, which then never runs). book: the
 // tuple the wrapper passes, (outcome, keep, kept, calls): outcome a list of one item, None until the library is called,
-// False from then until its outcome is stored (unknown: the wrapper keeps), then True (it worked) or its error's text;
+// False from then until its outcome is stored (unknown: the wrapper keeps), then True (it worked) or its error's text
+// (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome);
 // keep the objects its GPU work may use; kept the wrapper's _kept_after_lost_work, to which keep is added when the error
 // says that work may still run; calls the wrapper's _in_gpu_calls, from which the call's entry (keyed by id(outcome))
 // is removed once that is settled, and when the binding's own checks refuse the call before the library runs.
@@ -90,8 +91,9 @@ struct GpuBook {
     explicit GpuBook(const pybind11::tuple &book){
         if(book.size() != 4) throw pybind11::value_error("book must be (outcome, keep, kept, calls)");
         outcome = book[0].ptr(); keep = book[1].ptr(); kept = book[2].ptr(); calls = book[3].ptr();
-        if(!PyList_Check(outcome) || PyList_Size(outcome) != 1 || !PyList_Check(keep) || !PyList_Check(kept) || !PyDict_Check(calls))
-            throw pybind11::value_error("book must be (a list of one item, a list, a list, a dict)");
+        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3) || !PyList_Check(keep) || !PyList_Check(kept) ||
+           !PyDict_Check(calls))
+            throw pybind11::value_error("book must be (a list of one or three items, a list, a list, a dict)");
     }
     // The call's entry removed (a missing one, or a failure, ignored), any error being raised kept as it is
     void leave() const {
@@ -107,11 +109,19 @@ struct GpuBook {
         Py_INCREF(Py_False);
         PyList_SetItem(outcome, 0, Py_False);   // (steals the reference; the list has its one item, so this cannot fail)
     }
-    // The end of the library's call: its outcome stored, keep added to kept when the error contains phrase (its work may
-    // still run), the entry removed, and the RuntimeError raised. lost: the text of an exception that left the library's
-    // call, which it does not throw (made without allocating), in place of err. A failure here (no memory for the text,
-    // say) leaves the outcome False and the entry in place: the wrapper keeps the objects.
-    void end(const uint8_t bad, const std::string &err, const char* lost, const char* phrase) const {
+    // The end of the library's call: its needed and used stored (an outcome of three items; a failure to make one is
+    // cleared and the item left as it was), its outcome stored, keep added to kept when the error contains phrase (its
+    // work may still run), the entry removed, and the RuntimeError raised. lost: the text of an exception that left the
+    // library's call, which it does not throw (made without allocating), in place of err. A failure here (no memory for
+    // the text, say) leaves the outcome False and the entry in place: the wrapper keeps the objects.
+    void end(const uint8_t bad, const std::string &err, const char* lost, const char* phrase, const uint64_t needed = 0,
+             const uint64_t used = 0) const {
+        if(PyList_Size(outcome) == 3)
+            for(int i = 0; i < 2; i++){
+                PyObject* v = PyLong_FromUnsignedLongLong(i ? used : needed);
+                if(!v){ PyErr_Clear(); continue; }
+                PyList_SetItem(outcome, 1 + i, v);   // (steals the reference)
+            }
         if(!bad && !lost){
             Py_INCREF(Py_True);
             PyList_SetItem(outcome, 0, Py_True);
@@ -418,9 +428,12 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
 // Reads into GPU memory: requests of (file name, z range, device pointer, the memory's NumPy type string,
 // its shape), all in order's layout (C: (z, y, x[, c]); F: MATLAB's (y, x[, c], z)), with the GPU work on
 // stream (a CUDA stream handle, 0 for the default stream); each request's memory checked against its
-// file as out= is for read_tiff. The GIL is released while the files are read. book: see GpuBook.
+// file as out= is for read_tiff. The GIL is released while the files are read. book: see GpuBook. lend: -1 no
+// GpuTiffScratch, 0 or 1 one with keep false or true, of scratchBytes bytes at scratchPtr (0: none); its needed and used
+// go to the outcome's items 1 and 2.
 void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint64_t, std::string, std::vector<uint64_t>>> &requests,
-                            const std::string &order, const int64_t numThreads, const uint64_t stream, const pybind11::tuple &book){
+                            const std::string &order, const int64_t numThreads, const uint64_t stream, const pybind11::tuple &book,
+                            const int lend = -1, const uint64_t scratchPtr = 0, const uint64_t scratchBytes = 0){
     const GpuBook b(book);
     const bool fortran = order == "F";
     std::vector<GpuTiffRead> reads;
@@ -468,24 +481,29 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     std::string err;
     uint8_t bad = 0;
     const char* lost = nullptr;
+    GpuTiffScratch scratch;
+    scratch.base = (void*)(uintptr_t)scratchPtr;
+    scratch.bytes = scratchPtr ? scratchBytes : 0;
+    scratch.keep = lend == 1;
     b.started();
     {
         pybind11::gil_scoped_release release;
-        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err); }
+        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr); }
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read; its work may still write into out"; }
     }
-    b.end(bad, err, lost, "its work may still write into out");
+    b.end(bad, err, lost, "its work may still write into out", scratch.needed, scratch.used);
 }
 
 // Writes GPU memory: x by y pixels of samples samples, z slices, at ptr, of NumPy type string typestr, row-major
 // (z, y, x[, c]), or with fortran MATLAB's column-major (y, x[, c], z), as pybind11_write_tiff writes them, with
 // the GPU work on stream (a CUDA stream handle, 0 for the default stream). The GIL is released while the file is
-// written. book: see GpuBook.
+// written. book: see GpuBook. lend, scratchPtr, scratchBytes: as for pybind11_read_tiff_gpu.
 void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, const std::string &typestr, const uint64_t x,
                              const uint64_t y, const uint64_t z, const uint64_t samples, const std::string &compression,
                              const bool fortran, const uint64_t tile, const int64_t numThreads, const uint64_t stream,
-                             const pybind11::tuple &book){
+                             const pybind11::tuple &book, const int lend = -1, const uint64_t scratchPtr = 0,
+                             const uint64_t scratchBytes = 0){
     const GpuBook b(book);
     const char kind = typestr.size() >= 3 ? typestr[1] : '?';
     const uint64_t bytes = typestr.size() >= 3 ? std::strtoull(typestr.c_str() + 2, nullptr, 10) : 0;
@@ -504,17 +522,21 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
     std::string err;
     uint8_t bad = 0;
     const char* lost = nullptr;
+    GpuTiffScratch scratch;
+    scratch.base = (void*)(uintptr_t)scratchPtr;
+    scratch.bytes = scratchPtr ? scratchBytes : 0;
+    scratch.keep = lend == 1;
     b.started();
     {
         pybind11::gil_scoped_release release;
         try{
             bad = gpuWriteTiff(fileName.c_str(), (const void*)(uintptr_t)ptr, x, y, z, bytes*8, samples, sampleFormat, compression, "w",
-                               fortran, tile, (void*)(uintptr_t)stream, (int)numThreads, err);
+                               fortran, tile, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr);
         }
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this write; its work may still read the data"; }
     }
-    b.end(bad, err, lost, "its work may still read the data");
+    b.end(bad, err, lost, "its work may still read the data", scratch.needed, scratch.used);
 }
 
 pybind11::tuple pybind11_gpu_available(){
@@ -550,14 +572,15 @@ PYBIND11_MODULE(cpptiff, m) {
 	m.def("pybind11_read_shape", &pybind11_read_shape, "The shape and data type read_tiff returns for a file's slices");
 
 	m.def("pybind11_read_tiff_gpu", &pybind11_read_tiff_gpu, pybind11::arg("requests"), pybind11::arg("order"),
-	      pybind11::arg("numThreads"), pybind11::arg("stream"), pybind11::arg("book"), "Read tiff files into GPU memory");
+	      pybind11::arg("numThreads"), pybind11::arg("stream"), pybind11::arg("book"), pybind11::arg("lend") = -1,
+	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, "Read tiff files into GPU memory");
 
 	m.def("pybind11_gpu_available", &pybind11_gpu_available, "Whether GPU reads can run here, and if not, why");
 	m.def("pybind11_gpu_nvcomp_version", &pybind11_gpu_nvcomp_version, "The nvCOMP GPU reads and writes use, and if none, why");
 	m.def("pybind11_write_tiff_gpu", &pybind11_write_tiff_gpu, pybind11::arg("fileName"), pybind11::arg("ptr"), pybind11::arg("typestr"),
 	      pybind11::arg("x"), pybind11::arg("y"), pybind11::arg("z"), pybind11::arg("samples"), pybind11::arg("compression"),
 	      pybind11::arg("fortran"), pybind11::arg("tile"), pybind11::arg("numThreads"), pybind11::arg("stream"), pybind11::arg("book"),
-	      "Write GPU memory as a TIFF file");
+	      pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, "Write GPU memory as a TIFF file");
 
 	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, "Where to load nvCOMP from, before the first GPU read");
 	m.def("pybind11_gpu_release_buffers", [](){

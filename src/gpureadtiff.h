@@ -102,7 +102,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 
 // Frees the GPU memory and pinned host memory that GPU reads and writes (gpuwritetiff.h) keep for the next call: a
 // read's or a write's buffers for two of its parts (after a write of zstd strips, several GB of GPU memory; parts are
-// sized to the GPU), and those calls outgrew. The next call makes new ones. While another GPU read or write is under
+// sized to the GPU), and those calls outgrew. Calls lent GPU memory for their buffers (GpuTiffScratch, keep false) keep
+// none: the lent memory is the caller's, and buffers they make are freed at their end. The next call makes new ones. While another GPU read or write is under
 // way in the process it frees nothing and returns at once (a free can wait for that call's work); a CUDA context in
 // which the work of an earlier call that timed out may still run keeps its buffers, as a free there would wait for
 // that work, and the other contexts' are freed all the same; a call that starts while it frees waits for it.
@@ -218,5 +219,60 @@ struct GpuTiffRead {
 // stream of out's or the data's library, is being captured, before it copies, waits for or queues anything: README.md.)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
+
+// GPU memory lent to one GPU read or write (gpuWriteTiff, gpuwritetiff.h) for its GPU buffers, and what the call
+// needed. A caller whose allocator keeps freed GPU memory for its own later use (the Python wrapper lends from PyTorch's
+// caching allocator and CuPy's memory pool) lends a block for the length of the call, so that the library keeps no large
+// GPU buffer between calls: the memory stays in the caller's cache, where its own allocations reuse it.
+//  base, bytes (in): device memory in the CUDA context of the call's outputs (a write: its data); nullptr or 0: none.
+//  keep (in): whether GPU buffers the call makes itself stay in the library's slots for the next call (as a call
+//    with no scratch keeps them), or are freed at its end.
+//  needed (out): the most GPU buffer memory the call wanted at one time, laid out as in a block, padding included:
+//    a block of this size would have held all of it.
+//  used (out): the most of the block the call had in use at one time (0: none of it).
+// The contract:
+// 1. No scratch (nullptr): as through 1.9; the library's own buffers, kept in its slots.
+// 2. With a scratch, a read's part's GPU buffers, its tables among them, are laid out in the block when they fit it,
+//    whatever the library's slots hold; two parts in flight, one from the block's start and one from its end. A write's
+//    buffers its parts share and both slots' tables are laid out together from the block's start, and the packed strips
+//    of the part that is packing from its end; packed strips the block has no room for go to a buffer of the write's
+//    own, or are copied back one by one as when the GPU has no memory for them. A part the block cannot hold: with keep
+//    false, uses the slot's own buffers when they already hold it, and otherwise buffers the call makes and frees at its
+//    end (later, while another call is under way or work is set aside), the slots' own buffers as they were (but that a
+//    call short of GPU memory frees the library's idle buffers, as without a scratch, before it works in smaller parts,
+//    the block counted as room it has); with keep true, uses the slot's own buffers, grown and kept as with no scratch.
+//    The library never frees or registers any part of the block, and no pointer into it, nor any buffer made for one
+//    call, enters a slot. A tiled write uses none of it (needed 0). A zstd write that goes to the host's compressor for
+//    want of GPU memory after it planned the GPU route reports that route's needed; one that the route check sends
+//    there before it plans it (nvCOMP's start short of GPU memory) reports the host route's. The next call is then
+//    lent too little, at most once: the parts the block cannot hold go as above (with keep false, the slots' own buffers
+//    where they already hold them, else buffers the call makes and frees), and it reports the GPU route's needed.
+// 3. The block is one range of device memory in the outputs' context, of any alignment (the library aligns inside
+//    it; needed counts that). Its contents are ignored and left undefined. Nothing else reads or writes it during the
+//    call. It may still be in use by work queued on stream before the call, which the library's work starts after;
+//    work on any other stream must have ended.
+// 4. The library touches the block only between the call's start and its return, on its own streams. After a return
+//    of 0, or of 1 with an error that does not say that work may still run, nothing of the library uses it. After an
+//    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
+//    block too: keep it alive and do not reuse it, as out.
+// 5. needed and used are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
+//    with no scratch and reports needed.
+// 6. A block that is not device memory of the outputs' context fails the call before anything is queued ("GPU read:
+//    the GPU memory lent to this read (GpuTiffScratch) is not ...", a write's after its file's name; its context found
+//    as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's primary
+//    context).
+// 7. One block serves one call at a time. The layout inside it is the library's own and can change.
+// 8. Pinned host memory, streams and events stay the library's. nvCOMP's start on a GPU (see gpuReleaseTiffBuffers)
+//    needs its reserve free on the device, beside the block: no block can give it.
+struct GpuTiffScratch {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    bool keep = false;
+    uint64_t needed = 0;
+    uint64_t used = 0;
+};
+// gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
+uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
+                    std::string &errString, GpuTiffScratch* scratch);
 
 #endif

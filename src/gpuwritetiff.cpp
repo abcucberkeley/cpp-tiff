@@ -95,6 +95,15 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                      const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                      const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
                      void* stream, const int threadsGiven, std::string &errString){
+    return gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize, stream,
+                        threadsGiven, errString, nullptr);
+}
+
+CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
+                     const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
+                     const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
+                     void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch){
+    if(scratch){ scratch->needed = 0; scratch->used = 0; }
     errString.clear();
     const std::string name = fileName ? fileName : "";
     std::string comp(compression);
@@ -152,7 +161,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             if(!cpptiff_fork::onRegionThread([&]{
                    began = true;
                    r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
-                                    s, threadsGiven, errString);
+                                    s, threadsGiven, errString, scratch);
                }, &why)){
                 errString = "GPU write of \""+name+"\": "+why;
                 return 1;
@@ -242,6 +251,29 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
     bool exact = false, tight = false, noMemory = false, freedIdle = false, waited = false, hostForMemory = false;
     uint64_t partCap = 0;
     FreeCount fc;
+    // GPU memory lent to the write (scratch, see GpuTiffScratch): the places in it of the buffers its parts share with
+    // both slots' tables (owner 1, from the block's start) and of the packed strips of the part packing (owner 2, from
+    // its end), and what they needed; B: those five buffers as the write uses them (0 in, 1 out, 2 temp, 3 and 4 the
+    // slots' tables: the block's, the slots' own, or the write's own); mine: the buffers the write made for itself alone
+    // (those five, and 5 and 6 the slots' packed strips; freed at its end, never put in a slot). planFive, planPacked: the
+    // five's bytes laid out and the packed strips' estimate as the write first planned zstd on the GPU; packedSeen: the most
+    // a part packed. needed and used are set on every return (report)
+    Lent lent;
+    PartBufs B, mine;
+    mine.from = 2;
+    uint64_t planFive = 0, planPacked = 0, packedSeen = 0, ownMade = 0;
+    bool plannedGpu = false;
+    // (what the write needed: a write that planned zstd on the GPU the five and its packed strips, as it packed them when
+    // it packed on the GPU and cut no part, else the planned estimate (also after a switch to the host's compressor: the
+    // GPU route's need, so that the next call is lent enough); else what its places needed (a write the route check sent
+    // to the host before it planned the GPU route: the host route's, see gpureadtiff.h); a tiled write none)
+    auto report = [&](){
+        if(!scratch) return;
+        uint64_t n = lent.needed;
+        if(plannedGpu) n = std::max(n, planFive + (packedSeen && !partCap ? al4k(packedSeen + 16) : planPacked) + 8192);
+        scratch->needed = n;
+        scratch->used = lent.used;
+    };
     auto finish = [&](bool afterError){
         if(writer.valid()) writer.wait();
         if(!cx) return;
@@ -294,6 +326,15 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             catch(...){}
         }
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
+        // (the buffers the write made for itself alone go with the ones it outgrew: freed now when it ends alone, else kept
+        // in the context's list, also while a slot is set aside, whose work may still use them)
+        for(int i = 0; i < 7; i++) if(mine.p[i]){
+            try{ laterDev.push_back((uint64_t)mine.p[i]); } catch(...){ continue; }
+            ownMade += mine.b[i];
+            mine.p[i] = 0;
+            mine.b[i] = 0;
+            memChanged = true;
+        }
         if(tookSlots || !laterDev.empty() || !laterHost.empty()){
             try{ freeOrKeep(a, *cx, laterDev, laterHost, false, 0, memChanged, noMemory && setAsideN == 0); }
             catch(...){}
@@ -309,6 +350,12 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         requireGpuMemory(a, data, "the data");
         const CUcontext ctx = memoryContext(a, data);
         CtxScope scope(a, ctx);
+        // (lent memory that is not device memory of the data's context: fails here, with nothing queued)
+        if(scratch && scratch->base && scratch->bytes){
+            std::string w;
+            if(!lentMemoryOk(a, scratch->base, scratch->bytes, ctx, w)) throw Fail("the GPU memory lent to this write (GpuTiffScratch) "+w);
+            lent.set(scratch->base, scratch->bytes);
+        }
         // (a stream that is being captured into a CUDA graph, or the legacy default stream beside a capture of a stream
         // that synchronizes with it: fails here, with nothing set up or queued and the capture as it was)
         checkCallerStream(a, s, "write");
@@ -590,7 +637,21 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // (whether the parts fit the buffers the slots hold, the shared ones and each part's own: the conditions of the
         // allocations below and of queueA's; queueB's, which the compressed sizes decide, are not foreseen. If they do
         // not fit, the write asks the free memory now, and plans its parts again from it)
-        if(!cold){
+        auto workOf = [&](size_t k){
+            uint64_t n = 0;
+            for(size_t pi = k; pi < parts.size(); pi += 2) n = std::max<uint64_t>(n, 8*Tables(parts[pi].end - parts[pi].begin, flipXY).words + 8);
+            return (size_t)n;
+        };
+        // (the five GPU buffers made before the writer starts: the strips gathered, nvCOMP's output and its temporary memory,
+        // which the parts share, and each slot's tables, for the biggest part each takes)
+        auto fiveNeed = [&](size_t* n){
+            n[0] = gathers ? (size_t)(maxIn + 16) : 0;
+            n[1] = how == OnGpu ? (size_t)(maxN*outSlot + 16) : 0;
+            n[2] = how == OnGpu ? tempNeed + 16 : 0;
+            n[3] = workOf(0);
+            n[4] = workOf(1);
+        };
+        if(!cold && !scratch){
             bool fits = (!gathers || maxIn + 16 <= sh.inBytes) &&
                         (how != OnGpu || (maxN*outSlot + 16 <= sh.outBytes && tempNeed + 16 <= sh.tempBytes));
             for(size_t pi = 0; pi < parts.size() && fits; pi++){
@@ -605,6 +666,26 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 if(askAgain()) sizeShared();
             }
         }
+        else if(!cold){
+            // (with a scratch, a write whose lent block holds the five and whose slots' pinned buffers hold its tables and
+            // strips fits too: it asks nothing and allocates nothing (its packed strips go to the block's end when they fit)
+            bool devFits = (!gathers || maxIn + 16 <= sh.inBytes) &&
+                           (how != OnGpu || (maxN*outSlot + 16 <= sh.outBytes && tempNeed + 16 <= sh.tempBytes)), hostFits = true;
+            for(size_t pi = 0; pi < parts.size(); pi++){
+                const Part &p = parts[pi];
+                const WriteSlot &sl = *slots[pi % 2];
+                const Tables t(p.end - p.begin, flipXY);
+                hostFits = hostFits && 8*t.hostWords + 8 <= sl.tabBytes && t.resultBytes() + 8 <= sl.resBytes && (how == OnGpu || p.bytes <= sl.hostBytes);
+                devFits = devFits && 8*t.words + 8 <= sl.workBytes;
+            }
+            size_t n[5];
+            fiveNeed(n);
+            const bool blockFits = lent.has() && lentBytes(n, 5) + 8192 <= lent.room();
+            if(!hostFits || (!devFits && !blockFits)){
+                cold = true;
+                if(askAgain()) sizeShared();
+            }
+        }
         // The write's GPU buffers but the packed output, all of them before the writer starts and before any part's work is
         // queued: the shared three (rounded up to 2 MiB) and both slots' tables (for the biggest part each takes). A GPU
         // that lacks the memory: the library's idle buffers freed when no other call is under way; then smaller parts
@@ -612,10 +693,14 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // compressor needs its own memory however small the part, the host's compressor instead (toHost; not with
         // CPPTIFF_GPU_STRICT); then once the end of the other calls under way; then the write fails, with the file
         // untouched. The file's values are the same whatever the parts and the route.
-        auto workOf = [&](size_t k){
-            uint64_t n = 0;
-            for(size_t pi = k; pi < parts.size(); pi += 2) n = std::max<uint64_t>(n, 8*Tables(parts[pi].end - parts[pi].begin, flipXY).words + 8);
-            return (size_t)n;
+        // (the write's own buffers let go, into laterDev, for freeOrKeep or makeRoom to free)
+        auto dropMine = [&](){
+            for(int i = 0; i < 7; i++) if(mine.p[i]){
+                laterDev.push_back((uint64_t)mine.p[i]);
+                ownMade += mine.b[i];
+                mine.p[i] = 0;
+                mine.b[i] = 0;
+            }
         };
         // A zstd write whose smallest part has no room for nvCOMP's compressor goes to the host's, as one for want of
         // nvCOMP does: nothing of it is queued and its writer has not started
@@ -630,7 +715,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             g.rows = rowsCpu;
             derive();
             // (the GPU route's buffers are of no use to it: let go when they can be freed now)
-            if(freesNow(c)){ dropDevice(*slots[0], laterDev); dropDevice(*slots[1], laterDev); }
+            if(freesNow(c)){ dropDevice(*slots[0], laterDev); dropDevice(*slots[1], laterDev); dropMine(); }
             freedIdle = makeRoom(a, c, laterDev, laterHost);
             fc.known = false;
             partCap = 0;
@@ -643,22 +728,57 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         for(;;){
             const uint64_t two = (uint64_t)2 << 20;
             const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partLimit/4));
-            const size_t nIn = gathers ? (size_t)(maxIn + 16) : 0, nOut = how == OnGpu ? (size_t)(maxN*outSlot + 16) : 0,
-                         nTemp = how == OnGpu ? tempNeed + 16 : 0, w0 = workOf(0), w1 = workOf(1);
+            size_t need5[5];
+            fiveNeed(need5);
+            const size_t nIn = need5[0], nOut = need5[1], nTemp = need5[2], w0 = need5[3], w1 = need5[4];
             const Want w[5] = {{&sh.in, &sh.inBytes, nIn, (size_t)alignUp(nIn, two)}, {&sh.out, &sh.outBytes, nOut, (size_t)alignUp(nOut, two)},
                                {&sh.temp, &sh.tempBytes, nTemp, (size_t)alignUp(nTemp, two)},
                                {&slots[0]->work, &slots[0]->workBytes, w0, grownBytes(w0, false)},
                                {&slots[1]->work, &slots[1]->workBytes, w1, w1 ? grownBytes(w1, false) : 0}};
+            // (the five laid out as in a block, and as the write first planned zstd on the GPU: the GPU route's need, see report)
+            const uint64_t n5 = lentBytes(need5, 5);
+            if(!plannedGpu && how == OnGpu){
+                plannedGpu = true;
+                planFive = n5;
+                planPacked = al4k(maxBytes + 16);
+            }
             try{
                 // (a context's first use of nvCOMP's compressor: with nvStartNeed free beyond the part's buffers, else the
                 // part is short of GPU memory, and nvCOMP's start is not tried: see Ctx::nvZstd)
-                memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle,
-                                            how == OnGpu ? nvStartExtra(c, false, false, true) : 0);
+                const uint64_t extra = how == OnGpu ? nvStartExtra(c, false, false, true) : 0;
+                // (where the five are: with a scratch, the block's start when they fit it; else, with no scratch or keep, or
+                // where the slots' own hold them, the slots' own (grown and kept); else buffers of the write's own. Where no
+                // buffer is made, the start reserve is still checked: a reservation of no buffers, see reserveDevice)
+                if(scratch) lent.want(1, n5);
+                const CUdeviceptr at = scratch ? lent.take(1, n5) : 0;
+                const bool held = nIn <= sh.inBytes && nOut <= sh.outBytes && nTemp <= sh.tempBytes && w0 <= slots[0]->workBytes &&
+                                  w1 <= slots[1]->workBytes;
+                if(at){
+                    placeLent(B, at, need5, 5);
+                    if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                }
+                else if(!scratch || scratch->keep || held){
+                    memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                    const CUdeviceptr q[5] = {sh.in, sh.out, sh.temp, slots[0]->work, slots[1]->work};
+                    const size_t b[5] = {sh.inBytes, sh.outBytes, sh.tempBytes, slots[0]->workBytes, slots[1]->workBytes};
+                    for(int i = 0; i < 5; i++){ B.p[i] = q[i]; B.b[i] = b[i]; }
+                    B.from = 0;
+                }
+                else{
+                    const Want wm[5] = {{&mine.p[0], &mine.b[0], nIn, (size_t)alignUp(nIn, two)}, {&mine.p[1], &mine.b[1], nOut, (size_t)alignUp(nOut, two)},
+                                        {&mine.p[2], &mine.b[2], nTemp, (size_t)alignUp(nTemp, two)},
+                                        {&mine.p[3], &mine.b[3], w0, grownBytes(w0, false)},
+                                        {&mine.p[4], &mine.b[4], w1, w1 ? grownBytes(w1, false) : 0}};
+                    memChanged |= reserveDevice(a, c, wm, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                    for(int i = 0; i < 5; i++){ B.p[i] = mine.p[i]; B.b[i] = mine.b[i]; }
+                    B.from = 2;
+                }
                 turn.madeRoom();
                 break;
             }
             catch(const NoGpuMemory &e){
                 // (the gate, raised by a turn, stays up until a reservation has made the buffers: cpp-zarr's 52f6ff5)
+                lent.give(1);
                 turnDelay(turn);
                 const bool first = !tight;
                 tight = exact = memChanged = true;
@@ -669,7 +789,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     freeB = askFreeMemory(a, c);
                 };
                 if(first){
-                    if(freesNow(c)){ dropDevice(*slots[0], laterDev); dropDevice(*slots[1], laterDev); }
+                    if(freesNow(c)){ dropDevice(*slots[0], laterDev); dropDevice(*slots[1], laterDev); dropMine(); }
                     room();
                     if(!freeB || need <= freeB) continue;
                 }
@@ -688,6 +808,9 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                             sl.packedBytes = 0;
                             if(k == 1) sl.inBytes = sl.outBytes = sl.tempBytes = 0;
                         }
+                        // (and the write's own, which a try that found no room may have made in part)
+                        for(int i = 0; i < 7; i++) dropped = dropped || mine.p[i];
+                        dropMine();
                     }
                     if(!freedIdle || dropped){
                         room();
@@ -699,7 +822,10 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 const bool startOnly = e.extra && need - std::min(need, e.extra) <= freeB;
                 // (smaller parts: what the free memory holds, at most half)
                 uint64_t cap = maxBytes/2;
-                if(need > 0 && freeB > 0 && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)maxBytes*(double)freeB/(double)need*0.9));
+                // (lent memory counts as room: the five go in it whole when they fit, else in buffers of the write's own)
+                uint64_t roomB = freeB, wantB = need;
+                if(scratch && lent.room() > roomB){ roomB = lent.room(); wantB = n5; }
+                if(wantB > 0 && roomB > 0 && roomB < wantB) cap = std::min<uint64_t>(cap, (uint64_t)((double)maxBytes*(double)roomB/(double)wantB*0.9));
                 cap = std::max<uint64_t>(cap, minPart);
                 if(!startOnly && maxN > 1 && maxBytes > minPart && cap < maxBytes){
                     partCap = cap;
@@ -720,6 +846,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     if(!setAsideIn(c)){
                         dropDevice(*slots[0], laterDev);
                         dropDevice(*slots[1], laterDev);
+                        dropMine();
                     }
                     freedIdle = makeRoom(a, c, laterDev, laterHost);
                     fc.known = false;
@@ -732,7 +859,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     }
                 }
                 noMemory = true;
-                throw GpuFail(noMemoryText(&c, "write", need, freeB, freedIdle, !startOnly, false, false, e.extra) +
+                throw GpuFail(noMemoryText(&c, "write", need, freeB, freedIdle, !startOnly, false, false, e.extra, false,
+                                           scratch && !scratch->keep, lent.room()) +
                               (how == OnGpu ? "; CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host" : ""));
             }
         }
@@ -777,8 +905,10 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             const Tables t(n, flipXY);
             memChanged |= growPinnedLater(a, sl.tab, sl.tabBytes, 8*t.hostWords + 8, laterHost);
             memChanged |= growPinnedLater(a, sl.res, sl.resBytes, t.resultBytes() + 8, laterHost);
-            // (made before the writer started, with the write's other GPU buffers: this one never grows)
-            memChanged |= growDeviceLater(a, sl.work, sl.workBytes, 8*t.words + 8, laterDev, nullptr, exact);
+            // (made before the writer started, with the write's other GPU buffers, for the biggest part of the slot: this
+            // one never grows)
+            const CUdeviceptr w = B.p[3 + pi % 2];
+            if(8*t.words + 8 > B.b[3 + pi % 2]) throw GpuFail("a part's tables do not fit the GPU buffer made for them (a bug)");
             uint64_t* tab = reinterpret_cast<uint64_t*>(sl.tab);
             // each strip's place in the shared input (see inBytesOf)
             uint64_t inBytes = 0;
@@ -796,19 +926,18 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     tab[t.gather + 4*k + 3] = tab[t.inOff + k]/es;
                 }
                 tab[t.src + k] = (uint64_t)(uintptr_t)data + g.offset(i);
-                tab[t.inPtr + k] = gathers ? (uint64_t)sh.in + tab[t.inOff + k] : tab[t.src + k];
+                tab[t.inPtr + k] = gathers ? (uint64_t)B.p[0] + tab[t.inOff + k] : tab[t.src + k];
                 tab[t.inLen + k] = g.bytes(i);
-                tab[t.outPtr + k] = (uint64_t)sh.out + k*outSlot;
+                tab[t.outPtr + k] = (uint64_t)B.p[1] + k*outSlot;
             }
             queuedW[pi % 2] = true;
-            ck(a, a->cuMemcpyHtoDAsync(sl.work, sl.tab, 8*t.hostWords, sl.stream), "cuMemcpyHtoDAsync");
+            ck(a, a->cuMemcpyHtoDAsync(w, sl.tab, 8*t.hostWords, sl.stream), "cuMemcpyHtoDAsync");
             // (the shared buffers once the part before is done with them)
             if(pi >= 1) ck(a, a->cuStreamWaitEvent(sl.stream, slots[(pi - 1) % 2]->sharedDone, 0), "cuStreamWaitEvent");
-            const CUdeviceptr w = sl.work;
             unsigned nn = (unsigned)n;
             if(flipXY){
                 const int ei = es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3;
-                CUdeviceptr tg = w + 8*t.gather, din = (CUdeviceptr)(uintptr_t)data, dout = sh.in;
+                CUdeviceptr tg = w + 8*t.gather, din = (CUdeviceptr)(uintptr_t)data, dout = B.p[0];
                 unsigned ux = (unsigned)x, uy = (unsigned)y, us = (unsigned)samples;
                 const uint64_t tiles = ((x + 31)/32)*((g.rows + 31)/32)*samples;
                 const unsigned gy = (unsigned)std::min<uint64_t>({tiles, 65535, std::max<uint64_t>(4, (32*(uint64_t)c.sms + n - 1)/n)});
@@ -817,14 +946,14 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             }
             else if(gathers){
                 // (C-order strips not aligned as nvCOMP needs them, copied to aligned places)
-                CUdeviceptr ps = w + 8*t.src, pl = w + 8*t.inLen, po = w + 8*t.inOff, dst = sh.in;
+                CUdeviceptr ps = w + 8*t.src, pl = w + 8*t.inLen, po = w + 8*t.inOff, dst = B.p[0];
                 void* args[] = {&ps, &pl, &po, &nn, &dst};
                 launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
             }
             if(how == OnGpu){
                 auto compress = [&](){
                     return a->compressAsync[Zstd]((const void* const*)(uintptr_t)(w + 8*t.inPtr), (const size_t*)(uintptr_t)(w + 8*t.inLen),
-                                                  maxStrip, n, (void*)(uintptr_t)sh.temp, tempNeed,
+                                                  maxStrip, n, (void*)(uintptr_t)B.p[2], tempNeed,
                                                   (void* const*)(uintptr_t)(w + 8*t.outPtr), (size_t*)(uintptr_t)(w + 8*t.outLen), opts,
                                                   (int*)(uintptr_t)(w + 8*t.status), (void*)sl.stream);
                 };
@@ -849,7 +978,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                     if(!sl.enc) throw Fail("out of host memory for the compressed strips");
                     sl.encBytes = n*encBound;
                 }
-                const CUdeviceptr from = flipXY ? sh.in : (CUdeviceptr)(uintptr_t)data + g.offset(p.begin);
+                const CUdeviceptr from = flipXY ? B.p[0] : (CUdeviceptr)(uintptr_t)data + g.offset(p.begin);
                 ck(a, a->cuMemcpyDtoHAsync(sl.host, from, p.bytes, sl.stream), "cuMemcpyDtoHAsync");
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
@@ -879,28 +1008,48 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             // whether or not the buffer kept is big enough)
             bool packedOk = true;
             const bool noPacked = testHook("packalloc", pi);
-            if(noPacked || total + 16 > sl.packedBytes){
-                CUresult r = noPacked ? 2 : 0;
-                if(!r){
+            // (where they are packed: with a scratch, the block's end when they fit beside the five; else, with no scratch or
+            // keep, the slot's own buffer, grown and kept; else the slot's own when it holds them; else a buffer of the
+            // write's own, by slot; and when no GPU memory is left for that, each strip is copied back as it is)
+            CUdeviceptr packedAt = 0;
+            if(scratch){
+                lent.want(2, al4k(total + 16));
+                packedSeen = std::max(packedSeen, total);
+            }
+            if(noPacked) packedOk = false;
+            else if(scratch && (packedAt = lent.take(2, al4k(total + 16)))){}
+            else if(!scratch || scratch->keep || total + 16 <= sl.packedBytes){
+                if(total + 16 > sl.packedBytes){
+                    CUresult r = 0;
                     growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact);
                     memChanged = true;
+                    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
+                    else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
                 }
+                packedAt = sl.packed;
+            }
+            else{
+                CUresult r = 0;
+                const int i = 5 + (int)(pi % 2);
+                growDeviceLater(a, mine.p[i], mine.b[i], total + 16, laterDev, &r, exact);
+                memChanged = true;
                 if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
                 else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+                packedAt = mine.p[i];
             }
             memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost);
             if(packedOk){
-                const CUdeviceptr w = sl.work;
-                CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = sl.packed;
+                const CUdeviceptr w = B.p[3 + pi % 2];
+                CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = packedAt;
                 unsigned nn = (unsigned)n;
                 void* args[] = {&ps, &pl, &po, &nn, &dst};
                 launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
-                ck(a, a->cuMemcpyDtoHAsync(sl.host, sl.packed, total, sl.stream), "cuMemcpyDtoHAsync");
+                ck(a, a->cuMemcpyDtoHAsync(sl.host, packedAt, total, sl.stream), "cuMemcpyDtoHAsync");
             }
             else{
                 for(uint64_t k = 0; k < n; k++)
-                    ck(a, a->cuMemcpyDtoHAsync(sl.host + res[t.off - t.hostWords + k], sh.out + k*outSlot, res[t.outLen - t.hostWords + k],
+                    ck(a, a->cuMemcpyDtoHAsync(sl.host + res[t.off - t.hostWords + k], B.p[1] + k*outSlot, res[t.outLen - t.hostWords + k],
                                                sl.stream), "cuMemcpyDtoHAsync");
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
@@ -1042,7 +1191,11 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             }
             // (for tests: part pi's GPU work timing out, CPPTIFF_GPU_TEST_FAIL=writetimeout:pi)
             if(how == OnGpu && testHook("writetimeout", pi)){ lostW[pi % 2] = true; throw GpuFail(timeoutText("write", timeout)); }
-            if(how == OnGpu) waitGpu(sl);
+            if(how == OnGpu){
+                waitGpu(sl);
+                // (its packed strips copied back: their place in lent memory free for the next part's)
+                lent.give(2);
+            }
             if(failed.load()) throw WriterFailed();
             publish(pi);
         }
@@ -1069,7 +1222,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         std::string m = writers && !writerWhy.empty() ? writerWhy : e ? std::string(e->what()) : std::string("an unknown exception");
         // (GPU memory for something other than the buffers made before the writer started, which smaller parts do not help
         // with: none is expected)
-        if(const NoGpuMemory* nm = e ? dynamic_cast<const NoGpuMemory*>(e) : nullptr) m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra));
+        if(const NoGpuMemory* nm = e ? dynamic_cast<const NoGpuMemory*>(e) : nullptr)
+            m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra, false, scratch && !scratch->keep, lent.room()));
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }
@@ -1079,20 +1233,23 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         errString = saysWorkMayRun(m) ? m+" (writing \""+name+"\"; "+std::to_string(setAsideN)+" of its 2 sets of GPU buffers set aside)"
                                       : std::string("GPU write of \"")+name+"\": "+m;
         if(gpu) errString = gpuText(errString);
+        report();
         return 1;
     }
     if(profile){
         const double total = secondsSince(tStart);
         std::fprintf(stderr, "cpptiff GPU write %s: %.1f MB, %s, %zu parts: %.3f s (waiting for the GPU %.3f s, for the writer "
                      "%.3f s, compressing on the host %.3f s); buffers kept: %.0f MB on the GPU, %.0f MB pinned; parts of at most %llu "
-                     "bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s\n", name.c_str(),
+                     "bytes (free memory %llu bytes, %s); %llu free-memory queries so far%s%s%s\n", name.c_str(),
                      totalBytes/1e6, how == OnGpu ? "zstd on the GPU" : how == OnHost ? (comp+" on the host").c_str() : "uncompressed",
                      nParts, total, tGpu, tWriter, tEncode, gpuBytes/1e6, pinnedBytes/1e6, (unsigned long long)partLimit,
                      (unsigned long long)freeUsed, freeHow, (unsigned long long)freeMemoryAsked(),
                      hostForMemory ? " | short of GPU memory: zstd strips compressed on the host"
                      : tight ? " | short of GPU memory: idle buffers freed, in smaller parts where needed"
                      : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
-                     tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "");
+                     tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "",
+                     lentProfile(scratch, lent, scratch ? (report(), scratch->needed) : 0, ownMade, gpuBytes).c_str());
     }
+    report();
     return 0;
 }

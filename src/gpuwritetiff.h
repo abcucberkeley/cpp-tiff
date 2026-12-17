@@ -2,6 +2,7 @@
 #define GPUWRITETIFF_H
 #include <cstdint>
 #include <string>
+#include "gpureadtiff.h"
 
 // Writing TIFF files from GPU memory (NVIDIA GPUs, CUDA): writeTiffParallelWrapper's write, with the data
 // taken from the GPU. The GPU puts MATLAB's column-major data in the file's row order, and compresses zstd
@@ -60,5 +61,14 @@ uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, c
                      const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                      const std::string &compression, const char* mode, const bool flipXY, const uint64_t tileSize,
                      void* stream, const int threads, std::string &errString);
+
+// gpuWriteTiff with GPU memory lent for its GPU buffers (scratch, of the data's context; nullptr: none, as the call
+// above): see GpuTiffScratch (gpureadtiff.h) for the contract. The buffers a write's parts share (the strips gathered,
+// nvCOMP's output and temporary memory) and both slots' tables are laid out in the block together, the packed strips of
+// the part that is packing from its end; pinned host memory stays the library's.
+uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
+                     const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
+                     const std::string &compression, const char* mode, const bool flipXY, const uint64_t tileSize,
+                     void* stream, const int threads, std::string &errString, GpuTiffScratch* scratch);
 
 #endif
