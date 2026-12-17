@@ -402,11 +402,11 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             // (strict: as the reservation's ladder does before it fails, the other calls under way in c end first, once)
             if(f && f < startNeed && strict && !waited && othersUnderWay(c)){
                 waited = true;
+                // (the gate stays up until the reservation below has made the write's buffers, or the write ends)
                 if(turn.wait(c, gpuTimeout(30.0 + (double)totalBytes/50e6))){
                     freedIdle = makeRoom(a, c, laterDev, laterHost);
                     f = askFreeMemory(a, c);
                 }
-                turn.madeRoom();
             }
             if(f && f < startNeed){
                 if(strict){
@@ -658,7 +658,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                 break;
             }
             catch(const NoGpuMemory &e){
-                turn.madeRoom();
+                // (the gate, raised by a turn, stays up until a reservation has made the buffers: cpp-zarr's 52f6ff5)
+                turnDelay(turn);
                 const bool first = !tight;
                 tight = exact = memChanged = true;
                 uint64_t need = e.need, freeB = e.freeB;

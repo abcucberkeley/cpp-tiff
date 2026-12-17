@@ -26,7 +26,9 @@
 //   error saying other calls were under way); C4 (two GPUs) a thread reading back to back on the second GPU beside 10
 //   such reads on this one, none slowed, both GPUs' memory given back; C5 C3
 //   with no gaps, 10 rounds: the other thread's calls wait at the entry gate while the read makes room, and it always works;
-//   C6 (two GPUs) C4 with a second thread on this GPU and the frees made slow: only this GPU's calls wait at its gate.
+//   C6 (two GPUs) C4 with a second thread on this GPU and the frees made slow: only this GPU's calls wait at its gate;
+//   C8 C5's scene with the free memory such that after its turn the read's planned part does not fit and a cut one does:
+//   the gate stays up until the cut part's buffers are made, and the read works in each of 10 rounds.
 //   N1 to N3, nvCOMP's start in a nearly full context (a new context of the GPU each, cuCtxCreate, where nvCOMP starts
 //   anew; a zstd file of 2 slices): N1 the context's first zstd read with 40 MiB free is short of memory (the sized
 //   error; nvCOMP's start, which would fail there for good, is not tried), and with the memory back the read is right
@@ -972,6 +974,61 @@ int main(int argc, char** argv){
         check(good == 10, "C5 a read with next to nothing free and a write's buffers kept, beside a thread reading back to back: it gives the data in " +
               std::to_string(good) + " of 10 rounds (longest " + secs(mainLongest) + "); the other thread's " + std::to_string(otherCalls) + " reads, " +
               std::to_string(otherBad) + " failed, the longest " + secs(longest) + (firstErr.empty() ? "" : "; " + firstErr.substr(0, 300)));
+    }
+    // C8 (the gate held until a part's buffers are made, cpp-zarr's 52f6ff5): C5's scene without the write, the free
+    // memory set so that after its turn (the other thread's idle slot freed) the read's planned part (448 MiB, as
+    // CPPTIFF_GPU_PART_MAX_MB sets it) does not fit and a cut one does, while the other thread, let in, would take back
+    // what its slot held and leave less than the read's smallest part: the main read right in every round, as the gate
+    // stays up from its turn until its cut part's buffers are made (when it went down after the first try, made or not,
+    // the other thread's next read could take that memory first). The window between the failed try and the cut part's
+    // is widened to 0.3 s by CPPTIFF_GPU_TEST_FAIL=turndelay:0: without it the race is too narrow to show
+    if(!hostMode){
+        gpuReleaseTiffBuffers();
+        std::string oerr;
+        const uint64_t f0 = freeNow();
+        const uint8_t o0 = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, oerr);
+        const uint64_t needO = f0 > freeNow() ? f0 - freeNow() : 0;
+        const uint64_t target = hi > needO/2 ? hi - needO/2 : 0;
+        int good = 0, otherBad = 0, otherCalls = 0, shortRounds = 0;
+        std::string firstErr;
+        for(int round = 0; round < 10 && !o0; round++){
+            gpuReleaseTiffBuffers();
+            std::string e0;
+            const uint8_t o = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, e0);
+            std::vector<CUdeviceptr> blocks = fillTo(target);
+            setenv("CPPTIFF_GPU_PART_MAX_MB", "448", 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "turndelay:0", 1);
+            std::atomic<bool> stop{false};
+            std::atomic<int> calls{0}, bad{0};
+            std::string firstBad;
+            std::thread other([&](){
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                while(!stop.load()){
+                    std::string e;
+                    if(gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, e)){ if(!bad++) firstBad = e; }
+                    calls++;
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            r = readZ();
+            stop = true;
+            other.join();
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            lastLine();
+            unfill(blocks);
+            shortRounds += short_();
+            const bool ok = !o && !r && right(out1, Z) && !bad && right(outS[1], ZS);
+            good += ok;
+            if(!ok && firstErr.empty()) firstErr = "round " + std::to_string(round) + ": " + (o ? "the warm-up: " + e0 : r ? err : bad ? "the other thread: " + firstBad : "DIFFERENT data");
+            otherBad += bad.load();
+            otherCalls += calls.load();
+            gpuReleaseTiffBuffers();
+        }
+        check(!o0 && good == 10, "C8 a read short beside a thread reading back to back, whose turn frees that thread's slot: " + mib(target) +
+              " free (the read's least " + mib(hi) + ", the other read keeps " + mib(needO) + "): right in " + std::to_string(good) + " of 10 rounds (" +
+              std::to_string(shortRounds) + " short); the other thread's " + std::to_string(otherCalls) + " reads, " + std::to_string(otherBad) +
+              " failed" + (o0 ? "; the warm-up: " + oerr : "") + (firstErr.empty() ? "" : "; " + firstErr.substr(0, 300)));
     }
     // N1 to N3: nvCOMP's start in a context that is nearly full
     if(!hostMode && nvRead){

@@ -122,15 +122,17 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
 // still has no room, it waits once for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
 // are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT), and tries again (while it waits, a GPU
-// read or write that starts on that GPU meanwhile waits before it begins, until that call has made its room or the new
-// call's own time limit has passed (30 s by default, and also where CPPTIFF_GPU_TIMEOUT is 0), and then runs as usual:
+// read or write that starts on that GPU meanwhile waits before it begins, until that call has made its room and its
+// buffers (or has failed) or the new call's own time limit has passed (30 s by default, and also where CPPTIFF_GPU_TIMEOUT is 0), and then runs as usual:
 // it never fails for it); then it fails with "Not enough GPU memory for this read (<n> MiB more needed, <n> MiB free,
 // for its smallest part): ..." (after CPPTIFF_GPU_ERROR_PREFIX; "(<n> MiB needed; the driver reported <n> MiB free but
 // could not allocate it, ..." where the driver's free memory could not be had), which says whether the library freed
 // its own kept buffers first and what gives memory back, with none of its GPU work left running and none of its GPU
 // buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A call whose
 // setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
-// and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)".
+// and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)" (a read whose
+// setup finds no pinned host memory for its checks: "Not enough pinned host memory for this read (cuMemHostAlloc, for
+// its setup)").
 // nvCOMP's start: nvCOMP sets itself up in a CUDA context at its first use of each codec there (2 MiB of GPU memory,
 // and at its first zstd decompression 0.445 MiB a multiprocessor more: 38 MiB on a TITAN V, 50 on an A100), and it
 // keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP

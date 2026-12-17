@@ -807,6 +807,10 @@ double gateSeconds(const uint64_t bytes){
     const double t = gpuTimeout(dflt);
     return t > 0 ? t : dflt;
 }
+void turnDelay(const RoomTurn &turn){
+    if(turn.held && testHook("turndelay", 0)) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
 void RoomTurn::lower(){ wanting = false; ctx->roomWanted--; }
 RoomTurn::~RoomTurn(){
     madeRoom();
@@ -847,15 +851,22 @@ void ckSetup(const Api* a, const CUresult r, const char* what){
     ck(a, r, what);
 }
 
+void ckSetupHost(const Api* a, const CUresult r, const char* what){
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(0, 0, 0, true);
+    ck(a, r, what);
+}
+
 std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, const uint64_t freeB, const bool freed, const bool smallest,
-                         const bool several, const bool setup, const uint64_t startExtra){
+                         const bool several, const bool setup, const uint64_t startExtra, const bool host){
     const bool read = !std::strcmp(what, "read");
     // (an allocation can fail although the driver reported enough free memory, as another process or pool took it
     // meanwhile: said so, rather than more needed than free)
     const std::string needMiB = std::to_string((need + ((1 << 20) - 1)) >> 20), freeMiB = std::to_string(freeB >> 20);
     const std::string startPart = startExtra ? " ("+std::to_string((startExtra + ((1 << 20) - 1)) >> 20)+" MiB of it for nvCOMP's start on this GPU)" : "";
-    std::string t = std::string("Not enough GPU memory for this ")+what+" ("+
-                    (setup ? freeMiB+" MiB free, for its setup"
+    const bool pinned = setup && host;
+    std::string t = std::string(pinned ? "Not enough pinned host memory for this " : "Not enough GPU memory for this ")+what+" ("+
+                    (pinned ? std::string("cuMemHostAlloc, for its setup")
+                     : setup ? freeMiB+" MiB free, for its setup"
                            : (need <= freeB ? needMiB+" MiB needed"+startPart+"; the driver reported "+freeMiB+" MiB free but could not allocate it"
                                             : needMiB+" MiB more needed"+startPart+", "+freeMiB+" MiB free")+
                              (smallest ? ", for its smallest part" : ""))+"): ";
@@ -866,6 +877,8 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
        : setAsideHere ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
        : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
          "them between calls)";
+    if(pinned) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
+                        "locked memory)";
     // (torch.cuda.empty_cache() frees every GPU's cache, a stuck GPU's too, and so waits for its work, which may never
     // end: not advised while work is set aside in any context of the process)
     t += setAsideHere

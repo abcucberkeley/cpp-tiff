@@ -1490,7 +1490,8 @@ int main(){
             if(!r) *s = (CUstream)(uintptr_t)0x4321;
             return r;
         };
-        auto run = [&](std::vector<CUresult> a, bool otherCall, std::string &err, bool &noMemory, double &secs){
+        // (host: the stand-in's answer taken as a read's pinned check buffer's, cuMemHostAlloc's: ckSetupHost)
+        auto run = [&](std::vector<CUresult> a, bool otherCall, std::string &err, bool &noMemory, double &secs, bool pinnedSetup = false){
             Ctx c;
             c.slots.emplace_back(new Slot());
             c.slots.back()->comp = 0x100; c.slots.back()->compBytes = 1;   // (an idle slot's GPU buffer)
@@ -1511,7 +1512,12 @@ int main(){
             RoomTurn turn;
             const auto t0 = std::chrono::steady_clock::now();
             try{
-                setupWithRoom(&t, c, [&](){ CUstream s = nullptr; ckSetup(&t, t.cuStreamCreate(&s, 1), "cuStreamCreate"); },
+                setupWithRoom(&t, c, [&](){
+                                  CUstream s = nullptr;
+                                  const CUresult r = t.cuStreamCreate(&s, 1);
+                                  if(pinnedSetup) ckSetupHost(&t, r, "cuMemHostAlloc");
+                                  else ckSetup(&t, r, "cuStreamCreate");
+                              },
                               [&](std::vector<uint64_t> &d){ dropDevice(own, d); }, turn, 5, "read", false, dev, host, freedIdle, noMemory, memChanged);
             }
             catch(const std::exception &e){ err = e.what(); }
@@ -1533,6 +1539,11 @@ int main(){
         check(log == std::string("X") + std::string(std::count(log.begin(), log.end(), 'f'), 'f') + "X" && noMemory && isGpuText(err) &&
               err.find("Not enough GPU memory for this read (3 MiB free, for its setup): cpp-tiff freed its own kept GPU buffers first") != std::string::npos &&
               !saysWorkMayRun(err), "M12 out of memory twice: the sized error, the call keeping nothing: \"" + err.substr(0, 110) + "...\" (" + log + ")");
+        run({(CUresult)2, (CUresult)2}, false, err, noMemory, secs, true);
+        check(noMemory && isGpuText(err) && err.find("Not enough GPU memory") == std::string::npos &&
+              err.find("Not enough pinned host memory for this read (cuMemHostAlloc, for its setup): cpp-tiff freed its own kept GPU buffers "
+                       "first; free host memory that other code holds or pins") != std::string::npos && !saysWorkMayRun(err),
+              "M12 a read's pinned check buffer refused twice: the error names pinned host memory: \"" + err.substr(0, 150) + "...\"");
         run({(CUresult)1}, false, err, noMemory, secs);
         check(log == "X" && !noMemory && err.find("cuStreamCreate") != std::string::npos && err.find("Not enough") == std::string::npos,
               "M12 another error of the setup is thrown as before, not tried again: \"" + err + "\"");

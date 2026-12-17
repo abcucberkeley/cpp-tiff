@@ -300,9 +300,11 @@ bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the
 // calls' "again"), and fails with noMemoryText when that is not enough either.
 struct NoGpuMemory : GpuFail {
-    // (extra: the part of need that is nvCOMP's start, see reserveDevice)
+    // (extra: the part of need that is nvCOMP's start, see reserveDevice; host: what had no room was pinned host memory of
+    // a call's setup, see ckSetupHost)
     uint64_t need, freeB, extra;
-    NoGpuMemory(uint64_t n, uint64_t f, uint64_t x = 0) : GpuFail("Not enough GPU memory"), need(n), freeB(f), extra(x){}
+    bool host;
+    NoGpuMemory(uint64_t n, uint64_t f, uint64_t x = 0, bool h = false) : GpuFail("Not enough GPU memory"), need(n), freeB(f), extra(x), host(h){}
 };
 
 // The bytes a GPU buffer for need bytes is made with: a quarter more (1 MiB at least), so that calls that each need a
@@ -357,8 +359,8 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bo
 // call in c has ended or waits too, and then goes on alone in c (calls in other contexts are neither waited for nor
 // held); the others that wait go on one by one as it ends, in no set order. A call that
 // has its turn keeps it to its end (the object outlives the call's frees and ends before its CallInFlight). Calls
-// that find the memory they need never come here. While it waits, and until madeRoom (called once the call's next
-// reservation has ended: its buffers made, or too little memory again), new calls in c wait at their entry (waitAtGate), so
+// that find the memory they need never come here. While it waits, and until madeRoom (called once a reservation of the
+// call has made its buffers; else as the call ends), new calls in c wait at their entry (waitAtGate), so
 // that the calls under way end and the waiting call, alone, frees the library's idle buffers and makes its own before
 // they take the memory freed.
 struct RoomTurn {
@@ -378,6 +380,10 @@ struct RoomTurn {
 private:
     void lower();
 };
+
+// For tests (CPPTIFF_GPU_TEST_FAIL=turndelay:0): a call that holds its turn sleeps 0.3 s where a reservation of its has
+// just failed, before it tries again, so that a call at the gate would pass it then if the gate were down (2.5a)
+void turnDelay(const RoomTurn &turn);
 
 // The entry gate, per context. roomWantedNow(c): whether a call short of GPU memory in c waits for the calls under way
 // there to end, or has not yet tried again after that wait (see RoomTurn): one relaxed atomic load. waitAtGate(c, s):
@@ -399,20 +405,26 @@ double gateSeconds(uint64_t bytes);
 // were cut down to the smallest (false: memory a smaller part would not help with). several: a read of several files.
 // setup: the call's slot setup had no room (see setupWithRoom): "(<freeB> MiB free, for its setup)", need not said.
 // startExtra: the part of need that is nvCOMP's start ("(<n> MiB of it for nvCOMP's start on this GPU)"), 0: none.
+// host (with setup): what the setup had no room for was pinned host memory (ckSetupHost): "Not enough pinned host
+// memory for this read (cuMemHostAlloc, for its setup): ...", and what gives host memory back.
 std::string noMemoryText(const Ctx* c, const char* what, uint64_t need, uint64_t freeB, bool freed, bool smallest, bool several,
-                         bool setup = false, uint64_t startExtra = 0);
+                         bool setup = false, uint64_t startExtra = 0, bool host = false);
 
 // For a call's slot setup (its streams, events and pinned check buffer): ck, but CUDA_ERROR_OUT_OF_MEMORY throws
-// NoGpuMemory(0, 0), which setupWithRoom takes as a shortage
+// NoGpuMemory(0, 0), which setupWithRoom takes as a shortage. ckSetupHost: the same for the setup's pinned host memory
+// (cuMemHostAlloc), whose shortage is taken the same way (the library's kept pinned buffers are freed with its GPU
+// buffers) and whose error names pinned host memory (cpp-zarr's c15b38d)
 void ckSetup(const Api* a, CUresult r, const char* what);
+void ckSetupHost(const Api* a, CUresult r, const char* what);
 
 // A call's slot setup (setup: the streams, events and the pinned check buffer it makes before its first reservation,
 // with ckSetup; nothing of its part work queued), short of GPU memory like a reservation: when setup runs out of memory,
 // what it made stays in the slots (they keep their streams and events for later calls) and room is made as for a part:
 // the call's own slots' GPU buffers (dropOwn) and the library's idle ones freed when no other call is under way, else,
 // once, a wait for the other calls (turn, up to timeout) and then the frees; then setup runs once more, and if it still
-// has no room the call fails (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text. Other errors of setup
-// are thrown as they are. what: "read" or "write"; several: a read of several files.
+// has no room the call fails (noMemory set: it keeps no GPU buffer) with noMemoryText's setup text (its pinned host
+// memory's, when that is what had no room: ckSetupHost). Other errors of setup are thrown as they are. what: "read" or
+// "write"; several: a read of several files.
 template <typename Setup, typename Drop>
 void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &turn, double timeout, const char* what, bool several,
                    std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, bool &noMemory, bool &memChanged){
@@ -422,14 +434,15 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
     dropOwn(dev);
     freedIdle = makeRoom(a, c, dev, host);
     if(!freedIdle && turn.wait(c, timeout)) freedIdle = makeRoom(a, c, dev, host);
+    bool pinned = false;
     try{
         setup();
         turn.madeRoom();
         return;
     }
-    catch(const NoGpuMemory&){ turn.madeRoom(); }
+    catch(const NoGpuMemory &e){ pinned = e.host; turn.madeRoom(); }
     noMemory = true;
-    throw GpuFail(noMemoryText(&c, what, 0, askFreeMemory(a, c), freedIdle, false, several, true));
+    throw GpuFail(noMemoryText(&c, what, 0, pinned ? 0 : askFreeMemory(a, c), freedIdle, false, several, true, 0, pinned));
 }
 
 // At a call's end (c current), once its GPU work has ended or its slots are set aside: the buffers it let go (dev,

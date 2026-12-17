@@ -1124,7 +1124,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 if(!sl->done){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->done = e; }
                 if(!sl->small){
                     void* q = nullptr;
-                    ckSetup(a, a->cuMemHostAlloc(&q, 64, 0), "cuMemHostAlloc");
+                    ckSetupHost(a, a->cuMemHostAlloc(&q, 64, 0), "cuMemHostAlloc");
                     sl->small = static_cast<uint8_t*>(q);
                 }
             }
@@ -1291,8 +1291,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             Slot &sl = *slots[k];
             // (every GPU buffer of the part made before its host work: a part that finds no room is tried again, in
             // smaller parts or after room was made, with nothing of it done or queued)
+            // (the entry gate, raised by a turn, let down only once a reservation has made the part's buffers: a call that
+            // starts meanwhile waits until then, cpp-zarr's 52f6ff5)
             try{ reservePart(parts[pi], sl); turn.madeRoom(); }
-            catch(const NoGpuMemory &e){ turn.madeRoom(); again(e, pi, k); continue; }
+            catch(const NoGpuMemory &e){ turnDelay(turn); again(e, pi, k); continue; }
             // (after the reservation: again plans the parts from pi on anew)
             Part &p = parts[pi];
             bool decodes = false;
@@ -1411,7 +1413,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     memChanged |= reserveDevice(a, c, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
                     turn.madeRoom();
                 }
-                catch(const NoGpuMemory &e){ startGuard.release(); turn.madeRoom(); again(e, pi, k); continue; }
+                catch(const NoGpuMemory &e){ startGuard.release(); turnDelay(turn); again(e, pi, k); continue; }
             }
             // (the pinned buffer kept for a part of one unit: only parts that are queued count, not attempts given up)
             hostKeep = std::max(hostKeep, soloPinnedKeep(decodes, p.end - p.begin, p.staging, soloStagingMax, keptPinnedCap()));
