@@ -60,6 +60,10 @@ int main(){
 #else
     setenv("CPPTIFF_GPU_KEEP_MB", "64", 1);
 #endif
+    // Q0 gpuTiffSetAsideOn with nothing set aside or marked anywhere: 0 from the process-wide counts alone, no lock taken
+    // and no driver call made (no driver table is loaded in this test; the slow path's count stays 0)
+    check(setAsideOn(nullptr, 0) == 0 && setAsideOn(nullptr, 3) == 0 && setAsideOnSlowQueries() == 0,
+          "Q0 nothing set aside: 0 from the counts alone (" + std::to_string(setAsideOnSlowQueries()) + " queries past them)");
     Api fake{};
     fake.cuStreamQuery = query;
     {
@@ -1807,6 +1811,230 @@ int main(){
               "X5 while a call in A waits for room: B's gate down, B's calls go on (" + std::to_string(b0) + " rounds in 0.3 s, alone " + std::to_string(alone) + ", the longest " +
               std::to_string(longestB.load()) + " s); A's calls wait at A's gate (" + std::to_string(a0) + ", " + std::to_string(a1) + " rounds) until "
               "its madeRoom, then go on (" + std::to_string(a2) + ")");
+    }
+    // Q1-Q5 gpuTiffSetAsideOn across contexts of one device (7 here, so that the contexts of the checks above, on device 0,
+    // play no part): 1 while a slot set aside in either context (the first and a second, as one made by cuCtxCreate) has
+    // work that runs, 0 once it has ended (the slot back to use); a context found reset with a slot set aside passed over
+    // (marked stale, its slot dead) and 0; -1 after a context's "cannot tell" mark, cleared when that context is found
+    // reset; other devices 0 throughout
+    {
+        static CUcontext current = nullptr;
+        static uintptr_t nextAddr = 0;
+        static std::map<uintptr_t, unsigned long long> ids;   // (sentinel address: the buffer ID the driver says now)
+        static std::vector<uintptr_t> asked;                  // (the contexts current at each cuStreamQuery)
+        Api x{};
+        x.cuStreamQuery = +[](CUstream s) -> CUresult { asked.push_back((uintptr_t)current); return query(s); };
+        x.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 7; return 0; };
+        x.cuDeviceGetAttribute = +[](int* v, int what, CUdevice) -> CUresult { *v = what == 75 ? 7 : what == 76 ? 0 : 80; return 0; };
+        x.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { *p = (CUdeviceptr)(((uintptr_t)current << 8) | ++nextAddr); ids[(uintptr_t)*p] = (unsigned long long)*p; return 0; };
+        x.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        x.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        x.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr p) -> CUresult {
+            auto it = ids.find((uintptr_t)p);
+            *(unsigned long long*)v = it == ids.end() ? (unsigned long long)p : it->second;
+            return 0;
+        };
+        x.cuModuleLoadDataEx = +[](CUmodule* m, const void*, unsigned, int*, void**) -> CUresult { *m = (CUmodule)(uintptr_t)0x6000; return 0; };
+        x.cuModuleGetFunction = +[](CUfunction* f, CUmodule, const char*) -> CUresult { *f = (CUfunction)(uintptr_t)0x7000; return 0; };
+        x.cuCtxPushCurrent = +[](CUcontext c) -> CUresult { current = c; return 0; };
+        x.cuCtxPopCurrent = +[](CUcontext* c) -> CUresult { if(c) *c = current; current = nullptr; return 0; };
+        Ctx* P = nullptr;
+        Ctx* N = nullptr;
+        current = (CUcontext)(uintptr_t)0xE1;
+        try{ P = &context(&x, current); } catch(const Fail&){}
+        current = (CUcontext)(uintptr_t)0xE2;
+        try{ N = &context(&x, current); } catch(const Fail&){}
+        current = nullptr;
+        bool ok = P && N && P->device == 7 && N->device == 7;
+        if(ok){
+            for(Ctx* c : {P, N}) c->slots.emplace_back(new Slot());
+            // (each context in turn: its slot set aside, its stream busy, then idle)
+            for(Ctx* c : {P, N}){
+                Slot &sl = *c->slots.back();
+                sl.stream = streamAnswering((CUresult)600);
+                sl.busy = true;
+                setAside(&x, *c, sl);
+                const uint64_t slow0 = setAsideOnSlowQueries();
+                asked.clear();
+                const int busy = setAsideOn(&x, 7), other = setAsideOn(&x, 6);
+                const bool askedThere = !asked.empty() && asked[0] == (uintptr_t)c->ctx;
+                sl.stream = streamAnswering((CUresult)0);
+                const int ended = setAsideOn(&x, 7);
+                const int after = setAsideOn(&x, 7);
+                check(busy == 1 && other == 0 && askedThere && ended == 0 && after == 0 && !sl.lost && counted(*c) && setAsideOnSlowQueries() > slow0,
+                      std::string("Q1 work set aside in the ") + (c == P ? "first" : "second") + " context of device 7: " + std::to_string(busy) +
+                      " while it runs (asked with that context current), device 6 " + std::to_string(other) + "; " + std::to_string(ended) +
+                      " once it ended, its slot back to use, " + std::to_string(after) + " after");
+            }
+            // Q2 a context found reset with a slot set aside: passed over, marked stale, its slot dead, 0
+            {
+                Slot &sl = *N->slots.back();
+                sl.stream = streamAnswering((CUresult)600);
+                sl.busy = true;
+                setAside(&x, *N, sl);
+                const int before = setAsideOn(&x, 7);
+                ids[(uintptr_t)N->sentinel] = 1;   // (the sentinel's ID changed: the context was reset)
+                asked.clear();
+                const int reset = setAsideOn(&x, 7);
+                check(before == 1 && reset == 0 && asked.empty() && N->stale && sl.dead && !sl.lost && N->lostCount.load() == 0,
+                      "Q2 a context found reset with a slot set aside: passed over (" + std::to_string(before) + " before, " + std::to_string(reset) +
+                      " after, never made current), marked stale, its slot dead");
+            }
+            // Q3 a context marked "cannot tell": -1, also with nothing set aside; cleared when it is found reset
+            {
+                markCannotTell(*P);
+                const int marked = setAsideOn(&x, 7), other = setAsideOn(&x, 6);
+                ids[(uintptr_t)P->sentinel] = 2;
+                const int reset = setAsideOn(&x, 7);
+                check(marked == -1 && other == 0 && reset == 0 && P->stale && !P->cannotTell,
+                      "Q3 a context marked cannot tell: " + std::to_string(marked) + " (device 6 " + std::to_string(other) + "); " +
+                      std::to_string(reset) + " once it is found reset");
+            }
+            // Q4 the entry points' rule (CallMark): a call's context marked only when its error says its work may still
+            // run and it set no slot aside (markUntold), or when an exception left it once its context was known
+            // (markEscaped); a call with no context known marks nothing
+            {
+                Ctx* U = nullptr;
+                Ctx* E = nullptr;
+                current = (CUcontext)(uintptr_t)0xE3;
+                try{ U = &context(&x, current); } catch(const Fail&){}
+                current = (CUcontext)(uintptr_t)0xE4;
+                try{ E = &context(&x, current); } catch(const Fail&){}
+                current = nullptr;
+                if(U && E){
+                    const std::string may = "GPU: could not confirm that the GPU finished this read (x); its work may still write into out";
+                    CallMark none, aside, untold, escaped;
+                    aside.ctx = U; aside.setAside = 1;
+                    untold.ctx = U;
+                    escaped.ctx = E;
+                    markUntold(none, 1, may);
+                    markUntold(aside, 1, may);
+                    markUntold(untold, 0, may);
+                    markUntold(untold, 1, "GPU: Not enough GPU memory for this read");
+                    markEscaped(none);
+                    const int quiet = setAsideOn(&x, 7);
+                    markUntold(untold, 1, may);
+                    const bool u = U->cannotTell && !E->cannotTell;
+                    const int afterUntold = setAsideOn(&x, 7);
+                    ids[(uintptr_t)U->sentinel] = 3;
+                    const int cleared = setAsideOn(&x, 7);
+                    markEscaped(escaped);
+                    const int afterEscaped = setAsideOn(&x, 7);
+                    check(quiet == 0 && u && afterUntold == -1 && cleared == 0 && E->cannotTell && afterEscaped == -1,
+                          "Q4 marks: none for no context, a slot set aside, a call that worked, or an error that does not say its work "
+                          "may still run (" + std::to_string(quiet) + "); the untold call's context " + std::to_string(afterUntold) +
+                          ", " + std::to_string(cleared) + " once reset; the escaped call's " + std::to_string(afterEscaped));
+                }
+                else check(false, "Q4 the contexts set up");
+            }
+            // Q5 the query never waits for a context's lock: S (a slot set aside, its stream busy) and M (marked cannot tell,
+            // nothing set aside) each held by another thread for 1 s, as a call's frees that wait for GPU work hold it;
+            // the query answers at once (1: S's lock held, its work counted as running) and a context lookup on another
+            // device beside it (ctxMutex) at once too; then releaseBuffers frees nothing of M's (a marked context keeps
+            // everything, as one with set-aside work does)
+            {
+                using clk = std::chrono::steady_clock;
+                auto secs = [](clk::time_point t0){ return std::chrono::duration<double>(clk::now() - t0).count(); };
+                Ctx* S = nullptr;
+                Ctx* M = nullptr;
+                current = (CUcontext)(uintptr_t)0xE5;
+                try{ S = &context(&x, current); } catch(const Fail&){}
+                current = (CUcontext)(uintptr_t)0xE6;
+                try{ M = &context(&x, current); } catch(const Fail&){}
+                current = nullptr;
+                if(S && M){
+                    S->slots.emplace_back(new Slot());
+                    Slot &ss = *S->slots.back();
+                    ss.stream = streamAnswering((CUresult)600);
+                    ss.busy = true;
+                    setAside(&x, *S, ss);
+                    M->slots.emplace_back(new Slot());
+                    M->slots.back()->comp = (CUdeviceptr)(((uintptr_t)M->ctx << 8) | 0xF7);
+                    M->slots.back()->compBytes = 1;
+                    markCannotTell(*M);
+                    std::atomic<int> holding{0};
+                    std::thread holder([&](){
+                        std::lock_guard<std::mutex> gs(S->m), gm(M->m);
+                        holding = 1;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                    });
+                    while(!holding.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    double tLook = -1;
+                    std::thread other([&](){
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        const auto u = clk::now();
+                        try{ context(&x, (CUcontext)(uintptr_t)0xE7); } catch(const Fail&){}
+                        tLook = secs(u);
+                    });
+                    const auto t0 = clk::now();
+                    const int q = setAsideOn(&x, 7);
+                    const double tq = secs(t0);
+                    other.join();
+                    holder.join();
+                    static std::vector<uintptr_t> freedQ;
+                    freedQ.clear();
+                    Api y = x;
+                    y.cuMemFree = +[](CUdeviceptr p) -> CUresult { freedQ.push_back((uintptr_t)p); return 0; };
+                    for(Ctx* c : {S, M}) c->api = &y;
+                    releaseBuffers(&y);
+                    const bool mKept = M->slots.back()->comp != 0;
+                    for(Ctx* c : {S, M}) c->api = &x;
+                    check(q == 1 && tq < 0.2 && tLook >= 0 && tLook < 0.2 && mKept,
+                          "Q5 with S's and M's locks held 1 s: the query " + std::to_string(q) + " in " + std::to_string(tq) +
+                          " s, a context lookup beside it in " + std::to_string(tLook) + " s; releaseBuffers kept M's buffers (" +
+                          (mKept ? "yes" : "NO") + ")");
+                    ss.stream = streamAnswering((CUresult)0);
+                    setAsideOn(&x, 7);
+                }
+                else check(false, "Q5 the contexts set up");
+            }
+            // Q6 the query's driver calls with the thread's capture mode relaxed: the exchange to relaxed (2) is its first
+            // driver call, before the sentinel's buffer ID is asked, the context made current or its streams asked, and the
+            // mode the thread had (global, 0) is given back as it ends; the answer 1 while the slot's work runs, 0 after
+            {
+                static std::vector<std::string> calls;
+                static int mode = 0;
+                static const Api* inner = nullptr;
+                inner = &x;
+                Api y = x;
+                y.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 9; return 0; };
+                y.cuThreadExchangeStreamCaptureMode = +[](int* m) -> CUresult {
+                    const int was = mode; mode = *m; *m = was; calls.push_back("mode " + std::to_string(mode)); return 0; };
+                y.cuPointerGetAttribute = +[](void* v, int w, CUdeviceptr p) -> CUresult {
+                    calls.push_back("pointer"); return inner->cuPointerGetAttribute(v, w, p); };
+                y.cuCtxPushCurrent = +[](CUcontext c) -> CUresult { calls.push_back("push"); return inner->cuCtxPushCurrent(c); };
+                y.cuCtxPopCurrent = +[](CUcontext* c) -> CUresult { calls.push_back("pop"); return inner->cuCtxPopCurrent(c); };
+                y.cuStreamQuery = +[](CUstream st) -> CUresult { calls.push_back("query"); return query(st); };
+                Ctx* G = nullptr;
+                current = (CUcontext)(uintptr_t)0xE8;
+                try{ G = &context(&y, current); } catch(const Fail&){}
+                current = nullptr;
+                if(G && G->device == 9){
+                    G->slots.emplace_back(new Slot());
+                    Slot &sg = *G->slots.back();
+                    sg.stream = streamAnswering((CUresult)600);
+                    sg.busy = true;
+                    setAside(&y, *G, sg);
+                    calls.clear();
+                    const int q1 = setAsideOn(&y, 9);
+                    const std::vector<std::string> seq = calls;
+                    const int modeAfter = mode;
+                    sg.stream = streamAnswering((CUresult)0);
+                    calls.clear();
+                    const int q0 = setAsideOn(&y, 9);
+                    const bool order = seq.size() >= 4 && seq.front() == "mode 2" && seq.back() == "mode 0" &&
+                                       std::count(seq.begin(), seq.end(), "mode 2") == 1 && std::count(seq.begin(), seq.end(), "query") >= 1;
+                    const bool order0 = !calls.empty() && calls.front() == "mode 2" && calls.back() == "mode 0";
+                    std::string list;
+                    for(const auto &c : seq) list += (list.empty() ? "" : ", ") + c;
+                    check(q1 == 1 && q0 == 0 && order && order0 && modeAfter == 0 && mode == 0,
+                          "Q6 the query's driver calls: " + list + "; answers " + std::to_string(q1) + " then " + std::to_string(q0) +
+                          ", the thread's mode after " + std::to_string(mode) + " (0: given back)");
+                }
+                else check(false, "Q6 the context set up");
+            }
+        }
+        else check(false, "Q1 the contexts set up (" + std::to_string(P != nullptr) + std::to_string(N != nullptr) + " devices " + std::to_string(P ? P->device : -9) + " " + std::to_string(N ? N->device : -9) + ")");
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

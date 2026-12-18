@@ -71,7 +71,7 @@ std::atomic<int> nvState{0};
 std::string nvFailure;
 #if !defined(_WIN32)
 // The process that loaded the driver: in a child made by fork() after that, CUDA cannot be used
-pid_t loadedBy = 0;
+std::atomic<pid_t> loadedBy{0};
 #endif
 
 // Whether this process is a child made by fork(), and whether the parent was loading the driver then (it had started
@@ -141,9 +141,6 @@ bool loadDriver(Api &a, std::string &why){
     if(ok && !get(lib, a.cuDevicePrimaryCtxReset, "cuDevicePrimaryCtxReset_v2")) a.cuDevicePrimaryCtxReset = nullptr;
     if(ok && !get(lib, a.cuDeviceGetCount, "cuDeviceGetCount")) a.cuDeviceGetCount = nullptr;
     if(ok && !get(lib, a.cuModuleUnload, "cuModuleUnload")) a.cuModuleUnload = nullptr;
-    if(ok && !get(lib, a.cuDevicePrimaryCtxGetState, "cuDevicePrimaryCtxGetState")) a.cuDevicePrimaryCtxGetState = nullptr;
-    if(ok && !get(lib, a.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2") &&
-       !get(lib, a.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease")) a.cuDevicePrimaryCtxRelease = nullptr;
     // (stream capture: optional, see cudaapi.h; a driver without them has nothing to guard against)
     if(ok){
         if(!get(lib, a.cuThreadExchangeStreamCaptureMode, "cuThreadExchangeStreamCaptureMode")) a.cuThreadExchangeStreamCaptureMode = nullptr;
@@ -322,6 +319,10 @@ const Api* api(std::string* why){
     }
     if(!result && why) *why = loadCutShort ? std::string(forkMessage) : failure;
     return result;
+}
+
+bool driverOfThisProcess(){
+    return sameProcess();
 }
 
 const Api* apiIfLoaded(){

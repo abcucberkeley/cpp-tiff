@@ -450,6 +450,8 @@ bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, Ctx &c, 
 }
 
 bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int threads, bool strict, std::vector<Planned> &units){
+    // (for tests, CPPTIFF_GPU_TEST_FAIL=cpuread:0: the read read on the CPU and copied into out, see callercopy)
+    if(testHook("cpuread", 0)) return false;
     const TiffInfo &info = rs.info;
     const uint64_t x = info.x, y = info.y, spp = info.samples, es = rs.es, bits = info.bits;
     const uint64_t rowElems = x*spp, sliceBytes = y*rowElems*es;   // (rs.bytes, of which these are factors, fits in 64 bits)
@@ -730,7 +732,18 @@ CPPTIFF_API bool gpuReadTiffAvailable(std::string &why){
     return false;
 }
 
-CPPTIFF_API int gpuTiffLastCallPrimary(){ return callPrimaryNoted(); }
+CPPTIFF_API int gpuTiffSetAsideOn(const int device){
+    // (nothing set aside or marked anywhere: two atomic loads, no driver call; in a child made by fork() after its
+    // parent loaded the driver, nothing either, see nothingSetAside)
+    if(nothingSetAside()) return 0;
+    // (its driver calls with the thread's capture mode relaxed first, so that a CUDA graph capture in another thread
+    // stays valid: see setAsideOn)
+    try{ return setAsideOn(apiIfLoaded(), device); }
+    catch(...){ return -1; }
+}
+
+CPPTIFF_API int gpuTiffNothingSetAside(){ return nothingSetAside() ? 1 : 0; }
+
 
 CPPTIFF_API bool gpuTiffNvcompVersion(std::string &version, std::string &why){
     return gpuTiffNvcompVersion(version, why, true);
@@ -790,12 +803,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
     return gpuReadTiff(reads, flipXY, stream, threadsGiven, errString, nullptr);
 }
 
-CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
-                    std::string &errString, GpuTiffScratch* scratch){
+// (the read itself; gpuReadTiff, below, marks its context "cannot tell" where it must, see CallMark)
+static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                        std::string &errString, GpuTiffScratch* scratch, CallMark &mk){
     if(scratch){ scratch->needed = 0; scratch->used = 0; }
-    // (the test hooks read once for the call, see HookScope; the call's context not known yet, see gpuTiffLastCallPrimary)
-    const HookScope hookScope;
-    noteCallPrimary(-1);
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
@@ -806,20 +817,14 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         try{
             void* const s = streamForHandOff(stream, "read");
             std::string why;
-            int primary = -1;
-            const bool ran = cpptiff_fork::onRegionThread([&]{
-                began = true;
-                r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString, scratch);
-                primary = callPrimaryNoted();
-            }, &why);
-            noteCallPrimary(primary);
-            if(!ran){
+            if(!cpptiff_fork::onRegionThread([&]{ began = true; r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString, scratch); }, &why)){
                 errString = "GPU read: "+why;
                 return 1;
             }
         }
         catch(const std::exception &e){
             if(began){
+                // (the call on the child's thread marked its own context as it ended, where it had to)
                 errString = gpuText(std::string("could not confirm that the GPU finished this read (")+e.what()+"); its work may still write into out");
                 return 1;
             }
@@ -939,10 +944,10 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             found = &context(a, ctx);
         }
         Ctx &c = *found;
-        noteCallPrimary(c.primary);
         // (counted in c from here: before it takes a slot, sets anything up or queues anything in c)
         inFlight.enter(c);
         entered = &c;
+        mk.ctx = &c;
 
         // What each file is, and its slices
         auto t0 = std::chrono::steady_clock::now();
@@ -1155,7 +1160,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; const CUevent &after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
-            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade;
+            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade; int &nAside;
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++){
@@ -1181,6 +1186,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     if(lostK[k]){
                         lostAny = true;
                         setAside(a, c, *s[k]);
+                        nAside++;
                     }
                     else{
                         // (a read that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones it
@@ -1208,7 +1214,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
-               memChanged, noMemory, mine, ownMade};
+               memChanged, noMemory, mine, ownMade, mk.setAside};
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const Slot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->small;
@@ -1875,8 +1881,23 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
             if(!readTiffParallelInfo(q.r->fileName.c_str(), q.info, buf.data(), flipXY ? 1 : 0, zr))
                 throw Fail("File \""+q.r->fileName+"\" could not be read");
             callerCopy = true;
-            ck(a, a->cuMemcpyHtoDAsync((CUdeviceptr)(uintptr_t)q.r->out, buf.data(), q.bytes, s), "cuMemcpyHtoDAsync");
-            ck(a, a->cuStreamSynchronize(s), "cuStreamSynchronize");
+            // (a copy the driver refuses (cuMemcpyHtoDAsync fails: as when a capture began on the caller's stream during
+            // the read, 900 or 906, or out is not valid) queued nothing, and the earlier copies were each waited for, so
+            // nothing of the call is queued: a plain error. A wait that fails (cuStreamSynchronize, any error, 900-907
+            // included) may leave the copy running into out (queued before a capture began on that stream; other
+            // errors there are sticky): the call's error says its work may still run, with no slot set aside for it, and
+            // gpuReadTiff marks its context cannot tell, see CallMark. For tests, CPPTIFF_GPU_TEST_FAIL=callercopyq:0
+            // (the copy refused) and callercopy:0 (the wait failed))
+            CUresult rc = testHook("callercopyq", 0) ? (CUresult)1 /* CUDA_ERROR_INVALID_VALUE */
+                                                     : a->cuMemcpyHtoDAsync((CUdeviceptr)(uintptr_t)q.r->out, buf.data(), q.bytes, s);
+            ck(a, rc, "cuMemcpyHtoDAsync");
+            rc = a->cuStreamSynchronize(s);
+            if(!rc && testHook("callercopy", 0)) rc = 999 /* CUDA_ERROR_UNKNOWN */;
+            if(rc){
+                lostAny = true;
+                lostWhy = unconfirmedText("read", "cuStreamSynchronize: "+errorText(a, rc), true);
+                throw GpuFail(lostWhy);
+            }
         }
         tCpu = secondsSince(t0);
         tAll = secondsSince(tStart);
@@ -1910,7 +1931,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
         errString = "GPU read: an unknown exception";
     }
     if(done){
-        if(profile)
+        // (the profile line: nothing it needs, as host memory for its text, may fail a read that worked)
+        if(profile) try{
             std::fprintf(stderr, "cpp-tiff GPU read: %zu reads in %zu parts; %.1f MB stored as is, %.1f MB for nvCOMP (%.1f MB decoded), "
                          "%.1f MB for the GPU's LZW decoder (%.1f MB decoded), %.1f MB decoded on the host; %zu read on the CPU instead. "
                          "Info %.3f s, plan %.3f s, host reads and decoding %.3f s, waiting for the GPU %.3f s, CPU reads %.3f s; %.3f s in "
@@ -1924,11 +1946,39 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                          (std::string(tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "")+
                           (startShortAny ? " | nvCOMP's start short of GPU memory: its strips decoded on the host" : "")).c_str(),
                          lentProfile(scratch, lent, std::max(planNeed, lent.needed), ownMade, slotsHold).c_str());
+        } catch(...){}
         return 0;
     }
     // (GPU work that may still write into the outputs: said first, whatever the error was; a failure of the GPU path
     // starts with CPPTIFF_GPU_ERROR_PREFIX)
     try{ errString = gpuCallError(errString, lostWhy, lostAny, "read"); }
-    catch(...){ errString = gpuText("could not confirm that the GPU finished this read; its work may still write into out"); }
+    // (gpuCallError failing, for want of host memory: the words that the work may still run only where slots were set
+    // aside, else a plain error, so that no context is marked cannot tell for this)
+    catch(...){
+        try{
+            errString = lostAny ? gpuText("could not confirm that the GPU finished this read; its work may still write into out")
+                                : std::string("GPU read: an error whose text could not be made");
+        }
+        catch(...){ errString.clear(); }
+    }
     return 1;
+}
+
+CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                    std::string &errString, GpuTiffScratch* scratch){
+    // (the test hooks read once for the call, see HookScope)
+    const HookScope hookScope;
+    CallMark mk;
+    uint8_t r = 1;
+    try{
+        r = readBody(reads, flipXY, stream, threadsGiven, errString, scratch, mk);
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=escape:0: an exception out of the read once its context is known)
+        if(mk.ctx && testHook("escape", 0)) throw std::runtime_error("a failure for tests (CPPTIFF_GPU_TEST_FAIL=escape:0)");
+    }
+    catch(...){
+        markEscaped(mk);
+        throw;
+    }
+    markUntold(mk, r, errString);
+    return r;
 }

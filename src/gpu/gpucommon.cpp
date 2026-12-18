@@ -71,6 +71,12 @@ void ck(const Api* a, CUresult r, const char* what){
     if(r) throw GpuFail(std::string(what)+": "+errorText(a, r));
 }
 
+// (the process's count of set-aside slots, every context's lostCount changes with it, and of contexts and devices
+// marked "cannot tell": while both are 0, setAsideOn is one atomic read)
+static std::atomic<int> setAsideTotal{0};
+static std::atomic<int> cannotTellTotal{0};
+static std::atomic<uint64_t> setAsideSlow{0};
+
 // Whether the context's kernels and buffers are still its own: not after it was reset or destroyed (its handle can
 // come back for a new one), when its sentinel allocation is gone or belongs to another allocation
 static bool stillValid(const Api* a, const Ctx &x){
@@ -85,8 +91,9 @@ static bool stillValid(const Api* a, const Ctx &x){
 static void markStale(Ctx &x){
     std::lock_guard<std::mutex> g(x.m);
     x.stale = true;
-    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; }
-    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; x.lostCount--; }
+    for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; setAsideTotal--; }
+    for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; x.lostCount--; setAsideTotal--; }
+    if(x.cannotTell.exchange(false)) cannotTellTotal--;
     x.laterDev.clear();
     x.laterHost.clear();
 }
@@ -205,22 +212,7 @@ Ctx& context(const Api* a, CUcontext c){
         CUdevice dev = 0;
         ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
         a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
-        // (whether it is the device's primary context: its state asked first, so that no primary context is made here
-        // where none is active; one that is active retained, compared and released)
-        if(a->cuDevicePrimaryCtxGetState && a->cuDevicePrimaryCtxRelease){
-            unsigned int flags = 0;
-            int active = 0;
-            if(!a->cuDevicePrimaryCtxGetState(dev, &flags, &active)){
-                if(!active) x->primary = 0;
-                else{
-                    CUcontext p = nullptr;
-                    if(!a->cuDevicePrimaryCtxRetain(&p, dev)){
-                        x->primary = p == c ? 1 : 0;
-                        a->cuDevicePrimaryCtxRelease(dev);
-                    }
-                }
-            }
-        }
+        x->device = (int)dev;
     }
     catch(const std::exception &e){
         failed = true;
@@ -333,6 +325,7 @@ void setAsideLocked(Ctx &c, S &s){
     else if(!s.lost){
         s.lost = true;
         c.lostCount++;
+        setAsideTotal++;
     }
     s.busy = false;
 }
@@ -356,6 +349,7 @@ bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
     }
     s.lost = false;
     c.lostCount--;
+    setAsideTotal--;
     return false;
 }
 }  // namespace
@@ -386,7 +380,7 @@ bool lostWorkPendingLocked(const Api* a, Ctx &c){
 const char* const lostWorkText = "the GPU is still running the work of an earlier call that timed out, so GPU reads and writes "
                                  "cannot run until it ends (see CPPTIFF_GPU_TIMEOUT)";
 
-bool setAsideIn(const Ctx &c){ return c.lostCount.load() > 0; }
+bool setAsideIn(const Ctx &c){ return c.lostCount.load() > 0 || c.cannotTell.load(); }
 
 bool setAsideAnywhere(){
     std::lock_guard<std::mutex> g(ctxMutex);
@@ -418,6 +412,80 @@ bool setAsideAnywhere(){
     }
     return false;
 }
+bool nothingSetAside(){
+    if(setAsideTotal.load() <= 0 && cannotTellTotal.load() <= 0) return true;
+    // (in a child made by fork() after its parent loaded the driver, the counts are the parent's copied ones: the child
+    // has nothing set aside, and cannot use that driver)
+    return !driverOfThisProcess();
+}
+
+int setAsideOn(const Api* a0, const int device){
+    if(setAsideTotal.load() <= 0 && cannotTellTotal.load() <= 0) return 0;
+    if(!a0) return -1;
+    // (the thread's capture mode relaxed before any driver call of the query, and given back as it ends)
+    const CaptureRelaxed relaxed(a0);
+    setAsideSlow++;
+    std::lock_guard<std::mutex> g(ctxMutex);
+    int res = 0;
+    for(auto &x : ctxs){
+        // (the mark read with no lock; a context's lock tried only where slots are set aside, see below)
+        if(x->stale || x->device != device || (!x->cannotTell.load() && x->lostCount.load() <= 0)) continue;
+        const Api* a = x->api;
+        if(!a){ res = -1; continue; }
+        // (as setAsideAnywhere: a context found reset or destroyed is passed over and marked stale, never made current,
+        // which also clears its "cannot tell")
+        if(!stillValid(a, *x)){
+            markStale(*x);
+            continue;
+        }
+        if(x->cannotTell.load()){ res = -1; continue; }
+        const int pr = (int)a->cuCtxPushCurrent(x->ctx);
+        if(pr){
+            if(pr == 201 /* CUDA_ERROR_INVALID_CONTEXT */ || pr == 709 /* CUDA_ERROR_CONTEXT_IS_DESTROYED */) markStale(*x);
+            else res = -1;
+            continue;
+        }
+        // (the context's lock tried, never waited for under ctxMutex: a call holds it through frees that wait for GPU
+        // work, and every GPU call of the process would then wait for ctxMutex behind this one. Held: its set-aside work
+        // counted as still running, 1)
+        bool lost = true;
+        {
+            std::unique_lock<std::mutex> gs(x->m, std::try_to_lock);
+            if(gs.owns_lock()){
+                try{ lost = lostWorkPendingLocked(a, *x); }
+                catch(...){ lost = false; res = -1; }
+            }
+        }
+        CUcontext was = nullptr;
+        a->cuCtxPopCurrent(&was);
+        if(lost) return 1;
+    }
+    return res;
+}
+
+void markCannotTell(Ctx &c){
+    // (never a context already found stale, whose mark nothing would clear: the process's count would stay raised and
+    // the query's fast path off for good. One found stale meanwhile: markStale sets stale before it clears the mark, so
+    // either it sees this mark and clears it or this sees stale and takes the mark back, exactly one lowering the count)
+    if(c.stale.load()) return;
+    bool was = false;
+    if(!c.cannotTell.compare_exchange_strong(was, true)) return;
+    cannotTellTotal++;
+    if(c.stale.load() && c.cannotTell.exchange(false)) cannotTellTotal--;
+}
+
+void markUntold(const CallMark &mk, const uint8_t result, const std::string &err){
+    if(!result || !mk.ctx || mk.setAside > 0) return;
+    try{ if(saysWorkMayRun(err)) markCannotTell(*mk.ctx); } catch(...){}
+}
+
+void markEscaped(const CallMark &mk){
+    if(!mk.ctx) return;
+    try{ markCannotTell(*mk.ctx); } catch(...){}
+}
+
+uint64_t setAsideOnSlowQueries(){ return setAsideSlow.load(); }
+
 int callsInFlightCount(){ return callsInFlight.load(); }
 bool freesNow(const Ctx &c){ return !setAsideIn(c) && c.callsInFlight.load() - c.callsWaiting.load() <= 1; }
 bool othersUnderWay(const Ctx &c){ return c.callsInFlight.load() - c.callsWaiting.load() > 1; }
@@ -486,7 +554,7 @@ void releaseBuffers(const Api* a){
         // may never end. Its slots whose work has ended go back to use first, and once none is left running its
         // buffers are freed like any other's. The other contexts are freed all the same: their frees wait for no
         // work of this one.)
-        if(setAsideIn(*x) && lostWorkPendingLocked(a, *x)) continue;
+        if(x->cannotTell.load() || (x->lostCount.load() > 0 && lostWorkPendingLocked(a, *x))) continue;
         freeIdle(a, *x);
         // (the next call in this context asks the free memory first)
         forgetFreeMemory(*x);
@@ -1229,11 +1297,7 @@ std::string oldGpuText(int cc){
 }
 
 static thread_local const std::string* callHooks = nullptr;
-static thread_local int callPrimary = -1;
 
-void noteCallPrimary(const int primary){ callPrimary = primary; }
-
-int callPrimaryNoted(){ return callPrimary; }
 
 HookScope::HookScope() : prev(callHooks){
     const char* e = std::getenv("CPPTIFF_GPU_TEST_FAIL");

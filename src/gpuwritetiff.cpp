@@ -99,14 +99,12 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                         threadsGiven, errString, nullptr);
 }
 
-CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
-                     const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
-                     const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
-                     void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch){
+// (the write itself; gpuWriteTiff, below, marks its context "cannot tell" where it must, see CallMark)
+static uint8_t writeBody(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
+                         const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
+                         const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
+                         void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch, CallMark &mk){
     if(scratch){ scratch->needed = 0; scratch->used = 0; }
-    // (the test hooks read once for the call, see HookScope; the call's context not known yet, see gpuTiffLastCallPrimary)
-    const HookScope hookScope;
-    noteCallPrimary(-1);
     errString.clear();
     const std::string name = fileName ? fileName : "";
     std::string comp(compression);
@@ -161,21 +159,18 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         try{
             void* const s = streamForHandOff(stream, "write");
             std::string why;
-            int primary = -1;
-            const bool ran = cpptiff_fork::onRegionThread([&]{
+            if(!cpptiff_fork::onRegionThread([&]{
                    began = true;
                    r = gpuWriteTiff(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize,
                                     s, threadsGiven, errString, scratch);
-                   primary = callPrimaryNoted();
-               }, &why);
-            noteCallPrimary(primary);
-            if(!ran){
+               }, &why)){
                 errString = "GPU write of \""+name+"\": "+why;
                 return 1;
             }
         }
         catch(const std::exception &e){
             if(began){
+                // (the call on the child's thread marked its own context as it ended, where it had to)
                 errString = gpuText(std::string("could not confirm that the GPU finished this write (")+e.what()+"); its work may still read the data");
                 return 1;
             }
@@ -318,6 +313,7 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             if(!sl) continue;
             if(lostW[k]){
                 setAsideN++;
+                mk.setAside++;
                 setAside(a, *cx, *sl, k == 0 ? also : nullptr);
             }
             else{
@@ -382,10 +378,10 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
             found = &context(a, ctx);
         }
         Ctx &c = *found;
-        noteCallPrimary(c.primary);
         // (counted in c from here: before it takes a slot, sets anything up or queues anything in c)
         inFlight.enter(c);
         cx = &c;
+        mk.ctx = &c;
 
         // A tiled write: copied to the host whole and written by the CPU writer
         if(tileSize){
@@ -1311,7 +1307,15 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }
-        catch(...){ m = gpuText("could not confirm that the GPU finished this write; its work may still read the data"); }
+        // (gpuCallError failing, for want of host memory: the words that the work may still run only where slots were
+        // set aside, else a plain error, so that no context is marked cannot tell for this)
+        catch(...){
+            try{
+                m = setAsideN > 0 ? gpuText("could not confirm that the GPU finished this write; its work may still read the data")
+                                  : std::string("an error whose text could not be made");
+            }
+            catch(...){ m.clear(); }
+        }
         const bool gpu = isGpuText(m);
         if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
         errString = saysWorkMayRun(m) ? m+" (writing \""+name+"\"; "+std::to_string(setAsideN)+" of its 2 sets of GPU buffers set aside)"
@@ -1320,7 +1324,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
         report();
         return 1;
     }
-    if(profile){
+    // (the profile line: nothing it needs, as host memory for its text, may fail a write that worked)
+    if(profile) try{
         const double total = secondsSince(tStart);
         std::fprintf(stderr, "cpptiff GPU write %s: %.1f MB, %s, %zu parts: %.3f s (waiting for the GPU %.3f s, for the writer "
                      "%.3f s, compressing on the host %.3f s); buffers kept: %.0f MB on the GPU, %.0f MB pinned; parts of at most %llu "
@@ -1333,7 +1338,29 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                      : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
                      tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "",
                      lentProfile(scratch, lent, scratch ? (report(), scratch->needed) : 0, ownMade, gpuBytes).c_str());
-    }
+    } catch(...){}
     report();
     return 0;
+}
+
+CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
+                     const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
+                     const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
+                     void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch){
+    // (the test hooks read once for the call, see HookScope)
+    const HookScope hookScope;
+    CallMark mk;
+    uint8_t r = 1;
+    try{
+        r = writeBody(fileName, data, x, y, z, bits, samples, sampleFormat, compression, modeGiven, flipXY, tileSize, stream,
+                      threadsGiven, errString, scratch, mk);
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=escape:0: an exception out of the write once its context is known)
+        if(mk.ctx && testHook("escape", 0)) throw std::runtime_error("a failure for tests (CPPTIFF_GPU_TEST_FAIL=escape:0)");
+    }
+    catch(...){
+        markEscaped(mk);
+        throw;
+    }
+    markUntold(mk, r, errString);
+    return r;
 }

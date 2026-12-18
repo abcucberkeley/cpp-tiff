@@ -14,6 +14,13 @@
 //          free nothing, and then waited for that context's lock under it) nor by the context whose frees run (it has
 //          nothing set aside, and is not asked), and a read in the context whose frees run waits for them and reads
 //          the file right.
+// query:   gpuTiffSetAsideOn, asked along the way: 0 before any loss; 1 while a read's timed-out work runs in the
+//          primary context (context) and in a context of cuCtxCreate (frees), with the device's other contexts' calls
+//          working, and 0 once that work has ended (asked again for at most 10 s); -1 after an exception left a read in
+//          a context of cuCtxCreate (CPPTIFF_GPU_TEST_FAIL=escape:0), 0 again once that context is destroyed; 0 after a
+//          read on the CPU route whose copy into out the driver refused (cpuread:0,callercopyq:0: a plain error, nothing
+//          queued); -1 after one whose wait for that copy failed (cpuread:0,callercopy:0), which says its work may still
+//          write into out with no slot set aside (last: the mark holds until the context is reset).
 // The checks look for the words of the messages only, so that the test runs against any version of the library.
 #include <chrono>
 #include <cstdio>
@@ -46,6 +53,16 @@ static const char* const lostWords = "the GPU is still running the work of an ea
 static bool mayRun(const std::string &e){ return e.find("its work may still write into out") != std::string::npos; }
 // (only while no other thread of the test runs: see frees)
 static void setTimeout(const char* v){ if(v) setenv("CPPTIFF_GPU_TIMEOUT", v, 1); else unsetenv("CPPTIFF_GPU_TIMEOUT"); }
+// (gpuTiffSetAsideOn(0) asked until it says 0, for at most 10 s: the set-aside work ends a little after the kernel)
+static int clearWithin(double limit){
+    const auto t0 = std::chrono::steady_clock::now();
+    int q = gpuTiffSetAsideOn(0);
+    while(q == 1 && since(t0) < limit){
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        q = gpuTiffSetAsideOn(0);
+    }
+    return q;
+}
 
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
@@ -115,6 +132,10 @@ int main(int argc, char** argv){
     };
     const CUdeviceptr o64 = alloc(d64.size()*2), o64b = alloc(d64.size()*2), o256 = alloc(d256.size()*2);
     std::string err;
+    {
+        const int q0 = gpuTiffSetAsideOn(0);
+        check(q0 == 0, "query: nothing set aside before any loss: " + std::to_string(q0));
+    }
 
     // grow
     {
@@ -188,14 +209,18 @@ int main(int argc, char** argv){
             std::string e3;
             const uint8_t r3 = read(p64, o64b, sb, e3);
             const double sec3 = since(t1);
+            const int qRun = gpuTiffSetAsideOn(0);
             const bool still = A->cuStreamQuery(hog) == 600 /* CUDA_ERROR_NOT_READY */;
             check(r1 && mayRun(err), "context: a read in the primary context behind the kernel times out" + (r1 ? std::string() : std::string(": it worked")));
+            check(qRun == 1 && still, "query: 1 while the primary context's timed-out work runs, after a second context's read worked: " + std::to_string(qRun));
             check(!r2 && rightIn(second, o2, d64) && still,
                   "context: a read in a second context of the GPU, set up while the primary's set-aside work runs, reads the file right (" +
                   std::to_string(sec).substr(0, 6) + " s, the kernel still running after: " + (still ? "yes" : "no") + ")" + (r2 ? ": " + e2.substr(0, 90) : std::string()));
             check(r3 && e3.find(lostWords) != std::string::npos && sec3 < 0.1,
                   "context: a read in the primary context then fails at once (" + std::to_string(sec3).substr(0, 6) + " s): " + e3.substr(0, 90));
             ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+            const int qEnd = clearWithin(10);
+            check(qEnd == 0, "query: 0 once the primary context's set-aside work has ended: " + std::to_string(qEnd));
             readWhenFree(p64, o64, err);
             syncAll();
             ck(A->cuCtxSetCurrent(second), "cuCtxSetCurrent");
@@ -284,6 +309,9 @@ int main(int argc, char** argv){
             std::string e5;
             const uint8_t r5 = read(p64, o64b, sb, e5);
             const double sec5 = since(t5);
+            const int qY = gpuTiffSetAsideOn(0);
+            const bool stillY = [&]{ ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent"); const bool b = A->cuStreamQuery(hogY) == 600; ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent"); return b; }();
+            check(qY == 1 && stillY, "query: 1 while the cuCtxCreate context's timed-out work runs, after a read in the primary context worked: " + std::to_string(qY));
             check(r2 && mayRun(e2) && sec2 < 3, "frees: the read in Y behind its kernel times out on its own clock (" + std::to_string(sec2).substr(0, 5) + " s)" +
                   (r2 ? std::string() : std::string(": it worked")));
             check(r4 && e4.find(lostWords) != std::string::npos && sec < 0.1,
@@ -301,6 +329,8 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(Y), "cuCtxSetCurrent");
             ck(A->cuStreamSynchronize(hogY), "cuStreamSynchronize");
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            const int qYEnd = clearWithin(10);
+            check(qYEnd == 0, "query: 0 once the cuCtxCreate context's set-aside work has ended: " + std::to_string(qYEnd));
             readWhenFree(p64, o64, err);
             syncAll();
             A->cuMemFree(wsrc);
@@ -311,6 +341,58 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
             std::remove(pw.c_str());
         }
+    }
+    // query, escaped: an exception out of a read in a context of cuCtxCreate marks that context; destroyed, it is passed
+    // over and its mark goes with it
+    {
+        syncAll();
+        void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
+        auto destroy = lib ? (CUresult (*)(CUcontext))dlsym(lib, "cuCtxDestroy_v2") : nullptr;
+        if(!create || !destroy){ std::printf("FAIL query, escaped: no cuCtxCreate\n"); failures++; }
+        else{
+            CUcontext Z = nullptr;
+            ck(create(&Z, 0, dev), "cuCtxCreate");
+            const CUdeviceptr oz = alloc(d64.size()*2);
+            std::string e;
+            const uint8_t warm = read(p64, oz, nullptr, e);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "escape:0", 1);
+            std::string what;
+            bool threw = false;
+            try{ read(p64, oz, nullptr, e); } catch(const std::exception &x){ threw = true; what = x.what(); }
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            const int q = gpuTiffSetAsideOn(0);
+            A->cuMemFree(oz);
+            destroy(Z);
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            const int qGone = gpuTiffSetAsideOn(0);
+            check(!warm && threw && q == -1 && qGone == 0, "query: -1 after an exception left a read in a context of cuCtxCreate (" +
+                  std::to_string(q) + ", " + what.substr(0, 60) + "), " + std::to_string(qGone) + " once that context was destroyed" +
+                  (warm ? ": the warm read failed: " + e.substr(0, 80) : std::string()));
+        }
+    }
+    // query, a copy refused: a read on the CPU route whose copy into out the driver refuses (CPPTIFF_GPU_TEST_FAIL=
+    // cpuread:0,callercopyq:0) queued nothing: a plain error, no mark, the query 0
+    {
+        syncAll();
+        setenv("CPPTIFF_GPU_TEST_FAIL", "cpuread:0,callercopyq:0", 1);
+        std::string e;
+        const uint8_t r = read(p64, o64, sa, e);
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        const int q = gpuTiffSetAsideOn(0);
+        check(r && !mayRun(e) && e.find("cuMemcpyHtoDAsync") != std::string::npos && q == 0,
+              "query: 0 after a read on the CPU route whose copy into out was refused, a plain error (" + std::to_string(q) + "): " + e.substr(0, 120));
+    }
+    // query, cannot tell: a read on the CPU route whose copy into out fails (hook) says its work may still write into out,
+    // with no slot set aside, and its context is marked: -1 from then on (last: until the context is reset)
+    {
+        syncAll();
+        setenv("CPPTIFF_GPU_TEST_FAIL", "cpuread:0,callercopy:0", 1);
+        std::string e;
+        const uint8_t r = read(p64, o64, sa, e);
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        const int q = gpuTiffSetAsideOn(0);
+        check(r && mayRun(e) && q == -1, "query: -1 after a read on the CPU route whose copy into out failed (" + std::to_string(q) + "): " + e.substr(0, 120));
     }
     std::remove(p64.c_str());
     std::remove(p256.c_str());

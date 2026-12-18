@@ -82,8 +82,7 @@ static pybind11::array wrapBuffer(void* data, const pybind11::dtype& dt, const u
 // bytecode after it: when the binding raises, that is the wrapper's handler's first, which then never runs). book: the
 // tuple the wrapper passes, (outcome, keep, kept, calls): outcome a list of one item, None until the library is called,
 // False from then until its outcome is stored (unknown: the wrapper keeps), then True (it worked) or its error's text
-// (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome;
-// of four: also whether the call ran in its device's primary context, see gpuTiffLastCallPrimary, False if not known);
+// (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome);
 // keep the objects its GPU work may use; kept the wrapper's _kept_after_lost_work, to which keep is added when the error
 // says that work may still run; calls the wrapper's _in_gpu_calls, from which the call's entry (keyed by id(outcome))
 // is removed once that is settled, and when the binding's own checks refuse the call before the library runs.
@@ -92,9 +91,9 @@ struct GpuBook {
     explicit GpuBook(const pybind11::tuple &book){
         if(book.size() != 4) throw pybind11::value_error("book must be (outcome, keep, kept, calls)");
         outcome = book[0].ptr(); keep = book[1].ptr(); kept = book[2].ptr(); calls = book[3].ptr();
-        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3 && PyList_Size(outcome) != 4) || !PyList_Check(keep) || !PyList_Check(kept) ||
+        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3) || !PyList_Check(keep) || !PyList_Check(kept) ||
            !PyDict_Check(calls))
-            throw pybind11::value_error("book must be (a list of one, three or four items, a list, a list, a dict)");
+            throw pybind11::value_error("book must be (a list of one or three items, a list, a list, a dict)");
     }
     // The call's entry removed (a missing one, or a failure, ignored), any error being raised kept as it is
     void leave() const {
@@ -117,13 +116,7 @@ struct GpuBook {
     // the text, say) leaves the outcome False and the entry in place: the wrapper keeps the objects.
     void end(const uint8_t bad, const std::string &err, const char* lost, const char* phrase, const uint64_t needed = 0,
              const uint64_t used = 0) const {
-        // (an outcome of four items: also whether the call ran in its device's primary context, True only when the library
-        // chose the call's context and it is that one; left False when not known, as when an exception left the library)
-        if(PyList_Size(outcome) == 4 && !lost && gpuTiffLastCallPrimary() == 1){
-            Py_INCREF(Py_True);
-            PyList_SetItem(outcome, 3, Py_True);
-        }
-        if(PyList_Size(outcome) >= 3)
+        if(PyList_Size(outcome) == 3)
             for(int i = 0; i < 2; i++){
                 PyObject* v = PyLong_FromUnsignedLongLong(i ? used : needed);
                 if(!v){ PyErr_Clear(); continue; }
@@ -590,6 +583,12 @@ PYBIND11_MODULE(cpptiff, m) {
 	      pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, "Write GPU memory as a TIFF file");
 
 	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, "Where to load nvCOMP from, before the first GPU read");
+	m.def("pybind11_gpu_set_aside_on", [](int device){
+		pybind11::gil_scoped_release release;
+		return gpuTiffSetAsideOn(device);
+	}, pybind11::arg("device"), "Whether timed-out GPU work may still run on that device: 1, 0, or -1 (cannot tell)");
+	m.def("pybind11_gpu_nothing_set_aside", &gpuTiffNothingSetAside,
+	      "1 when no timed-out GPU work is set aside or marked anywhere in the process (two atomic loads), else 0");
 	m.def("pybind11_gpu_release_buffers", [](){
 	          pybind11::gil_scoped_release release;
 	          gpuReleaseTiffBuffers();

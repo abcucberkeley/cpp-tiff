@@ -88,10 +88,13 @@ struct Ctx {
     // (the sentinel's allocation where the driver cannot tell a buffer's ID: no sentinel then, a reset goes unseen; the
     // 256 bytes kept, never freed, as a free could wait behind GPU work that never ends)
     CUdeviceptr unusedSentinel = 0;
-    bool stale = false;
-    // Whether this context is its device's primary one (the CUDA runtime's, PyTorch's and CuPy's): 1 yes, 0 no, -1 not
-    // known; asked once, as the context is set up, without making a primary context where none is active
-    int primary = -1;
+    // (atomic: markCannotTell reads it with no lock)
+    std::atomic<bool> stale{false};
+    // The device's ordinal (gpuTiffSetAsideOn), and whether a call here ended saying its work may still run with no slot
+    // set aside (cannot tell: the query says -1 for the device until the context is found reset or destroyed)
+    // (set and read with no lock: see markCannotTell; it counts as work set aside for the context's frees, see setAsideIn)
+    int device = -1;
+    std::atomic<bool> cannotTell{false};
     CUmodule mod = nullptr;
     CUfunction placeC[4] = {nullptr, nullptr, nullptr, nullptr};   // (by element size: 1, 2, 4, 8 bytes)
     CUfunction placeF[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -756,10 +759,31 @@ void testFailure(const char* where, uint64_t n);
 // Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n>, or holds it among hooks separated by commas (for tests: "writetimeout:n",
 // a write's part n timing out)
 bool testHook(const char* where, uint64_t n);
-// The context of the calling thread's last GPU read or write, as gpuTiffLastCallPrimary reports it (see Ctx::primary);
-// set by the call once it has its context, -1 before
-void noteCallPrimary(int primary);
-int callPrimaryNoted();
+// Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
+// context of the device marked so, or a query failed). Two atomic loads when nothing is set aside or marked anywhere;
+// else, under the contexts' lock, each context of the device with a slot set aside is checked valid (else marked stale
+// and passed over), made current and its streams asked (stillLost) with its lock tried, never waited for: waiting for no
+// GPU work
+// a: the driver table, its capture mode exchanged first (CaptureRelaxed) and given back as the query ends, so that a CUDA
+// graph capture in another thread stays valid; null: -1 once past the counts
+int setAsideOn(const Api* a, int device);
+// A context marked "cannot tell" for setAsideOn (cleared when the context is found reset or destroyed): no lock taken,
+// the process's count of marks raised on the first mark only
+void markCannotTell(Ctx &c);
+// Whether nothing is set aside or marked anywhere in the process (gpuTiffNothingSetAside): two atomic loads
+bool nothingSetAside();
+// What a read's or write's body tells its entry point (gpuReadTiff, gpuWriteTiff, which every call reaches): its context,
+// once known, and how many of its slots it set aside. The entry point marks that context "cannot tell" when the call's
+// error says its work may still run and it set no slot aside (untold), or when an exception leaves the body after the
+// context was known (escaped, then rethrown)
+struct CallMark {
+    Ctx* ctx = nullptr;
+    int setAside = 0;
+};
+void markUntold(const CallMark &mk, uint8_t result, const std::string &err);
+void markEscaped(const CallMark &mk);
+// (for tests: how many queries went past the atomic read)
+uint64_t setAsideOnSlowQueries();
 // CPPTIFF_GPU_TEST_FAIL read once for a GPU read or write call: made at the call's start, on its thread, testHook and
 // testFailure there read the copy it holds and never the environment (a hook asked on another thread, with no such
 // scope, reads the environment). Tests that set the variable between calls are seen by the next call

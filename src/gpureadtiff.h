@@ -97,11 +97,19 @@ bool gpuTiffNvcompVersion(std::string &version, std::string &why);
 // the MATLAB GPU functions, which warn after a call that went to the CPU)
 bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load);
 
-// Whether the calling thread's last GPU read or write (gpuReadTiff, gpuWriteTiff) ran in its device's primary CUDA
-// context, the one the CUDA runtime, PyTorch and CuPy use: 1 when the call chose its context and it is that one, 0 when
-// it is another, -1 when not known (the call failed before it chose one, or the driver cannot tell). A caller that pauses
-// its own use of a GPU after a call's work may still run there can end that pause at a later call that ran there
-int gpuTiffLastCallPrimary();
+// Whether the GPU work of a read or write that ended saying it may still run ("its work may still write into out" or
+// "read the data") may still run on CUDA device device (an ordinal), in any CUDA context of the process: 1 when some
+// context of that device has such work set aside and it may still run, 0 when none has, -1 when cpp-tiff cannot tell
+// (a call there said so with nothing set aside, or an exception left a call there, until that context is found reset or
+// destroyed; or the query failed). It waits for no GPU work, and costs two atomic loads while nothing is set aside or
+// marked anywhere (and in a child made by fork() after its parent loaded the driver, which has nothing set aside: 0);
+// else it takes the lock every call takes at its start, so it can wait behind gpuReleaseTiffBuffers' frees and a
+// context's first setup, as any call does, and makes its driver calls with the thread's capture mode relaxed. A caller that pauses its use of a GPU (lending it memory, freeing memory a timed-out call may still use)
+// after such an error ends the pause on 0
+int gpuTiffSetAsideOn(int device);
+// 1 when no work is set aside and no context is marked "cannot tell" anywhere in the process (then gpuTiffSetAsideOn says 0
+// for every device), else 0: two atomic loads, no lock, no driver call, changing nothing
+int gpuTiffNothingSetAside();
 
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);

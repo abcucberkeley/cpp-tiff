@@ -73,9 +73,6 @@ struct Api {
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
     CUresult (*cuDeviceGetCount)(int*);              // (null when the driver lacks it)
     CUresult (*cuModuleUnload)(CUmodule);            // (null when the driver lacks it)
-    // (whether a context is its device's primary one, asked once a context: see Ctx::primary; null when the driver lacks them)
-    CUresult (*cuDevicePrimaryCtxGetState)(CUdevice, unsigned int*, int*);
-    CUresult (*cuDevicePrimaryCtxRelease)(CUdevice);
     // Stream capture (CUDA graphs; null when the driver lacks them): the calling thread's capture mode exchanged (see
     // CaptureRelaxed), and whether a stream is being captured (see checkCallerStream in gpucommon.h)
     CUresult (*cuThreadExchangeStreamCaptureMode)(int*) = nullptr;
@@ -143,6 +140,9 @@ const Api* api(std::string* why);
 // The API if a GPU read or write has loaded it, without loading it (nullptr in a child made by fork() after
 // the parent loaded it)
 const Api* apiIfLoaded();
+// Whether the driver table, if one was loaded, was loaded by this process: false in a child made by fork() after its
+// parent loaded it (getpid against the loader's, no lock: as api() and apiIfLoaded() tell a child from its parent)
+bool driverOfThisProcess();
 
 // Whether nvCOMP (version 5 or 6) is loaded into a, loading it the first time it is asked for, when a GPU read
 // has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.

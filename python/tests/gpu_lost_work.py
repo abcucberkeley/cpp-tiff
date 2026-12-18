@@ -1,6 +1,6 @@
-# GPU reads and writes after one that timed out with its work still queued (Linux, an NVIDIA GPU, CuPy; run by hand:
-# python gpu_lost_work.py <dir>; about 6 minutes, with nvCOMP or without). A kernel on a stream of its own fills every
-# SM for SPIN seconds, so that a read's or write's GPU work cannot run:
+# GPU reads and writes after one that timed out with its work still queued (Linux, an NVIDIA GPU, CuPy, PyTorch; run
+# by hand: python gpu_lost_work.py <dir>; about 8 minutes, with nvCOMP or without). A kernel on a stream of its own
+# fills every SM for SPIN seconds, so that a read's or write's GPU work cannot run:
 # (i)   a read on a non-blocking stream S with CPPTIFF_GPU_TIMEOUT=3 fails after about 3 s ("its work may still write
 #       into out"); the caller's own copy on S right after it is done at once (the read's work is on the library's
 #       streams); reads right after it, a small one, one bigger than it (whose buffers would have to grow) and one on
@@ -24,8 +24,19 @@
 #       and the library keeps no large buffer there; with CPPTIFF_GPU_LEND=0, gpu_release_buffers() frees GPU 1's buffers.
 # (vii) lending (skipped with CPPTIFF_GPU_LEND=0): a read lent a block of CuPy's pool that times out keeps that block,
 #       with its out, once each, while its work may run; CuPy's pool then gives another block for that size and
-#       stream; no call on that GPU is lent anything until a call there has worked again; that call gives the block
-#       back to the pool (its used memory down by the block); then calls are lent again.
+#       stream; no call on that GPU is lent anything while that work runs; the first call there after it ended gives the
+#       block back to the pool (its used memory down by the block); then calls are lent again.
+# (viii) losses in contexts of cuCtxCreate (lent and with CPPTIFF_GPU_LEND=0), each behind a kernel of its own context:
+#       a read into CuPy memory, a read into a PyTorch tensor and a write of CuPy data, each made while its context (one
+#       for each: a call in a context with work set aside fails at once) is current, time out, so their work runs there
+#       (each context warmed first with its call: its first nvCOMP use waits for the context's own work, outside the time
+#       limit); while it runs, reads in the primary context (into a
+#       CuPy array and a PyTorch tensor) work, ask nothing of the allocators, and lending on that GPU stays paused,
+#       _gpu_lost_work stays True and the lost calls' outs and data stay kept (the library's query says 1); once the
+#       kernel has ended, the next read ends the pause (the query 0) and lets them go; a child forked while the work
+#       runs says nothing is set aside there. cpp-zarr is not loaded, so its _gpu_lost_work plays no part.
+# (ix)  gpu_query_capture.py, in a process of its own: the library's query, asked while work is set aside, leaves a CUDA
+#       graph capture of another thread valid.
 # The process's first GPU calls on the stuck GPU are made before the kernel: CUDA's setup (loading kernels, first allocations) can wait
 # while other work fills the GPU, which CPPTIFF_GPU_TIMEOUT does not bound.
 import os, subprocess, sys, threading, time
@@ -484,9 +495,162 @@ else:
     with S:
         dt2, m2 = attempt(lambda: cpptiff.read_tiff(pb, out=o1, stream=S))
         S.synchronize()
-    check(m == '' and m2 == '' and not first_lent and any(t[2] for t in taken) and np.array_equal(cupy.asnumpy(o1), big),
-          f"(vii) once the work ended: the first read that works is lent nothing ({first_lent}), the next is lent again ({taken[-1:]}), "
-          f"the data {'right' if np.array_equal(cupy.asnumpy(o1), big) else 'WRONG'}")
+    # (the first read that works may be lent already: the library's query, asked as it is admitted, ends the pause)
+    check(m == '' and m2 == '' and any(t[2] for t in taken) and np.array_equal(cupy.asnumpy(o1), big),
+          f"(vii) once the work ended: the first read that works is lent {first_lent[-1:] or 'nothing'}, the next is lent again "
+          f"({taken[-1:]}), the data {'right' if np.array_equal(cupy.asnumpy(o1), big) else 'WRONG'}")
+
+# (viii) losses in a context of cuCtxCreate
+import ctypes
+import torch
+cu = ctypes.CDLL('libcuda.so.1')
+def cuck(r, what):
+    if r:
+        raise RuntimeError(f'{what}: CUDA error {r}')
+spin_ptx = (b".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
+            b" .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            b"L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n\0")
+# (float32 stacks for the tensors: a small one for the other context's read, a big one for the primary context's)
+f_small = (np.arange(3*2048*2048) % 2039).astype(np.float32).reshape(3, 2048, 2048)    # 48 MB
+f_big = (np.arange(8*2048*2048) % 2053).astype(np.float32).reshape(8, 2048, 2048)      # 128 MB
+pfs, pfb = os.path.join(d, 'f_small_zstd.tif'), os.path.join(d, 'f_big_zstd.tif')
+cpptiff.write_tiff(pfs, f_small, 'zstd'); cpptiff.write_tiff(pfb, f_big, 'zstd')
+w_data = (np.arange(4*1024*2048) % 4091).astype(np.uint16).reshape(4, 1024, 2048)     # 16 MB
+# (the primary context's outs, made first: PyTorch set up there)
+t_p = torch.empty(f_big.shape, dtype=torch.float32, device='cuda')
+o_p = cupy.empty(big.shape, big.dtype)
+# (each read twice: a kind and size known, so that these reads, of 128 MB, are lent a block at admit, as they would be
+# beside the lost work were lending not paused)
+for _ in range(2):
+    cpptiff.read_tiff(pfb, out=t_p); cpptiff.read_tiff(pb, out=o_p)
+torch.cuda.synchronize(); cupy.cuda.Device(0).synchronize()
+# (the allocators' caches emptied, so that what they hand out while the other context is current is that context's)
+torch.cuda.empty_cache(); cupy.get_default_memory_pool().free_all_blocks()
+dev0 = ctypes.c_int()
+cuck(cu.cuDeviceGet(ctypes.byref(dev0), 0), 'cuDeviceGet')
+popped = ctypes.c_void_p()
+def ctx_of(ptr):
+    a = ctypes.c_void_p()
+    cuck(cu.cuPointerGetAttribute(ctypes.byref(a), 1, ctypes.c_uint64(int(ptr))), 'cuPointerGetAttribute')
+    return a.value
+def cupy_in_c(shape, dtype):
+    # (CuPy memory made while the context is current, by cudaMalloc, not from the pool)
+    m_ = cupy.cuda.memory.Memory(int(np.prod(shape)) * np.dtype(dtype).itemsize)
+    return cupy.ndarray(shape, dtype, cupy.cuda.MemoryPointer(m_, 0))
+class Other:
+    # (a context of cuCtxCreate with its spinning kernel and its stream; current between enter and leave)
+    def __init__(self):
+        self.ctx, self.mod, self.fn, self.hog = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        cuck(cu.cuCtxCreate_v2(ctypes.byref(self.ctx), 0, dev0), 'cuCtxCreate')
+        cuck(cu.cuModuleLoadData(ctypes.byref(self.mod), ctypes.c_char_p(spin_ptx)), 'cuModuleLoadData')
+        cuck(cu.cuModuleGetFunction(ctypes.byref(self.fn), self.mod, b'spin'), 'cuModuleGetFunction')
+        cuck(cu.cuStreamCreate(ctypes.byref(self.hog), 1), 'cuStreamCreate')
+        self.leave()
+    def enter(self):
+        cuck(cu.cuCtxPushCurrent_v2(self.ctx), 'cuCtxPushCurrent')
+    def leave(self):
+        cuck(cu.cuCtxPopCurrent_v2(ctypes.byref(popped)), 'cuCtxPopCurrent')
+        cupy.cuda.Device(0).use()
+    def spin(self, sec):
+        ns = ctypes.c_uint64(int(sec * 1e9))
+        args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.pointer(ns), ctypes.c_void_p))
+        cuck(cu.cuLaunchKernel(self.fn, sms*32, 1, 1, 64, 1, 1, 0, self.hog, args, None), 'cuLaunchKernel')
+    def running(self):
+        self.enter()
+        r = cu.cuStreamQuery(self.hog) == 600
+        self.leave()
+        return r
+    def finish(self):
+        self.enter()
+        cuck(cu.cuCtxSynchronize(), 'cuCtxSynchronize')
+        self.leave()
+pw = os.path.join(d, 'w_ctx.tif')
+oth = [Other(), Other(), Other()]
+# (each context's memory made, and its call warmed, while it is current)
+oth[0].enter(); o_c = cupy_in_c(small.shape, small.dtype); cpptiff.read_tiff(ps, out=o_c, stream=None); oth[0].leave()
+oth[1].enter(); t_c = torch.empty(f_small.shape, dtype=torch.float32, device='cuda'); cpptiff.read_tiff(pfs, out=t_c); oth[1].leave()
+oth[2].enter(); g_c = cupy_in_c(w_data.shape, w_data.dtype); g_c.set(w_data); cpptiff.write_tiff(pw, g_c, 'zstd'); oth[2].leave()
+for o_ in oth:
+    o_.finish()
+in_c = [ctx_of(o_c.data.ptr) == oth[0].ctx.value, ctx_of(t_c.data_ptr()) == oth[1].ctx.value, ctx_of(g_c.data.ptr) == oth[2].ctx.value]
+for o_ in oth:
+    o_.enter(); o_.spin(40); o_.leave()
+time.sleep(0.3)
+taken.clear()
+os.environ['CPPTIFF_GPU_TIMEOUT'] = '3'
+lost = []
+oth[0].enter(); lost.append(attempt(lambda: cpptiff.read_tiff(ps, out=o_c, stream=None))); oth[0].leave()
+oth[1].enter(); lost.append(attempt(lambda: cpptiff.read_tiff(pfs, out=t_c))); oth[1].leave()
+oth[2].enter(); lost.append(attempt(lambda: cpptiff.write_tiff(pw, g_c, 'zstd'))); oth[2].leave()
+del os.environ['CPPTIFF_GPU_TIMEOUT']
+lent_c = list(taken)
+mine = (o_c, t_c, g_c)
+def kept_n():
+    return [sum(1 for k in wr._kept_after_lost_work if k is x) for x in mine]
+check(all(in_c) and all('may still' in m_ for _, m_ in lost) and all(n_ >= 1 for n_ in kept_n()) and 0 in wr._lend_lost
+      and wr._gpu_lost_work(0),
+      f"(viii) a read into CuPy memory, a read into a PyTorch tensor and a write of CuPy data, each made in a cuCtxCreate context "
+      f"(theirs: {in_c}), behind that context's kernel time out ({', '.join(f'{t_:.1f} s' for t_, _ in lost)}: "
+      f"{' | '.join(m_[:45] for _, m_ in lost)}); kept {kept_n()}, lending paused there; blocks lent to them: {lent_c}")
+# (back to the primary context: reads there work while the other context's work runs)
+taken.clear()
+beside = [attempt(lambda: cpptiff.read_tiff(pb, out=o_p)), attempt(lambda: cpptiff.read_tiff(pfb, out=t_p))]
+asked = list(taken)
+running = all(o_.running() for o_ in oth)
+# (the library's query, None where the library has none, as before it)
+set_aside_on = getattr(wr, 'pybind11_gpu_set_aside_on', lambda device: None)
+q = set_aside_on(0)
+torch.cuda.synchronize()
+right = np.array_equal(cupy.asnumpy(o_p), big) and bool(torch.equal(t_p.cpu(), torch.from_numpy(f_big)))
+check(q == 1, f"(viii) the library's query while that work runs: {q}")
+check(all(m_ == '' for _, m_ in beside) and right and running and not asked and 0 in wr._lend_lost and wr._gpu_lost_work(0)
+      and all(n_ >= 1 for n_ in kept_n()),
+      f"(viii) while that work runs ({'yes' if running else 'NO'}), reads in the primary context into a CuPy array and a PyTorch "
+      f"tensor work ({[m_[:40] for _, m_ in beside]}, the data {'right' if right else 'WRONG'}) and ask nothing of the "
+      f"allocators ({asked}): lending stays paused ({0 in wr._lend_lost}), _gpu_lost_work {wr._gpu_lost_work(0)}, the lost calls' "
+      f"outs and data still kept ({kept_n()})")
+check('cppzarr' not in sys.modules and not wr._sibling_lost(0), "(viii) cpp-zarr not loaded: its lost-work answer plays no part")
+# (a child made by fork() while that work runs: it has nothing set aside and cannot use the parent's CUDA, so the counts
+# say nothing is set aside, the query says 0 and _gpu_lost_work False there; asked without touching CUDA)
+rfd, wfd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    try:
+        ans = (wr._gpu_lost_work(0), wr.pybind11_gpu_nothing_set_aside(), wr.pybind11_gpu_set_aside_on(0))
+        os.write(wfd, repr(ans).encode())
+    finally:
+        os._exit(0)
+os.close(wfd)
+child = os.read(rfd, 200).decode()
+os.close(rfd)
+os.waitpid(pid, 0)
+check(child == '(False, 1, 0)' and wr._gpu_lost_work(0),
+      f"(viii) in a child forked while that work runs: _gpu_lost_work, nothing set aside, the query: {child} ((False, 1, 0)); "
+      f"the parent still says its work may run ({wr._gpu_lost_work(0)})")
+# (the kernel ended: the next read ends the pause and lets them go)
+for o_ in oth:
+    o_.finish()
+t = time.perf_counter()
+while set_aside_on(0) == 1 and time.perf_counter() - t < 10:
+    time.sleep(0.05)
+taken.clear()
+dt, m = attempt(lambda: cpptiff.read_tiff(pb, out=o_p))
+lent_after = [t_ for t_ in taken if t_[2]]
+check(m == '' and 0 not in wr._lend_lost and not wr._gpu_lost_work(0) and kept_n() == [0, 0, 0] and (bool(lent_after) or not LENDING),
+      f"(viii) once that work ended, the next read ({m[:60] or 'worked'}) ends the pause ({0 not in wr._lend_lost}), is lent at "
+      f"its admit ({lent_after[-1:] if LENDING else 'CPPTIFF_GPU_LEND=0'}) and lets the outs and data go (still kept {kept_n()})")
+del o_c, t_c, g_c, mine
+torch.cuda.synchronize()
+torch.cuda.empty_cache()
+
+# (ix) the library's query beside a CUDA graph capture of another thread: gpu_query_capture.py, in a process of its own
+# (a capture that fails can break later ones in the same process)
+qc = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_query_capture.py'), d],
+                    capture_output=True, text=True, timeout=600)
+for line in qc.stdout.splitlines():
+    if line.startswith(('ok ', 'FAIL ')):
+        print('(ix) ' + line, flush=True)
+check(qc.returncode == 0, f"(ix) gpu_query_capture.py exit {qc.returncode}{'' if qc.returncode == 0 else ': ' + (qc.stderr or qc.stdout)[-300:]}")
 
 print('GPU LOST WORK TESTS ' + ('PASSED' if not failures else f'FAILED ({failures})'), flush=True)
 sys.stdout.flush()

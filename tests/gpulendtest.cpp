@@ -31,7 +31,6 @@
 //   X1c (C1) in another new context, with 40 MiB free: a lent read gets the give-back words, then a read that lends
 //      nothing finds the start short and starts the short second; the memory given back (the wrapper's give-back), the
 //      lent read again within that second plans nvCOMP's start, which it now has room for: right, and nvCOMP's
-//   X1p gpuTiffLastCallPrimary: 1 after a read in the device's primary context, 0 after one in a context of its own
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
 //      0's strips copied back one by one): the file reads right each time
@@ -886,32 +885,6 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
             destroy(nc);
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-        }
-    }
-
-    // X1p: gpuTiffLastCallPrimary, 1 after a read in the device's primary context, 0 after one in a context of its own
-    // (cuCtxCreate)
-    {
-        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
-        typedef CUresult (*CtxDestroy)(CUcontext);
-        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
-        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
-        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
-        ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-        read(pU, out1, bytes, nullptr);
-        const int primaryHere = gpuTiffLastCallPrimary();
-        CUcontext pc = nullptr;
-        if(!create || !destroy || create(&pc, 0, dev)) note("X1p not run: no cuCtxCreate");
-        else{
-            const CUdeviceptr op = alloc(bytes);
-            read(pU, op, bytes, nullptr);
-            const int primaryNew = gpuTiffLastCallPrimary();
-            A->cuMemFree(op);
-            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-            destroy(pc);
-            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-            check(primaryHere == 1 && primaryNew == 0, "X1p the call's context: the primary one " + std::to_string(primaryHere) +
-                  " (1), a context of its own " + std::to_string(primaryNew) + " (0)");
         }
     }
 
