@@ -1111,7 +1111,8 @@ def _lend_sizes(n, below=None):
 # buffers, its turn among the context's calls) has all the room there is. A call that still fails "Not enough GPU
 # memory" with no work left running (a small call kept on the slots among them) runs once more: it waits at the head of
 # the line until no other lent call is under way, asks each of its allocators for what it needed whole (a refusal gives
-# that allocator's cache back to the GPU), and runs with that block or with none, the line held. Every wait has a
+# that allocator's cache back to the GPU), and runs with that block, the line held, or with none and no scratch at all,
+# as with CPPTIFF_GPU_LEND=0, so that the library's rules for a call that lends nothing decide it. Every wait has a
 # limit (_lend_wait_seconds: never none); a call whose wait runs out goes on as it would
 # have without the line. A write's first run does not wait in the line: it takes its block when it can have it at once
 # (a block of its size that the wrapper gave back to that allocator, counted in _lend_idle, it takes without asking)
@@ -1752,7 +1753,8 @@ class _Lend:
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block or with none, the line held to its end. give_back: before that, at
+        # use it); it runs once more with that block, or with none and no scratch (see _lent_call), the line held to its
+        # end. give_back: before that, at
         # the head of the line, each allocator gives its cache on that GPU back to the device (caches_back)
         self.give()
         self.mode, self.asked = 0, []
@@ -1875,6 +1877,8 @@ class _Lend:
 
 # A "Not enough GPU memory" error of the library with no work left running: a read's starts with it, a write's has the
 # file's name first ("GPU: GPU write of "<file>": Not enough GPU memory for this write (...")
+# (the words of the library's sized error where nvCOMP's start is part of what the call needs, shared with cpp-zarr)
+_START_SHORT = "of it for nvCOMP's start"
 _NO_MEMORY = re.compile(r'GPU: (?:GPU write of ".*": )?Not enough GPU memory for this (?:read|write) \(', re.S)
 # (the library's words asking a caller that lends to give its allocator's cache back for nvCOMP's start, and their kinds)
 _GIVE_BACK = 'gives that back to the device and calls once more'
@@ -1977,12 +1981,25 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
             # on the slots is lent this time)
             if _lend_kept or _lend_lost:
                 _lend_check(mem, lend.device)
-            lend.again(got[1])
+            needed = got[1]
+            start = _START_SHORT in got[0]
+            lend.again(needed)
             gen[0] = _lend_losses[0]
-            got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
-            lend.learn(got[1])
-            got = _lend_refused_scratch(run, keep, lend, mem, got, last)
-            got = _lend_give_back(run, keep, lend, mem, got, last, gen)
+            if start and (lend.held is None or lend.bytes < needed):
+                # (an error naming nvCOMP's start, and no block, or one short of what the library said the call needs: the
+                # run once more lends nothing, with no scratch at all, as with CPPTIFF_GPU_LEND=0, so that the library's
+                # rules for a call that lends nothing decide it (the CPU route where only the start is short, the sized
+                # error where the call's buffers do not fit even without it), not its sized error for a lending caller,
+                # which asks for a block it cannot have. In any other case the call lends with no block: it then ends as
+                # with no scratch, but makes its own buffers rather than grow the library's slots, and frees them at its
+                # end, which is what lending is for)
+                lend.give()
+                got = _gpu_bound(run, keep, -1, 0, 0, last)
+            else:
+                got = _gpu_bound(run, keep + [lend.held], lend.mode, lend.ptr, lend.bytes, last)
+                lend.learn(got[1])
+                got = _lend_refused_scratch(run, keep, lend, mem, got, last)
+                got = _lend_give_back(run, keep, lend, mem, got, last, gen)
             if got[0] and lend.mode >= 0:
                 note = lend.note()
         settled = True
