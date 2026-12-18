@@ -8,6 +8,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <utility>
 #include <thread>
 #include <vector>
 #include <omp.h>
@@ -318,8 +319,11 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             }
             else{
                 // (a write that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones it
-                // outgrew, freed with the idle slots' when it ends alone)
-                if(noMemory) dropDevice(*sl, laterDev);
+                // outgrew, freed with the idle slots' when it ends alone; not in a context marked "cannot tell", where
+                // nothing let go is ever freed: there they stay the slot's, for the next call)
+                // (a want of host memory there leaves the slot's buffers the slot's, dropDevice changing nothing when it
+                // throws, and the slot is given back all the same)
+                if(noMemory && !cx->cannotTell.load()){ try{ dropDevice(*sl, laterDev); } catch(...){} }
                 giveWriteSlot(*cx, *sl);
             }
             sl = nullptr;
@@ -331,6 +335,11 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         // (the buffers the write made for itself alone go with the ones it outgrew: freed now when it ends alone, else kept
         // in the context's list, also while a slot is set aside, whose work may still use them)
+        // (room for them made first; should even that fail for want of host memory, a buffer that cannot be put in the
+        // list stays the write's, pointer and size, and is lost with it, never freed while work may use it)
+        bool own = false;
+        for(int i = 0; i < 7; i++) own = own || mine.p[i];
+        if(own){ try{ roomFor(laterDev, 7); } catch(...){} }
         for(int i = 0; i < 7; i++) if(mine.p[i]){
             try{ laterDev.push_back((uint64_t)mine.p[i]); } catch(...){ continue; }
             ownMade += mine.b[i];
@@ -617,7 +626,12 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 if(!sl->done){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->done = e; }
                 if(!sl->sharedDone){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->sharedDone = e; }
             }
-        }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); }, turn, timeout, "write", false,
+        }, [&](std::vector<uint64_t> &dev){
+            // (not in a context marked "cannot tell": nothing let go there is ever freed)
+            if(c.cannotTell.load()) return;
+            dropDevice(*slots[0], dev);
+            dropDevice(*slots[1], dev);
+        }, turn, timeout, "write", false,
            laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr);
         // The buffers the parts share, in the first slot: the strips gathered, nvCOMP's output and its temporary memory,
         // each sized once for the biggest part. Kept a pair for each slot, they held 17.6 GB of a B200's memory after
@@ -878,14 +892,19 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                     // room made again)
                     bool dropped = false;
                     if(freesNow(c)){
+                        // (room for them in laterDev first, and each size cleared with its buffer, so that a std::bad_alloc
+                        // leaves no slot with a size and no buffer)
+                        roomFor(laterDev, 5);
                         for(int k = 0; k < 2; k++){
                             WriteSlot &sl = *slots[k];
-                            for(CUdeviceptr* p : {&sl.packed, &sl.in, &sl.out, &sl.temp}){
-                                if(k == 0 && p != &sl.packed) continue;   // (the first slot's are the shared buffers reserved)
-                                if(*p){ laterDev.push_back((uint64_t)*p); *p = 0; dropped = true; }
+                            const std::pair<CUdeviceptr*, size_t*> b[] = {{&sl.packed, &sl.packedBytes}, {&sl.in, &sl.inBytes},
+                                                                           {&sl.out, &sl.outBytes}, {&sl.temp, &sl.tempBytes}};
+                            for(const auto &x : b){
+                                if(k == 0 && x.first != &sl.packed) continue;   // (the first slot's are the shared buffers reserved)
+                                if(*x.first){ laterDev.push_back((uint64_t)*x.first); dropped = true; }
+                                *x.first = 0;
+                                *x.second = 0;
                             }
-                            sl.packedBytes = 0;
-                            if(k == 1) sl.inBytes = sl.outBytes = sl.tempBytes = 0;
                         }
                         // (and the write's own, which a try that found no room may have made in part)
                         for(int i = 0; i < 7; i++) dropped = dropped || mine.p[i];
@@ -982,8 +1001,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             WriteSlot &sl = *slots[pi % 2];
             const uint64_t n = p.end - p.begin;
             const Tables t(n, flipXY);
-            memChanged |= growPinnedLater(a, sl.tab, sl.tabBytes, 8*t.hostWords + 8, laterHost);
-            memChanged |= growPinnedLater(a, sl.res, sl.resBytes, t.resultBytes() + 8, laterHost);
+            memChanged |= growPinnedLater(a, sl.tab, sl.tabBytes, 8*t.hostWords + 8, laterHost, 0, c.cannotTell.load());
+            memChanged |= growPinnedLater(a, sl.res, sl.resBytes, t.resultBytes() + 8, laterHost, 0, c.cannotTell.load());
             // (made before the writer started, with the write's other GPU buffers, for the biggest part of the slot: this
             // one never grows)
             const CUdeviceptr w = B.p[3 + pi % 2];
@@ -1052,7 +1071,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 ck(a, a->cuMemcpyDtoHAsync(sl.res, w + 8*t.hostWords, t.resultBytes(), sl.stream), "cuMemcpyDtoHAsync");
             }
             else{
-                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.bytes, laterHost);
+                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.bytes, laterHost, 0, c.cannotTell.load());
                 if(how == OnHost && sl.encBytes < n*encBound){
                     std::free(sl.enc);
                     sl.encBytes = 0;
@@ -1103,7 +1122,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             else if(!scratch || scratch->keep || c.cannotTell.load() || total + 16 <= sl.packedBytes){
                 if(total + 16 > sl.packedBytes){
                     CUresult r = 0;
-                    growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact);
+                    growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact, c.cannotTell.load());
                     memChanged = true;
                     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
                     else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
@@ -1119,7 +1138,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
                 packedAt = mine.p[i];
             }
-            memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost);
+            memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost, 0, c.cannotTell.load());
             if(packedOk){
                 const CUdeviceptr w = B.p[3 + pi % 2];
                 CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = packedAt;

@@ -1190,8 +1190,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     }
                     else{
                         // (a read that failed for want of GPU memory keeps none: its slots' GPU buffers go with the ones it
-                        // outgrew, freed with the idle slots' when it ends alone)
-                        if(noMemory) dropDevice(*s[k], dev);
+                        // outgrew, freed with the idle slots' when it ends alone; not in a context marked "cannot tell",
+                        // where nothing let go is ever freed: there they stay the slot's, for the next call)
+                        // (a want of host memory there leaves the slot's buffers the slot's: dropDevice changes nothing when
+                        // it throws, and this destructor must not throw)
+                        if(noMemory && !c.cannotTell.load()){ try{ dropDevice(*s[k], dev); } catch(...){} }
                         giveSlot(c, *s[k]);
                     }
                 }
@@ -1201,7 +1204,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 }
                 // (the buffers the read made for itself alone go with the ones it outgrew: freed now when it ends alone, else
                 // kept in the context's list, also while a slot is set aside, whose work may still use them)
-                bool made = false;
+                // (room for them made first; should even that fail for want of host memory, a buffer that cannot be put in
+                // the list stays the read's, pointer and size, and is lost with it, never freed while work may use it)
+                bool made = false, own = false;
+                for(int k = 0; k < 2; k++) for(int i = 0; i < 4; i++) own = own || mine[k].p[i];
+                if(own){ try{ roomFor(dev, 8); } catch(...){} }
                 for(int k = 0; k < 2; k++)
                     for(int i = 0; i < 4; i++) if(mine[k].p[i]){
                         try{ dev.push_back((uint64_t)mine[k].p[i]); } catch(...){ continue; }
@@ -1238,7 +1245,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     sl->small = static_cast<uint8_t*>(q);
                 }
             }
-        }, [&](std::vector<uint64_t> &dev){ dropDevice(*slots[0], dev); dropDevice(*slots[1], dev); }, turn, timeout, "read", reads.size() > 1,
+        }, [&](std::vector<uint64_t> &dev){
+            // (not in a context marked "cannot tell": nothing let go there is ever freed)
+            if(c.cannotTell.load()) return;
+            dropDevice(*slots[0], dev);
+            dropDevice(*slots[1], dev);
+        }, turn, timeout, "read", reads.size() > 1,
            laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr);
         // (nvCOMP's temporary memory for part p's streams as planned: the most any of its codecs asks (most; 0: none),
         // asked on sl's stream where partFits has not asked, and kept in p; returns nvCOMP's status, 0 when it could say)
@@ -1604,7 +1616,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (a buffer a part decoding on the host grew is marked, one a GPU-decoded part grew not: only the marked
             // ones are let go as a read decoding on the host ends, see freeOrKeep)
             if(p.staging > sl.hostBytes){
-                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost);
+                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost, 0, c.cannotTell.load());
                 sl.hostGrown = decodes;
             }
             uint8_t* host = sl.host;
@@ -1732,12 +1744,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 }
             }
             const uint64_t startExtra = nvStartExtra(c, nActive[Zstd] > 0, nActive[Deflate] > 0);
-            // (the slot's own temporary memory grown and kept where its buffers are the slot's, kept (no scratch, or keep);
-            // else the read's own, which bufs then takes; the block's place is not grown)
+            // (the slot's own temporary memory grown and kept where its buffers are the slot's, kept (no scratch, or keep),
+            // and in a context marked "cannot tell", where the read's own would never be freed; else the read's own, which
+            // bufs then takes; the block's place is not grown)
             PartBufs &pb = bufs[k];
             if(tempMost > pb.b[3] || startExtra){
                 try{
-                    const bool own = pb.from == 0 && (!scratch || scratch->keep);
+                    const bool own = (pb.from == 0 && (!scratch || scratch->keep)) || c.cannotTell.load();
                     const Want w = own ? Want{&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)}
                                        : Want{&mine[k].p[3], &mine[k].b[3], tempMost, grownBytes(tempMost, false)};
                     const bool grow = tempMost > pb.b[3];

@@ -227,6 +227,9 @@ inline bool startFits(uint64_t freeB, uint64_t start){ return !freeB || freeB >=
 // appended to the setup's error: "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU
 // memory gives that back to the device and calls once more (asked at most once a second for this GPU)"; else empty
 std::string setupGiveBack(Ctx &c, bool scratch);
+// Whether a context of the process is marked "cannot tell" (see markCannotTell): the give-back words are not said then,
+// as while work is set aside anywhere (a cache given back on any GPU could wait for that context's work)
+bool markedAnywhere();
 bool nvShortNow(const Ctx &c);
 std::string nvStartShortWhy(uint64_t need, uint64_t start, uint64_t freeB);
 void noteHostDecodeForMemory(const std::string &why, const char* codecs);
@@ -342,15 +345,22 @@ private:
 // first keep bytes): the one it outgrew is not freed now but put in later, which freeOrKeep frees once the call's GPU
 // work has ended, since a free waits for the GPU's work, an earlier part's of the same call too, which may never end.
 // Both return whether the buffer had to grow (false: it was big enough). growDeviceLater makes it of grownBytes(need,
-// exact) (exact: a call short of GPU memory). With failed: a cuMemAlloc that fails stores its error there and returns
-// true, throwing nothing (p and have are then 0, the old buffer in later); without it, one that fails for want of
-// memory (CUDA_ERROR_OUT_OF_MEMORY) throws NoGpuMemory(its bytes, 0), and other errors GpuFail.
+// exact) (exact: a call short of GPU memory). The old buffer goes to later only once the new one is made: a cuMemAlloc
+// that fails leaves p and have as they were. With failed: such a failure stores its error there and returns true,
+// throwing nothing; without it, one that fails for want of memory (CUDA_ERROR_OUT_OF_MEMORY) throws NoGpuMemory(its
+// bytes, 0), and other errors GpuFail. marked: the call's context is marked "cannot tell" (see markCannotTell), where
+// nothing in later is ever freed: the buffer grows to at least twice its size (exact or not), so that what its
+// growth leaves in later stays under its own size (growPinnedLater too). Room for the old buffer in later is made
+// before the allocation (roomFor), so that a std::bad_alloc there cannot lose the new buffer.
+// (room for n more elements in v without a reallocation at the pushes: v's capacity at least doubled when short; a
+// std::bad_alloc here comes before anything is changed)
+void roomFor(std::vector<uint64_t> &v, size_t n);
 bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
-                     CUresult* failed = nullptr, bool exact = false);
+                     CUresult* failed = nullptr, bool exact = false, bool marked = false);
 // The size of the pinned buffer growPinnedLater makes for need bytes (a quarter more, 1 MiB at least)
 size_t pinnedSizeFor(const size_t need);
 bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
-                     const size_t keep = 0);
+                     const size_t keep = 0, bool marked = false);
 
 // Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free
 // (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the
@@ -406,7 +416,10 @@ bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint
 // that fails for want of memory all the same throws NoGpuMemory(its bytes, 0): the buffers made before it stay.
 // Outgrown buffers go to dev. extra: bytes that must be free beyond the buffers (nvStartExtra: nvCOMP's start at a
 // context's first use of it), counted with them in every comparison and thrown with them in NoGpuMemory; with extra
-// the driver is asked also when no buffer must grow, and false is returned when none did.
+// the driver is asked also when no buffer must grow, and false is returned when none did. A buffer's old one goes to dev
+// only once its new one is made (room for it in dev made before the allocation). In a context marked "cannot tell",
+// where nothing in dev is ever freed: no buffer is let go before the new ones are made (tight sets exact only), and
+// each grows to at least twice its size, exactly or not as elsewhere (else NoGpuMemory of those sizes).
 bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
                    std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0);
 

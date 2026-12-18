@@ -21,8 +21,12 @@
 //          read on the CPU route whose copy into out the driver refused (cpuread:0,callercopyq:0: a plain error, nothing
 //          queued); -1 after one whose wait for that copy failed (cpuread:0,callercopy:0), which says its work may still
 //          write into out with no slot set aside (last: the mark holds until the context is reset).
-// marked:  in a context of cuCtxCreate marked so before any read made its slots' buffers, six reads that lend with no
-//          block (a scratch, keep false) do not make the free memory fall: they use the slots' own buffers.
+// marked:  in a context of cuCtxCreate marked so before any read made its slots' buffers, six reads and six writes
+//          that lend with no block (a scratch, keep false) do not make the free memory fall: they use the slots' own
+//          buffers; a read of a 512 MiB strip short of memory there, a read's and a write's setups short of it
+//          (setupoom:0) each fail, with the marked context's words, and leave the free memory as it was for the warm read
+//          and write after; a strict 512 MiB write with the device full works there (exact sizes), and six zstd reads
+//          there keep the free memory flat too.
 // The checks look for the words of the messages only, so that the test runs against any version of the library.
 #include <chrono>
 #include <cstdio>
@@ -35,7 +39,9 @@
 #include "gpu/cudaapi.h"
 #include "gpureadtiff.h"
 #include "gpuwritetiff.h"
+#include "parallelreadtiff.h"
 #include "parallelwritetiff.h"
+#include "tiffio.h"
 
 using namespace ctcuda;
 static const Api* A = nullptr;
@@ -409,6 +415,213 @@ int main(int argc, char** argv){
             check(r0 && q == -1 && allRight && frees.back() + (8ull << 20) >= frees[1],
                   "marked: six reads that lend with no block in a context marked cannot tell (" + std::to_string(q) +
                   "), the free memory after each (MiB): " + list + (allRight ? "" : "; a read FAILED or was wrong: " + e.substr(0, 100)));
+            // (writes there, the same: six zstd writes of that stack from oM that lend with no block, the free memory flat
+            // from the second on, every file right)
+            {
+                const std::string pw = dir + "/gl_marked_w.tif";
+                std::vector<uint64_t> wf;
+                bool wRight = true;
+                std::string we;
+                for(int i = 0; i < 6; i++){
+                    GpuTiffScratch sc;
+                    const uint8_t r = gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)oM, x, y, 32, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4,
+                                                   we, &sc);
+                    void* b = r ? nullptr : readTiffParallelWrapperNoXYFlip(pw.c_str());
+                    wRight = wRight && b && !std::memcmp(b, d256.data(), d256.size()*2);
+                    std::free(b);
+                    size_t f = 0, tot = 0;
+                    ck(A->cuMemGetInfo(&f, &tot), "cuMemGetInfo");
+                    wf.push_back(f);
+                }
+                std::string wl;
+                for(const uint64_t f : wf) wl += (wl.empty() ? "" : ", ") + std::to_string(f >> 20);
+                check(wRight && wf.back() + (8ull << 20) >= wf[1],
+                      "marked: six writes that lend with no block there, the free memory after each (MiB): " + wl +
+                      (wRight ? "" : "; a write FAILED or was wrong: " + we.substr(0, 100)));
+                std::remove(pw.c_str());
+            }
+            // (a read that runs short of memory there, of one LZW strip of 512 MiB decoded (a strip is decoded whole, in one
+            // part), bigger than any part before,
+            // with the device filled to 32 MiB free: it fails "Not enough GPU memory", and the slots' buffers stay the
+            // slots', none let go into the list nothing there frees, nor any outgrown by a growth that failed; with the fill
+            // freed, the warm read works and the device's free memory is as before that read, to 8 MiB: no growth is
+            // possible at 32 MiB free, so none is allowed)
+            {
+                const std::string pB = dir + "/gl_onestrip.tif";
+                const uint32_t BW = 16384, BH = 16384;
+                bool madeB = false;
+                {
+                    std::vector<uint16_t> one((size_t)BW*BH, 7);
+                    if(TIFF* tif = TIFFOpen(pB.c_str(), "w8")){
+                        madeB = TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, BW) && TIFFSetField(tif, TIFFTAG_IMAGELENGTH, BH) &&
+                                TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 16) && TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+                                TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT) && TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+                                TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) && TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_LZW) &&
+                                TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, BH);
+                        madeB = madeB && TIFFWriteEncodedStrip(tif, 0, one.data(), (tmsize_t)one.size()*2) >= 0 && TIFFWriteDirectory(tif);
+                        TIFFClose(tif);
+                    }
+                }
+                if(!madeB){ std::printf("FAIL marked: the one-strip file could not be written\n"); failures++; }
+                else{
+                    const CUdeviceptr oB = alloc((uint64_t)BW*BH*2);
+                    size_t f0 = 0, tot = 0;
+                    ck(A->cuMemGetInfo(&f0, &tot), "cuMemGetInfo");
+                    std::vector<CUdeviceptr> fill;
+                    for(uint64_t step = 1ull << 30; step >= (1ull << 20); ){
+                        size_t f = 0;
+                        ck(A->cuMemGetInfo(&f, &tot), "cuMemGetInfo");
+                        CUdeviceptr pf = 0;
+                        if(f < (32ull << 20) + step || A->cuMemAlloc(&pf, step)){ step /= 2; continue; }
+                        fill.push_back(pf);
+                    }
+                    std::string eB;
+                    GpuTiffScratch sc;
+                    const uint8_t rB = gpuReadTiff({GpuTiffRead{pB, {}, (void*)(uintptr_t)oB}}, false, nullptr, 4, eB, &sc);
+                    for(CUdeviceptr pf : fill) A->cuMemFree(pf);
+                    size_t fAfter = 0;
+                    ck(A->cuMemGetInfo(&fAfter, &tot), "cuMemGetInfo");
+                    GpuTiffScratch sc2;
+                    std::string e2;
+                    const uint8_t r2 = gpuReadTiff({GpuTiffRead{p256, {}, (void*)(uintptr_t)oM}}, false, nullptr, 4, e2, &sc2);
+                    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                    const bool ok2 = !r2 && right(oM, d256);
+                    size_t f2 = 0;
+                    ck(A->cuMemGetInfo(&f2, &tot), "cuMemGetInfo");
+                    // (the marked context's words, the own context's clause, and no advice to free memory or ask an allocator
+                    // again, nor the give-back words: each would wait for that context's work)
+                    const bool words = eB.find("cpp-tiff keeps its own GPU buffers in this CUDA context, where work it cannot ask about may "
+                                               "still run (a free there would wait for it), until the context is reset or destroyed; GPU "
+                                               "memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a "
+                                               "free there waits for it)") != std::string::npos &&
+                                       eB.find("free GPU memory that other code holds") == std::string::npos &&
+                                       eB.find("empty_cache") == std::string::npos && eB.find("free_all_blocks") == std::string::npos &&
+                                       eB.find("ask that allocator again") == std::string::npos && eB.find("gives that back") == std::string::npos;
+                    check(rB && eB.find("Not enough GPU memory") != std::string::npos && words && ok2 && f2 + (8ull << 20) >= f0 && fAfter + (8ull << 20) >= f0,
+                          "marked: a 512 MiB strip's read short of memory there fails (" + eB.substr(0, 70) + (words ? "..., the marked context's words" :
+                          "..., NOT the marked context's words: " + eB.substr(0, 400)) + "); with the fill freed the "
+                          "device's free memory " + std::to_string(fAfter >> 20) + " MiB, after the warm read " + std::to_string(f2 >> 20) +
+                          " MiB, before " + std::to_string(f0 >> 20) + " MiB; the warm read " + (ok2 ? "right" : "FAILED: " + e2.substr(0, 80)));
+                    // (the setups there short of memory (CPPTIFF_GPU_TEST_FAIL=setupoom:0: every setup step taken as short, the
+                    // call's event among them) for a read and for a write: each fails for its setup, the slots' buffers stay
+                    // the slots', and the warm read and write after take no more memory)
+                    {
+                        size_t s0 = 0;
+                        ck(A->cuMemGetInfo(&s0, &tot), "cuMemGetInfo");
+                        setenv("CPPTIFF_GPU_TEST_FAIL", "setupoom:0", 1);
+                        std::string eS, eW;
+                        GpuTiffScratch sc3, sc4;
+                        const uint8_t rS = gpuReadTiff({GpuTiffRead{p256, {}, (void*)(uintptr_t)oM}}, false, nullptr, 4, eS, &sc3);
+                        const std::string pw = dir + "/gl_marked_s.tif";
+                        const uint8_t rW = gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)oM, x, y, 32, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4,
+                                                        eW, &sc4);
+                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        std::string e3, e4;
+                        GpuTiffScratch sc5, sc6;
+                        const uint8_t r3 = gpuReadTiff({GpuTiffRead{p256, {}, (void*)(uintptr_t)oM}}, false, nullptr, 4, e3, &sc5);
+                        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                        const bool ok3 = !r3 && right(oM, d256);
+                        const uint8_t r4 = gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)oM, x, y, 32, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4,
+                                                        e4, &sc6);
+                        size_t s1 = 0;
+                        ck(A->cuMemGetInfo(&s1, &tot), "cuMemGetInfo");
+                        std::remove(pw.c_str());
+                        check(rS && eS.find("for its setup") != std::string::npos && rW && eW.find("for its setup") != std::string::npos &&
+                              ok3 && !r4 && s1 + (8ull << 20) >= s0,
+                              "marked: a read's and a write's setups short of memory there fail (" + eS.substr(0, 60) + " | " + eW.substr(0, 60) +
+                              "); the free memory before " + std::to_string(s0 >> 20) + " MiB, after the warm read and write " +
+                              std::to_string(s1 >> 20) + " MiB" + (ok3 && !r4 ? "" : "; the warm read or write FAILED: " + e3.substr(0, 60) + e4.substr(0, 60)));
+                    }
+                    // (a strict write (CPPTIFF_GPU_STRICT=1: no CPU route) of 512 MiB there with the device filled to the last
+                    // MiB: its parts cut down and its buffers grown to exact sizes, as where nothing is marked, it writes the
+                    // data (with the doubled 1.25 times sizes it failed for want of memory), and with the fill freed the warm
+                    // write after takes no more memory than before; without nvCOMP a strict zstd write is refused before it
+                    // starts, so it is not tried)
+                    std::string nvVer, nvWhy;
+                    if(!gpuTiffNvcompVersion(nvVer, nvWhy))
+                        check(true, "marked: no strict 512 MiB write without nvCOMP (" + nvWhy.substr(0, 60) + ")");
+                    else{
+                        size_t w0 = 0;
+                        ck(A->cuMemGetInfo(&w0, &tot), "cuMemGetInfo");
+                        std::vector<CUdeviceptr> fill2;
+                        for(uint64_t step = 1ull << 30; step >= (1ull << 20); ){
+                            size_t f = 0;
+                            ck(A->cuMemGetInfo(&f, &tot), "cuMemGetInfo");
+                            CUdeviceptr pf = 0;
+                            if(f < step || A->cuMemAlloc(&pf, step)){ step /= 2; continue; }
+                            fill2.push_back(pf);
+                        }
+                        const std::string pw = dir + "/gl_marked_big.tif";
+                        // (the variable as the run set it put back after: a STRICT run stays strict)
+                        const char* strictWas = std::getenv("CPPTIFF_GPU_STRICT");
+                        const std::string strictKept = strictWas ? strictWas : "";
+                        setenv("CPPTIFF_GPU_STRICT", "1", 1);
+                        std::string eBW;
+                        GpuTiffScratch sc7;
+                        const uint8_t rBW = gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)oB, BW, BH, 1, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4,
+                                                         eBW, &sc7);
+                        if(strictWas) setenv("CPPTIFF_GPU_STRICT", strictKept.c_str(), 1);
+                        else unsetenv("CPPTIFF_GPU_STRICT");
+                        const char* strictNow = std::getenv("CPPTIFF_GPU_STRICT");
+                        check(strictWas ? strictNow && strictKept == strictNow : !strictNow,
+                              std::string("marked: CPPTIFF_GPU_STRICT as the run set it after the strict write (") +
+                              (strictWas ? "\"" + strictKept + "\"" : std::string("unset")) + " before, " +
+                              (strictNow ? "\"" + std::string(strictNow) + "\"" : std::string("unset")) + " after)");
+                        for(CUdeviceptr pf : fill2) A->cuMemFree(pf);
+                        bool bigRight = false;
+                        if(!rBW){
+                            std::vector<uint16_t> want((size_t)BW*BH);
+                            ck(A->cuMemcpyDtoHAsync(want.data(), oB, want.size()*2, nullptr), "cuMemcpyDtoHAsync");
+                            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                            void* b = readTiffParallelWrapperNoXYFlip(pw.c_str());
+                            bigRight = b && !std::memcmp(b, want.data(), want.size()*2);
+                            std::free(b);
+                        }
+                        const std::string pw2 = dir + "/gl_marked_w2.tif";
+                        std::string e5;
+                        GpuTiffScratch sc8;
+                        const uint8_t r5 = gpuWriteTiff(pw2.c_str(), (const void*)(uintptr_t)oM, x, y, 32, 16, 1, 1, "zstd", "w", false, 0, nullptr, 4,
+                                                        e5, &sc8);
+                        size_t w1 = 0;
+                        ck(A->cuMemGetInfo(&w1, &tot), "cuMemGetInfo");
+                        std::remove(pw.c_str());
+                        std::remove(pw2.c_str());
+                        check(!rBW && bigRight && !r5 && w1 + (8ull << 20) >= w0,
+                              "marked: a strict 512 MiB write with the device full writes the data (" + (rBW ? "FAILED: " + eBW.substr(0, 90) :
+                              bigRight ? std::string("right") : std::string("WRONG")) + "); the free memory before " +
+                              std::to_string(w0 >> 20) + " MiB, after the warm write " + std::to_string(w1 >> 20) + " MiB" +
+                              (r5 ? "; the warm write FAILED: " + e5.substr(0, 80) : ""));
+                    }
+                    // (zstd reads there, decoded by nvCOMP, whose temporary memory grows the slot's own buffer as keep
+                    // does: six that lend with no block leave the free memory flat from the second on)
+                    {
+                        const std::string pz = dir + "/gl_marked_z.tif";
+                        const bool madeZ = !writeTiffParallelHelper(pz.c_str(), d256.data(), 16, "w", x, y, 32, 0, false, "zstd", 1, 0, 1);
+                        std::vector<uint64_t> zf;
+                        bool zRight = madeZ;
+                        std::string ez;
+                        for(int i = 0; i < 6 && madeZ; i++){
+                            GpuTiffScratch sc9;
+                            const uint8_t rz = gpuReadTiff({GpuTiffRead{pz, {}, (void*)(uintptr_t)oM}}, false, nullptr, 4, ez, &sc9);
+                            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                            zRight = zRight && !rz && right(oM, d256);
+                            size_t f = 0;
+                            ck(A->cuMemGetInfo(&f, &tot), "cuMemGetInfo");
+                            zf.push_back(f);
+                        }
+                        std::string zl;
+                        for(const uint64_t f : zf) zl += (zl.empty() ? "" : ", ") + std::to_string(f >> 20);
+                        std::string ver, why;
+                        const bool nv = gpuTiffNvcompVersion(ver, why, false);
+                        check(zRight && zf.size() == 6 && zf.back() + (8ull << 20) >= zf[1],
+                              "marked: six zstd reads that lend with no block there (nvCOMP " + (nv ? ver : "not loaded: " + why.substr(0, 40)) +
+                              "), the free memory after each (MiB): " + zl + (zRight ? "" : "; a read FAILED or was wrong: " + ez.substr(0, 80)));
+                        std::remove(pz.c_str());
+                    }
+                    A->cuMemFree(oB);
+                }
+                std::remove(pB.c_str());
+            }
             A->cuMemFree(oM);
             destroy(M);
             ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");

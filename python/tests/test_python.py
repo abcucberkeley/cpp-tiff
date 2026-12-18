@@ -2596,7 +2596,8 @@ def test_gpu_lending_pressure(tmp, have_torch):
     lent, and at least as many as with CPPTIFF_GPU_LEND=0): all lent at 400 MiB free, 4 threads on tensors and 4 on the
     same memory known only by its interface at 200, 4 on tensors and 4 on CuPy arrays at 200; and 8 threads writing 3
     times each with room for about two writes at once (P6), both arms at the lent arm's level (never below 64 MiB), and at
-    1.5 times a write's need, where no lent write waits in the line and they take at most 1.5 times as long (P14); and
+    1.5 times a write's need, where no lent write waits in the line and they take at most 1.5 times as long, the median
+    of 5 rounds whose arms alternate (P14); and
     8 threads' first tiny writes, whose setups need device memory, with the device full beside a CuPy pool holding three
     reads' blocks: 24 of 24 lent (the setup's give-back) as with CPPTIFF_GPU_LEND=0 (P13). Needs
     CuPy and PyTorch and a GPU with 4 GiB free; skipped,
@@ -2852,9 +2853,25 @@ print(json.dumps(res))
     wl = child('writes', 'torch', '0')
     wk = child('writes', 'torch', str(wl.get('room', 0)), CPPTIFF_GPU_LEND='0') if wl.get('room') else {'failed': 'no room measured'}
     # (P14: writes at 1.5 times what a write needs, lent and with lending off at the lent arm's level, the wrapper's
-    # profile lines on: the lent writes finish within 1.5 times the others' seconds and none waited in the line)
-    pl = child('writes', 'torch', '1.5N', CPPTIFF_GPU_PROFILE='1')
-    pk = child('writes', 'torch', str(pl.get('room', 0)), CPPTIFF_GPU_LEND='0', CPPTIFF_GPU_PROFILE='1') if pl.get('room') else {'failed': 'no room measured'}
+    # profile lines on, in 5 rounds, the arms' order alternating from round to round so that anything else on the
+    # machine slows both alike: every lent write right and none waited in the line, and the lent arm's median seconds
+    # within 1.5 times the other's)
+    pls, pks = [], []
+    for rnd in range(5):
+        for arm in (('l', 'k') if rnd % 2 == 0 else ('k', 'l')):
+            if arm == 'l':
+                pls.append(child('writes', 'torch', '1.5N', CPPTIFF_GPU_PROFILE='1'))
+            else:
+                room14 = next((x['room'] for x in pls if x.get('room')), None)
+                if room14 is None:
+                    room14 = child('writes', 'torch', '1.5N').get('room')
+                pks.append(child('writes', 'torch', str(room14), CPPTIFF_GPU_LEND='0', CPPTIFF_GPU_PROFILE='1') if room14
+                           else {'failed': 'no room measured'})
+    import statistics
+    def p14_all(xs):
+        return all('total' in x and x['ok'] == x['total'] for x in xs)
+    p14_secs = lambda xs: statistics.median(x['secs'] for x in xs) if all('secs' in x for x in xs) else None
+    pl, pk = pls[0], pks[0]
     small, refused = child('small'), child('refused')
     sl, sk = child('setupcache'), child('setupcache', CPPTIFF_GPU_LEND='0')
     expandable = child('expandable', PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
@@ -2882,11 +2899,14 @@ print(json.dumps(res))
         'total' in sl and 'total' in sk and sl['ok'] == sl['total'] and sk['ok'] == sk['total'],
         f'lent {sl.get("ok")} of {sl.get("total")} ({sl.get("left")} MiB free after the fill), with CPPTIFF_GPU_LEND=0 {sk.get("ok")} '
         f'({sk.get("left")} MiB) {sl.get("errors", "")}{sk.get("errors", "")}{sl.get("failed", "")}{sk.get("failed", "")}')
+    ml, mk = p14_secs(pls), p14_secs(pks)
     rows['writes at 1.5 times their need, no wait in line (P14)'] = (
-        'total' in pl and 'total' in pk and pl['ok'] == pl['total'] and pk['ok'] == pk['total'] and same_level(pl, pk) and pl['waited'] == 0
-        and pl['secs'] <= 1.5 * pk['secs'],
-        f'lent {pl.get("ok")} of {pl.get("total")} in {pl.get("secs")} s ({pl.get("waited")} waited in line), with CPPTIFF_GPU_LEND=0 {pk.get("ok")} in '
-        f'{pk.get("secs")} s ({level_note(pl, pk)}) {pl.get("errors", "")}{pk.get("errors", "")}{pl.get("failed", "")}{pk.get("failed", "")}')
+        p14_all(pls) and p14_all(pks) and all(same_level(a, b) for a, b in zip(pls, pks)) and all(x.get('waited') == 0 for x in pls)
+        and ml is not None and mk is not None and ml <= 1.5 * mk,
+        f'lent {pl.get("ok")} of {pl.get("total")} a round, the median of 5 rounds {ml} s ({[x.get("secs") for x in pls]}, '
+        f'{[x.get("waited") for x in pls]} waited in line), with CPPTIFF_GPU_LEND=0 {pk.get("ok")}, the median {mk} s '
+        f'({[x.get("secs") for x in pks]}) ({level_note(pl, pk)}) {pl.get("errors", "")}{pk.get("errors", "")}{pl.get("failed", "")}'
+        f'{pk.get("failed", "")}')
     before = len(_failures)
     for name, (ok, why) in rows.items():
         check(ok, f"{label}: {name}: {why}")
@@ -3366,14 +3386,17 @@ wr._lend_lost.clear()
 wr._lend_lose(0)
 qv[0] = 1
 kept_before = len(wr._kept_after_lost_work)
-# (another thread of the parent holding _kept_lock as it forks: the child's is a new one, free)
-wr._kept_lock.acquire()
-held_lock = wr._kept_lock
+# (another thread of the parent holding _kept_lock and _pools_lock as it forks: the child's are new ones, free)
+assert wr._kept_lock.acquire(timeout=5) and wr._pools_lock.acquire(timeout=5), 'the locks could not be taken before the reset'
+held_lock, held_pools = wr._kept_lock, wr._pools_lock
 wr._lend_forked()
-lock_new = wr._kept_lock is not held_lock and wr._kept_lock.acquire(timeout=1)
+lock_new = (wr._kept_lock is not held_lock and wr._pools_lock is not held_pools and wr._kept_lock.acquire(timeout=1)
+            and wr._pools_lock.acquire(timeout=1))
 if lock_new:
     wr._kept_lock.release()
+    wr._pools_lock.release()
 held_lock.release()
+held_pools.release()
 fork_answer = (wr._gpu_lost_work(0), wr._gpu_lost_work(None), len(wr._kept_after_lost_work) == kept_before, bool(lock_new))
 qv[0] = 0
 res['lost work in a forked child'] = {'got': fork_answer, 'ok': fork_answer == (False, False, True, True)}
@@ -3415,6 +3438,60 @@ res['give back after a stale pause'] = {'whole asks': [a for a in asks if a[1] =
                                         'ok': len([a for a in asks if a[1] == (1 << 40) >> 20]) == 1 and 5 not in wr._lend_lost and not eu}
 wr._lend_gave_back.clear()
 wr._lend_lost.clear()
+# 4u2. (C14) the leftover of C11's rule: a run once more after a shortfall not of the start, lending with no block (its
+# need refused), whose call made again after a give-back still ends with the sized error naming nvCOMP's start and no
+# block (other code took the memory given back meanwhile): once more with no scratch (lend -1), as with
+# CPPTIFF_GPU_LEND=0, which works
+_total = wr._lend_total
+wr._lend_total = lambda m, device: 1 << 40
+wr._lend_gave_back.clear()
+reset(NEED // 2)
+PLAIN_U = 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x'
+seq = [PLAIN_U, SIZED_U + WORDS_U, SIZED_U]
+cl = {'seen': []}
+def leftover(lend, ptr, nbytes, book):
+    outcome, keep, kept, calls = book
+    outcome[0] = False
+    cl['seen'].append((lend, ptr != 0, nbytes >> 20))
+    k = len(cl['seen']) - 1
+    if k < len(seq):
+        outcome[0], outcome[1] = seq[k], NEED
+        calls.pop(id(outcome), None)
+        raise RuntimeError(outcome[0])
+    outcome[0], outcome[1] = True, NEED
+    calls.pop(id(outcome), None)
+try:
+    wr._lent_call(leftover, T(), 'r', 64 * MiB, 0, [1], None, None)
+    el = ''
+except Exception as x:
+    el = f'{type(x).__name__}: {x}'
+wr._lend_total = _total
+wr._lend_gave_back.clear()
+res['give back, then the start short with no block'] = {'calls': cl['seen'], 'error': el[:120],
+    'ok': not el and len(cl['seen']) == 4 and cl['seen'][1][:2] == (0, False) and cl['seen'][2][:2] == (0, False)
+          and cl['seen'][3] == (-1, False, 0)}
+# 4u3. (R16b) a run once more that lends with no block (its need refused, and not nvCOMP's start): what the call keeps
+# alive while it runs, and after it should its work be lost, holds no None for the block it does not have
+reset(NEED // 2)
+cn = {'seen': [], 'none kept': []}
+def no_block_keep(lend, ptr, nbytes, book):
+    outcome, keep, kept, calls = book
+    outcome[0] = False
+    cn['seen'].append((lend, ptr != 0, nbytes >> 20))
+    cn['none kept'].append(any(k is None for k in keep))
+    if len(cn['seen']) == 1:
+        outcome[0], outcome[1] = PLAIN_U, NEED
+        calls.pop(id(outcome), None)
+        raise RuntimeError(outcome[0])
+    outcome[0], outcome[1] = True, NEED
+    calls.pop(id(outcome), None)
+try:
+    wr._lent_call(no_block_keep, T(), 'r', 64 * MiB, 0, [1], None, None)
+    en = ''
+except Exception as x:
+    en = f'{type(x).__name__}: {x}'
+res['no block, no None kept'] = {'calls': cn['seen'], 'None kept': cn['none kept'], 'error': en[:120],
+    'ok': not en and len(cn['seen']) == 2 and cn['seen'][1][:2] == (0, False) and cn['none kept'] == [False, False]}
 # 4a. (I1) a run once more after "Not enough GPU memory" waiting in line behind another lent call on its GPU whose work
 # is lost meanwhile (its error says the work may still run, and lending pauses there): at its turn nothing is asked of
 # any allocator, and it runs once more with no block

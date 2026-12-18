@@ -61,6 +61,9 @@ bool gpuWriteTiffAvailable(std::string &why);
 // being captured, fails before it queues anything ("GPU: GPU write of "<file>": the stream given to this write is being
 // captured into a CUDA graph ...", "... this write was given the legacy default stream ..."), with the capture as it
 // was. A tiled write's copy on stream, waited for, is made after that check, as a read's copy of a file read on the CPU.
+// Exceptions: as for reads (gpureadtiff.h): std::bad_alloc where host memory runs out, before the write's context is
+// known or once it had it (that context then marked "cannot tell"). Treat any exception from it as an error that says
+// its work may still read the data.
 uint8_t gpuWriteTiff(const char* fileName, const void* data, const uint64_t x, const uint64_t y, const uint64_t z,
                      const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                      const std::string &compression, const char* mode, const bool flipXY, const uint64_t tileSize,

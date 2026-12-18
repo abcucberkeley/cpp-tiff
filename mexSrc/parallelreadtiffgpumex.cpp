@@ -6,6 +6,9 @@
 // parallelReadTiff's. Needs an NVIDIA GPU; zstd and deflate are decompressed on the GPU with nvCOMP, and on the CPU
 // without it (see gpureadtiff.h; setenv('CPPTIFF_NVCOMP_LIBRARY', <libnvcomp file>) before the first read tells it where
 // nvCOMP is). Linux only for now.
+#if defined(__linux__)
+#include <cxxabi.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -107,10 +110,27 @@ void mexFunction(int nlhs, mxArray *plhs[],
     if(!out) mexErrMsgIdAndTxt(CPPTIFF_MEX_GPU_ERROR_ID, "%s", CPPTIFF_GPU_ERROR_PREFIX "Out of GPU memory");
     // (on MATLAB's device, with the GPU work on the default stream, done when gpuReadTiff returns)
     std::string err;
-    if(gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err)){
+    // (an exception out of gpuReadTiff, which it throws for want of host memory, its work possibly still running: taken
+    // as such an error, the out kept and this MEX file locked, with a literal text, as host memory may be short)
+    uint8_t r = 1;
+    bool escaped = false;
+    try{ r = gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err); }
+#if defined(__linux__)
+    // (a thread's cancellation unwinds on through: glibc's forced unwind must not be caught for good)
+    catch(abi::__forced_unwind&){ throw; }
+#endif
+    catch(...){ escaped = true; }
+    if(escaped){
+        mexLock();
+        // (the out leaked, which keeps it too, should even this fail)
+        try{ keptAfterLostWork.push_back(out); } catch(...){}
+        mexErrMsgIdAndTxt(CPPTIFF_MEX_GPU_ERROR_ID, "%s", CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read (an "
+                          "exception left it, for want of host memory); its work may still write into out");
+    }
+    if(r){
         if(err.find("its work may still write into out") != std::string::npos){
-            keptAfterLostWork.push_back(out);
             mexLock();
+            try{ keptAfterLostWork.push_back(out); } catch(...){}
         }
         else mxGPUDestroyGPUArray(out);
         mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",err.c_str());

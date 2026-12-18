@@ -1111,8 +1111,9 @@ def _lend_sizes(n, below=None):
 # buffers, its turn among the context's calls) has all the room there is. A call that still fails "Not enough GPU
 # memory" with no work left running (a small call kept on the slots among them) runs once more: it waits at the head of
 # the line until no other lent call is under way, asks each of its allocators for what it needed whole (a refusal gives
-# that allocator's cache back to the GPU), and runs with that block, the line held, or with none and no scratch at all,
-# as with CPPTIFF_GPU_LEND=0, so that the library's rules for a call that lends nothing decide it. Every wait has a
+# that allocator's cache back to the GPU), and runs with that block, the line held, or with none: lending with no block,
+# except where its error named nvCOMP's start, which runs with no scratch at all, as with CPPTIFF_GPU_LEND=0, so that the
+# library's rules for a call that lends nothing decide it (see _lent_call). Every wait has a
 # limit (_lend_wait_seconds: never none); a call whose wait runs out goes on as it would
 # have without the line. A write's first run does not wait in the line: it takes its block when it can have it at once
 # (a block of its size that the wrapper gave back to that allocator, counted in _lend_idle, it takes without asking)
@@ -1156,10 +1157,11 @@ def _lend_forked():
     # (a forked child has none of the parent's calls, and cannot use its CUDA: no pause of the parent's either, so that
     # _gpu_lost_work says False there; the parent's kept outs, data and blocks are no longer entered for release (the
     # child never asks the library) and stay referenced in _kept_after_lost_work, as the parent's memory the child has;
-    # _kept_lock made anew, as another thread of the parent may have held it as it forked (the lines' locks go with
-    # _lend_turns, made anew as a GPU's line is))
-    global _kept_lock
+    # _kept_lock and _pools_lock made anew, as another thread of the parent may have held one as it forked (the lines'
+    # locks go with _lend_turns, made anew as a GPU's line is))
+    global _kept_lock, _pools_lock
     _kept_lock = threading.Lock()
+    _pools_lock = threading.Lock()
     _lend_turns.clear()
     _lend_lenders.clear()
     _lend_boot.clear()
@@ -1757,8 +1759,8 @@ class _Lend:
         # After "Not enough GPU memory" with no work left running: the call's block given back, its turn waited for at
         # the head of the line until no other lent call is under way, then what it needed asked for whole of each of
         # its allocators (a refusal gives that allocator's cache back to the GPU, where the library's own buffers can
-        # use it); it runs once more with that block, or with none and no scratch (see _lent_call), the line held to its
-        # end. give_back: before that, at
+        # use it); it runs once more with that block, or with none (lending with no block, or with no scratch where its
+        # error named nvCOMP's start: see _lent_call), the line held to its end. give_back: before that, at
         # the head of the line, each allocator gives its cache on that GPU back to the device (caches_back)
         self.give()
         self.mode, self.asked = 0, []
@@ -2000,10 +2002,17 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
                 lend.give()
                 got = _gpu_bound(run, keep, -1, 0, 0, last)
             else:
-                got = _gpu_bound(run, keep + [lend.held], lend.mode, lend.ptr, lend.bytes, last)
+                got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
                 lend.learn(got[1])
                 got = _lend_refused_scratch(run, keep, lend, mem, got, last)
                 got = _lend_give_back(run, keep, lend, mem, got, last, gen)
+                if (got[0] and _START_SHORT in got[0] and _NO_MEMORY.match(got[0]) and not _work_may_run(got[0])
+                        and (lend.held is None or lend.bytes < got[1])):
+                    # (the same rule where the call made again after a give-back ends with a sized error naming nvCOMP's
+                    # start and no block that holds what it needs, as when other code took the memory given back
+                    # meanwhile: once more with no scratch, as with CPPTIFF_GPU_LEND=0)
+                    lend.give()
+                    got = _gpu_bound(run, keep, -1, 0, 0, last)
             if got[0] and lend.mode >= 0:
                 note = lend.note()
         settled = True

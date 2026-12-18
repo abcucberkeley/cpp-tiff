@@ -5,6 +5,9 @@
 // (gpuwritetiff.h). Needs an NVIDIA GPU; zstd strips are compressed on the GPU with nvCOMP, and on the CPU without it
 // (see gpureadtiff.h; setenv('CPPTIFF_NVCOMP_LIBRARY', <libnvcomp file>) before the first write tells it where nvCOMP
 // is). Linux only for now.
+#if defined(__linux__)
+#include <cxxabi.h>
+#endif
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -126,11 +129,29 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // (MATLAB's layout, (y, x[, c], z); on MATLAB's device, with the GPU work on the default stream after MATLAB's, done
     // when gpuWriteTiff returns)
     std::string err;
-    const uint8_t r = gpuWriteTiff(fileName.c_str(), mxGPUGetDataReadOnly(g), x, y, z, bits, samples, sampleFormat, compression,
-                                   mode.c_str(), true, tileSize, nullptr, 0, err);
-    if(r && err.find("its work may still read the data") != std::string::npos){
-        keptAfterLostWork.push_back(g);
+    // (an exception out of gpuWriteTiff, which it throws for want of host memory, its work possibly still running: taken
+    // as such an error, the data kept and this MEX file locked, with a literal text, as host memory may be short)
+    uint8_t r = 1;
+    bool escaped = false;
+    try{
+        r = gpuWriteTiff(fileName.c_str(), mxGPUGetDataReadOnly(g), x, y, z, bits, samples, sampleFormat, compression,
+                         mode.c_str(), true, tileSize, nullptr, 0, err);
+    }
+#if defined(__linux__)
+    // (a thread's cancellation unwinds on through: glibc's forced unwind must not be caught for good)
+    catch(abi::__forced_unwind&){ throw; }
+#endif
+    catch(...){ escaped = true; }
+    if(escaped){
         mexLock();
+        // (the data leaked, which keeps it too, should even this fail)
+        try{ keptAfterLostWork.push_back(g); } catch(...){}
+        mexErrMsgIdAndTxt(CPPTIFF_MEX_GPU_ERROR_ID, "%s", CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this write (an "
+                          "exception left it, for want of host memory); its work may still read the data");
+    }
+    if(r && err.find("its work may still read the data") != std::string::npos){
+        mexLock();
+        try{ keptAfterLostWork.push_back(g); } catch(...){}
     }
     else mxGPUDestroyGPUArray(g);
     if(r) mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",err.c_str());

@@ -121,7 +121,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // none: the lent memory is the caller's, and buffers they make are freed at their end. The next call makes new ones. While another GPU read or write is under
 // way in the process it frees nothing and returns at once (a free can wait for that call's work); a CUDA context in
 // which the work of an earlier call that timed out may still run keeps its buffers, as a free there would wait for
-// that work, and the other contexts' are freed all the same; a call that starts while it frees waits for it.
+// that work, and the other contexts' are freed all the same; a context marked "cannot tell" (see gpuTiffSetAsideOn)
+// keeps its buffers too, until it is reset or destroyed; a call that starts while it frees waits for it.
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
 // A call asks the driver for the GPU's free memory (which sizes its parts) only when it allocates: a process's first
@@ -144,7 +145,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // for its smallest part): ..." (after CPPTIFF_GPU_ERROR_PREFIX; "(<n> MiB needed; the driver reported <n> MiB free but
 // could not allocate it, ..." where the driver's free memory could not be had), which says whether the library freed
 // its own kept buffers first and what gives memory back, with none of its GPU work left running and none of its GPU
-// buffers kept (freed later while other calls are under way). It never goes to the CPU reader for it. A call whose
+// buffers kept (freed later while other calls are under way; in a context marked "cannot tell", which frees nothing,
+// the slots keep theirs). It never goes to the CPU reader for it. A call whose
 // setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
 // and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)" (a read whose
 // setup finds no pinned host memory for its checks: "Not enough pinned host memory for this read (cuMemHostAlloc, for
@@ -239,6 +241,11 @@ struct GpuTiffRead {
 // it writes into out" is a wait that failed before the read had queued work of its own: its buffers are set aside as
 // after a timeout, and out is not written to. (The Python wrapper also refuses a call whose default stream, the current
 // stream of out's or the data's library, is being captured, before it copies, waits for or queues anything: README.md.)
+// Exceptions: a read reports its errors in errString, but where host memory runs out (std::bad_alloc) so that a text
+// cannot be made, the exception can leave the call: before its context is known (nothing queued, nothing marked), and
+// once it had its context, from its work or from the making of its error's text (that context then marked "cannot
+// tell", see gpuTiffSetAsideOn, whether or not work of it may still run). Treat any exception from it as an error that
+// says its work may still write into out.
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
 
@@ -264,8 +271,10 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    call short of GPU memory frees the library's idle buffers, as without a scratch, before it works in smaller parts,
 //    the block counted as room it has); with keep true, uses the slot's own buffers, grown and kept as with no scratch.
 //    The library never frees or registers any part of the block, and no pointer into it, nor any buffer made for one
-//    call, enters a slot. A tiled write uses none of it (needed 0). A zstd write that goes to the host's compressor for
-//    want of GPU memory after it planned the GPU route reports that route's needed; one that the route check sends
+//    call, enters a slot. In a context marked "cannot tell" (see gpuTiffSetAsideOn), which frees nothing, a part the
+//    block cannot hold uses the slot's own buffers, grown and kept, whatever keep says. A tiled write uses none of it
+//    (needed 0). A zstd write that goes to the host's compressor for want of GPU memory after it planned the GPU route
+//    reports that route's needed; one that the route check sends
 //    there before it plans it (nvCOMP's start short of GPU memory) reports the host route's. The next call is then
 //    lent too little, at most once: the parts the block cannot hold go as above (with keep false, the slots' own buffers
 //    where they already hold them, else buffers the call makes and frees), and it reports the GPU route's needed.
@@ -287,15 +296,17 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 // 8. Pinned host memory, streams and events stay the library's. nvCOMP's start on a GPU (see gpuReleaseTiffBuffers)
 //    needs its reserve free on the device, beside the block: no block can give it.
 // 9. A call with a GpuTiffScratch, keep or not, whose nvCOMP start in its context finds too little GPU memory, while no
-//    context of the process has a call's set-aside work, fails once for each codec and context with the sized error
-//    and these words after it: "; nvCOMP's zstd decompressor has not started on this GPU, and its start takes memory
+//    context of the process has a call's set-aside work or is marked "cannot tell" (see gpuTiffSetAsideOn), fails once
+//    for each codec and context with the sized error and these words after it: "; nvCOMP's zstd decompressor has not
+//    started on this GPU, and its start takes memory
 //    from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and calls once more
 //    (asked once for this GPU)" ("deflate decompressor", "zstd compressor" for the others, joined by " and "). The
 //    caller is expected to give the GPU memory its allocator caches back to the device and call again; a call made
 //    again without that decodes those strips on the CPU (a write compresses them there), as every other call does.
 //    Where the device has the start's room but not the buffers of a call with keep false beside it, the sized error
-//    comes without those words: lending the call more is the answer. A call with a GpuTiffScratch (keep or not) whose slot setup (its
-//    streams and events, made at a slot's first use) finds no GPU memory, while no context has set-aside work, gets the
+//    comes without those words: lending the call more is the answer. A call with a GpuTiffScratch (keep or not) whose
+//    slot setup (its streams and events, made at a slot's first use) finds no GPU memory, while no context has set-aside
+//    work or is marked "cannot tell", gets the
 //    setup's error with "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives
 //    that back to the device and calls once more (asked at most once a second for this GPU)" after it, at most once a
 //    second for each context.

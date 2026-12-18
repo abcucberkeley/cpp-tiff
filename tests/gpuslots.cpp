@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
+#include <new>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
@@ -49,6 +50,21 @@ static bool counted(C &c){
     for(auto &s : c.writeSlots) n += s->lost;
     return c.lostCount.load() == n;
 }
+
+// (this thread's allocations through operator new: failIn >= 0 lets that many through and fails the next with
+// std::bad_alloc, then lets all through again; -1, the default: none fails)
+static thread_local int failIn = -1;
+void* operator new(std::size_t n){
+    if(failIn == 0){
+        failIn = -1;
+        throw std::bad_alloc();
+    }
+    if(failIn > 0) failIn--;
+    if(void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 static CUresult query(CUstream s){ return (CUresult)((uintptr_t)s - 0x1000); }
 static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000 + r); }
@@ -541,7 +557,9 @@ int main(){
         check(c.lostCount.load() == 0 && elsewhere.lostCount.load() == 0, "(those slots back to use)");
     }
     // growDeviceLater and growPinnedLater say whether they allocated; growDeviceLater given failed keeps a failed
-    // cuMemAlloc's error there, throwing nothing (the buffer then 0, the old one for later), and throws GpuFail without it
+    // cuMemAlloc's error there, throwing nothing, and throws GpuFail without it; either way a failed allocation leaves the
+    // buffer as it was and puts nothing in later (the old buffer goes there only once the new one is made); marked (a
+    // context marked "cannot tell"): the buffer grows to at least twice its size
     {
         static CUresult allocResult = 0;
         static int allocs = 0;
@@ -563,7 +581,8 @@ int main(){
         allocResult = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
         bool threw = false;
         try{ growDeviceLater(&t, p, have, 64*mb, later); } catch(const GpuFail&){ threw = true; }
-        check(threw && p == 0 && have == 0 && later.size() == 2, "growDeviceLater without failed: a failed cuMemAlloc throws GpuFail");
+        check(threw && p == 0xA000 && have == 10*mb && later.size() == 1,
+              "growDeviceLater without failed: a failed cuMemAlloc throws GpuFail, the buffer and later as they were");
         p = 0x7100;
         have = 4*mb;
         later.clear();
@@ -571,9 +590,195 @@ int main(){
         bool grew = false;
         threw = false;
         try{ grew = growDeviceLater(&t, p, have, 64*mb, later, &r); } catch(...){ threw = true; }
-        check(!threw && grew && r == 2 && p == 0 && have == 0 && later.size() == 1 && later[0] == 0x7100,
-              "growDeviceLater with failed: the error kept (2), nothing thrown, the buffer 0 and the old one for later");
+        check(!threw && grew && r == 2 && p == 0x7100 && have == 4*mb && later.empty(),
+              "growDeviceLater with failed: the error kept (2), nothing thrown, the buffer and later as they were");
         allocResult = 0;
+        later.clear();
+        const bool gm = growDeviceLater(&t, p, have, 5*mb, later, nullptr, false, true);
+        uint8_t* mp = reinterpret_cast<uint8_t*>((uintptr_t)0xC000);
+        size_t mhave = 8*mb;
+        std::vector<uint64_t> mlater;
+        const bool hm = growPinnedLater(&t, mp, mhave, 9*mb, mlater, 0, true);
+        check(gm && have == 8*mb && later.size() == 1 && later[0] == 0x7100 && hm && mhave == 16*mb && mlater.size() == 1,
+              "marked: growDeviceLater grows 4 MiB to " + std::to_string(have/mb) + " MiB for 5, growPinnedLater 8 MiB to " +
+              std::to_string(mhave/mb) + " MiB for 9 (twice the size, at least), the old ones in later");
+        // reserveDevice: a cuMemAlloc that fails for want of memory, the driver's free figure having room, throws
+        // NoGpuMemory and leaves the slot's buffer as it was, nothing in dev; in a context marked "cannot tell" a buffer
+        // grows to at least twice its size (4 MiB to 8 MiB for 5 MiB, also with exact set)
+        {
+            static bool failAlloc = false;
+            Api u = t;
+            u.cuMemGetInfo = +[](size_t* f, size_t* tt) -> CUresult { *f = (size_t)1 << 34; *tt = (size_t)1 << 35; return 0; };
+            u.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult { if(failAlloc) return (CUresult)2; *q = 0xD000; return 0; };
+            Ctx rc;
+            CUdeviceptr rp = 0x9000;
+            size_t rhave = mb;
+            const Want rw{&rp, &rhave, 4*mb, 5*mb};
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            std::vector<uint64_t> rdev, rhost;
+            failAlloc = true;
+            bool threwR = false;
+            try{ reserveDevice(&u, rc, &rw, 1, false, exact, fc, rdev, rhost, freedIdle); } catch(const NoGpuMemory&){ threwR = true; }
+            const bool kept = threwR && rp == 0x9000 && rhave == mb && rdev.empty();
+            failAlloc = false;
+            rc.cannotTell = true;
+            rhave = 4*mb;
+            const Want mw{&rp, &rhave, 5*mb, 5*mb};
+            exact = true;
+            reserveDevice(&u, rc, &mw, 1, true, exact, fc, rdev, rhost, freedIdle);
+            const bool twice = rp == 0xD000 && rhave == 8*mb && rdev.size() == 1 && rdev[0] == 0x9000;
+            check(kept && twice, std::string("reserveDevice: a failed allocation leaves the slot as it was (") + (kept ? "yes" : "NO") +
+                  "); marked, 4 MiB grows to " + std::to_string(rhave/mb) + " MiB for 5 MiB with exact set and tight, the old one in dev");
+            // (marked: the free-memory check counts what the growth asks for, twice the size: with 6 MiB free a 4 MiB buffer
+            // that needs 5 throws NoGpuMemory for 8 MiB before any allocation, the slot as it was)
+            static int allocsM = 0;
+            static size_t freeM = 0;
+            Api v = u;
+            v.cuMemGetInfo = +[](size_t* f, size_t* tt) -> CUresult { *f = freeM; *tt = (size_t)1 << 35; return 0; };
+            v.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult { allocsM++; *q = 0xE000; return 0; };
+            freeM = 6*mb;
+            rp = 0xF000;
+            rhave = 4*mb;
+            const Want nw{&rp, &rhave, 5*mb, 5*mb};
+            FreeCount fc2;
+            uint64_t thrownNeed = 0;
+            try{ reserveDevice(&v, rc, &nw, 1, false, exact, fc2, rdev, rhost, freedIdle); } catch(const NoGpuMemory &e){ thrownNeed = e.need; }
+            check(thrownNeed == 8*mb && allocsM == 0 && rp == 0xF000 && rhave == 4*mb,
+                  "reserveDevice, marked: with 6 MiB free a 4 MiB buffer needing 5 throws NoGpuMemory for " + std::to_string(thrownNeed/mb) +
+                  " MiB (the doubled size), " + std::to_string(allocsM) + " allocations made, the slot as it was");
+            // (marked, a buffer far smaller than the need (1 MiB for 512): with 600 MiB free, room for the exact need but
+            // not its quarter (640 MiB), it is made exactly, as where nothing is marked, and exact is set)
+            freeM = 600*mb;
+            allocsM = 0;
+            rp = 0xF100;
+            rhave = mb;
+            const Want ew{&rp, &rhave, 512*mb, 640*mb};
+            FreeCount fc3;
+            bool exactE = false, threwE = false;
+            try{ reserveDevice(&v, rc, &ew, 1, false, exactE, fc3, rdev, rhost, freedIdle); } catch(const NoGpuMemory &e){ threwE = true; thrownNeed = e.need; }
+            check(!threwE && exactE && allocsM == 1 && rp == 0xE000 && rhave == grownBytes(512*mb, true),
+                  "reserveDevice, marked: a 1 MiB buffer needing 512 with 600 MiB free is made exactly (" + std::to_string(rhave/mb) + " MiB" +
+                  (threwE ? ", NoGpuMemory for " + std::to_string(thrownNeed/mb) + " MiB" : "") + ")");
+            // (the old buffer's room in dev made before the allocation: at the cuMemAlloc dev has a free place)
+            static std::vector<uint64_t>* watched = nullptr;
+            static bool roomAtAlloc = false;
+            Api w2 = v;
+            w2.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult {
+                roomAtAlloc = watched && watched->capacity() > watched->size(); *q = 0xE100; return 0; };
+            freeM = (size_t)1 << 34;
+            std::vector<uint64_t> tdev(4, 1);
+            tdev.shrink_to_fit();
+            watched = &tdev;
+            rp = 0xF200;
+            rhave = mb;
+            const Want tw{&rp, &rhave, 4*mb, 5*mb};
+            FreeCount fc4;
+            bool exactT = false;
+            reserveDevice(&w2, rc, &tw, 1, false, exactT, fc4, tdev, rhost, freedIdle);
+            const bool roomR = roomAtAlloc;
+            std::vector<uint64_t> tlater(4, 1);
+            tlater.shrink_to_fit();
+            watched = &tlater;
+            roomAtAlloc = false;
+            CUdeviceptr gp = 0xF300;
+            size_t ghave = mb;
+            growDeviceLater(&w2, gp, ghave, 4*mb, tlater);
+            const bool roomG = roomAtAlloc;
+            watched = nullptr;
+            check(roomR && roomG && tdev.size() == 5 && tlater.size() == 5,
+                  std::string("reserveDevice and growDeviceLater make the old buffer's room in their list before the allocation (") +
+                  (roomR ? "yes" : "NO") + ", " + (roomG ? "yes" : "NO") + ")");
+        }
+        // (marked growDeviceLater with exact: max(the exact size, twice the buffer), 1 MiB to 5 MiB for 5)
+        {
+            static int allocsX = 0;
+            Api x = t;
+            x.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult { allocsX++; *q = 0xA100; return 0; };
+            CUdeviceptr xp = 0x7200;
+            size_t xhave = mb;
+            std::vector<uint64_t> xlater;
+            growDeviceLater(&x, xp, xhave, 5*mb, xlater, nullptr, true, true);
+            check(allocsX == 1 && xhave == grownBytes(5*mb, true) && xlater.size() == 1,
+                  "marked: growDeviceLater with exact grows 1 MiB to " + std::to_string(xhave) + " bytes for 5 MiB (exact " +
+                  std::to_string(grownBytes(5*mb, true)) + ")");
+        }
+        allocResult = 0;
+    }
+    // dropDevice where host memory runs out (operator new failing): the list's room made before anything moves, so that
+    // a std::bad_alloc leaves the slot as it was, each buffer with its size; a list with room for one more, whose second
+    // push would reallocate, left 1.9.1's loop with a buffer gone and its size kept (a later call then used address 0)
+    {
+        auto slotFull = [](Slot &s){
+            s.comp = 0x100; s.dec = 0x200; s.temp = 0x300; s.work = 0x400;
+            s.compBytes = 1; s.decBytes = 2; s.tempBytes = 3; s.workBytes = 4;
+        };
+        Slot s;
+        slotFull(s);
+        std::vector<uint64_t> d;
+        d.reserve(2);
+        d.resize(d.capacity() - 1, 9);
+        const size_t before = d.size();
+        bool threw = false;
+        failIn = 0;
+        try{ dropDevice(s, d); } catch(const std::bad_alloc&){ threw = true; }
+        failIn = -1;
+        const bool same = s.comp == 0x100 && s.dec == 0x200 && s.temp == 0x300 && s.work == 0x400 && s.compBytes == 1 &&
+                          s.decBytes == 2 && s.tempBytes == 3 && s.workBytes == 4 && d.size() == before;
+        const bool paired = (!s.comp == !s.compBytes) && (!s.dec == !s.decBytes) && (!s.temp == !s.tempBytes) && (!s.work == !s.workBytes);
+        WriteSlot w;
+        w.in = 0x500; w.out = 0x600; w.temp = 0x700; w.work = 0x800; w.packed = 0x900;
+        w.inBytes = 5; w.outBytes = 6; w.tempBytes = 7; w.workBytes = 8; w.packedBytes = 9;
+        std::vector<uint64_t> e;
+        e.reserve(2);
+        e.resize(e.capacity() - 1, 9);
+        const size_t beforeW = e.size();
+        bool threwW = false;
+        failIn = 0;
+        try{ dropDevice(w, e); } catch(const std::bad_alloc&){ threwW = true; }
+        failIn = -1;
+        const bool sameW = w.in == 0x500 && w.out == 0x600 && w.temp == 0x700 && w.work == 0x800 && w.packed == 0x900 &&
+                           w.inBytes == 5 && w.outBytes == 6 && w.tempBytes == 7 && w.workBytes == 8 && w.packedBytes == 9 && e.size() == beforeW;
+        const bool pairedW = (!w.in == !w.inBytes) && (!w.out == !w.outBytes) && (!w.temp == !w.tempBytes) && (!w.work == !w.workBytes) &&
+                             (!w.packed == !w.packedBytes);
+        check(threw && same && paired && threwW && sameW && pairedW,
+              std::string("dropDevice with host memory run out: the read slot ") + (same ? "as it was" : paired ? "CHANGED" : "with a size and NO BUFFER") +
+              ", the write slot " + (sameW ? "as it was" : pairedW ? "CHANGED" : "with a size and NO BUFFER") + (threw && threwW ? "" : " (NOTHING THROWN)"));
+        dropDevice(s, d);
+        dropDevice(w, e);
+        check(!s.comp && !s.dec && !s.temp && !s.work && !s.compBytes && !s.decBytes && !s.tempBytes && !s.workBytes && d.size() == before + 4 &&
+              !w.in && !w.out && !w.temp && !w.work && !w.packed && !w.inBytes && !w.outBytes && !w.tempBytes && !w.workBytes && !w.packedBytes &&
+              e.size() == beforeW + 5, "dropDevice with host memory: every buffer in the list, the slots empty");
+    }
+    // freeOrKeep keeping a call's buffers in its context (another call under way) where host memory runs out at the
+    // second list's move: each list moved whole or not at all, so that no buffer is in two lists (1.9.1's two inserts
+    // then two clears left the call's GPU buffers in both its list and the context's, to be freed twice)
+    {
+        Api t{};
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+        Ctx c;
+        c.callsInFlight = 2;
+        c.laterDev.reserve(16);
+        c.laterHost.assign(1, 0xB100);
+        c.laterHost.shrink_to_fit();
+        std::vector<uint64_t> dev{0xA200, 0xA300}, host{0xB200};
+        bool threw = false;
+        (void)keptPinnedCap();   // (its first read, which asks the system, made before allocations fail)
+        failIn = 0;
+        try{ freeOrKeep(&t, c, dev, host, false); } catch(const std::bad_alloc&){ threw = true; }
+        failIn = -1;
+        auto inBoth = [](const std::vector<uint64_t> &x, const std::vector<uint64_t> &y){
+            int n = 0;
+            for(uint64_t v : x) for(uint64_t w : y) n += v == w;
+            return n;
+        };
+        const int twice = inBoth(dev, c.laterDev) + inBoth(host, c.laterHost);
+        const size_t listed = dev.size() + c.laterDev.size() + host.size() + c.laterHost.size();
+        check(threw && twice == 0 && listed == 4,
+              "freeOrKeep with host memory run out at the second move: " + std::to_string(twice) + " buffers in two lists, " +
+              std::to_string(listed) + " entries in all (4)" + (threw ? "" : " (NOTHING THROWN)"));
+        c.callsInFlight = 0;
     }
     // The parts' limits (readPartLimit, writePartLimit) against 1.9.1's expressions, typed out here, over a grid of
     // multiprocessors, unit or strip sizes and free memory (0: none known)
@@ -1987,6 +2192,35 @@ int main(){
                     setAsideOn(&x, 7);
                 }
                 else check(false, "Q5 the contexts set up");
+            }
+            // Q5b with a context of the process marked "cannot tell" (M, above, on device 7): an unmarked call's out-of-memory
+            // advice, in a context on the same device and on another, leaves torch.cuda.empty_cache() out (the advice for
+            // set-aside work elsewhere), and no give-back words are said (the nvCOMP start's, the setup's)
+            {
+                Ctx* same = nullptr;
+                Ctx* other = nullptr;
+                current = (CUcontext)(uintptr_t)0xE9;
+                try{ same = &context(&x, current); } catch(const Fail&){}
+                static int devOther = 3;
+                Api z = x;
+                z.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = devOther; return 0; };
+                current = (CUcontext)(uintptr_t)0xEA;
+                try{ other = &context(&z, current); } catch(const Fail&){}
+                current = nullptr;
+                bool ok5b = same && other && markedAnywhere() && !same->cannotTell.load() && !other->cannotTell.load() && other->device == 3;
+                std::string texts;
+                if(ok5b) for(Ctx* cc : {same, other}){
+                    const std::string t = noMemoryText(cc, "read", 64u << 20, 8u << 20, false, false, false, false, 0, false, false, 0);
+                    const bool want[3] = {true, true, true};
+                    const std::string k = giveBackKinds(*cc, true, want), sg = setupGiveBack(*cc, true);
+                    const int rule = shortSecondRule(*cc, true, 0);
+                    ok5b = ok5b && t.find("PyTorch's cache cannot be given back while another CUDA context's work is stuck") != std::string::npos &&
+                           t.find("torch.cuda.empty_cache() or") == std::string::npos && k.empty() && sg.empty() && rule == ShortAsk;
+                    texts += (texts.empty() ? "" : " | ") + t.substr(t.find("; ") == std::string::npos ? 0 : t.find("; "), 120);
+                }
+                check(ok5b, "Q5b a context marked elsewhere: an unmarked call's advice on device 7 and on device 3 leaves empty_cache out, no "
+                      "give-back words (" + texts + ")");
+                if(other) other->api = &x;
             }
             // Q6 the query's driver calls with the thread's capture mode relaxed: the exchange to relaxed (2) is its first
             // driver call, before the sentinel's buffer ID is asked, the context made current or its streams asked, and the

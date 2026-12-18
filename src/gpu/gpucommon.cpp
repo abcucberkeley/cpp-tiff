@@ -11,6 +11,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <utility>
 #if !defined(_WIN32)
 #include <pthread.h>
 #include <unistd.h>
@@ -504,13 +505,27 @@ size_t grownBytes(const size_t need, const bool exact){
     return exact ? std::max<size_t>(need, 16) : std::max<size_t>(need + need/4, 1 << 20);
 }
 
+// (room for every buffer made in dev first, so that no push in the loop can throw, and each size cleared with its
+// buffer: a std::bad_alloc leaves the slot as it was)
 void dropDevice(Slot &s, std::vector<uint64_t> &dev){
-    for(CUdeviceptr* p : {&s.comp, &s.dec, &s.temp, &s.work}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
-    s.compBytes = s.decBytes = s.tempBytes = s.workBytes = 0;
+    roomFor(dev, 4);
+    const std::pair<CUdeviceptr*, size_t*> b[] = {{&s.comp, &s.compBytes}, {&s.dec, &s.decBytes}, {&s.temp, &s.tempBytes},
+                                                   {&s.work, &s.workBytes}};
+    for(const auto &x : b){
+        if(*x.first) dev.push_back((uint64_t)*x.first);
+        *x.first = 0;
+        *x.second = 0;
+    }
 }
 void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
-    for(CUdeviceptr* p : {&s.in, &s.out, &s.temp, &s.work, &s.packed}) if(*p){ dev.push_back((uint64_t)*p); *p = 0; }
-    s.inBytes = s.outBytes = s.tempBytes = s.workBytes = s.packedBytes = 0;
+    roomFor(dev, 5);
+    const std::pair<CUdeviceptr*, size_t*> b[] = {{&s.in, &s.inBytes}, {&s.out, &s.outBytes}, {&s.temp, &s.tempBytes},
+                                                   {&s.work, &s.workBytes}, {&s.packed, &s.packedBytes}};
+    for(const auto &x : b){
+        if(*x.first) dev.push_back((uint64_t)*x.first);
+        *x.first = 0;
+        *x.second = 0;
+    }
 }
 
 namespace {
@@ -665,6 +680,16 @@ uint64_t keptPinnedCap(){
 }
 
 namespace {
+// (a list's entries moved whole to the end of another, the source cleared at once: an insert at the end that throws
+// std::bad_alloc leaves both as they were, so that no buffer is ever in two lists, to be freed twice)
+void moveAll(std::vector<uint64_t> &from, std::vector<uint64_t> &to){
+    to.insert(to.end(), from.begin(), from.end());
+    from.clear();
+}
+void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
+    moveAll(dev, c.laterDev);
+    moveAll(host, c.laterHost);
+}
 // The frees of freeOrKeep (see there), under its locks; whether any were made now, and whether c was found reset
 void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
                       uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now){
@@ -679,10 +704,7 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         g.unlock();
         gc.lock();
         stale = c.stale;
-        if(!c.stale){
-            c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
-            c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
-        }
+        if(!c.stale) keepLater(c, dev, host);
         dev.clear();
         host.clear();
         return;
@@ -695,16 +717,11 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         return;
     }
     if(!freesNow(c)){
-        c.laterDev.insert(c.laterDev.end(), dev.begin(), dev.end());
-        c.laterHost.insert(c.laterHost.end(), host.begin(), host.end());
-        dev.clear();
-        host.clear();
+        keepLater(c, dev, host);
         return;
     }
-    dev.insert(dev.end(), c.laterDev.begin(), c.laterDev.end());
-    host.insert(host.end(), c.laterHost.begin(), c.laterHost.end());
-    c.laterDev.clear();
-    c.laterHost.clear();
+    moveAll(c.laterDev, dev);
+    moveAll(c.laterHost, host);
     if(trimPinned){
         for(auto &s : c.slots){
             if(s->busy || s->lost || s->dead || !s->host || !s->hostGrown || s->hostBytes <= std::max<uint64_t>(cap/2, std::min(keepUpTo, cap))) continue;
@@ -751,24 +768,28 @@ bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint
     return now && !stale;
 }
 
+void roomFor(std::vector<uint64_t> &v, const size_t n){
+    if(v.capacity() - v.size() < n) v.reserve(std::max<size_t>(8, 2*v.size() + n));
+}
+
 bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later, CUresult* failed,
-                     const bool exact){
+                     const bool exact, const bool marked){
     if(need <= have) return false;
-    if(p) later.push_back((uint64_t)p);
-    p = 0;
-    have = 0;
-    const size_t n = grownBytes(need, exact);
-    const CUresult r = a->cuMemAlloc(&p, n);
+    const size_t n = marked ? std::max(grownBytes(need, exact), 2*have) : grownBytes(need, exact);
+    // (room for the old buffer in later made before the allocation, so that a want of host memory there cannot lose the
+    // new one)
+    if(p) roomFor(later, 1);
+    CUdeviceptr q = 0;
+    const CUresult r = a->cuMemAlloc(&q, n);
     if(r && failed){
-        p = 0;
         *failed = r;
         return true;
     }
-    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
-        p = 0;
-        throw NoGpuMemory(n, 0);
-    }
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoGpuMemory(n, 0);
     ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+    // (the old buffer let go only once the new one is made)
+    if(p) later.push_back((uint64_t)p);
+    p = q;
     have = n;
     return true;
 }
@@ -778,7 +799,18 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     bool grows = false;
     for(size_t i = 0; i < n; i++) grows = grows || w[i].need > *w[i].have;
     if(!grows && !extra) return false;
-    if(tight){
+    // (a context marked "cannot tell", where nothing let go is ever freed: nothing let go before the new buffers are
+    // made, and each grows to at least twice its size, exactly or with its quarter as elsewhere)
+    const bool marked = c.cannotTell.load();
+    auto sizeOf = [&](const Want &x){
+        const size_t s = exact ? grownBytes(x.need, true) : std::max(x.make, x.need);
+        return marked ? std::max(s, 2*(size_t)*x.have) : s;
+    };
+    auto leastOf = [&](const Want &x){
+        return marked ? std::max(grownBytes(x.need, true), 2*(size_t)*x.have) : grownBytes(x.need, true);
+    };
+    if(tight && marked) exact = true;
+    if(tight && !marked){
         // (the buffers that are too small let go first, and freed with the idle slots' when no other call is under
         // way: none of the call's GPU work is queued. Not for the reserve alone, checked where the call's work may
         // be queued: see nvStartExtra)
@@ -797,8 +829,8 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     uint64_t more = 0, least = 0;
     for(size_t i = 0; i < n; i++){
         if(w[i].need <= *w[i].have) continue;
-        least += grownBytes(w[i].need, true);
-        more += exact ? grownBytes(w[i].need, true) : std::max(w[i].make, w[i].need);
+        least += leastOf(w[i]);
+        more += sizeOf(w[i]);
     }
     // (extra: what must stay free beyond the buffers, nvCOMP's start at a context's first use of it; the driver is
     // asked then whatever the call's own count says)
@@ -814,17 +846,19 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     }
     for(size_t i = 0; i < n; i++){
         if(w[i].need <= *w[i].have) continue;
-        const size_t bytes = exact ? grownBytes(w[i].need, true) : std::max(w[i].make, w[i].need);
-        if(*w[i].p) dev.push_back((uint64_t)*w[i].p);
-        *w[i].p = 0;
-        *w[i].have = 0;
-        const CUresult r = a->cuMemAlloc(w[i].p, bytes);
+        const size_t bytes = sizeOf(w[i]);
+        // (the old buffer let go only once the new one is made: one that cannot be leaves the slot as it was; room for it
+        // in dev made first, so that a want of host memory there cannot lose the new one)
+        if(*w[i].p) roomFor(dev, 1);
+        CUdeviceptr q = 0;
+        const CUresult r = a->cuMemAlloc(&q, bytes);
         if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
-            *w[i].p = 0;
             fc.known = false;
             throw NoGpuMemory(bytes, 0);
         }
         ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
+        if(*w[i].p) dev.push_back((uint64_t)*w[i].p);
+        *w[i].p = q;
         *w[i].have = bytes;
         fc.bytes -= std::min<uint64_t>(fc.bytes, bytes);
     }
@@ -965,14 +999,29 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
                              (smallest ? ", for its smallest part" : ""))+
                     (lent && lentBytes && !pinned ? ", "+std::to_string(lentBytes >> 20)+" MiB lent to it" : std::string())+"): ";
     // (the contexts with set-aside work asked first whether it has ended: see setAsideAnywhere)
-    const bool setAsideSomewhere = setAsideAnywhere();
+    // (a context marked "cannot tell" anywhere counts as set-aside work elsewhere: torch.cuda.empty_cache() gives back every
+    // GPU's cache and would wait for its work too)
+    const bool setAsideSomewhere = setAsideAnywhere() || markedAnywhere();
     const bool setAsideHere = c && setAsideIn(*c);
+    // (a context marked "cannot tell": its buffers kept until it is reset or destroyed, the words shared with cpp-zarr)
+    const bool marked = c && c->cannotTell.load();
     t += freed ? "cpp-tiff freed its own kept GPU buffers first"
+       : marked ? "cpp-tiff keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still run (a free there "
+                  "would wait for it), until the context is reset or destroyed"
        : setAsideHere ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
        : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
          "them between calls)";
     if(pinned) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
                         "locked memory)";
+    // (a context marked "cannot tell": no advice to free memory there, nor to ask an allocator again, whose refusal would
+    // give its cache back and wait for that work: the own context's clause, as where work is set aside here)
+    if(marked){
+        t += "; GPU memory that PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there waits for "
+             "it)";
+        if(read && several) t += ", or read fewer files at a time";
+        if(!read) t += ", or write on the CPU from a copy of the data in host memory";
+        return t;
+    }
     // (a call lent memory by its caller: that caller can ask its allocator again, which gives its cache back before it refuses)
     if(lent) t += "; free GPU memory that other code holds (a caller that lends GPU memory to its calls, as the Python wrapper does from "
                   "PyTorch's or CuPy's allocator, can ask that allocator again for what this call needed)";
@@ -1003,9 +1052,11 @@ size_t pinnedSizeFor(const size_t need){
     return std::max<size_t>(need+need/4, 1 << 20);
 }
 
-bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep){
+bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep,
+                     const bool marked){
     if(need <= have) return false;
-    const size_t n = pinnedSizeFor(need);
+    const size_t n = marked ? std::max(pinnedSizeFor(need), 2*have) : pinnedSizeFor(need);
+    if(p) roomFor(later, 1);
     void* q = nullptr;
     ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
     if(keep && p) std::memcpy(q, p, std::min(keep, have));
@@ -1228,8 +1279,10 @@ std::string giveBackWords(const std::string &kinds){
            "allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
 }
 
+bool markedAnywhere(){ return cannotTellTotal.load() > 0; }
+
 std::string setupGiveBack(Ctx &c, const bool scratch){
-    if(!scratch || setAsideAnywhere()) return "";
+    if(!scratch || markedAnywhere() || setAsideAnywhere()) return "";
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t was = c.setupAskedAt.load();
     if(was && now - was < 1000000000) return "";
@@ -1240,12 +1293,12 @@ std::string setupGiveBack(Ctx &c, const bool scratch){
 
 int shortSecondRule(const Ctx &c, const bool lending, const int k){
     if(!lending) return ShortHost;
-    if(!c.nvGiveBackAsked[k].load() && !setAsideAnywhere()) return ShortGoThrough;
+    if(!c.nvGiveBackAsked[k].load() && !markedAnywhere() && !setAsideAnywhere()) return ShortGoThrough;
     return ShortAsk;
 }
 
 std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
-    if(!lending || !(want[0] || want[1] || want[2]) || setAsideAnywhere()) return "";
+    if(!lending || !(want[0] || want[1] || want[2]) || markedAnywhere() || setAsideAnywhere()) return "";
     static const char* const names[3] = {"zstd decompressor", "deflate decompressor", "zstd compressor"};
     bool ask = false;
     std::string kinds;
