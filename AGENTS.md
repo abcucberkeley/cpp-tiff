@@ -219,9 +219,9 @@ and before a release.
 ### CI
 
 - `.github/workflows/tests.yml`: every push (branches and tags), pull requests, by hand; about 5 minutes. Jobs:
-  license copies and this file's check; C++ and Python on ubuntu-24.04, macos-15, windows-2025 (build, the
-  build-path and export checks, CTest, the Python tests); C++ and the export check with the release's Windows
-  GCC 12.2; MATLAB R2024b tests on the three systems. Every job gates. It builds no release and publishes nothing.
+  license copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.12, 3.15, 3.14t, 3.15t), macos-15,
+  windows-2025 (build, the build-path and export checks, CTest, the Python tests); C++ and the export check with the
+  release's Windows GCC 12.2; MATLAB R2024b tests on the three systems. Every job gates; it builds no release.
 
 ### Conventions
 

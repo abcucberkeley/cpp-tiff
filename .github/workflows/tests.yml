@@ -36,6 +36,11 @@ jobs:
       matrix:
         include:
           - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
+          # The newest Pythons the wheels are built for, free-threaded ones among them (whose module runs with the GIL:
+          # cpptiff.cpp does not declare that it can run without it), as the release's wheel build tests them
+          - { name: Linux Python 3.15,  os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.15' }
+          - { name: Linux Python 3.14t, os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.14t' }
+          - { name: Linux Python 3.15t, os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.15t' }
           - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
           - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
     defaults:
@@ -67,7 +72,7 @@ jobs:
         if: runner.os != 'Windows'
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python || '3.12' }}
 
       - name: Build library and C++ tests
         run: |

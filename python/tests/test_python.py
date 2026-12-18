@@ -4306,7 +4306,14 @@ finally:
 res['no driver'] = {'calls': len(nd), 'errors': sorted(set(e for _, e in nd if e))[:3], 'unreachable': unreachable_nd,
                     'ok': len(nd) == 200 and not any(e for _, e in nd) and unreachable_nd == 0}
 # self 10. nothing for the collector: 300 calls that work, 100 that fail and are run once more, 100 with
-# CPPTIFF_GPU_LEND=0
+# CPPTIFF_GPU_LEND=0. (Every function this count's calls make is made inside a function: a free-threaded build (3.13t
+# on) counts each function made by top-level code, such as this one's, with deferred reference counting, so that only
+# the collector frees it, with what it holds, though it is in no cycle; in check 11 too)
+def always_failing(c):
+    def always(lend, ptr, nbytes, book):
+        c.n['runs'] = 0
+        return c(lend, ptr, nbytes, book)
+    return always
 reset(10 * NEED)
 lent('gc', T(), hold=0)
 gc.collect()
@@ -4315,11 +4322,8 @@ for _ in range(300):
     lent('gc', T(), hold=0)
 for _ in range(100):
     c = make_call('gc fail', 0.0, fail_first='x')
-    def always(lend, ptr, nbytes, book, c=c):
-        c.n['runs'] = 0
-        return c(lend, ptr, nbytes, book)
     try:
-        wr._lent_call(always, T(), 'r', 64 * MiB, 0, [1], None, None)
+        wr._lent_call(always_failing(c), T(), 'r', 64 * MiB, 0, [1], None, None)
     except RuntimeError:
         pass
 os.environ['CPPTIFF_GPU_LEND'] = '0'
@@ -4353,7 +4357,7 @@ def worker(i):
 t0 = time.monotonic()
 th = [threading.Thread(target=worker, args=(i,)) for i in range(16)]
 [t.start() for t in th]; [t.join(120) for t in th]
-alive = sum(t.is_alive() for t in th)
+alive = sum([t.is_alive() for t in th])
 del th
 t = wr._lend_turn(0)
 unreachable = gc.collect()
