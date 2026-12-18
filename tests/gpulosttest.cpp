@@ -21,6 +21,8 @@
 //          read on the CPU route whose copy into out the driver refused (cpuread:0,callercopyq:0: a plain error, nothing
 //          queued); -1 after one whose wait for that copy failed (cpuread:0,callercopy:0), which says its work may still
 //          write into out with no slot set aside (last: the mark holds until the context is reset).
+// marked:  in a context of cuCtxCreate marked so before any read made its slots' buffers, six reads that lend with no
+//          block (a scratch, keep false) do not make the free memory fall: they use the slots' own buffers.
 // The checks look for the words of the messages only, so that the test runs against any version of the library.
 #include <chrono>
 #include <cstdio>
@@ -369,6 +371,49 @@ int main(int argc, char** argv){
             check(!warm && threw && q == -1 && qGone == 0, "query: -1 after an exception left a read in a context of cuCtxCreate (" +
                   std::to_string(q) + ", " + what.substr(0, 60) + "), " + std::to_string(qGone) + " once that context was destroyed" +
                   (warm ? ": the warm read failed: " + e.substr(0, 80) : std::string()));
+        }
+    }
+    // marked, bounded: a context of cuCtxCreate marked "cannot tell" before any read there made the slots' buffers (a read
+    // on the CPU route whose wait for its copy into out fails), where nothing is freed: reads that lend with no block (a
+    // scratch, keep false) grow and use the slots' own buffers, as without a scratch, rather than make buffers of their
+    // own each, which would be kept for good: the device's free memory does not fall from the second read to the sixth,
+    // the data right; the context then destroyed (its mark with it)
+    {
+        syncAll();
+        void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        auto create = lib ? (CUresult (*)(CUcontext*, unsigned, CUdevice))dlsym(lib, "cuCtxCreate_v2") : nullptr;
+        auto destroy = lib ? (CUresult (*)(CUcontext))dlsym(lib, "cuCtxDestroy_v2") : nullptr;
+        if(!create || !destroy){ std::printf("FAIL marked: no cuCtxCreate\n"); failures++; }
+        else{
+            CUcontext M = nullptr;
+            ck(create(&M, 0, dev), "cuCtxCreate");
+            const CUdeviceptr oM = alloc(d256.size()*2);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "cpuread:0,callercopy:0", 1);
+            std::string e;
+            const uint8_t r0 = read(p64, oM, nullptr, e);
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            const int q = gpuTiffSetAsideOn(0);
+            std::vector<uint64_t> frees;
+            bool allRight = true;
+            for(int i = 0; i < 6; i++){
+                GpuTiffScratch sc;
+                const uint8_t r = gpuReadTiff({GpuTiffRead{p256, {}, (void*)(uintptr_t)oM}}, false, nullptr, 4, e, &sc);
+                ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                allRight = allRight && !r && right(oM, d256);
+                size_t f = 0, tot = 0;
+                ck(A->cuMemGetInfo(&f, &tot), "cuMemGetInfo");
+                frees.push_back(f);
+            }
+            std::string list;
+            for(const uint64_t f : frees) list += (list.empty() ? "" : ", ") + std::to_string(f >> 20);
+            check(r0 && q == -1 && allRight && frees.back() + (8ull << 20) >= frees[1],
+                  "marked: six reads that lend with no block in a context marked cannot tell (" + std::to_string(q) +
+                  "), the free memory after each (MiB): " + list + (allRight ? "" : "; a read FAILED or was wrong: " + e.substr(0, 100)));
+            A->cuMemFree(oM);
+            destroy(M);
+            ck(A->cuCtxSetCurrent(primary), "cuCtxSetCurrent");
+            const int qGone = gpuTiffSetAsideOn(0);
+            check(qGone == 0, "marked: 0 once that context was destroyed: " + std::to_string(qGone));
         }
     }
     // query, a copy refused: a read on the CPU route whose copy into out the driver refuses (CPPTIFF_GPU_TEST_FAIL=

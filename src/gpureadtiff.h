@@ -104,8 +104,9 @@ bool gpuTiffNvcompVersion(std::string &version, std::string &why, bool load);
 // destroyed; or the query failed). It waits for no GPU work, and costs two atomic loads while nothing is set aside or
 // marked anywhere (and in a child made by fork() after its parent loaded the driver, which has nothing set aside: 0);
 // else it takes the lock every call takes at its start, so it can wait behind gpuReleaseTiffBuffers' frees and a
-// context's first setup, as any call does, and makes its driver calls with the thread's capture mode relaxed. A caller that pauses its use of a GPU (lending it memory, freeing memory a timed-out call may still use)
-// after such an error ends the pause on 0
+// context's first setup, as any call does (on Windows also behind a first load of nvCOMP), and makes its driver calls
+// with the thread's capture mode relaxed. A caller that pauses its use of a GPU (lending it memory, freeing memory a
+// timed-out call may still use) after such an error ends the pause on 0
 int gpuTiffSetAsideOn(int device);
 // 1 when no work is set aside and no context is marked "cannot tell" anywhere in the process (then gpuTiffSetAsideOn says 0
 // for every device), else 0: two atomic loads, no lock, no driver call, changing nothing

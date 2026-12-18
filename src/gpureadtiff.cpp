@@ -738,7 +738,7 @@ CPPTIFF_API int gpuTiffSetAsideOn(const int device){
     if(nothingSetAside()) return 0;
     // (its driver calls with the thread's capture mode relaxed first, so that a CUDA graph capture in another thread
     // stays valid: see setAsideOn)
-    try{ return setAsideOn(apiIfLoaded(), device); }
+    try{ return setAsideOn(apiLoadedHere(), device); }
     catch(...){ return -1; }
 }
 
@@ -1386,7 +1386,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                 return;
             }
-            if(scratch->keep){
+            // (keep, or a context marked "cannot tell": the slot's own, grown and kept, as with no scratch. In a marked
+            // context nothing is freed (see setAsideIn), so buffers of the read's own would be kept for good at its end,
+            // and every such read would make more)
+            if(scratch->keep || c.cannotTell.load()){
                 reservePart(p, sl);
                 slotView();
                 return;
@@ -1953,13 +1956,19 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     // starts with CPPTIFF_GPU_ERROR_PREFIX)
     try{ errString = gpuCallError(errString, lostWhy, lostAny, "read"); }
     // (gpuCallError failing, for want of host memory: the words that the work may still run only where slots were set
-    // aside, else a plain error, so that no context is marked cannot tell for this)
+    // aside or the error said so already, else a plain error, so that no context is marked cannot tell for this; where
+    // even those words cannot be made and the work may still run, the exception leaves the read, which gpuReadTiff
+    // marks, see CallMark)
     catch(...){
+        const bool may = lostAny || saysWorkMayRun(errString);
         try{
-            errString = lostAny ? gpuText("could not confirm that the GPU finished this read; its work may still write into out")
-                                : std::string("GPU read: an error whose text could not be made");
+            errString = may ? gpuText("could not confirm that the GPU finished this read; its work may still write into out")
+                            : std::string("GPU read: an error whose text could not be made");
         }
-        catch(...){ errString.clear(); }
+        catch(...){
+            if(may) throw;
+            errString.clear();
+        }
     }
     return 1;
 }

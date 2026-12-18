@@ -3366,10 +3366,17 @@ wr._lend_lost.clear()
 wr._lend_lose(0)
 qv[0] = 1
 kept_before = len(wr._kept_after_lost_work)
+# (another thread of the parent holding _kept_lock as it forks: the child's is a new one, free)
+wr._kept_lock.acquire()
+held_lock = wr._kept_lock
 wr._lend_forked()
-fork_answer = (wr._gpu_lost_work(0), wr._gpu_lost_work(None), len(wr._kept_after_lost_work) == kept_before)
+lock_new = wr._kept_lock is not held_lock and wr._kept_lock.acquire(timeout=1)
+if lock_new:
+    wr._kept_lock.release()
+held_lock.release()
+fork_answer = (wr._gpu_lost_work(0), wr._gpu_lost_work(None), len(wr._kept_after_lost_work) == kept_before, bool(lock_new))
 qv[0] = 0
-res['lost work in a forked child'] = {'got': fork_answer, 'ok': fork_answer == (False, False, True)}
+res['lost work in a forked child'] = {'got': fork_answer, 'ok': fork_answer == (False, False, True, True)}
 res['lost work, fast answer'] = {'running': fast_running, 'clear': fast_clear, 'failing': fast_fails,
                                  'ok': fast_running is True and fast_clear == (False, False, True, 2) and fast_fails is True}
 res['pause ended by the library'] = {'got': qc, 'new loss kept': g_kept,

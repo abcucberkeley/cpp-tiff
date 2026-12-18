@@ -140,9 +140,13 @@ const Api* api(std::string* why);
 // The API if a GPU read or write has loaded it, without loading it (nullptr in a child made by fork() after
 // the parent loaded it)
 const Api* apiIfLoaded();
-// Whether the driver table, if one was loaded, was loaded by this process: false in a child made by fork() after its
-// parent loaded it (getpid against the loader's, no lock: as api() and apiIfLoaded() tell a child from its parent)
+// Whether the driver table was loaded by this process: false when none was loaded yet, and in a child made by fork()
+// after its parent loaded it (getpid against the loader's, no lock: as api() and apiIfLoaded() tell a child from its
+// parent); on Windows, which has no fork(), always true
 bool driverOfThisProcess();
+// apiIfLoaded() without its lock (on Linux and macOS; on Windows, apiIfLoaded()): for gpuTiffSetAsideOn, which must not
+// wait behind another thread's first load of nvCOMP, made under that lock
+const Api* apiLoadedHere();
 
 // Whether nvCOMP (version 5 or 6) is loaded into a, loading it the first time it is asked for, when a GPU read
 // has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.

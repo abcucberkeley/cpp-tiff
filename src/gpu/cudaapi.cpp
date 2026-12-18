@@ -325,6 +325,16 @@ bool driverOfThisProcess(){
     return sameProcess();
 }
 
+const Api* apiLoadedHere(){
+#if defined(_WIN32)
+    return apiIfLoaded();
+#else
+    // (loadedBy is stored after loaded and result, and read here by an atomic load: one that finds this process's pid
+    // finds the table complete; its driver functions are never changed after, nvCOMP's fields are, but not read here)
+    return sameProcess() ? &loaded : nullptr;
+#endif
+}
+
 const Api* apiIfLoaded(){
     std::lock_guard<std::mutex> g(loadMutex);
     return result && sameProcess() ? result : nullptr;

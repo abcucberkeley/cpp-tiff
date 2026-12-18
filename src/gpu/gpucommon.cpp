@@ -72,7 +72,7 @@ void ck(const Api* a, CUresult r, const char* what){
 }
 
 // (the process's count of set-aside slots, every context's lostCount changes with it, and of contexts and devices
-// marked "cannot tell": while both are 0, setAsideOn is one atomic read)
+// marked "cannot tell": while both are 0, setAsideOn is two atomic loads)
 static std::atomic<int> setAsideTotal{0};
 static std::atomic<int> cannotTellTotal{0};
 static std::atomic<uint64_t> setAsideSlow{0};
@@ -467,10 +467,16 @@ void markCannotTell(Ctx &c){
     // (never a context already found stale, whose mark nothing would clear: the process's count would stay raised and
     // the query's fast path off for good. One found stale meanwhile: markStale sets stale before it clears the mark, so
     // either it sees this mark and clears it or this sees stale and takes the mark back, exactly one lowering the count)
+    // (the count raised before the mark is set, and lowered again if it was set already: never below the marks, as it
+    // could be for a moment were markStale to clear the new mark before the count rose, and another context's -1 read
+    // as 0 on the fast path then)
     if(c.stale.load()) return;
-    bool was = false;
-    if(!c.cannotTell.compare_exchange_strong(was, true)) return;
     cannotTellTotal++;
+    bool was = false;
+    if(!c.cannotTell.compare_exchange_strong(was, true)){
+        cannotTellTotal--;
+        return;
+    }
     if(c.stale.load() && c.cannotTell.exchange(false)) cannotTellTotal--;
 }
 

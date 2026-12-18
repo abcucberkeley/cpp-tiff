@@ -834,7 +834,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                     placeLent(B, at, need5, 5);
                     if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                 }
-                else if(!scratch || scratch->keep || held){
+                // (a context marked "cannot tell" as keep: nothing is freed there, so buffers of the write's own would be
+                // kept for good, see the read's partBuffers)
+                else if(!scratch || scratch->keep || c.cannotTell.load() || held){
                     memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                     const CUdeviceptr q[5] = {sh.in, sh.out, sh.temp, slots[0]->work, slots[1]->work};
                     const size_t b[5] = {sh.inBytes, sh.outBytes, sh.tempBytes, slots[0]->workBytes, slots[1]->workBytes};
@@ -1098,7 +1100,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             }
             if(noPacked) packedOk = false;
             else if(scratch && (packedAt = lent.take(2, al4k(total + 16)))){}
-            else if(!scratch || scratch->keep || total + 16 <= sl.packedBytes){
+            else if(!scratch || scratch->keep || c.cannotTell.load() || total + 16 <= sl.packedBytes){
                 if(total + 16 > sl.packedBytes){
                     CUresult r = 0;
                     growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact);
@@ -1308,13 +1310,19 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }
         // (gpuCallError failing, for want of host memory: the words that the work may still run only where slots were
-        // set aside, else a plain error, so that no context is marked cannot tell for this)
+        // set aside or the error said so already, else a plain error, so that no context is marked cannot tell for this;
+        // where even those words cannot be made and the work may still run, the exception leaves the write, which
+        // gpuWriteTiff marks, see CallMark)
         catch(...){
+            const bool may = setAsideN > 0 || saysWorkMayRun(m);
             try{
-                m = setAsideN > 0 ? gpuText("could not confirm that the GPU finished this write; its work may still read the data")
-                                  : std::string("an error whose text could not be made");
+                m = may ? gpuText("could not confirm that the GPU finished this write; its work may still read the data")
+                        : std::string("an error whose text could not be made");
             }
-            catch(...){ m.clear(); }
+            catch(...){
+                if(may) throw;
+                m.clear();
+            }
         }
         const bool gpu = isGpuText(m);
         if(gpu) m.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));

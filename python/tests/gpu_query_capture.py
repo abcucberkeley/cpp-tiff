@@ -4,8 +4,8 @@
 # <dir>. A read behind a kernel that fills every SM times out, so that its work is set aside: (A) in the primary
 # context, (B) in a context of cuCtxCreate, behind that context's kernel, which holds it to the kernel's end. While it
 # runs, the main thread captures a graph with PyTorch's CUDAGraph (the global capture mode) and, inside the capture,
-# another thread in the default capture mode asks the query: the capture stays valid (its replay gives the values),
-# and in (B) the answer is 1; once the work has ended, the same again answers 0.
+# another thread in the default capture mode asks the query: the capture stays valid (its replay gives the values) and
+# the answer is 1; once the work has ended, the same again answers 0.
 import os, sys, threading, time
 import numpy as np
 import cupy
@@ -28,6 +28,10 @@ out = cupy.empty(a.shape, a.dtype)
 cpptiff.read_tiff(p, out=out)
 cupy.cuda.Device(0).synchronize()
 x = torch.ones(1 << 20, device='cuda')
+# (made, and PyTorch's kernels run once, before any spinning kernel: a process's first torch.cuda.Stream() waits for the
+# primary context's running kernels, which would hold the capture until the work set aside there had ended)
+SIDE = torch.cuda.Stream()
+_ = (x * 3) + 1
 torch.cuda.synchronize()
 sms = cupy.cuda.Device().attributes['MultiProcessorCount']
 spin = cupy.RawKernel(r'''
@@ -55,7 +59,7 @@ def capture_beside():
     th = threading.Thread(target=asker)
     th.start()
     g = torch.cuda.CUDAGraph()
-    side = torch.cuda.Stream()
+    side = SIDE
     err, z2 = '', None
     try:
         with torch.cuda.stream(side):
@@ -83,8 +87,8 @@ def replayed(g, z2):
         return f'{type(e).__name__}: {str(e)[:150]}'
 
 kept = []
-# (A) work set aside in the primary context: a read behind a kernel there times out; its work may end before the kernel
-# does (the kernel leaves room on some GPUs), so this case checks the capture only, with the query asked beside it
+# (A) work set aside in the primary context: a read behind a kernel there times out; the query beside a capture answers
+# 1 while the kernel runs, and 0 once it and the read's work have ended
 with spin_stream:
     spin((sms * 32,), (64,), (np.uint64(int(SPIN * 1e9)),))
 time.sleep(0.3)
@@ -97,13 +101,22 @@ except Exception as e:
     lost = str(e)
 del os.environ['CPPTIFF_GPU_TIMEOUT']
 kept.append(o)
+running = not spin_stream.done
 q, err, g, z2 = capture_beside()
+running = running and not spin_stream.done
 spin_stream.synchronize()
 if not err:
     err = replayed(g, z2)
-check('may still' in lost and q in (0, 1) and err == '',
-      f"(A) a timed-out read's work set aside in the primary context, the query beside a capture: {q}, the capture "
-      f"{err or 'valid, its replay right'}; the read: {lost[:70]}")
+check('may still' in lost and running and q == 1 and err == '',
+      f"(A) while a timed-out read's work set aside in the primary context runs ({'yes' if running else 'NO'}), the query beside "
+      f"a capture: {q} (1), the capture {err or 'valid, its replay right'}; the read: {lost[:70]}")
+t = time.perf_counter()
+while wr.pybind11_gpu_set_aside_on(0) == 1 and time.perf_counter() - t < 10:
+    time.sleep(0.05)
+q, err, g, z2 = capture_beside()
+if not err:
+    err = replayed(g, z2)
+check(q == 0 and err == '', f"(A) once that work has ended, the query beside a capture: {q} (0), the capture {err or 'valid, its replay right'}")
 # (B) work set aside in a context of cuCtxCreate, behind that context's kernel, which holds it until the kernel ends (the
 # GPU runs one context's work at a time): while it runs, the query beside a capture in the primary context answers 1
 # and the capture stays valid; once it has ended, 0, the capture valid

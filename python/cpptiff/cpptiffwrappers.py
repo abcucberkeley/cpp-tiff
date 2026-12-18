@@ -798,7 +798,7 @@ _lend_short = {}
 # taken again (append and pop only), so that a write that finds one takes its block without asking (see admit); a
 # refusal of that allocator on that device empties its lists (the refusal emptied its cache)
 _lend_idle = {}
-# (device: the generation (_lend_kept_gen) at which a call's work was last lost there: no lending on that GPU until a
+# (device: the generation (_lend_kept_gen) at which a call's work was last lost there: no lending on that GPU until
 # the library finds the work set aside on that device ended, in every CUDA context of the process, see _lend_check)
 _lend_lost = {}
 _lend_torch_native = []
@@ -1155,7 +1155,11 @@ def _lend_turn(device):
 def _lend_forked():
     # (a forked child has none of the parent's calls, and cannot use its CUDA: no pause of the parent's either, so that
     # _gpu_lost_work says False there; the parent's kept outs, data and blocks are no longer entered for release (the
-    # child never asks the library) and stay referenced in _kept_after_lost_work, as the parent's memory the child has)
+    # child never asks the library) and stay referenced in _kept_after_lost_work, as the parent's memory the child has;
+    # _kept_lock made anew, as another thread of the parent may have held it as it forked (the lines' locks go with
+    # _lend_turns, made anew as a GPU's line is))
+    global _kept_lock
+    _kept_lock = threading.Lock()
     _lend_turns.clear()
     _lend_lenders.clear()
     _lend_boot.clear()
@@ -2186,7 +2190,7 @@ def gpu_release_buffers():
     "its work may still write into out" or "its work may still read the data") are not freed but used again once that
     work ends; while it runs, this leaves that GPU's buffers as they are and frees those of the other GPUs. A GPU call
     that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
-    makes) stay allocated until a GPU call on that GPU gets past that work (see read_tiff). Reads and writes short of GPU memory free the library's idle
+    makes) stay allocated until the library finds that work ended (see read_tiff). Reads and writes short of GPU memory free the library's idle
     buffers themselves (when no other GPU read or write is under way on that GPU) before they work in smaller parts or fail."""
     pybind11_gpu_release_buffers()
 
@@ -2291,8 +2295,8 @@ def _read_gpu(requests, order, num_threads, stream):
     for i, ((file_name, z_range, _), out) in enumerate(zip(requests, outs)):
         ptr, typestr, shape, _, _ = arrs[i] if arrs[i] is not None else _cuda_array(out)
         reqs.append((file_name, list(z_range or []), ptr, typestr, list(shape)))
-    # (the read's GPU work may still write into the outs after an error that says so: kept until a later call on that GPU
-    # gets past that work (_lend_kept_memory), for the life of the process when an interrupt skips that,
+    # (the read's GPU work may still write into the outs after an error that says so: kept until the library finds that
+    # work ended (_lend_kept_memory, _lend_check), for the life of the process when an interrupt skips that,
     # so that no pool hands their memory on, the arrays made here for gpu=True included. Held in _in_gpu_calls from
     # before the call; the binding keeps them or not and removes the entry as it returns or raises: see _gpu_call_ended.
     # Everything that raises before the library runs is done first)
@@ -2687,7 +2691,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         y, x = (shape[-3], shape[-2]) if rgb else (shape[-2], shape[-1])
         z = shape[0] if (rgb and ndims == 4) or (not rgb and ndims == 3) else 1
     # (the write's GPU work may still read the data after an error that says so: the data given and any copy made of it
-    # here kept until a later call on that GPU gets past that work (as a read's outs), so that no pool hands their memory
+    # here kept until the library finds that work ended (as a read's outs), so that no pool hands their memory
     # on meanwhile, and the GPU memory lent to it; held as
     # a read's outs are, see _read_gpu. GPU memory is lent for the data the write takes, after the copy and its wait)
     threads = _threads(num_threads)
