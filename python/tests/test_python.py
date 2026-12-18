@@ -4284,7 +4284,15 @@ print(json.dumps(res))
     env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT')}
     child = None
     try:
-        child = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=900)
+        # (the child's code from a file, run as -c runs it: as a -c argument it is longer than a Windows command line,
+        # 32,767 characters)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, 'lend_line.py')
+            with open(script, 'w', encoding='utf-8') as f:
+                f.write(code)
+            child = subprocess.run([sys.executable, '-c', "import sys; p = sys.argv.pop(1); "
+                                    "exec(compile(open(p, encoding='utf-8').read(), p, 'exec'))", script],
+                                   env=env, capture_output=True, text=True, timeout=900)
         r = json.loads(child.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
         check(False, f"lend line: the child failed ({type(e).__name__}): {(child.stderr[-1500:] if child is not None else '')}")
