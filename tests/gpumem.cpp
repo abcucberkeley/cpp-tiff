@@ -34,12 +34,13 @@
 //   (nvCOMP's start, which would fail there for good, is not tried; also a file with the horizontal predictor and a
 //   big-endian one), a second read at once asks the driver nothing, and with the memory back, a second later, the read
 //   is nvCOMP's; N1s the same with CPPTIFF_GPU_STRICT=1 fails saying why; N1a a lending caller (a scratch, keep false)
-//   with the start's room but not its buffers' gets the sized error; N1b a lending caller with 40 MiB free gets the
-//   sized error with the give-back words once, then the host, and none while a slot is set aside in another context;
-//   N1k the same with keep true (a small call) gets the words too;
+//   with the start's room and 14 MiB (sized by its multiprocessors) but not its buffers' gets the sized error; N1b a
+//   lending caller with 40 MiB free gets the sized error with the give-back words once, then the host, and none while
+//   a slot is set aside in another context; N1k the same with keep true (a small call) gets the words too;
 //   N9 a lending caller's setup short of memory (a test hook) gets the setup's give-back words at most once a second,
 //   with keep true too, never without a scratch or beside set-aside work; N7 a batch of an LZW and a zstd file there: the LZW
-//   file on the GPU, the zstd file on the host; N8 a deflate file's first read with 8 MiB free: on the host; N10 a read
+//   file on the GPU, the zstd file on the host; N8 a deflate file's first read with 8 MiB that can be allocated left: on
+//   the host; N10 a read
 //   whose buffers and the start do not fit together where the start alone would: the CPU route naming the combined
 //   need and no short second (strict: the sized error); N11 a codec found failed to start after the guard (startlost):
 //   a read and a write on the host (strict: they fail); N12 the write's reserve gone after the guard (startgap): on the
@@ -49,12 +50,13 @@
 //   use of the compressor with next to nothing free is compressed on the host, and with the memory back by nvCOMP;
 //   N4 a deflate file's first read in a context with 48 MiB free is nvCOMP's (deflate's start has its 16 MiB: the
 //   reserve's large part is zstd's decompressor's alone); N5 a zstd write whose compressor's start fails (the reserve
-//   off, next to nothing free) says so, a zstd read in the primary context right after is right and nvCOMP's (the error
-//   nvCOMP hands its next call is tried once more), and a later write in that context is compressed on the host; N6
-//   with CPPTIFF_GPU_STRICT=1 such a write with next to nothing free fails with the sized error naming nvCOMP's start,
-//   the file not made, and with the memory back it is nvCOMP's. N2 fills to the read's own buffers (from N1's error)
-//   and 1 MiB (and 8 MiB for the driver's 2 MiB pages), so that nvCOMP's start finds no room on GPUs of about 18
-//   multiprocessors or more, where it needs more than what is left (2 MiB and 0.445 MiB a multiprocessor).
+//   off, 2 MiB that can be allocated left) says so, a zstd read in the primary context right after is right and nvCOMP's
+//   (the error nvCOMP hands its next call is tried once more), and a later write in that context is compressed on the
+//   host; N6 with CPPTIFF_GPU_STRICT=1 such a write with 2 MiB that can be allocated left fails with the sized error
+//   naming nvCOMP's start, the file not made, and with the memory back it is nvCOMP's. N2 fills to the read's own
+//   buffers (from N1's error) and 1 MiB (and 8 MiB for the driver's 2 MiB pages), so that nvCOMP's start finds no room
+//   on GPUs of about 18 multiprocessors or more, where it needs more than what is left (2 MiB and 0.445 MiB a
+//   multiprocessor).
 // host (CPPTIFF_NVCOMP=0 CPPTIFF_GPU_LZW=0 CPPTIFF_GPU_KEEP_MB=64, set by CTest): every strip decoded on the host;
 // E1, R1 to R4, P1, I1, B1, W1 to W3 and W6.
 // Every call's data is compared; a call short of memory may be slow, never wrong. CPPTIFF_GPU_TIMEOUT is 20 here.
@@ -265,6 +267,32 @@ int main(int argc, char** argv){
         std::vector<CUdeviceptr> b = fillTo(0);
         if(!b.empty()){ ck(A->cuMemFree(b.back()), "cuMemFree"); b.pop_back(); }
         return b;
+    };
+    // (allocations that leave keep bytes that can still be allocated, measured rather than read off the free figure the
+    // driver reports, of which some GPUs cannot hand out the last few MiB (an A100 up to about 4 MiB): all of it taken
+    // in blocks down to 1 MiB, then the last blocks given back until keep is, and 1 MiB blocks taken again past it)
+    auto fillLeaving = [&](uint64_t keep){
+        std::vector<std::pair<CUdeviceptr, uint64_t>> bs;
+        for(uint64_t step = GiB; step >= MiB; ){
+            CUdeviceptr p = 0;
+            if(freeNow() < step || A->cuMemAlloc(&p, step)){ step /= 2; continue; }
+            bs.push_back({p, step});
+        }
+        uint64_t back = 0;
+        while(back < keep && !bs.empty()){
+            ck(A->cuMemFree(bs.back().first), "cuMemFree");
+            back += bs.back().second;
+            bs.pop_back();
+        }
+        while(back >= keep + MiB){
+            CUdeviceptr p = 0;
+            if(A->cuMemAlloc(&p, MiB)) break;
+            bs.push_back({p, MiB});
+            back -= MiB;
+        }
+        std::vector<CUdeviceptr> blocks;
+        for(const auto &b : bs) blocks.push_back(b.first);
+        return blocks;
     };
     auto unfill = [&](std::vector<CUdeviceptr> &blocks){
         for(CUdeviceptr p : blocks) A->cuMemFree(p);
@@ -1154,7 +1182,10 @@ int main(int argc, char** argv){
                 CUcontext cx = nullptr;
                 ck(create(&cx, 0, dev), "cuCtxCreate");
                 const CUdeviceptr o = alloc(bytes);
-                std::vector<CUdeviceptr> blocks = fillTo(70*MiB);
+                // (nvCOMP's start, 16 MiB and 0.5 MiB a multiprocessor, as N10 sizes it, and 14 MiB: 70 MiB on a TITAN V)
+                int smsA = 1;
+                A->cuDeviceGetAttribute(&smsA, 16 /* multiprocessors */, dev);
+                std::vector<CUdeviceptr> blocks = fillTo(16*MiB + (uint64_t)smsA*MiB/2 + 14*MiB);
                 const uint64_t f = freeNow();
                 GpuTiffScratch sc;
                 err.clear();
@@ -1707,7 +1738,7 @@ int main(int argc, char** argv){
                 strictAs(nullptr);
                 const uint8_t r0 = read(pV, o, ZV);
                 gpuReleaseTiffBuffers();
-                std::vector<CUdeviceptr> blocks = fillTo(8*MiB);
+                std::vector<CUdeviceptr> blocks = fillLeaving(8*MiB);
                 const uint64_t f = freeNow();
                 const uint8_t r1 = read(pD, o, ZV);
                 const std::string e1 = err, l1 = line;
@@ -1732,14 +1763,10 @@ int main(int argc, char** argv){
                     return r;
                 };
                 setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0", 1);
-                // (at most 4 MiB left, whatever the size of the last block fillAll gave back: the compressor's start, 2
-                // MiB, failed with up to 5.9 MiB counted free)
-                std::vector<CUdeviceptr> blocks = fillAll();
-                for(int i = 0; i < 64 && freeNow() > 4*MiB; i++){
-                    CUdeviceptr p = 0;
-                    if(A->cuMemAlloc(&p, MiB)) break;
-                    blocks.push_back(p);
-                }
+                // (2 MiB left that can be allocated, room for the write's own buffers and not for the compressor's start;
+                // the free figure the driver reports is more by what it cannot hand out: about 0.3-2.3 MiB on a TITAN V
+                // and up to 4 MiB on an A100)
+                std::vector<CUdeviceptr> blocks = fillLeaving(2*MiB);
                 const uint64_t f = freeNow();
                 const uint8_t r1 = writeV();
                 const std::string e1 = err;
@@ -1776,12 +1803,8 @@ int main(int argc, char** argv){
                     line = lastLine();
                     return r;
                 };
-                std::vector<CUdeviceptr> blocks = fillAll();
-                for(int i = 0; i < 64 && freeNow() > 4*MiB; i++){
-                    CUdeviceptr p = 0;
-                    if(A->cuMemAlloc(&p, MiB)) break;
-                    blocks.push_back(p);
-                }
+                // (2 MiB left that can be allocated, as in N5)
+                std::vector<CUdeviceptr> blocks = fillLeaving(2*MiB);
                 const uint64_t f = freeNow();
                 const uint8_t r1 = writeV();
                 const std::string e1 = err;

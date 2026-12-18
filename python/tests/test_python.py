@@ -2645,12 +2645,16 @@ def gout(g, shape):
 def host(o):
     return cupy.asnumpy(o) if isinstance(o, cupy.ndarray) else o.cpu().numpy()
 def raw_fill(leave):
+    # (a block the driver refuses though its free figure has room, as the last few MiB of an A100: the next size down)
     blocks, step = [], 1 << 30
     while step >= 2 * MiB:
         if free() < leave + step:
             step //= 2
             continue
-        blocks.append(cupy.cuda.runtime.malloc(step))
+        try:
+            blocks.append(cupy.cuda.runtime.malloc(step))
+        except cupy.cuda.runtime.CUDARuntimeError:
+            step //= 2
     return blocks
 def raw_free(blocks):
     for b in blocks:
