@@ -810,6 +810,56 @@ int main(){
               "freeOrKeep with host memory run out at the second move: " + std::to_string(twice) + " buffers in two lists, " +
               std::to_string(listed) + " entries in all (4)" + (threw ? "" : " (NOTHING THROWN)"));
         c.callsInFlight = 0;
+        // (the branch that frees, no other call under way: the context's lists moved into the call's, where host memory
+        // runs out at the second move; the first list moved whole and cleared, the second not moved: 1.9.1's two inserts
+        // then two clears left the context's GPU buffers in both lists)
+        {
+            Ctx f;
+            f.laterDev = {0xC100, 0xC200};
+            f.laterHost.assign(1, 0xD100);
+            std::vector<uint64_t> fdev, fhost{0xD200};
+            fdev.reserve(16);
+            fhost.shrink_to_fit();
+            bool threwF = false;
+            failIn = 0;
+            try{ freeOrKeep(&t, f, fdev, fhost, false); } catch(const std::bad_alloc&){ threwF = true; }
+            failIn = -1;
+            const int twiceF = inBoth(fdev, f.laterDev) + inBoth(fhost, f.laterHost);
+            const size_t listedF = fdev.size() + f.laterDev.size() + fhost.size() + f.laterHost.size();
+            check(threwF && f.laterDev.empty() && twiceF == 0 && listedF == 4,
+                  "freeOrKeep's freeing branch with host memory run out at the second move: the context's GPU list " +
+                  std::string(f.laterDev.empty() ? "empty" : "NOT EMPTY") + ", " + std::to_string(twiceF) + " buffers in two lists, " +
+                  std::to_string(listedF) + " entries in all (4)" + (threwF ? "" : " (NOTHING THROWN)"));
+        }
+        // (the branch taken when the context's lock is held by another thread: the call's buffers kept in the context
+        // once it has the lock, where host memory runs out at the second move)
+        {
+            Ctx h;
+            h.laterDev.reserve(16);
+            h.laterHost.assign(1, 0xF100);
+            h.laterHost.shrink_to_fit();
+            std::vector<uint64_t> hdev{0xE100, 0xE200}, hhost{0xF200};
+            std::atomic<int> phase{0};
+            std::thread holder([&](){
+                std::lock_guard<std::mutex> lk(h.m);
+                phase = 1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            });
+            while(phase.load() != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            bool threwH = false;
+            failIn = 0;
+            try{ freeOrKeep(&t, h, hdev, hhost, false); } catch(const std::bad_alloc&){ threwH = true; }
+            failIn = -1;
+            holder.join();
+            const int twiceH = inBoth(hdev, h.laterDev) + inBoth(hhost, h.laterHost);
+            const size_t listedH = hdev.size() + h.laterDev.size() + hhost.size() + h.laterHost.size();
+            // (the call's GPU list moved into the context's: only this branch does that, so that a main thread held up
+            // past the holder's 300 ms, which then takes the freeing branch, fails here rather than passing unchecked)
+            check(threwH && twiceH == 0 && listedH == 4 && h.laterDev.size() == 2,
+                  "freeOrKeep with the context's lock held elsewhere and host memory run out at the second move: " +
+                  std::to_string(twiceH) + " buffers in two lists, " + std::to_string(listedH) + " entries in all (4), " +
+                  std::to_string(h.laterDev.size()) + " in the context's GPU list (2)" + (threwH ? "" : " (NOTHING THROWN)"));
+        }
     }
     // The parts' limits (readPartLimit, writePartLimit) against 1.9.1's expressions, typed out here, over a grid of
     // multiprocessors, unit or strip sizes and free memory (0: none known)
