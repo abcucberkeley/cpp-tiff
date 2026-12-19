@@ -1430,6 +1430,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // in c (zstd's or deflate's decompressor) is decoded on the host, libtiff undoing its predictor and byte order, and
         // the units from part pi on are planned again as a read decoding on the host plans them; parts queued already stay
         bool hostStart = false;
+        // (the part, by its place and its end, that was tried again as it was planned after a later shortfall: see again;
+        // opened again where the part is planned anew, at the host route and at the call's turn, as the write's)
+        size_t againPart = ~(size_t)0, againEnd = 0;
         auto toHostDecode = [&](size_t pi){
             const bool zstd = c.nvZstd.load() != NvStarted, deflate = c.nvDeflate.load() != NvStarted;
             for(size_t i = parts[pi].begin; i < units.size(); i++){
@@ -1446,6 +1449,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             stagingLimit = soloStagingMax = std::min<uint64_t>(partMax, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
             cutFrom(pi, ~(uint64_t)0);
+            againPart = ~(size_t)0;
             tightCap = 0;
             hostStart = true;
         };
@@ -1502,9 +1506,17 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     dropDevice(*slots[1 - one], laterDev);
                     dropMine(1 - one);
                 }
+                // (past the retry of the read's first shortfall, which stays as it was, the part as it is planned
+                // tried again once, not each time: a part the driver refuses although it reports the memory free was
+                // tried again as it was each time another call had come and gone between its reservation and here,
+                // without limit; once tried again, the part is cut, below. As the write's ladder, and cpp-zarr's)
                 if(!freedIdle || dropped){
                     room();
-                    if(freedIdle && (!freeB || need <= freeB)) return;
+                    if(freedIdle && (!freeB || need <= freeB) && !(againPart == pi && againEnd == parts[pi].end)){
+                        againPart = pi;
+                        againEnd = parts[pi].end;
+                        return;
+                    }
                 }
             }
             if(!freeB) freeB = askFreeMemory(a, c);
@@ -1544,6 +1556,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     // (its turn: room is about to be made, so the units from this part on are planned at the read's
                     // planned limits again, and cut again only if what is freed is still too little)
                     cutFrom(pi, ~(uint64_t)0);
+                    againPart = ~(size_t)0;
                     return;
                 }
             }

@@ -252,6 +252,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
     // time it made room; waited: it has waited for the other calls; hostForMemory: its zstd strips went to the host's
     // compressor for want of GPU memory for nvCOMP's. fc: its count of the free memory (see FreeCount).
     bool exact = false, tight = false, noMemory = false, freedIdle = false, waited = false, hostForMemory = false;
+    // (the plan in hand was tried again as it is after a later shortfall: see the reservation's ladder)
+    bool triedAgain = false;
     uint64_t partCap = 0;
     FreeCount fc;
     // GPU memory lent to the write (scratch, see GpuTiffScratch): the places in it of the buffers its parts share with
@@ -912,9 +914,17 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                         for(int i = 0; i < 7; i++) dropped = dropped || mine.p[i];
                         dropMine();
                     }
+                    // (past the retry of the write's first shortfall, which stays as it was, the plan in hand tried
+                    // again as it is once, not each time: the driver can refuse a buffer although
+                    // it reports the memory free, as where the buffers add up to what is free and its own pages do not.
+                    // A write lent memory that got no block then let its own half-made buffers go, found the memory
+                    // free and tried the same plan again without end, with no wait a time limit could end, and, holding
+                    // its turn, kept the context's other calls at the gate until theirs; any write tried it again each
+                    // time another call had come and gone between its reservation and here. Once tried again, the
+                    // plan is cut, below)
                     if(!freedIdle || dropped){
                         room();
-                        if(freedIdle && (!freeB || need <= freeB)) continue;
+                        if(freedIdle && (!freeB || need <= freeB) && !triedAgain){ triedAgain = true; continue; }
                     }
                 }
                 if(!freeB) freeB = askFreeMemory(a, c);
@@ -929,6 +939,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 cap = std::max<uint64_t>(cap, minPart);
                 if(!startOnly && maxN > 1 && maxBytes > minPart && cap < maxBytes){
                     partCap = cap;
+                    triedAgain = false;
                     plan(freeUsed);
                     sizeShared();
                     continue;
@@ -938,6 +949,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // unless CPPTIFF_GPU_STRICT says that such a write fails)
                 if(how == OnGpu && !strict){
                     toHost(need, freeB);
+                    triedAgain = false;
                     continue;
                 }
                 if(!waited && (!freedIdle || othersUnderWay(c))){
@@ -953,6 +965,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                     if(turn.wait(c, timeout)){
                         // (its turn: room is about to be made, so the parts are planned at their planned size again)
                         partCap = 0;
+                        triedAgain = false;
                         plan(freeUsed);
                         sizeShared();
                         continue;

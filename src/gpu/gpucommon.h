@@ -456,6 +456,11 @@ private:
     void lower();
 };
 
+// For tests, in reserveDevice: CPPTIFF_GPU_TEST_FAIL=devalloc:<i> refuses buffer i of every reservation (99: every
+// buffer) as the driver does a device with no memory, although it reports the memory free, and says each refusal on
+// stderr; busythen:0 has each reservation that makes room while the call is tight (it lets its too small buffers go
+// and makes room: reserveDevice's own makeRoom) find another call under way (nothing freed), which is gone when the
+// call's ladder makes room itself; it does nothing to other reservations. With them a call's ladder is walked to its end (tests/gpulendtest.cpp, L10).
 // For tests (CPPTIFF_GPU_TEST_FAIL=turndelay:0): a call that holds its turn sleeps 0.3 s where a reservation of its has
 // just failed, before it tries again, so that a call at the gate would pass it then if the gate were down (2.5a)
 void turnDelay(const RoomTurn &turn);

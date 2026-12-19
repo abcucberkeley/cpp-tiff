@@ -22,6 +22,11 @@
 //   L8 a lent read that times out (CPPTIFF_GPU_TIMEOUT 1 us, behind a kernel that holds every multiprocessor): its error
 //      says its work may still write into out; gpuReleaseTiffBuffers() then leaves the block readable and writable; once
 //      the work has ended, reads work again with the same block
+//   L10 calls whose reservations the driver refuses although it reports the memory free (test hooks) end, after few
+//      tries: a zstd write refused nvCOMP's temporary memory compresses on the host; a write or a read refused every
+//      buffer fails with the error for want of GPU memory; with no block and with no scratch, and with another call
+//      found under way at each reservation (a write with no block tried its plan again without end); without nvCOMP
+//      only the cases of every buffer refused
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -226,7 +231,7 @@ Line lastLine(){
             if(r != std::string::npos) std::sscanf(ln.c_str() + r, " parts; %*f MB stored as is, %lf MB for nvCOMP", &x.nvMB);
             L = x;
         }
-        else if(!ln.empty()) std::printf("stderr: %s\n", ln.c_str());
+        else if(!ln.empty() && ln.rfind("cpptiff test hook", 0) != 0) std::printf("stderr: %s\n", ln.c_str());
     }
     return L;
 }
@@ -1017,6 +1022,105 @@ int main(int argc, char** argv){
               "; a batch of 8 files lent " + mib(n) + ": " + (batchOk ? "right, no allocation" : "WRONG (" + std::to_string(rose) + " allocation control calls)") +
               "; a big-endian file lent: " + (beOk ? "right" : "WRONG: " + err));
         A->cuMemFree(bb);
+    }
+
+    // L10: calls whose reservations the driver refuses although it reports the memory free end, and after few tries
+    // (CPPTIFF_GPU_TEST_FAIL=devalloc:<i>: buffer i of every reservation refused, 99: every buffer; busythen:0: each
+    // reservation that makes room finds another call under way, which is gone when the ladder makes room itself). A
+    // zstd write refused its third buffer, nvCOMP's temporary memory, compresses on the host and its file is right; a
+    // write or a read refused every buffer fails with the library's error for want of GPU memory. Each with no block
+    // (lent memory, none given) and with no scratch; the write refused its third buffer and the read also with
+    // busythen:0. (A write with no block tried its plan again without end; so did any write, and any read, whose
+    // reservations found another call under way each time.) Without nvCOMP the cases of the third buffer, nvCOMP's
+    // temporary memory, are skipped (noted); those of every buffer refused run wherever there is a GPU.
+    {
+        struct Case { const char* what; bool write, block; const char* hooks; bool ends; };
+        const Case cs[8] = {{"a write with no block, its third buffer refused", true, true, "devalloc:2", true},
+                            {"a write with no scratch, its third buffer refused", true, false, "devalloc:2", true},
+                            {"a write with no block, every buffer refused", true, true, "devalloc:99", false},
+                            {"a read with no block, every buffer refused", false, true, "devalloc:99", false},
+                            {"a write with no scratch, its third buffer refused, another call each time", true, false, "devalloc:2,busythen:0", true},
+                            {"a write with no block, its third buffer refused, another call each time", true, true, "devalloc:2,busythen:0", true},
+                            {"a read with no scratch, every buffer refused, another call each time", false, false, "devalloc:99,busythen:0", false},
+                            {"a read with no block, every buffer refused, another call each time", false, true, "devalloc:99,busythen:0", false}};
+        // (the refusals said on stderr since the last count)
+        static long hookAt = 0;
+        auto refusals = [&](){
+            std::fflush(stderr);
+            int n = 0;
+            if(FILE* f = std::fopen(errPath.c_str(), "r")){
+                std::fseek(f, hookAt, SEEK_SET);
+                char buf[512];
+                while(std::fgets(buf, sizeof buf, f)) n += std::strstr(buf, "cpptiff test hook devalloc") != nullptr;
+                hookAt = std::ftell(f);
+                std::fclose(f);
+            }
+            return n;
+        };
+        gpuReleaseTiffBuffers();
+        lastLine();
+        refusals();
+        std::string said;
+        bool all = true;
+        const int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::string skipped;
+        int ran = 0;
+        for(const int ci : order){
+            const Case &q = cs[ci];
+            if(q.ends && !zstdOnGpu){
+                skipped += std::string(skipped.empty() ? "" : "; ") + q.what;
+                continue;
+            }
+            ran++;
+            uint8_t r = 1;
+            std::string e;
+            std::atomic<int> done{0};
+            if(!q.write) blank(out1, bytes);
+            setenv("CPPTIFF_GPU_TEST_FAIL", q.hooks, 1);
+            // (on a thread of its own, given 30 s: a call that does not return fails the check and ends the test)
+            std::thread t([&]{
+                GpuTiffScratch s = scratchOf(0, 0, false);
+                if(q.write){
+                    std::remove(pW.c_str());
+                    r = gpuWriteTiff(pW.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, e, q.block ? &s : nullptr);
+                }
+                else r = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 8, e, q.block ? &s : nullptr);
+                done = 1;
+            });
+            for(int i = 0; i < 3000 && !done.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if(!done.load()){
+                check(false, std::string("L10 ") + q.what + ": the call did not return within 30 s (" + std::to_string(refusals()) +
+                      " buffers refused by then)" + (said.empty() ? "" : "; before it: " + said));
+                std::printf("%d of %d GPU lending checks passed\n", total - failures, total);
+                std::fflush(stdout);
+                std::_Exit(1);
+            }
+            t.join();
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            line = lastLine();
+            const int n = refusals();
+            bool ok;
+            std::string how;
+            if(q.ends){
+                const bool host = has(line.text, "zstd on the host"), back = !r && readsBack(pW, false);
+                ok = !r && host && back;
+                how = r ? "failed: " + e.substr(0, 120) : std::string(host ? "on the host" : "not on the host") + (back ? ", the file right" : ", the file wrong");
+            }
+            else{
+                ok = r && has(e, "Not enough GPU memory") && !has(e, "may still");
+                how = !r ? "did not fail" : "\"" + e.substr(e.find("Not enough") == std::string::npos ? 0 : e.find("Not enough"), 60) + "...\"";
+            }
+            ok = ok && n >= 1 && n <= 40;
+            all = all && ok;
+            said += std::string(said.empty() ? "" : "; ") + q.what + ": " + how + ", " + std::to_string(n) + " buffers refused" + (ok ? "" : " (WRONG)");
+            gpuReleaseTiffBuffers();
+        }
+        // (and the library reads and writes as before after them)
+        const bool after = !read(pZ, out1, bytes, nullptr) && right(out1, data.data(), bytes) && !write(wks[0], nullptr) && readsBack(pW, false);
+        gpuReleaseTiffBuffers();
+        check(all && after && ran == (zstdOnGpu ? 8 : 4), "L10 calls whose reservations the driver refuses end (" + std::to_string(ran) + " of 8 cases): " + said +
+              (after ? "; a read and a write after them right" : "; A CALL AFTER THEM FAILED: " + err));
+        if(!skipped.empty()) note("L10 skipped, zstd strips not being compressed on the GPU here: " + skipped);
     }
 
     // X7: a lent read in a child made by fork() after the parent used CUDA

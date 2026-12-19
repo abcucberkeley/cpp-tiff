@@ -827,6 +827,9 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
                 *w[i].have = 0;
             }
             freedIdle = makeRoom(a, c, dev, host);
+            // (for tests, CPPTIFF_GPU_TEST_FAIL=busythen:0: as if another call had been under way here, so that nothing
+            // was freed, and gone by the time the call's ladder makes room itself)
+            if(testHook("busythen", 0)) freedIdle = false;
             fc.known = false;
         }
         exact = true;
@@ -856,7 +859,11 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
         // in dev made first, so that a want of host memory there cannot lose the new one)
         if(*w[i].p) roomFor(dev, 1);
         CUdeviceptr q = 0;
-        const CUresult r = a->cuMemAlloc(&q, bytes);
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=devalloc:<i>: the driver refuses buffer i of every reservation (99: every
+        // buffer), although it reports the memory free; each refusal said on stderr, for the tests to count)
+        const bool refuse = testHook("devalloc", i) || testHook("devalloc", 99);
+        if(refuse) std::fprintf(stderr, "cpptiff test hook devalloc: a reservation's buffer refused\n");
+        const CUresult r = refuse ? 2 : a->cuMemAlloc(&q, bytes);
         if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
             fc.known = false;
             throw NoGpuMemory(bytes, 0);
