@@ -305,9 +305,14 @@ void giveSlot(Ctx &c, Slot &s){
     s.busy = false;
 }
 
-WriteSlot& takeWriteSlot(Ctx &c){
+WriteSlot& takeWriteSlot(Ctx &c, const bool mostPinned){
     std::lock_guard<std::mutex> g(c.m);
-    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){ s->busy = true; return *s; }
+    WriteSlot* best = nullptr;
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){
+        if(!mostPinned){ s->busy = true; return *s; }
+        if(!best || s->hostBytes > best->hostBytes) best = s.get();
+    }
+    if(best){ best->busy = true; return *best; }
     c.writeSlots.emplace_back(new WriteSlot());
     c.writeSlots.back()->busy = true;
     return *c.writeSlots.back();

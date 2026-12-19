@@ -608,8 +608,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         };
         timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
-        slots[0] = &takeWriteSlot(c);
-        slots[1] = &takeWriteSlot(c);
+        // (a write lent memory that got no block takes the free slots with the most pinned staging: see takeWriteSlot)
+        const bool noBlock = scratch && !scratch->keep && !lent.has();
+        slots[0] = &takeWriteSlot(c, noBlock);
+        slots[1] = &takeWriteSlot(c, noBlock);
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const WriteSlot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->sharedDone;

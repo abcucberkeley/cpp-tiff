@@ -296,9 +296,15 @@ void releaseBuffers(const Api* a);
 extern const char* const lostWorkText;
 
 // A slot of the context, free until given back or set aside (under c.m): never one set aside or dead
+// takeWriteSlot's mostPinned (false: the first free slot, as before): the free slot whose pinned staging is biggest (the
+// first of those). For a write lent GPU memory that got no block (gpuwritetiff.cpp): with lending a write's route goes
+// with its block, not with its slots, so such a write, which compresses on the host when the device is short, was
+// handed the slots that a write which compressed on the GPU had just given back, whose pinned staging holds only that
+// write's packed strips, and made its pinned staging and its compression buffers anew (40 MiB pinned and 32 MiB of host
+// memory for a 32 MiB write) while the slots it had used before lay free
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
-WriteSlot& takeWriteSlot(Ctx &c);
+WriteSlot& takeWriteSlot(Ctx &c, bool mostPinned = false);
 void giveWriteSlot(Ctx &c, WriteSlot &s);
 
 // Sets a slot aside whose GPU work, on its stream (a write slot's also on alsoOn, the other slot's stream, whose work

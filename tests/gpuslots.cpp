@@ -115,6 +115,37 @@ int main(){
         Slot &again = takeSlot(c);
         check(&again == &sl && sl.compBytes == (size_t)1 << 20, "it is taken again, its buffers kept");
     }
+    // (B3) A write lent GPU memory that got no block takes the free slot with the most pinned staging (takeWriteSlot's
+    // mostPinned): the slots it compressed on the host with before, not the ones a write that compressed on the GPU has
+    // just given back; any other write takes the first free slot, as before
+    {
+        Ctx c;
+        for(int i = 0; i < 4; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot* w[4] = {c.writeSlots[0].get(), c.writeSlots[1].get(), c.writeSlots[2].get(), c.writeSlots[3].get()};
+        check(&takeWriteSlot(c, true) == w[0] && &takeWriteSlot(c, true) == w[1], "with no pinned staging anywhere, a write with no block takes the first free slots");
+        giveWriteSlot(c, *w[0]);
+        giveWriteSlot(c, *w[1]);
+        w[0]->hostBytes = (size_t)12 << 20;   // (a slot that served the GPU route: its packed strips)
+        w[1]->hostBytes = (size_t)20 << 20;
+        w[1]->busy = true;                    // (in use by another write)
+        w[2]->hostBytes = (size_t)20 << 20;
+        w[3]->hostBytes = (size_t)20 << 20;
+        WriteSlot &a = takeWriteSlot(c, true);
+        WriteSlot &b = takeWriteSlot(c, true);
+        check(&a == w[2] && &b == w[3], "a write with no block takes the free slots with the most pinned staging, the first of equals first");
+        WriteSlot &d = takeWriteSlot(c, true);
+        check(&d == w[0], "and the slot with less when no other is free");
+        WriteSlot &e = takeWriteSlot(c, true);
+        check(&e != w[0] && &e != w[1] && &e != w[2] && &e != w[3] && c.writeSlots.size() == 5 && e.busy, "and a new slot when none is free");
+        for(auto &s : c.writeSlots) s->busy = false;
+        w[3]->hostBytes = (size_t)64 << 20;
+        w[3]->lost = true;                    // (set aside: never taken)
+        w[2]->dead = true;
+        check(&takeWriteSlot(c, true) == w[1], "a slot set aside or dead is not taken for its pinned staging");
+        for(auto &s : c.writeSlots) s->busy = false;
+        check(&takeWriteSlot(c) == w[0] && &takeWriteSlot(c, false) == w[1], "any other write takes the first free slot, as before");
+        w[3]->lost = false;
+    }
     {
         Ctx stale;
         stale.stale = true;
