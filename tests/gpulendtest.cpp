@@ -27,6 +27,12 @@
 //      buffer fails with the error for want of GPU memory; with no block and with no scratch, and with another call
 //      found under way at each reservation (a write with no block tried its plan again without end); without nvCOMP
 //      only the cases of every buffer refused
+//   L11 a zstd write with no block made while a read is under way keeps the buffers it makes in its slots: the next
+//      write like it allocates nothing and compresses on the GPU with them; once the read has ended they are free again,
+//      and a write like them that ends alone leaves the free memory as it was
+//   L12 one zstd write with no block at a time over 25 levels of free memory around what its GPU route needs: on the
+//      GPU with its parts as planned (its buffers in its slots) or halved (buffers of its own), never smaller, 8 MiB of
+//      the device left beside them, else on the host at once; every file right, nothing kept after
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -50,6 +56,7 @@
 //   X7 a lent read in a child made by fork() after the parent used CUDA: the error a read without a block has there,
 //      needed 0
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -1122,6 +1129,117 @@ int main(int argc, char** argv){
               (after ? "; a read and a write after them right" : "; A CALL AFTER THEM FAILED: " + err));
         if(!skipped.empty()) note("L10 skipped, zstd strips not being compressed on the GPU here: " + skipped);
     }
+
+    // L11: a write with no block made while another GPU call is under way (a read on a stream behind a kernel of one
+    // thread that runs 5 s, the GPU otherwise free) keeps the buffers it makes in its slots; the next write like it
+    // compresses on the GPU with them and allocates nothing; once the read has ended, what they held is free again, and
+    // a write like them that then ends alone leaves the free memory as it was
+    if(zstdOnGpu){
+        static const char* ptx = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, ptx, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+        ck(A->cuModuleGetFunction(&spin, mod, "spin"), "cuModuleGetFunction");
+        CUstream slow = nullptr;
+        ck(A->cuStreamCreate(&slow, 1), "cuStreamCreate");
+        gpuReleaseTiffBuffers();
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        write(wks[0], &s);
+        unsigned long long ns = 5000000000ull;
+        void* args[] = {&ns};
+        ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, slow, args, nullptr), "cuLaunchKernel");
+        std::string rerr;
+        uint8_t rr = 1;
+        std::thread other([&]{ rr = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, (void*)slow, 8, rerr, nullptr); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        const uint64_t fA = freeNow();
+        s = scratchOf(0, 0, false);
+        const uint8_t r1 = write(wks[0], &s);
+        const bool gpu1 = has(line.text, "zstd on the GPU");
+        const uint64_t fB = freeNow();
+        const Counts c0 = snap();
+        s = scratchOf(0, 0, false);
+        const uint8_t r2 = write(wks[0], &s);
+        const uint64_t rose = risen(snap(), c0, allocKeys), fC = freeNow();
+        const bool gpu2 = has(line.text, "zstd on the GPU"), back = readsBack(pW, false);
+        const double own2 = line.own, slots2 = line.slots;
+        other.join();
+        lastLine();
+        const uint64_t fE = freeNow();
+        s = scratchOf(0, 0, false);
+        const uint8_t r3 = write(wks[0], &s);
+        const uint64_t fD = freeNow();
+        check(!r1 && !r2 && !r3 && !rr && gpu1 && gpu2 && back && fB + 8*MiB < fA && near(fB, fC) && rose == 0 && own2 == 0 && slots2 > 0 &&
+              fE > fB + 8*MiB && near(fD, fE),
+              "L11 a zstd write with no block beside a read under way: free " + mib(fA) + " before, " + mib(fB) + " after it (its buffers kept in "
+              "its slots); the next one: " + std::to_string(rose) + " allocation control calls, its own " + std::to_string((long long)own2) + " MiB, its slots "
+              "hold " + std::to_string((long long)slots2) + " MiB, free " + mib(fC) + "; the read ended: free " + mib(fE) + "; a write alone after: " + mib(fD) +
+              (r1 || r2 || r3 ? ": " + err : "") + (rr ? ": the read: " + rerr : ""));
+        (void)mod;
+    }
+    else note("L11 skipped: zstd strips are not compressed on the GPU here");
+
+    // L12: one zstd write with no block at a time (its parts' limit 16 MiB), the device's free memory stepped down in
+    // 4 MiB steps from 16 MiB above what its GPU route needs to 80 MiB below: every file is right and nothing is kept
+    // after any of them; a write compressed on the GPU has its parts as planned, its buffers then in its slots, or
+    // halved, its buffers then its own, and never smaller; it leaves 8 MiB of the device free beside them; and where
+    // that does not fit it compresses on the host at once
+    if(zstdOnGpu){
+        auto partsOf = [&](){
+            const size_t at = line.text.find(" parts");
+            size_t b = at;
+            while(b != std::string::npos && b > 0 && std::isdigit((unsigned char)line.text[b - 1])) b--;
+            return at == std::string::npos || b == at ? 0 : std::atoi(line.text.substr(b, at - b).c_str());
+        };
+        setenv("CPPTIFF_GPU_WRITE_PART_MB", "16", 1);
+        gpuReleaseTiffBuffers();
+        std::vector<CUdeviceptr> fill = fillTo(64*MiB);
+        GpuTiffScratch s = scratchOf(0, 0, false);
+        const uint8_t r1 = write(wks[0], &s);
+        const bool host1 = has(line.text, "zstd on the host");
+        const int parts1 = partsOf();
+        const double need = line.needed;
+        unfill(fill);
+        gpuReleaseTiffBuffers();
+        int seats = 0, halved = 0, hosts = 0, bad = 0, n12 = 0;
+        std::string first, said;
+        if(!r1 && host1 && need > 120){
+            for(int d = 16; d >= -80; d -= 4){
+                fill = fillTo((uint64_t)(need + d)*MiB);
+                const uint64_t f0 = freeNow();
+                s = scratchOf(0, 0, false);
+                const uint8_t r = write(wks[0], &s);
+                const bool gpu = has(line.text, "zstd on the GPU"), host = has(line.text, "zstd on the host"), back = !r && readsBack(pW, false);
+                const int parts = partsOf();
+                const double own = line.own, slots = line.slots;
+                const uint64_t f1 = freeNow();
+                gpuReleaseTiffBuffers();
+                unfill(fill);
+                n12++;
+                const bool seat = gpu && parts == parts1 && slots > 100 && own == 0;
+                const bool half = gpu && parts == 2*parts1 && own > 100 && slots == 0;
+                const bool onHost = host && parts == parts1;
+                // (what the write made beside the 8 MiB it leaves: the figures are whole MiB, so 2 MiB of leeway)
+                const bool spare = !gpu || (double)f0/MiB - (seat ? slots : own) >= 6;
+                const bool ok = back && near(f0, f1) && (seat || half || onHost) && spare;
+                seats += seat; halved += half; hosts += onHost;
+                const std::string one = mib(f0) + " free: " + (r ? "failed: " + err.substr(0, 80) : std::string(gpu ? "GPU" : host ? "host" : "?") + ", " +
+                                        std::to_string(parts) + " parts, its own " + std::to_string((long long)own) + ", its slots " +
+                                        std::to_string((long long)slots) + (back ? "" : ", THE FILE WRONG") + (near(f0, f1) ? "" : ", " + mib(f1) + " free after"));
+                if(!ok){ bad++; if(first.empty()) first = one; }
+                if(d == 16 || d == -80 || (seat && seats == 1) || (half && halved == 1) || (onHost && hosts == 1)) said += (said.empty() ? "" : "; ") + one;
+            }
+        }
+        setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
+        check(!r1 && host1 && parts1 > 1 && n12 == 25 && !bad && seats >= 1 && hosts >= 1,
+              "L12 a zstd write with no block whose " + std::to_string(parts1) + " parts need " + std::to_string((long long)need) + " MiB, at " +
+              std::to_string(n12) + " levels of free memory: " + std::to_string(seats) + " on the GPU with its buffers in its slots, " + std::to_string(halved) +
+              " on the GPU in twice the parts with buffers of its own, " + std::to_string(hosts) + " on the host, " + std::to_string(bad) +
+              " otherwise" + (first.empty() ? "" : " (the first: " + first + ")") + "; " + said + (r1 ? ": " + err : ""));
+    }
+    else note("L12 skipped: zstd strips are not compressed on the GPU here");
 
     // X7: a lent read in a child made by fork() after the parent used CUDA
     {

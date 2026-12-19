@@ -72,6 +72,13 @@ struct WriteSlot {
     CUevent done = nullptr;          // recorded after the part's GPU work (and its copy back)
     CUevent sharedDone = nullptr;    // recorded once the part is done with the buffers a write's parts share (see gpuwritetiff.cpp)
     CUstream stream = nullptr;
+    // (its GPU buffers are the ones a write lent GPU memory that got no block made there: set by such a write, before
+    // it makes them, where both its slots hold no GPU buffers or only buffers left so, the context is not marked "cannot
+    // tell" and its parts are not cut below writeSeatParts; it stays until the slot's buffers are let go (dropDevice,
+    // gpuReleaseTiffBuffers), also when a write of another kind takes the slot and grows them. They serve the writes
+    // like it that come before a call ends alone, and go then, with the buffers kept for later (freeOrKeep); set by the
+    // write that holds the slot, read under the context's lock once it is given back)
+    bool lentOwn = false;
     ~WriteSlot(){ std::free(enc); }
 };
 
@@ -296,15 +303,41 @@ void releaseBuffers(const Api* a);
 extern const char* const lostWorkText;
 
 // A slot of the context, free until given back or set aside (under c.m): never one set aside or dead
-// takeWriteSlot's mostPinned (false: the first free slot, as before): the free slot whose pinned staging is biggest (the
-// first of those). For a write lent GPU memory that got no block (gpuwritetiff.cpp): with lending a write's route goes
-// with its block, not with its slots, so such a write, which compresses on the host when the device is short, was
-// handed the slots that a write which compressed on the GPU had just given back, whose pinned staging holds only that
-// write's packed strips, and made its pinned staging and its compression buffers anew (40 MiB pinned and 32 MiB of host
-// memory for a 32 MiB write) while the slots it had used before lay free
+// takeWriteSlot's pick, for a write lent GPU memory, whose route goes with its block and not with its slots (0, any other
+// write: the first free slot, as before):
+//  1, a write that got no block: of the free slots that hold no GPU buffers but those a write like it left there
+//     (WriteSlot::lentOwn), the one that holds the most, among equals the one whose pinned staging is biggest (the first
+//     of those); a slot that holds other GPU buffers, kept for the calls that keep theirs, only when no other is free.
+//     Such a write compresses on the GPU with what its slots hold, else on the host when the device is short: so it
+//     takes the slots in which a write like it left GPU buffers, where the write before it would otherwise be the only
+//     one to have used them, and else the slots it compressed on the host with, where it was handed the slots that a
+//     write which compressed on the GPU had just given back, whose pinned staging holds only that write's packed strips,
+//     and made its pinned staging and its compression buffers anew (40 MiB pinned and 32 MiB of host memory for a 32 MiB
+//     write) while the slots it had used before lay free
+//  -1, a write that holds a block: the free slot that holds the fewest GPU buffers (the first of those): its buffers are
+//     in its block, and the slots that hold GPU buffers are left to the writes that have none
+// A write of any other kind (0) takes a slot whose GPU buffers a write with no block left only when no other is free:
+// those buffers go when a call ends alone, and what it kept there would go with them.
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
-WriteSlot& takeWriteSlot(Ctx &c, bool mostPinned = false);
+WriteSlot& takeWriteSlot(Ctx &c, int pick = 0);
+// (the GPU buffers a write slot holds, bytes)
+inline uint64_t deviceBytes(const WriteSlot &s){
+    return (uint64_t)s.inBytes + s.outBytes + s.tempBytes + s.workBytes + s.packedBytes;
+}
+// The smallest parts a write short of GPU memory cuts to (its parts' limit partLimit): a quarter of the limit, 8 MiB at
+// most; for a zstd write lent GPU memory that got no block (noBlock), half of it. What does not fit the device then is
+// compressed on the host at once: such a write of 32 MiB that the device held only in 8 parts of 4 MiB waited for the GPU
+// once for each, 431 ms in all where one compressed on the host took 221 ms and one in 4 parts of 8 MiB 309 ms.
+inline uint64_t writeMinPart(const uint64_t partLimit, const bool noBlock){
+    return std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partLimit/(noBlock ? 2 : 4)));
+}
+// Whether a write lent GPU memory that got no block, its parts cut to partCap (0: as planned), leaves the buffers it makes
+// in its slots (WriteSlot::lentOwn): only with parts no smaller than a plan for a device short of memory has them, 16 MiB
+// or the limit set. Kept with smaller parts, they made the next write like it wait for the GPU once for each small part.
+inline bool writeSeatParts(const uint64_t partCap, const uint64_t partLimit){
+    return !partCap || partCap >= std::min<uint64_t>((uint64_t)16 << 20, std::max<uint64_t>(1, partLimit));
+}
 void giveWriteSlot(Ctx &c, WriteSlot &s);
 
 // Sets a slot aside whose GPU work, on its stream (a write slot's also on alsoOn, the other slot's stream, whose work
@@ -426,8 +459,20 @@ bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint
 // only once its new one is made (room for it in dev made before the allocation). In a context marked "cannot tell",
 // where nothing in dev is ever freed: no buffer is let go before the new ones are made (tight sets exact only), and
 // each grows to at least twice its size, exactly or not as elsewhere (else NoGpuMemory of those sizes).
+// spare: bytes of the device that must stay free beside the buffers and extra (lentWriteSpare), counted with them in
+// every comparison and thrown with them in NoGpuMemory; with spare the driver is asked whenever a buffer must grow.
 bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
-                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0);
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0, uint64_t spare = 0);
+// What a write lent GPU memory leaves free on the device beside the buffers it makes itself for the GPU's compressor (in
+// its slots or its own: a write that got no block, or more than its block holds). The other calls under way need a
+// little device memory whatever compresses their strips: a write slot that is not set up yet makes its stream and events
+// there, and each write its strip tables. A write that took the device's last pages for its own buffers (394 of 397.6
+// MiB free, in a new process) left four of the other seven writes of its round short for their setup: each waited for
+// its turn alone, and the calls behind them at the gate (rounds of 0.9 to 1.4 s where others took 0.55 s). With 8 MiB
+// left, as with 4 and with 16, no call waited so in 33 new processes of 3 rounds each where the buffers just fit; a
+// bigger spare only widens the range of free memory in which such a write compresses on the host instead. The Python
+// wrapper leaves 16 MiB beside a block the device must give (_LEND_WRITE_SPARE).
+constexpr uint64_t lentWriteSpare = (uint64_t)8 << 20;
 
 // The turn of a call that found too little GPU memory even for its smallest part while other calls were under way in its
 // context: it waits (wait(c, ...)), with none of its GPU work queued and its slots' GPU buffers let go, until every other

@@ -610,10 +610,19 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         };
         timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
-        // (a write lent memory that got no block takes the free slots with the most pinned staging: see takeWriteSlot)
+        // (a write lent memory takes the free slots that suit its route, which goes with its block: one that got no block
+        // those that hold GPU buffers, then those with the most pinned staging; one with a block the others: see
+        // takeWriteSlot)
         const bool noBlock = scratch && !scratch->keep && !lent.has();
-        slots[0] = &takeWriteSlot(c, noBlock);
-        slots[1] = &takeWriteSlot(c, noBlock);
+        const int pick = !scratch || scratch->keep ? 0 : noBlock ? 1 : -1;
+        slots[0] = &takeWriteSlot(c, pick);
+        slots[1] = &takeWriteSlot(c, pick);
+        // (whether a write with no block may make its GPU buffers in its slots, for the writes that overlap it
+        // (WriteSlot::lentOwn): where the slots hold none, or only buffers left so, and not in a context marked "cannot
+        // tell", where what a slot holds is kept for good)
+        const bool seatOk = noBlock && !c.cannotTell.load() && (slots[0]->lentOwn || !deviceBytes(*slots[0])) &&
+                            (slots[1]->lentOwn || !deviceBytes(*slots[1]));
+        bool seated = false;
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const WriteSlot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->sharedDone;
@@ -822,7 +831,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // untouched. The file's values are the same whatever the parts and the route.
         for(;;){
             const uint64_t two = (uint64_t)2 << 20;
-            const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partLimit/4));
+            // (a zstd write lent memory that got no block cuts its parts to half their limit at most, where others cut to
+            // a quarter, and compresses on the host at once what does not fit the device then: see writeMinPart)
+            const uint64_t minPart = writeMinPart(partLimit, noBlock && how == OnGpu && !strict);
             size_t need5[5];
             fiveNeed(need5);
             const size_t nIn = need5[0], nOut = need5[1], nTemp = need5[2], w0 = need5[3], w1 = need5[4];
@@ -842,10 +853,15 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // part is short of GPU memory, and nvCOMP's start is not tried: see Ctx::nvZstd)
                 const uint64_t extra = how == OnGpu ? nvStartExtra(c, false, false, true) : 0;
                 // (where the five are: with a scratch, the block's start when they fit it; else, with no scratch or keep, or
-                // where the slots' own hold them, the slots' own (grown and kept); else buffers of the write's own. Where no
+                // where the slots' own hold them, the slots' own (grown and kept); with a scratch and no block, its parts
+                // no smaller than a plan for a device short of memory has, the slots' own, grown and kept for the calls
+                // that overlap the write; else buffers of the write's own. Where no
                 // buffer is made, the start reserve is still checked: a reservation of no buffers, see reserveDevice)
                 if(scratch) lent.want(1, n5);
                 const CUdeviceptr at = scratch ? lent.take(1, n5) : 0;
+                // (what a write lent memory leaves free beside the GPU compressor's buffers it makes itself, in its slots or
+                // its own: see lentWriteSpare; none for a write that keeps the slots' buffers, nor for the host's tables)
+                const uint64_t spare = scratch && !scratch->keep && !c.cannotTell.load() && how == OnGpu ? lentWriteSpare : 0;
                 const bool held = nIn <= sh.inBytes && nOut <= sh.outBytes && nTemp <= sh.tempBytes && w0 <= slots[0]->workBytes &&
                                   w1 <= slots[1]->workBytes;
                 if(at){
@@ -854,8 +870,18 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 }
                 // (a context marked "cannot tell" as keep: nothing is freed there, so buffers of the write's own would be
                 // kept for good, see the read's partBuffers)
-                else if(!scratch || scratch->keep || c.cannotTell.load() || held){
-                    memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                // (a write lent memory that got no block as keep too, but only for the calls that overlap it and only with
+                // parts no smaller than a plan for a device short of memory has (writeSeatParts): what it makes in its slots
+                // serves the next write like it, where buffers of its own could be neither freed while other calls are
+                // under way nor used by them, and goes once a call ends alone, see WriteSlot::lentOwn; marked before the
+                // reservation, which can make some of the buffers and then find no room for the rest. With its parts cut
+                // smaller it makes buffers of its own, as before: kept in the slots, they made the next write wait for
+                // the GPU once for each small part)
+                else if(!scratch || scratch->keep || c.cannotTell.load() || held || (seatOk && writeSeatParts(partCap, partLimit))){
+                    const bool seat = seatOk && writeSeatParts(partCap, partLimit);
+                    if(seat && !held) slots[0]->lentOwn = slots[1]->lentOwn = true;
+                    memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, seat ? spare : 0);
+                    seated = seat;
                     const CUdeviceptr q[5] = {sh.in, sh.out, sh.temp, slots[0]->work, slots[1]->work};
                     const size_t b[5] = {sh.inBytes, sh.outBytes, sh.tempBytes, slots[0]->workBytes, slots[1]->workBytes};
                     for(int i = 0; i < 5; i++){ B.p[i] = q[i]; B.b[i] = b[i]; }
@@ -866,7 +892,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                                         {&mine.p[2], &mine.b[2], nTemp, (size_t)alignUp(nTemp, two)},
                                         {&mine.p[3], &mine.b[3], w0, grownBytes(w0, false)},
                                         {&mine.p[4], &mine.b[4], w1, w1 ? grownBytes(w1, false) : 0}};
-                    memChanged |= reserveDevice(a, c, wm, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                    memChanged |= reserveDevice(a, c, wm, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, spare);
                     for(int i = 0; i < 5; i++){ B.p[i] = mine.p[i]; B.b[i] = mine.b[i]; }
                     B.from = 2;
                 }
@@ -1125,18 +1151,29 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             bool packedOk = true;
             const bool noPacked = testHook("packalloc", pi);
             // (where they are packed: with a scratch, the block's end when they fit beside the five; else, with no scratch or
-            // keep, the slot's own buffer, grown and kept; else the slot's own when it holds them; else a buffer of the
-            // write's own, by slot; and when no GPU memory is left for that, each strip is copied back as it is)
+            // keep, the slot's own buffer, grown and kept; else the slot's own when it holds them, or, where a write with
+            // no block has its five there, grown for the calls that overlap the write; else a buffer of the write's own, by
+            // slot; and when no GPU memory is left for that, each strip is copied back as it is)
             CUdeviceptr packedAt = 0;
             if(scratch){
                 lent.want(2, al4k(total + 16));
                 packedSeen = std::max(packedSeen, total);
             }
+            // (a write lent memory makes a buffer for them itself, in its slot or its own, only where the device keeps its
+            // spare beside it (lentWriteSpare; the driver asked, where one must be made): else each strip is copied back)
+            auto packedRoom = [&](){
+                const uint64_t f = askFreeMemory(a, c);
+                return !f || grownBytes(total + 16, exact) + lentWriteSpare <= f;
+            };
             if(noPacked) packedOk = false;
             else if(scratch && (packedAt = lent.take(2, al4k(total + 16)))){}
-            else if(!scratch || scratch->keep || c.cannotTell.load() || total + 16 <= sl.packedBytes){
-                if(total + 16 > sl.packedBytes){
+            else if(!scratch || scratch->keep || c.cannotTell.load() || total + 16 <= sl.packedBytes || seated){
+                if(total + 16 > sl.packedBytes && seated && !packedRoom()) packedOk = false;
+                else if(total + 16 > sl.packedBytes){
                     CUresult r = 0;
+                    // (a write lent memory that got no block, whose five are in its slots: its slot's for the calls that
+                    // overlap it, as they are)
+                    if(seated) sl.lentOwn = true;
                     growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact, c.cannotTell.load());
                     memChanged = true;
                     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
@@ -1144,6 +1181,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 }
                 packedAt = sl.packed;
             }
+            else if(total + 16 > mine.b[5 + (int)(pi % 2)] && !packedRoom()) packedOk = false;
             else{
                 CUresult r = 0;
                 const int i = 5 + (int)(pi % 2);

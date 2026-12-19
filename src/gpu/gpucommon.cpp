@@ -305,12 +305,26 @@ void giveSlot(Ctx &c, Slot &s){
     s.busy = false;
 }
 
-WriteSlot& takeWriteSlot(Ctx &c, const bool mostPinned){
+WriteSlot& takeWriteSlot(Ctx &c, const int pick){
     std::lock_guard<std::mutex> g(c.m);
     WriteSlot* best = nullptr;
+    uint64_t bestDev = 0;
+    bool bestOwn = false;
     for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){
-        if(!mostPinned){ s->busy = true; return *s; }
-        if(!best || s->hostBytes > best->hostBytes) best = s.get();
+        const uint64_t dev = deviceBytes(*s);
+        // (a slot a write with no block may leave GPU buffers in: one that holds none, or only such buffers)
+        const bool own = s->lentOwn || !dev;
+        if(!pick){
+            // (the first free slot, but one whose GPU buffers a write with no block left only when no other is free)
+            if(!s->lentOwn){ s->busy = true; return *s; }
+            if(!best) best = s.get();
+            continue;
+        }
+        if(!best || (pick > 0 ? (own != bestOwn ? own : dev != bestDev ? dev > bestDev : s->hostBytes > best->hostBytes) : dev < bestDev)){
+            best = s.get();
+            bestDev = dev;
+            bestOwn = own;
+        }
     }
     if(best){ best->busy = true; return *best; }
     c.writeSlots.emplace_back(new WriteSlot());
@@ -531,6 +545,7 @@ void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
         *x.first = 0;
         *x.second = 0;
     }
+    s.lentOwn = false;
 }
 
 namespace {
@@ -555,6 +570,7 @@ void freeIdle(const Api* a, Ctx &x){
         s->enc = nullptr;
         s->inBytes = s->outBytes = s->tempBytes = s->workBytes = s->packedBytes = 0;
         s->hostBytes = s->tabBytes = s->resBytes = s->encBytes = 0;
+        s->lentOwn = false;
     }
 }
 }  // namespace
@@ -725,6 +741,10 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         keepLater(c, dev, host);
         return;
     }
+    // (the GPU buffers that writes lent memory with no block left in idle slots go now, with the buffers kept for later:
+    // they were the slots' only for the calls that overlapped those writes, see WriteSlot::lentOwn; a want of host memory
+    // leaves a slot as it was, for the next call that ends alone)
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead && s->lentOwn){ try{ dropDevice(*s, dev); } catch(...){} }
     moveAll(c.laterDev, dev);
     moveAll(c.laterHost, host);
     if(trimPinned){
@@ -800,7 +820,7 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
 }
 
 bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
-                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, const uint64_t extra){
+                   std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, const uint64_t extra, const uint64_t spare){
     bool grows = false;
     for(size_t i = 0; i < n; i++) grows = grows || w[i].need > *w[i].have;
     if(!grows && !extra) return false;
@@ -842,13 +862,14 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     }
     // (extra: what must stay free beyond the buffers, nvCOMP's start at a context's first use of it; the driver is
     // asked then whatever the call's own count says)
-    if(!fc.known || more > fc.bytes || extra){
+    // (spare: what must stay free beside them for the other calls, see lentWriteSpare; asked as with extra)
+    if(!fc.known || more > fc.bytes || extra || spare){
         const uint64_t f = askFreeMemory(a, c);
         fc.known = f != 0;
         fc.bytes = f;
         // (a driver that does not say: the allocations decide)
-        if(f && more + extra > f){
-            if(least + extra > f) throw NoGpuMemory(least + extra, f, extra);
+        if(f && more + extra + spare > f){
+            if(least + extra + spare > f) throw NoGpuMemory(least + extra + spare, f, extra);
             exact = true;
         }
     }

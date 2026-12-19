@@ -270,8 +270,19 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    end (later, while another call is under way or work is set aside), the slots' own buffers as they were (but that a
 //    call short of GPU memory frees the library's idle buffers, as without a scratch, before it works in smaller parts,
 //    the block counted as room it has); with keep true, uses the slot's own buffers, grown and kept as with no scratch.
-//    The library never frees or registers any part of the block, and no pointer into it, nor any buffer made for one
-//    call, enters a slot. In a context marked "cannot tell" (see gpuTiffSetAsideOn), which frees nothing, a part the
+//    A write passed no block at all (keep false) makes its buffers in its slots instead, where the slots hold none but
+//    such buffers and its parts are no smaller than a plan for a device short of memory has them (16 MiB, or the limit
+//    set): there they serve the writes like it that overlap it (each takes the slots that hold them first, and a write
+//    with a block the others), and are freed, with the buffers kept for later, by the first call that ends alone in
+//    that context. So where the device has room for one more write's buffers but the caller has no block of that
+//    size, that write is compressed on the GPU by one call after another, as with no scratch, and nothing of it is
+//    kept between calls that do not overlap. With its parts cut smaller such a write makes buffers of its own, and a
+//    zstd write cuts them to half their limit at most (8 MiB of 16) before it compresses on the host, where a write
+//    with no scratch cuts to a quarter. A write passed a scratch (keep false) leaves 8 MiB of the device free beside
+//    the buffers it makes itself for the GPU's compressor, in its slots or its own, for the calls beside it.
+//    The library never frees or registers any part of the block, and no pointer into it enters a slot, nor any buffer a
+//    read, or a write that holds a block, made for itself. In a context marked "cannot tell" (see gpuTiffSetAsideOn),
+//    which frees nothing, a part the
 //    block cannot hold uses the slot's own buffers, grown and kept, whatever keep says. A tiled write uses none of it
 //    (needed 0). A zstd write that goes to the host's compressor for want of GPU memory after it planned the GPU route
 //    reports that route's needed; one that the route check sends

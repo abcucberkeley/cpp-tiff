@@ -146,6 +146,113 @@ int main(){
         check(&takeWriteSlot(c) == w[0] && &takeWriteSlot(c, false) == w[1], "any other write takes the first free slot, as before");
         w[3]->lost = false;
     }
+    // A write lent GPU memory that got no block keeps the GPU buffers it makes in its slots for the calls that overlap it
+    // (WriteSlot::lentOwn): the next write like it takes those slots first (takeWriteSlot's pick 1: the most GPU buffers,
+    // then the most pinned staging; a slot whose GPU buffers are kept for other calls last), a write that holds a block
+    // leaves them alone (pick -1: the fewest GPU buffers), a write of another kind takes one only when no other is free,
+    // and they are freed, with the buffers kept for later, by the first call that ends alone, and not before; buffers a
+    // slot keeps for calls that lend nothing stay
+    {
+        static std::string freed;
+        Api t{};
+        t.cuStreamQuery = query;
+        t.cuMemFree = +[](CUdeviceptr p) -> CUresult { freed += std::to_string((unsigned long long)p) + " "; return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { freed += "h "; return 0; };
+        Ctx c;
+        for(int i = 0; i < 5; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot* w[5];
+        for(int i = 0; i < 5; i++) w[i] = c.writeSlots[i].get();
+        const size_t mb = (size_t)1 << 20;
+        // (0 and 1: a write with a block used them, 12 MiB pinned, no GPU buffer; 2: the shared buffers of a write with
+        // no block that compressed on the GPU; 3: its second slot, tables and packed strips; 4: a write with no block
+        // that compressed on the host, its tables and 20 MiB pinned)
+        w[0]->hostBytes = w[1]->hostBytes = 12*mb;
+        w[2]->out = 1002; w[2]->outBytes = 16*mb; w[2]->temp = 1003; w[2]->tempBytes = 392*mb; w[2]->work = 1004; w[2]->workBytes = mb;
+        w[2]->hostBytes = 12*mb; w[2]->lentOwn = true;
+        w[3]->work = 1005; w[3]->workBytes = mb; w[3]->packed = 1006; w[3]->packedBytes = 10*mb; w[3]->hostBytes = 12*mb; w[3]->lentOwn = true;
+        w[4]->work = 1007; w[4]->workBytes = mb; w[4]->hostBytes = 20*mb; w[4]->lentOwn = true;
+        WriteSlot &b0 = takeWriteSlot(c, -1);
+        WriteSlot &b1 = takeWriteSlot(c, -1);
+        check(&b0 == w[0] && &b1 == w[1], "a write that holds a block takes the free slots with the fewest GPU buffers, the first of equals first");
+        WriteSlot &n0 = takeWriteSlot(c, 1);
+        WriteSlot &n1 = takeWriteSlot(c, 1);
+        check(&n0 == w[2] && &n1 == w[3], "a write with no block takes the slots in which a write like it left the most GPU buffers, in that order");
+        WriteSlot &n2 = takeWriteSlot(c, 1);
+        check(&n2 == w[4], "then the slot with fewer");
+        for(auto &s : c.writeSlots) s->busy = false;
+        w[0]->hostBytes = 24*mb;
+        w[2]->busy = w[3]->busy = true;
+        check(&takeWriteSlot(c, 1) == w[4] && &takeWriteSlot(c, 1) == w[0],
+              "among slots with fewer GPU buffers the most GPU buffers still come first, and with none the most pinned staging");
+        for(auto &s : c.writeSlots) s->busy = false;
+        w[2]->busy = w[3]->busy = true;
+        check(&takeWriteSlot(c, -1) == w[0] && &takeWriteSlot(c, -1) == w[1] && &takeWriteSlot(c, -1) == w[4],
+              "a write that holds a block takes a slot with GPU buffers only when no other is free");
+        for(auto &s : c.writeSlots) s->busy = false;
+        w[0]->work = 1001; w[0]->workBytes = mb;
+        check(&takeWriteSlot(c, -1) == w[1], "and passes over a first free slot that holds GPU buffers for one that holds none");
+        w[0]->work = 0; w[0]->workBytes = 0;
+        for(auto &s : c.writeSlots) s->busy = false;
+        // (a slot that holds GPU buffers kept for the calls that keep theirs: the last a write with no block takes)
+        w[1]->work = 1009; w[1]->workBytes = 4*mb;
+        w[2]->busy = w[3]->busy = true;
+        check(&takeWriteSlot(c, 1) == w[4] && &takeWriteSlot(c, 1) == w[0] && &takeWriteSlot(c, 1) == w[1],
+              "a write with no block takes a slot that holds GPU buffers kept for other calls only when no other is free");
+        w[1]->work = 0; w[1]->workBytes = 0;
+        for(auto &s : c.writeSlots) s->busy = false;
+        // (a write of any other kind: the first free slot that holds no buffers a write with no block left, and one that
+        // does only when no other is free)
+        w[0]->work = 1011; w[0]->workBytes = mb; w[0]->lentOwn = true;
+        WriteSlot &k0 = takeWriteSlot(c);
+        WriteSlot &k1 = takeWriteSlot(c);
+        check(&k0 == w[1] && &k1 == w[0],
+              "a write of another kind passes over a slot whose GPU buffers a write with no block left, and takes it when no other is free");
+        w[0]->work = 0; w[0]->workBytes = 0; w[0]->lentOwn = false;
+        for(auto &s : c.writeSlots) s->busy = false;
+        // (the frees: slot 1 now holds a buffer kept for calls that lend nothing)
+        w[1]->work = 1008; w[1]->workBytes = mb;
+        std::vector<uint64_t> dev, host;
+        {
+            CallInFlight other, self; other.enter(c); self.enter(c);
+            freeOrKeep(&t, c, dev, host, false, 0, false);
+            check(freed.empty() && w[2]->temp == 1003 && w[2]->lentOwn && w[3]->packed == 1006 && w[4]->work == 1007,
+                  "while another call is under way, the buffers a write with no block left in its slots stay (freed: " + freed + ")");
+        }
+        w[3]->busy = true;
+        w[4]->lost = true;
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(freed == "1002 1003 1004 " && !w[2]->temp && !w[2]->tempBytes && !w[2]->outBytes && !w[2]->workBytes && !w[2]->lentOwn &&
+              w[2]->hostBytes == 12*mb && w[3]->packed == 1006 && w[3]->lentOwn && w[4]->work == 1007 && w[1]->work == 1008,
+              "the call that ends alone frees those of idle slots, their pinned staging kept, and not those of a slot in use or set aside, "
+              "nor what a slot keeps for calls that lend nothing (freed: " + freed + ")");
+        freed.clear();
+        w[3]->busy = false;
+        w[4]->lost = false;
+        dev = {900};
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(freed == "900 1005 1006 1007 " && !w[3]->lentOwn && !w[4]->lentOwn && w[1]->work == 1008,
+              "the next call that ends alone frees the rest, with its own (freed: " + freed + ")");
+        freed.clear();
+        w[2]->temp = 1010; w[2]->tempBytes = mb; w[2]->lentOwn = true;
+        c.cannotTell = true;
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        const bool markedKept = freed.empty() && w[2]->temp == 1010;
+        c.cannotTell = false;
+        std::vector<uint64_t> into;
+        dropDevice(*w[2], into);
+        check(markedKept && into.size() == 1 && into[0] == 1010 && !w[2]->lentOwn,
+              "in a context marked \"cannot tell\" they stay the slots', and a slot whose buffers are let go is marked no more");
+        w[1]->work = 0; w[1]->workBytes = 0;
+        // (the parts of a write with no block: cut to half their limit at most, and its buffers left in its slots only
+        // with parts no smaller than a plan for a device short of memory has)
+        check(writeMinPart(16*mb, false) == 4*mb && writeMinPart(16*mb, true) == 8*mb && writeMinPart(256*mb, false) == 8*mb &&
+              writeMinPart(256*mb, true) == 8*mb && writeMinPart(8*mb, false) == 2*mb && writeMinPart(8*mb, true) == 4*mb &&
+              writeMinPart(1, true) == 1,
+              "a zstd write with no block cuts its parts to half their limit at most (8 MiB of 16), another write to a quarter, 8 MiB at most");
+        check(writeSeatParts(0, 16*mb) && writeSeatParts(16*mb, 16*mb) && writeSeatParts(16*mb, 64*mb) && !writeSeatParts(8*mb, 16*mb) &&
+              !writeSeatParts(8*mb, 64*mb) && writeSeatParts(8*mb, 8*mb) && !writeSeatParts(4*mb, 8*mb),
+              "a write with no block leaves its buffers in its slots with parts of 16 MiB or its limit, and not with smaller ones");
+    }
     {
         Ctx stale;
         stale.stale = true;
@@ -661,6 +768,43 @@ int main(){
             const bool twice = rp == 0xD000 && rhave == 8*mb && rdev.size() == 1 && rdev[0] == 0x9000;
             check(kept && twice, std::string("reserveDevice: a failed allocation leaves the slot as it was (") + (kept ? "yes" : "NO") +
                   "); marked, 4 MiB grows to " + std::to_string(rhave/mb) + " MiB for 5 MiB with exact set and tight, the old one in dev");
+            // (spare: bytes that must stay free beside the buffers. With 100 MiB free a buffer that needs 80 (90 at ease) is
+            // made exactly with 16 MiB of spare (80 + 16 fit, 90 + 16 do not), and of 90 with none; with 95 MiB free it
+            // throws NoGpuMemory for 96 MiB before any allocation with the spare, and is made with none; and with the
+            // spare the driver is asked although the call's own count says the buffer fits)
+            {
+                static size_t freeS = 0, lastS = 0;
+                static int allocsS = 0, asksS = 0;
+                Api sv = u;
+                sv.cuMemGetInfo = +[](size_t* f, size_t* tt) -> CUresult { asksS++; *f = freeS; *tt = (size_t)1 << 35; return 0; };
+                sv.cuMemAlloc = +[](CUdeviceptr* q, size_t nb) -> CUresult { allocsS++; lastS = nb; *q = 0xC000; return 0; };
+                Ctx sc;
+                std::vector<uint64_t> sdev, shost;
+                bool sFreed = false;
+                auto one = [&](size_t freeNow, uint64_t spare, bool known, uint64_t &thrown, size_t &made, bool &ex, int &asked){
+                    CUdeviceptr sp = 0;
+                    size_t shave = 0;
+                    const Want sw{&sp, &shave, 80*mb, 90*mb};
+                    FreeCount sfc;
+                    sfc.known = known;
+                    sfc.bytes = (uint64_t)1 << 34;
+                    freeS = freeNow; allocsS = 0; asksS = 0; lastS = 0; ex = false; thrown = 0;
+                    try{ reserveDevice(&sv, sc, &sw, 1, false, ex, sfc, sdev, shost, sFreed, 0, spare); } catch(const NoGpuMemory &e){ thrown = e.need; }
+                    made = allocsS ? lastS : 0;
+                    asked = asksS;
+                };
+                uint64_t t1, t2, t3, t4, t5; size_t m1, m2, m3, m4, m5; bool e1, e2, e3, e4, e5; int q1, q2, q3, q4, q5;
+                one(100*mb, 16*mb, false, t1, m1, e1, q1);
+                one(100*mb, 0, false, t2, m2, e2, q2);
+                one(95*mb, 16*mb, false, t3, m3, e3, q3);
+                one(95*mb, 0, false, t4, m4, e4, q4);
+                one(200*mb, 16*mb, true, t5, m5, e5, q5);
+                check(!t1 && m1 == 80*mb && e1 && !t2 && m2 == 90*mb && !e2 && t3 == 96*mb && m3 == 0 && !t4 && m4 == 90*mb && !t5 && m5 == 90*mb && q5 == 1,
+                      "reserveDevice's spare: 80 MiB (90 at ease) with 100 MiB free is made of " + std::to_string(m1/mb) + " MiB with 16 MiB of spare and of " +
+                      std::to_string(m2/mb) + " with none; with 95 MiB free it throws for " + std::to_string(t3/mb) + " MiB with the spare (" +
+                      std::to_string(m3/mb) + " made) and is made of " + std::to_string(m4/mb) + " with none; with the spare the driver is asked " +
+                      std::to_string(q5) + " time where the call's count says it fits");
+            }
             // (marked: the free-memory check counts what the growth asks for, twice the size: with 6 MiB free a 4 MiB buffer
             // that needs 5 throws NoGpuMemory for 8 MiB before any allocation, the slot as it was)
             static int allocsM = 0;

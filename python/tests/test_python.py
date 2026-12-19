@@ -2940,7 +2940,9 @@ def test_lend_line():
     wait, takes its block at once where there is room, asks for none where there is not, and its run once more waits
     and is lent (1w); a kind's block keeps its size for needs of 100, 90 and 76 per cent of it and moves at 74 and 101
     (3b); a write whose block the wrapper gave back to that allocator takes it without asking, and the count of such blocks
-    (6b) is emptied by a refusal, also after the user emptied the cache behind it; PyTorch's cache asked with one call of
+    (6b) is emptied by a refusal, also after the user emptied the cache behind it; one write at a time asks its allocator,
+    so that two at once are not told of the same room (6c); a call is under way before it looks at the line, so that
+    a call that comes to its head meanwhile waits for it (6d); PyTorch's cache asked with one call of
     unflattened statistics (6a). Kept blocks released (P12): by a call begun after the block was
     kept, on a tensor, also one that failed short of memory, and not by one begun before or on interface-only memory;
     a tensor out kept after lost work let go the same way, one known only by its interface kept."""
@@ -3219,8 +3221,8 @@ res['one'] = {'arrived': arrived, 'ran': order, 'blocks': [s[1] for s in starts(
 # 1w. (3a) a write's first run does not wait in the line: with room for one block, a read holding it and two reads
 # lined up, a write takes no block and runs at once (no wait in line, its library call before the waiting reads');
 # with the line empty and the room there, a write takes its block whole; with no room (the allocator's cache and the
-# device's free memory together less than its block), it takes none and asks for none; its run once more after "Not
-# enough GPU memory" waits in the line and is lent its block whole
+# device's free memory together less than its block and the spare the device keeps beside it, 3d), it takes none and
+# asks for none; its run once more after "Not enough GPU memory" waits in the line and is lent its block whole
 reset(NEED)
 w1 = {}
 tr = [threading.Thread(target=lent, args=(f'r{i}', T()), kwargs={'hold': 0.4}) for i in range(3)]
@@ -3242,10 +3244,17 @@ w1['beside a full line'] = list(wr_seen)
 [t.join(30) for t in tr]
 reads_started = [at('start', f'r{i}') for i in range(3)]
 w1['before the waiting reads'] = all(log_t >= 0 for log_t in reads_started) and max(reads_started) > t0w + wr_seen[0][3]
-reset(NEED)
+reset(NEED + wr._LEND_WRITE_SPARE)
 wr_seen.clear(); t0w = time.monotonic()
 wr._lent_call(wcall, T(), 'w', 64 * MiB, 0, [1], None, None)
 w1['line empty, room'] = list(wr_seen)
+# (3d: a block that the device must give is asked for only where the spare stays beside it: with room for the block and
+# one byte less than the spare, none is asked for and none taken)
+asks.clear()
+reset(NEED + wr._LEND_WRITE_SPARE - 1)
+wr_seen.clear(); t0w = time.monotonic()
+wr._lent_call(wcall, T(), 'w', 64 * MiB, 0, [1], None, None)
+w1['room without the spare'] = (list(wr_seen), list(asks))
 asks.clear()
 reset(NEED // 2)
 wr_seen.clear(); t0w = time.monotonic()
@@ -3258,6 +3267,7 @@ w1['run once more'] = c_w.n['seen']
 res['write does not wait'] = {'got': w1, 'ok': w1['beside a full line'][0][:2] == (0, False) and w1['beside a full line'][0][3] < 0.1
                               and w1['before the waiting reads'] and w1['line empty, room'][0][:3] == (0, True, NEED >> 20)
                               and w1['no room'][0][0][:2] == (0, False) and not w1['no room'][1]
+                              and w1['room without the spare'][0][0][:2] == (0, False) and not w1['room without the spare'][1]
                               and len(w1['run once more']) == 2 and w1['run once more'][1][:3] == (0, True, NEED >> 20) and used['torch'] == 0}
 # 3b. a kind's block keeps its size: needs of 100, 90 and 76 per cent of it keep it; 74 per cent moves it down, 101 up
 # (the size in use, the hint's fourth entry: what _Lend asks for)
@@ -3400,6 +3410,17 @@ held_pools.release()
 fork_answer = (wr._gpu_lost_work(0), wr._gpu_lost_work(None), len(wr._kept_after_lost_work) == kept_before, bool(lock_new))
 qv[0] = 0
 res['lost work in a forked child'] = {'got': fork_answer, 'ok': fork_answer == (False, False, True, True)}
+# (6f: another thread of the parent asking an allocator for its block as it forks: in the child that allocator's
+# lock is a new one, free, and no thread is noted as asking)
+ka = ('torch', 9)
+assert wr._lend_asker(ka).acquire(timeout=5), 'the asker lock could not be taken before the reset'
+wr._lend_asking[ka] = -1
+wr._lend_forked()
+asker_free = wr._lend_asker(ka).acquire(timeout=1)
+if asker_free:
+    wr._lend_asker(ka).release()
+res['6f a forked child asks anew'] = {'got': {'lock free': asker_free, 'noted': [str(x) for x in wr._lend_asking]},
+                                     'ok': asker_free and not wr._lend_asking}
 res['lost work, fast answer'] = {'running': fast_running, 'clear': fast_clear, 'failing': fast_fails,
                                  'ok': fast_running is True and fast_clear == (False, False, True, 2) and fast_fails is True}
 res['pause ended by the library'] = {'got': qc, 'new loss kept': g_kept,
@@ -4585,8 +4606,104 @@ res['6b cache emptied behind the count'] = {
     'ok': b6.get('stale') == [(0, False, 0)] and a1 == [('torch', W[0] >> 20, False)] and not q1 and counts == (0, 0, 1)
           and short is not None and short[0] == W[0] and b6.get('in the second') == [(0, False, 0)] and not q2 and not a2
           and b6.get('after it') == [(0, False, 0)] and len(q3) >= 1 and used['torch'] == 0}
+# 6c. one write at a time asks its allocator: two writes at once with no block given back, the room for one block and
+# the spare, and a question about the room that takes 0.2 s (as the driver's beside allocations): the second waits for
+# the first's question and request, is told the room without that block and asks for none, so that no request is
+# refused (both were told of the same room, and the second was refused the block the first took)
+def rooms_slow(chain, device):
+    r = _rooms_stand(chain, device)
+    time.sleep(0.2)
+    return r
+wr._lend_rooms = rooms_slow
+idle.clear()
+reset(W[0] + wr._LEND_WRITE_SPARE)
+b6.pop('c1', None); b6.pop('c2', None)
+th = [threading.Thread(target=wr._lent_call, name=nm, args=(wseen(nm, 0.3), T(), 'w', 64 * MiB, 0, [1], None, None))
+      for nm in ('c1', 'c2')]
+for t in th:
+    t.start()
+    time.sleep(0.05)
+[t.join(30) for t in th]
+res['6c one write asks at a time'] = {
+    'got': [b6.get('c1'), b6.get('c2'), list(asks)],
+    'ok': b6.get('c1') == [(0, True, W[0] >> 20)] and b6.get('c2') == [(0, False, 0)]
+          and asks == [('torch', W[0] >> 20, True)] and used['torch'] == 0 and not any(t.is_alive() for t in th)}
 wr._lend_cached, wr._lend_rooms = _lend_cached0, _rooms_stand
 idle.clear()
+# 6d. a call is under way before it looks at the line: a read that is held up for 0.3 s between its look at the line and
+# its block (its capture check slowed), and a call whose first run fails "Not enough GPU memory" meanwhile, so that its
+# run once more comes to the head of the line: that run waits for the read's end (entered only after its look at the
+# line, the read was not seen, and the run once more took its turn as if alone, beside the read)
+_cap0 = wr._Lend.capturing
+def cap_slow(self, m):
+    if threading.current_thread().name == 'gapA':
+        time.sleep(0.3)
+    return _cap0(self, m)
+wr._Lend.capturing = cap_slow
+reset(10 * NEED)
+ta = threading.Thread(target=lent, name='gapA', args=('gapA', T()), kwargs={'hold': 0.3})
+ta.start()
+time.sleep(0.1)
+c_h = make_call('gapH', 0.0, fail_first='x')
+wr._lent_call(c_h, T(), 'r', 64 * MiB, 0, [1], None, None)
+ta.join(30)
+wr._Lend.capturing = _cap0
+res['6d under way before the line is looked at'] = {
+    'got': {'the read ended': round(at('end', 'gapA') - at('start', 'gapA'), 2), 'the run once more began after it by': round(at('start', 'gapH', 2) - at('end', 'gapA'), 3),
+            'runs': c_h.n['runs']},
+    'ok': c_h.n['runs'] == 2 and at('start', 'gapH', 2) >= at('end', 'gapA') and not ta.is_alive() and used['torch'] == 0}
+# 6e. a lent write made on the thread of another lent write that is asking its allocator (the caller's own code run
+# inside the request, as an out-of-memory observer or a finalizer, or inside the question about the room): it takes no
+# block and returns, and so does the write it was made in (it waited for ever on its own thread's lock). On GPU 6, the
+# outer write on a thread of its own, given 5 s, so that a hang fails this check and leaves the rest alone
+reset(10 * NEED)
+b6e = {}
+def wseen6(name):
+    def call(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        with lock:
+            b6e.setdefault(name, []).append((lend, ptr != 0, nbytes >> 20))
+        time.sleep(0.01)
+        outcome[0], outcome[1] = True, NEED
+        calls.pop(id(outcome), None)
+    return call
+def write6(name):
+    wr._lent_call(wseen6(name), T(6), 'w', 64 * MiB, 0, [1], None, None)
+    return 'returned'
+write6('warm1'); write6('warm2')
+armed6 = {'alloc': False, 'rooms': False}
+nested6 = {}
+_alloc6, _rooms6 = wr._lend_alloc, wr._lend_rooms
+def alloc6(m, n, device, stream):
+    if armed6['alloc'] and device == 6:
+        armed6['alloc'] = False
+        nested6['alloc'] = write6('inner alloc')
+    return _alloc6(m, n, device, stream)
+def rooms6(chain, device):
+    if armed6['rooms'] and device == 6:
+        armed6['rooms'] = False
+        nested6['rooms'] = write6('inner rooms')
+    return _rooms6(chain, device)
+wr._lend_alloc, wr._lend_rooms = alloc6, rooms6
+got6 = {}
+for where in ('alloc', 'rooms'):
+    reset(10 * NEED)
+    if where == 'rooms':
+        # (no block given back to take unasked: the outer write asks the room)
+        wr._lend_idle.clear()
+    armed6[where] = True
+    t0 = time.monotonic()
+    th6 = threading.Thread(target=write6, args=('outer ' + where,), daemon=True)
+    th6.start()
+    th6.join(5)
+    got6[where] = {'returned': not th6.is_alive(), 's': round(time.monotonic() - t0, 2), 'nested': nested6.get(where),
+                   'inner': b6e.get('inner ' + where), 'outer': b6e.get('outer ' + where)}
+wr._lend_alloc, wr._lend_rooms = _alloc6, _rooms6
+res['6e a lent write made inside another one\'s request'] = {
+    'got': got6,
+    'ok': all(g['returned'] and g['nested'] == 'returned' and g['inner'] == [(0, False, 0)] and g['outer'] is not None
+              and g['s'] < 5 for g in got6.values())}
 # 6a. PyTorch's cache asked once, unflattened: with a stand-in torch module whose memory_stats, memory_reserved and
 # memory_allocated count their calls, _lend_cached and the wrapper's own _lend_rooms call none of them and give what
 # memory_reserved - memory_allocated gives (and that plus the device's free memory)

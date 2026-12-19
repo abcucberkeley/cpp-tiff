@@ -779,7 +779,8 @@ def _default_read_stream(outs, seen):
 # allocator for blocks its cache cannot serve, and a refusal empties the cache), and follows a need above it at once. A call of a kind whose calls needed less than _LEND_MIN
 # keeps its buffers in the library's slots (small calls: a lent one-chunk read took 2-3% longer), which one lookup
 # decides (_lend_small: by the kind, the type of the memory's object and its size), before anything else is looked for;
-# a first call of a kind and size is lent nothing and frees the buffers it makes at its end. The block is taken on the
+# a first call of a kind and size is lent nothing and frees the buffers it makes at its end (a write's, made in the
+# library's slots, serve the writes with no block that overlap it and are freed by the first call that ends alone). The block is taken on the
 # stream the call runs on, after the wrapper's capture checks, before the GIL is let go, with the thread's capture mode
 # relaxed: a block freed on that stream is handed out again by the allocator at once, while work queued there may still
 # use it, and the library's work starts after that work. No block while the calling thread's current stream of that
@@ -798,6 +799,12 @@ _lend_short = {}
 # taken again (append and pop only), so that a write that finds one takes its block without asking (see admit); a
 # refusal of that allocator on that device empties its lists (the refusal emptied its cache)
 _lend_idle = {}
+# (allocator, device): the lock a write holds while it asks that allocator for its block (see admit, 6c)
+_lend_askers = {}
+# (allocator, device): the thread that holds that lock, while it holds it: a lent call that the caller's own code makes
+# on that thread meanwhile (an allocator's out-of-memory observer, a memory hook, a finalizer, a signal handler) takes
+# no block, rather than wait on its own thread (see admit, 6e)
+_lend_asking = {}
 # (device: the generation (_lend_kept_gen) at which a call's work was last lost there: no lending on that GPU until
 # the library finds the work set aside on that device ended, in every CUDA context of the process, see _lend_check)
 _lend_lost = {}
@@ -1100,7 +1107,8 @@ def _lend_sizes(n, below=None):
 # later ones of that type of object on that GPU (_lend_unlendable).
 # The line. The allocators are the only ones that can reach their caches and the blocks other lent calls hold, so a call
 # short of GPU memory waits for room here, before it takes a block, not in the library holding one. Per GPU: flying, the
-# lent calls under way (with a block, or making their own buffers); queue, the calls that wait, in order of arrival. A
+# lent calls under way (with a block, or making their own buffers; a call enters itself before it looks at the line, and a
+# call that lines up puts itself in the line before it counts them); queue, the calls that wait, in order of arrival. A
 # call whose allocator refuses the block it needs while other lent calls are under way lines up; while any call is lined
 # up, new ones line up behind it and take no block. The first in line asks again as the others give their blocks back
 # (only when the GPU's free memory and its allocators' caches together hold the block: a request that must be refused
@@ -1117,12 +1125,19 @@ def _lend_sizes(n, below=None):
 # limit (_lend_wait_seconds: never none); a call whose wait runs out goes on as it would
 # have without the line. A write's first run does not wait in the line: it takes its block when it can have it at once
 # (a block of its size that the wrapper gave back to that allocator, counted in _lend_idle, it takes without asking)
-# (no call lined up, its stream not being captured, and its allocator's cache with the device's free memory holding it:
-# asked once), else it runs with no block on what the device has, and a zstd write short of GPU memory compresses on
-# the CPU as it does without lending; its run once more waits in the line as any call's. After a wait, the call's own stream and capture checks run again (recheck, from the call's
+# (no call lined up, its stream not being captured, and its allocator's cache with the device's free memory holding it
+# and _LEND_WRITE_SPARE more: asked once), else it runs with no block on what the device has, and a zstd write short of
+# GPU memory compresses on the CPU as it does without lending; its run once more waits in the line as any call's. After a wait, the call's own stream and capture checks run again (recheck, from the call's
 # site), and no block is asked of an allocator whose current stream is being captured. Nothing is added to a call when
 # no call is lined up but a dict insert and delete. One line per GPU and process for cpp-tiff's calls: the sibling
 # library cpp-zarr's wrapper keeps its own.
+# What a write's first run leaves on the device beside a block the device must give (3d). The writes that get no block
+# need a little device memory all the same, whatever compresses their strips: a write slot of the library that is not set
+# up yet makes its stream and its events there, and a write that cannot have that fails "Not enough GPU memory ... for
+# its setup" and runs once more in the line, one at a time. In a new process, with the blocks of three writes filling a
+# TITAN V's free memory to within 2 MiB, four of a round's eight threads did, in every round (the round took 1.63 times
+# as long as with CPPTIFF_GPU_LEND=0); with 4 MiB or more left none did.
+_LEND_WRITE_SPARE = 16 << 20
 _lend_turns = {}
 _lend_lenders = {}
 _lend_boot = {}
@@ -1139,7 +1154,10 @@ class _LendTurn:
     __slots__ = ('cond', 'queue', 'flying', 'gen')
 
     def __init__(self):
-        self.cond = threading.Condition(threading.Lock())
+        # (an RLock: held only for notify_all() and the generation's test before wait(), which lets go of every level,
+        # so that a lent call made meanwhile on the same thread, by a signal handler or a finalizer, does not wait on
+        # it)
+        self.cond = threading.Condition(threading.RLock())
         self.queue = collections.deque()
         self.flying = {}
         # (gen: changes with every change the calls in line wait for)
@@ -1168,6 +1186,8 @@ def _lend_forked():
     _lend_lost.clear()
     del _lend_kept[:]
     _lend_idle.clear()
+    _lend_askers.clear()
+    _lend_asking.clear()
     _lend_short.clear()
     _lend_gave_back.clear()
     _lend_setup_gave.clear()
@@ -1257,6 +1277,14 @@ def _lend_torch_cached(torch, device):
     s = torch.cuda.memory_stats_as_nested_dict(device)
     return (s.get('reserved_bytes', {}).get('all', {}).get('current', 0) -
             s.get('allocated_bytes', {}).get('all', {}).get('current', 0))
+
+
+def _lend_asker(k):
+    # The lock of the one write that asks allocator k[0] on device k[1] for its block (see admit, 6c)
+    lk = _lend_askers.get(k)
+    if lk is None:
+        lk = _lend_askers.setdefault(k, threading.Lock())
+    return lk
 
 
 def _lend_idle_pop(m, device, n):
@@ -1551,59 +1579,97 @@ class _Lend:
             # asked only when a block is about to be asked for)
             # (6b: a block of its size that the wrapper gave back to the allocator is asked for with no question, its item
             # of the count taken first, so that two writes cannot count on one block)
+            # (6c: the allocator is asked, and the block taken, by one write at a time for each allocator and GPU, a write
+            # that waits for another's question or request having let the GIL go: two writes that asked at once were both
+            # told of the room for the last block, and the second was refused it, which empties the allocator's cache; and
+            # a write that asked PyTorch's statistics while another's block came from the device waited for it inside
+            # PyTorch with the GIL held, which kept every other thread from starting its call)
             known = False
+            k = (self.frm, self.device)
+            # (under way before the line is looked at, as below; a write's first run never lines up)
+            t.flying[self] = None
+            # (6e: a write made on a thread that is itself asking that allocator, by the caller's own code that runs
+            # inside the question or the request, takes no block: it would wait on its own thread for ever, and it does
+            # not ask the allocator again from inside its request)
+            if _lend_asking.get(k) == threading.get_ident():
+                return
             if t.queue:
                 want = 0
-            elif _lend_idle_pop(self.frm, self.device, want):
-                known = True
             else:
-                short = _lend_short.get((self.frm, self.device))
+                known = _lend_idle_pop(self.frm, self.device, want)
+                short = None if known else _lend_short.get(k)
                 if short is not None and want >= short[0] and time.monotonic() - short[1] < 1.0:
                     # (a room found short, or a refusal, in the last second: nothing asked)
                     want = 0
-                elif _lend_cached(self.frm, self.device) < want:
-                    room = _lend_rooms((self.frm,), self.device).get(self.frm)
-                    if room is not None and room < want:
-                        _lend_short[(self.frm, self.device)] = (want, time.monotonic())
+            if not want:
+                return
+            with _lend_asker(k):
+                # (the asking thread noted, and cleared on every way out: see _lend_asking)
+                _lend_asking[k] = threading.get_ident()
+                try:
+                    if not known:
+                        # (looked at again, once it is this write's turn to ask: the write before it may have given a
+                        # block back, or found the room short)
+                        short = _lend_short.get(k)
+                        if _lend_idle_pop(self.frm, self.device, want):
+                            known = True
+                        elif short is not None and want >= short[0] and time.monotonic() - short[1] < 1.0:
+                            want = 0
+                        elif _lend_cached(self.frm, self.device) < want:
+                            # (3d: a block that the device must give is asked for only where _LEND_WRITE_SPARE stays
+                            # beside it)
+                            room = _lend_rooms((self.frm,), self.device).get(self.frm)
+                            if room is not None and room < want + _LEND_WRITE_SPARE:
+                                _lend_short[k] = (want, time.monotonic())
+                                want = 0
+                    if want and self.capturing(self.frm):
+                        if known:
+                            _lend_idle.setdefault((self.frm, self.device, want), []).append(1)
                         want = 0
-            if want and self.capturing(self.frm):
-                if known:
-                    _lend_idle.setdefault((self.frm, self.device, want), []).append(1)
-                want = 0
-            t.flying[self] = None
-            if want and not self.take(want, known):
-                # (a refusal: the short second starts; it gave the allocator's cache back to the device: the head of the
-                # line looks again)
-                _lend_short[(self.frm, self.device)] = (want, time.monotonic())
-                if t.queue:
-                    t.gen = next(_lend_gen)
-                    with t.cond:
-                        t.cond.notify_all()
+                    if want and not self.take(want, known):
+                        # (a refusal: the short second starts; it gave the allocator's cache back to the device: the
+                        # head of the line looks again)
+                        _lend_short[k] = (want, time.monotonic())
+                        if t.queue:
+                            t.gen = next(_lend_gen)
+                            with t.cond:
+                                t.cond.notify_all()
+                finally:
+                    _lend_asking.pop(k, None)
             return
+        # (under way before the line is looked at, and out again where the call lines up: a call that comes to the head
+        # of the line puts itself in the line first and then counts the calls under way, so that one of the two sees
+        # the other. Entered only after its look at the line, a call was missed by a head that came in between, which
+        # took its turn as if alone, and then lost the room it had counted on to this call's block: cpp-zarr's finding)
+        t.flying[self] = None
         if t.queue:
+            self.unfly()
             self.line_up(want)
             return
         if want and self.capturing(self.frm):
             want = 0
         if not want:
-            t.flying[self] = None
             return
         # (for a second after a refusal, the allocator is not asked for as much again at once: it emptied its cache
         # before it refused, and would again; the call lines up, where it asks only when there is more room than then)
         refused = _lend_refusals(self.frm, self.device, want)
         if refused:
+            self.unfly()
             self.line_up(want, below=min(n for n, _ in refused))
             return
-        # (under way before the block is asked for, so that a call first in line does not see the GPU idle meanwhile)
-        t.flying[self] = None
         if not self.take(want):
-            t.flying.pop(self, None)
-            if t.queue:
-                # (the refusal gave the allocator's cache back to the device: the head of the line looks again)
-                t.gen = next(_lend_gen)
-                with t.cond:
-                    t.cond.notify_all()
+            # (the refusal gave the allocator's cache back to the device: the head of the line looks again)
+            self.unfly()
             self.line_up(want)
+
+    def unfly(self):
+        # No longer under way (a call about to line up): the head of the line looks again
+        t = self.turn
+        t.flying.pop(self, None)
+        if t.queue:
+            t.gen = next(_lend_gen)
+            with t.cond:
+                t.cond.notify_all()
 
     def take_from(self, m, n, room=0):
         # A block of n bytes of allocator m (not while its current stream is being captured); room: the room m had just
@@ -1997,8 +2063,8 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
                 # rules for a call that lends nothing decide it (the CPU route where only the start is short, the sized
                 # error where the call's buffers do not fit even without it), not its sized error for a lending caller,
                 # which asks for a block it cannot have. In any other case the call lends with no block: it then ends as
-                # with no scratch, but makes its own buffers rather than grow the library's slots, and frees them at its
-                # end, which is what lending is for)
+                # with no scratch, but makes its own buffers rather than grow and keep the library's slots, and frees them
+                # at its end (a write's, in the slots, once a call ends alone), which is what lending is for)
                 lend.give()
                 got = _gpu_bound(run, keep, -1, 0, 0, last)
             else:
