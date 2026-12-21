@@ -615,12 +615,12 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
         // (a write lent memory takes the free slots that suit its route, which goes with its block: one that got no block
-        // those that hold GPU buffers, then those with the most pinned staging; one with a block the others: see
-        // takeWriteSlot)
+        // those that hold GPU buffers, then those with the most pinned staging; one with a block the others; and as its
+        // second slot the one its first was last paired with: see takeWriteSlot)
         const bool noBlock = scratch && !scratch->keep && !lent.has();
         const int pick = !scratch || scratch->keep ? 0 : noBlock ? 1 : -1;
         slots[0] = &takeWriteSlot(c, pick);
-        slots[1] = &takeWriteSlot(c, pick);
+        slots[1] = &takeWriteSlot(c, pick, slots[0]);
         // (whether a write with no block may make its GPU buffers in its slots, for the writes that overlap it
         // (WriteSlot::lentOwn): where the slots hold none, or only buffers left so, and not in a context marked "cannot
         // tell", where what a slot holds is kept for good)

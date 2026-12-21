@@ -79,6 +79,12 @@ struct WriteSlot {
     // like it that come before a call ends alone, and go then, with the buffers kept for later (freeOrKeep); set by the
     // write that holds the slot, read under the context's lock once it is given back)
     bool lentOwn = false;
+    // (the place it had in the write that last took it, its second slot or its first, and the other slot of that write:
+    // set as it is taken, under the context's lock (takeWriteSlot). A write's first slot holds its pinned staging and its
+    // host compression buffers, and the GPU buffers its parts share; its second slot only what its odd parts need, nothing
+    // at all for a write of one part)
+    bool second = false;
+    WriteSlot* mate = nullptr;
     ~WriteSlot(){ std::free(enc); }
 };
 
@@ -314,13 +320,34 @@ extern const char* const lostWorkText;
 //     write which compressed on the GPU had just given back, whose pinned staging holds only that write's packed strips,
 //     and made its pinned staging and its compression buffers anew (40 MiB pinned and 32 MiB of host memory for a 32 MiB
 //     write) while the slots it had used before lay free
-//  -1, a write that holds a block: the free slot that holds the fewest GPU buffers (the first of those): its buffers are
-//     in its block, and the slots that hold GPU buffers are left to the writes that have none
+//  -1, a write that holds a block: its buffers are in its block, and the slots that hold what the writes with none use
+//     (GPU buffers such a write left, WriteSlot::lentOwn, or the GPU buffers a write's parts share) are left to them: it
+//     takes one only when no other is free (those with shared buffers last), as its first slot and as its second, its
+//     pair's included; of the others, by the place each had (below), then the fewest GPU buffers, then the most pinned
+//     staging (the first of equals)
 // A write of any other kind (0) takes a slot whose GPU buffers a write with no block left only when no other is free:
 // those buffers go when a call ends alone, and what it kept there would go with them.
+// first: the write's first slot, as it takes its second (null: it takes its first). A write lent memory (pick 1 or -1)
+// takes its two slots as the pair they were, each in the place it had (WriteSlot::second, mate):
+//  - as its first slot, a slot that was a write's first before one that was a second; for a write that holds a block,
+//    after the slots it leaves to the writes with none (-1, above: the GPU buffers a write's parts share, gathered
+//    strips, nvCOMP's output and temporary memory, last), and before the count of all its GPU buffers; for one with no
+//    block, after the slots kept for other calls and before the most GPU buffers;
+//  - as its second slot, the slot its first was last paired with when that is free and has been paired with no other
+//    since (for a write with no block, unless it holds GPU buffers kept for other calls; for one that holds a block,
+//    unless it is one of the slots it leaves to the writes with none); else, after those same slots, a slot that was a
+//    second before one that was a first, of the seconds the one with the most pinned staging, of the firsts the one
+//    with the least.
+// Chosen each by the same rule, a write's second slot was the free slot with the most pinned staging, another write's
+// first: on an A100 with 2,764 to 2,889 MiB free (two blocks lent and 800 to 925 MiB left, where a write with no block
+// compresses its 32 MiB on the host in one part, which needs 40 MiB of pinned staging in its first slot and nothing in
+// its second), 7.3 of a round's 16 later writes took two slots that each held 40 MiB of staging, and 4.9 writes pinned
+// 16 MiB or more again (170 MiB a round, where writes that lend nothing pinned 20 MiB): rounds took 1.10 times as long.
+// A write that lends nothing takes the first free slots in their order, so its pairs stay as they were; it is not
+// changed, but for the place and the pairing noted here for every write.
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
-WriteSlot& takeWriteSlot(Ctx &c, int pick = 0);
+WriteSlot& takeWriteSlot(Ctx &c, int pick = 0, WriteSlot* first = nullptr);
 // (the GPU buffers a write slot holds, bytes)
 inline uint64_t deviceBytes(const WriteSlot &s){
     return (uint64_t)s.inBytes + s.outBytes + s.tempBytes + s.workBytes + s.packedBytes;

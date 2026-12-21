@@ -147,10 +147,124 @@ int main(){
         check(&takeWriteSlot(c) == w[0] && &takeWriteSlot(c, false) == w[1], "any other write takes the first free slot, as before");
         w[3]->lost = false;
     }
+    // A write that holds a block does not take, through the pairing, a slot that holds what the writes with no block use
+    // while a slot without it is free: a write with no block took X as its first and Y as its second and left its set in
+    // them (X the GPU buffers its parts share, Y its tables); a write that holds a block, with only X and Y free, takes Y
+    // as its first; then a slot Z that holds nothing comes free, and it takes Z as its second, not X, Y's pair, which the
+    // next write with no block uses whole. Where its first's pair holds none of them, it takes that pair, as any write
+    // lent memory does
+    {
+        Ctx c;
+        const size_t mb = (size_t)1 << 20;
+        for(int i = 0; i < 3; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot &X = *c.writeSlots[0], &Y = *c.writeSlots[1], &Z = *c.writeSlots[2];
+        X.second = false; X.mate = &Y; X.lentOwn = true;
+        X.out = 1301; X.outBytes = 16*mb; X.temp = 1302; X.tempBytes = 392*mb; X.work = 1303; X.workBytes = mb; X.hostBytes = 12*mb;
+        Y.second = true; Y.mate = &X; Y.lentOwn = true; Y.work = 1304; Y.workBytes = mb; Y.hostBytes = 12*mb;
+        Z.second = true; Z.busy = true;   // (in use by another write)
+        WriteSlot &f = takeWriteSlot(c, -1);
+        Z.busy = false;                   // (that write has ended)
+        WriteSlot &g = takeWriteSlot(c, -1, &f);
+        check(&f == &Y && &g == &Z && !X.busy && g.mate == &f && f.mate == &g,
+              std::string("a write that holds a block takes as its second a free slot that holds nothing, not its first's pair that holds the GPU ") +
+              "buffers a write with no block's parts share (first " + (&f == &Y ? "Y" : &f == &X ? "X" : "Z") + ", second " +
+              (&g == &Z ? "Z" : &g == &X ? "X" : "Y") + ")");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (P and Q a pair that holds no GPU buffer, R a second with more pinned staging than Q: the pair is taken)
+        Ctx d;
+        for(int i = 0; i < 3; i++) d.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot &P = *d.writeSlots[0], &Q = *d.writeSlots[1], &R = *d.writeSlots[2];
+        P.second = false; P.mate = &Q; P.hostBytes = 24*mb;
+        Q.second = true; Q.mate = &P;
+        R.second = true; R.hostBytes = 8*mb;
+        WriteSlot &p0 = takeWriteSlot(d, -1);
+        WriteSlot &p1 = takeWriteSlot(d, -1, &p0);
+        check(&p0 == &P && &p1 == &Q, "a write that holds a block takes its first's pair that holds no GPU buffer, before a second with more pinned staging");
+    }
+    // A write lent GPU memory takes its two slots as the pair they were, each in the place it had (takeWriteSlot's first,
+    // WriteSlot::second and mate): its second slot is the one its first was last paired with, not the free slot with the
+    // most pinned staging, which is another write's first; a write that lends nothing takes the first free slots as before
+    {
+        Ctx c;
+        const size_t mb = (size_t)1 << 20;
+        for(int i = 0; i < 8; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot* w[8];
+        for(int i = 0; i < 8; i++) w[i] = c.writeSlots[i].get();
+        // (four writes took their slots at once, each its first and then its second, in this order: 0 with 1, 2 with 3, 6
+        // with 4 and 5 with 7; then gave them back)
+        const int pairs[4][2] = {{0, 1}, {2, 3}, {6, 4}, {5, 7}};
+        for(const auto &pr : pairs){ w[pr[0]]->busy = true; w[pr[0]]->second = false; }
+        for(const auto &pr : pairs){ w[pr[1]]->busy = true; w[pr[1]]->second = true; w[pr[1]]->mate = w[pr[0]]; w[pr[0]]->mate = w[pr[1]]; }
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (what they left: 0 the 24 MiB of pinned staging of a write that compressed on the GPU in its block; 2, 6 and 5
+        // the 40 MiB and the tables of writes with no block that compressed on the host in one part; their seconds nothing)
+        w[0]->hostBytes = 24*mb;
+        for(const int i : {2, 6, 5}){ w[i]->hostBytes = 40*mb; w[i]->work = 2000 + i; w[i]->workBytes = mb; w[i]->lentOwn = true; }
+        WriteSlot &h0 = takeWriteSlot(c, 1);
+        WriteSlot &h1 = takeWriteSlot(c, 1, &h0);
+        check(&h0 == w[2] && &h1 == w[3] && !h0.second && h1.second && h1.mate == &h0 && h0.mate == &h1,
+              "a write with no block takes a slot with pinned staging as its first, and as its second the slot that one was paired with, "
+              "not the next slot with pinned staging (slots " + std::to_string(&h0 == w[2] ? 2 : -1) + ", " +
+              std::to_string(&h1 == w[3] ? 3 : &h1 == w[6] ? 6 : &h1 == w[5] ? 5 : -1) + ")");
+        // (a write that holds a block: the first slot of the pair that served the GPU route, which holds no GPU buffer,
+        // before the firsts that hold tables, and never a slot that was a second while a first is free; then its pair)
+        WriteSlot &b0 = takeWriteSlot(c, -1);
+        WriteSlot &b1 = takeWriteSlot(c, -1, &b0);
+        check(&b0 == w[0] && &b1 == w[1], "a write that holds a block takes the first slot that holds no GPU buffer and the most pinned staging, and its pair");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        w[0]->busy = true;   // (another write has that slot)
+        WriteSlot &b2 = takeWriteSlot(c, -1);
+        WriteSlot &b3 = takeWriteSlot(c, -1, &b2);
+        check(&b2 == w[1] && &b3 == w[3] && !w[2]->busy && !w[5]->busy && !w[6]->busy,
+              "with that one in use it takes a free slot that holds no GPU buffer, a second, before another write's first that holds GPU buffers a "
+              "write with no block left, and as its second a free second that holds none (slots " + std::to_string(&b2 == w[1] ? 1 : &b2 == w[2] ? 2 : -1) +
+              ", " + std::to_string(&b3 == w[3] ? 3 : &b3 == w[2] ? 2 : -1) + ")");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (the pairs as they were before this case, for the cases below)
+        w[1]->second = true; w[1]->mate = w[0]; w[3]->mate = w[2];
+        // (a first whose pair is in use: a slot that was a second before one that was a first, of the seconds the one
+        // with the most pinned staging)
+        w[0]->busy = w[2]->busy = w[7]->busy = true;
+        w[1]->hostBytes = 4*mb;
+        WriteSlot &n0 = takeWriteSlot(c, 1);
+        WriteSlot &n1 = takeWriteSlot(c, 1, &n0);
+        check(&n0 == w[5] && &n1 == w[1] && n1.mate == &n0 && n0.mate == &n1,
+              "a first slot whose pair is in use gets a slot that was a second, the one with the most pinned staging, and is paired with it from then on");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (no slot that was a second is free: of the firsts the one that holds the least pinned staging)
+        for(const int i : {1, 3, 4, 7}) w[i]->busy = true;
+        WriteSlot &m0 = takeWriteSlot(c, 1);
+        WriteSlot &m1 = takeWriteSlot(c, 1, &m0);
+        check(&m0 == w[2] && &m1 == w[0], "with no slot that was a second free, a second slot is the first that holds the least pinned staging");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (a write with no block does not take as its second a pair that holds GPU buffers kept for other calls: 0, the
+        // pair of 2 since the last case)
+        w[0]->work = 2000; w[0]->workBytes = mb;
+        WriteSlot &k0 = takeWriteSlot(c, 1);
+        WriteSlot &k1 = takeWriteSlot(c, 1, &k0);
+        check(&k0 == w[2] && &k1 == w[1] && k1.second, "a write with no block passes over a pair that holds GPU buffers kept for other calls");
+        w[0]->work = 0; w[0]->workBytes = 0;
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (a pairing that the other slot has left is not gone by: 5 was paired with 1, which has been 2's second since;
+        // 5 gets the free second with the most pinned staging, 0, and 1 stays for 2)
+        w[2]->busy = w[6]->busy = true;
+        WriteSlot &s0 = takeWriteSlot(c, 1);
+        WriteSlot &s1 = takeWriteSlot(c, 1, &s0);
+        check(&s0 == w[5] && s0.mate == &s1 && &s1 == w[0] && w[1]->mate == w[2],
+              "a slot whose pair has been paired with another since does not take it: it gets the free second with the most pinned staging");
+        for(auto &sl : c.writeSlots) sl->busy = false;
+        // (a write that lends nothing: the first free slots in their order, whatever was paired, as before)
+        for(const int i : {2, 6, 5}){ w[i]->work = 0; w[i]->workBytes = 0; w[i]->lentOwn = false; }
+        w[0]->mate = w[3];
+        WriteSlot &p0 = takeWriteSlot(c);
+        WriteSlot &p1 = takeWriteSlot(c, 0, &p0);
+        check(&p0 == w[0] && &p1 == w[1] && !p0.second && p1.second && p0.mate == &p1,
+              "a write that lends nothing takes the first free slots in their order, and is noted as a pair");
+    }
     // A write lent GPU memory that got no block keeps the GPU buffers it makes in its slots for the calls that overlap it
     // (WriteSlot::lentOwn): the next write like it takes those slots first (takeWriteSlot's pick 1: the most GPU buffers,
     // then the most pinned staging; a slot whose GPU buffers are kept for other calls last), a write that holds a block
-    // leaves them alone (pick -1: the fewest GPU buffers), a write of another kind takes one only when no other is free,
+    // leaves them alone (pick -1: the slots that hold none first), a write of another kind takes one only when no other is free,
     // and they are freed, with the buffers kept for later, by the first call that ends alone, and not before; buffers a
     // slot keeps for calls that lend nothing stay
     {

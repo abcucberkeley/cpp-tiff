@@ -305,31 +305,58 @@ void giveSlot(Ctx &c, Slot &s){
     s.busy = false;
 }
 
-WriteSlot& takeWriteSlot(Ctx &c, const int pick){
+WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first){
     std::lock_guard<std::mutex> g(c.m);
-    WriteSlot* best = nullptr;
-    uint64_t bestDev = 0;
-    bool bestOwn = false;
-    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){
-        const uint64_t dev = deviceBytes(*s);
+    // (taken: the place it has in this write noted, and the pair it makes with the write's first slot)
+    auto took = [&](WriteSlot &s) -> WriteSlot& {
+        s.busy = true;
+        s.second = first != nullptr;
+        if(first){ s.mate = first; first->mate = &s; }
+        return s;
+    };
+    // (a write lent memory: as its second slot the one its first was last paired with, when it is free and has been
+    // paired with no other slot since; for a write with no block, unless it holds GPU buffers kept for other calls, and
+    // for one that holds a block, unless it holds what the writes with none use: GPU buffers such a write left, or those
+    // a write's parts share)
+    if(pick && first && first->mate && first->mate != first && first->mate->mate == first){
+        WriteSlot &m = *first->mate;
+        if(!m.busy && !m.lost && !m.dead && (pick < 0 ? !m.lentOwn && !(m.inBytes + m.outBytes + m.tempBytes) : m.lentOwn || !deviceBytes(m)))
+            return took(m);
+    }
+    // (the GPU buffers a write's parts share: a slot that holds them is a write's whole set, see gpuwritetiff.cpp)
+    auto shared = [](const WriteSlot &s){ return (uint64_t)s.inBytes + s.outBytes + s.tempBytes; };
+    // (whether a is to be taken before b, by a write lent memory; equals stay in their order)
+    auto before = [&](const WriteSlot &a, const WriteSlot &b){
+        const uint64_t da = deviceBytes(a), db = deviceBytes(b);
         // (a slot a write with no block may leave GPU buffers in: one that holds none, or only such buffers)
-        const bool own = s->lentOwn || !dev;
+        const bool oa = a.lentOwn || !da, ob = b.lentOwn || !db;
+        if(pick > 0 && oa != ob) return oa;
+        if(pick < 0 && (shared(a) != 0) != (shared(b) != 0)) return shared(a) == 0;
+        // (a write that holds a block: the slots that hold what the writes with none use, after the others)
+        if(pick < 0 && (a.lentOwn || shared(a)) != (b.lentOwn || shared(b))) return !(a.lentOwn || shared(a));
+        if(first){
+            // (its second slot, with no pairing to go by: a slot that was a second, with the most pinned staging, for its
+            // odd parts; else the first that holds the least)
+            if(a.second != b.second) return a.second;
+            return a.second ? a.hostBytes > b.hostBytes : a.hostBytes < b.hostBytes;
+        }
+        if(a.second != b.second) return !a.second;
+        if(da != db) return pick > 0 ? da > db : da < db;
+        return a.hostBytes > b.hostBytes;
+    };
+    WriteSlot* best = nullptr;
+    for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead){
         if(!pick){
             // (the first free slot, but one whose GPU buffers a write with no block left only when no other is free)
-            if(!s->lentOwn){ s->busy = true; return *s; }
+            if(!s->lentOwn) return took(*s);
             if(!best) best = s.get();
             continue;
         }
-        if(!best || (pick > 0 ? (own != bestOwn ? own : dev != bestDev ? dev > bestDev : s->hostBytes > best->hostBytes) : dev < bestDev)){
-            best = s.get();
-            bestDev = dev;
-            bestOwn = own;
-        }
+        if(!best || before(*s, *best)) best = s.get();
     }
-    if(best){ best->busy = true; return *best; }
+    if(best) return took(*best);
     c.writeSlots.emplace_back(new WriteSlot());
-    c.writeSlots.back()->busy = true;
-    return *c.writeSlots.back();
+    return took(*c.writeSlots.back());
 }
 
 void giveWriteSlot(Ctx &c, WriteSlot &s){
