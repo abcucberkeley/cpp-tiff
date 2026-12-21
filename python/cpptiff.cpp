@@ -82,7 +82,8 @@ static pybind11::array wrapBuffer(void* data, const pybind11::dtype& dt, const u
 // bytecode after it: when the binding raises, that is the wrapper's handler's first, which then never runs). book: the
 // tuple the wrapper passes, (outcome, keep, kept, calls): outcome a list of one item, None until the library is called,
 // False from then until its outcome is stored (unknown: the wrapper keeps), then True (it worked) or its error's text
-// (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome);
+// (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome;
+// of four: also its startShort);
 // keep the objects its GPU work may use; kept the wrapper's _kept_after_lost_work, to which keep is added when the error
 // says that work may still run; calls the wrapper's _in_gpu_calls, from which the call's entry (keyed by id(outcome))
 // is removed once that is settled, and when the binding's own checks refuse the call before the library runs.
@@ -91,9 +92,9 @@ struct GpuBook {
     explicit GpuBook(const pybind11::tuple &book){
         if(book.size() != 4) throw pybind11::value_error("book must be (outcome, keep, kept, calls)");
         outcome = book[0].ptr(); keep = book[1].ptr(); kept = book[2].ptr(); calls = book[3].ptr();
-        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3) || !PyList_Check(keep) || !PyList_Check(kept) ||
-           !PyDict_Check(calls))
-            throw pybind11::value_error("book must be (a list of one or three items, a list, a list, a dict)");
+        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3 && PyList_Size(outcome) != 4) ||
+           !PyList_Check(keep) || !PyList_Check(kept) || !PyDict_Check(calls))
+            throw pybind11::value_error("book must be (a list of one, three or four items, a list, a list, a dict)");
     }
     // The call's entry removed (a missing one, or a failure, ignored), any error being raised kept as it is
     void leave() const {
@@ -115,13 +116,20 @@ struct GpuBook {
     // library's call, which it does not throw (made without allocating), in place of err. A failure here (no memory for
     // the text, say) leaves the outcome False and the entry in place: the wrapper keeps the objects.
     void end(const uint8_t bad, const std::string &err, const char* lost, const char* phrase, const uint64_t needed = 0,
-             const uint64_t used = 0) const {
-        if(PyList_Size(outcome) == 3)
+             const uint64_t used = 0, const bool startShort = false) const {
+        if(PyList_Size(outcome) >= 3)
             for(int i = 0; i < 2; i++){
                 PyObject* v = PyLong_FromUnsignedLongLong(i ? used : needed);
                 if(!v){ PyErr_Clear(); continue; }
                 PyList_SetItem(outcome, 1 + i, v);   // (steals the reference)
             }
+        // (an outcome of four items: also whether the call did its codec work on the CPU for want of GPU memory for
+        // nvCOMP's start, GpuTiffScratch::startShort)
+        if(PyList_Size(outcome) == 4){
+            PyObject* v = startShort ? Py_True : Py_False;
+            Py_INCREF(v);
+            PyList_SetItem(outcome, 3, v);   // (steals the reference)
+        }
         if(!bad && !lost){
             Py_INCREF(Py_True);
             PyList_SetItem(outcome, 0, Py_True);
@@ -429,8 +437,9 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
 // its shape), all in order's layout (C: (z, y, x[, c]); F: MATLAB's (y, x[, c], z)), with the GPU work on
 // stream (a CUDA stream handle, 0 for the default stream); each request's memory checked against its
 // file as out= is for read_tiff. The GIL is released while the files are read. book: see GpuBook. lend: -1 no
-// GpuTiffScratch, 0 or 1 one with keep false or true, of scratchBytes bytes at scratchPtr (0: none); its needed and used
-// go to the outcome's items 1 and 2.
+// GpuTiffScratch, 0 or 1 one with keep false or true, of scratchBytes bytes at scratchPtr (0: none), and 4 more (4 or 5)
+// where the caller's allocators cache nothing on that GPU (GpuTiffScratch::nothingCached); its needed and used go to the
+// outcome's items 1 and 2, and its startShort to item 3 (an outcome of four items).
 void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint64_t, std::string, std::vector<uint64_t>>> &requests,
                             const std::string &order, const int64_t numThreads, const uint64_t stream, const pybind11::tuple &book,
                             const int lend = -1, const uint64_t scratchPtr = 0, const uint64_t scratchBytes = 0){
@@ -484,7 +493,8 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     GpuTiffScratch scratch;
     scratch.base = (void*)(uintptr_t)scratchPtr;
     scratch.bytes = scratchPtr ? scratchBytes : 0;
-    scratch.keep = lend == 1;
+    scratch.keep = lend >= 0 && (lend & 1);
+    scratch.nothingCached = lend >= 0 && (lend & 4);
     b.started();
     {
         pybind11::gil_scoped_release release;
@@ -492,7 +502,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read; its work may still write into out"; }
     }
-    b.end(bad, err, lost, "its work may still write into out", scratch.needed, scratch.used);
+    b.end(bad, err, lost, "its work may still write into out", scratch.needed, scratch.used, scratch.startShort);
 }
 
 // Writes GPU memory: x by y pixels of samples samples, z slices, at ptr, of NumPy type string typestr, row-major
@@ -525,7 +535,8 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
     GpuTiffScratch scratch;
     scratch.base = (void*)(uintptr_t)scratchPtr;
     scratch.bytes = scratchPtr ? scratchBytes : 0;
-    scratch.keep = lend == 1;
+    scratch.keep = lend >= 0 && (lend & 1);
+    scratch.nothingCached = lend >= 0 && (lend & 4);
     b.started();
     {
         pybind11::gil_scoped_release release;
@@ -536,7 +547,7 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this write; its work may still read the data"; }
     }
-    b.end(bad, err, lost, "its work may still read the data", scratch.needed, scratch.used);
+    b.end(bad, err, lost, "its work may still read the data", scratch.needed, scratch.used, scratch.startShort);
 }
 
 pybind11::tuple pybind11_gpu_available(){

@@ -2284,6 +2284,15 @@ while step >= 16 * MiB:
 if mode != 'live25':
     del held
 res['free'] = torch.cuda.mem_get_info(dev)[0] >> 20
+# (what PyTorch's cache says it holds free now, as the wrapper asks it: 0 is what sets lend's bit 4, nothingCached)
+res['cached before'] = wr._lend_cached_known('torch', dev)
+if mode == 'smallkind':
+    # (C24: the wrapper's answer "nothing cached", kept from the LZW reads at ease, made as fresh as if the cache had been
+    # filled within its second: the case where it is stale)
+    e = wr._lend_nothing.get(dev)
+    res['kept bit'] = e[0] if e else None
+    if e:
+        wr._lend_nothing[dev] = (e[0], time.monotonic(), e[2])
 def ooms():
     return torch.cuda.memory_stats(dev).get('num_ooms', 0)
 def read(tag):
@@ -2296,7 +2305,14 @@ def read(tag):
     except Exception as e:
         got = f'{type(e).__name__}: {str(e)[:400]}'
     return got, ooms() - o
+_bind_f, bound_f = wr.pybind11_read_tiff_gpu, []
+def bind_f(*a, **k):
+    bound_f.append(1)
+    return _bind_f(*a, **k)
+wr.pybind11_read_tiff_gpu = bind_f
 res['first'] = read('first')
+wr.pybind11_read_tiff_gpu = _bind_f
+res['first calls'] = len(bound_f)
 res['gave back'] = sorted(str(k) for k in wr._lend_gave_back)
 # (what the wrapper asks its allocators for in the second read: (MiB, given), to tell its block's request from a run
 # once more's)
@@ -2376,11 +2392,24 @@ os._exit(0)
             if mode == 'live25':
                 check(r['third'][0] == 'right' and nv(last('third')),
                       f"{label}, CPPTIFF_GPU_LEND=0: with the tensors freed and 1.1 s later: {r['third'][0][:200]}")
+        elif mode == 'smallkind' and r.get('kept bit') == 4:
+            # (C24: the answer "nothing cached" kept from the LZW reads, stale once the cache was filled: the first zstd read
+            # is sent the bit and decodes on the host with nothing given back; it reports that (startShort), the wrapper
+            # asks PyTorch again, finds its cache, and the next read is asked for the give-back and starts nvCOMP)
+            check(r.get('small kind') and first[0] == 'right' and host in last('first') and not nv(last('first')) and r['gave back'] == []
+                  and first[1] == 0 and second[0] == 'right' and nv(last('second')) and r['gave back after'] == ["(0, 'zstd decompressor')"]
+                  and second[1] == 1,
+                  f"{label}, a kind found small on LZW reads, then PyTorch's cache holding the GPU ({r['free']} MiB free, {r.get('cached before')} "
+                  f"bytes cached) with the wrapper's \"nothing cached\" kept: the first zstd read {first[0][:120]}, "
+                  f"{'on the host' if host in last('first') else 'NOT on the host'}, num_ooms +{first[1]}, given back {r['gave back']}; the next "
+                  f"{second[0][:120]}, {'nvCOMP' if nv(last('second')) else 'NOT nvCOMP'}'s, num_ooms +{second[1]}, given back {r['gave back after']} "
+                  f"(small: {r.get('small kind')})")
         elif mode == 'smallkind':
+            # (the LZW reads' answer was not "nothing cached": the first zstd read is asked for the give-back, as before C24)
             check(r.get('small kind') and first[0] == 'right' and nv(last('first')) and r['gave back'] == ["(0, 'zstd decompressor')"] and first[1] == 1,
                   f"{label}, a kind found small on LZW reads, then PyTorch's cache holding the GPU ({r['free']} MiB free): the first zstd read "
                   f"{first[0][:200]}, {'nvCOMP' if nv(last('first')) else 'NOT nvCOMP'}'s; num_ooms +{first[1]}, given back {r['gave back']} (small: "
-                  f"{r.get('small kind')})")
+                  f"{r.get('small kind')}, kept bit {r.get('kept bit')})")
         elif mode in ('cache25', 'cache80'):
             check(first[0] == 'right' and nv(last('first')) and r['gave back'] in ([], ["(0, 'zstd decompressor')"]) and
                   (first[1] == 1) == bool(r['gave back']) and (mode == 'cache80' or r['gave back']),
@@ -2391,6 +2420,26 @@ os._exit(0)
             if strict:
                 ok = 'would be decoded on the host, since GPU memory is too short for nvCOMP' in first[0] and '(CPPTIFF_GPU_STRICT)' in first[0]
                 check(ok, f"{label}, strict, live tensors holding the GPU ({r['free']} MiB free): {first[0][:200]}")
+            elif r.get('cached before') == 0:
+                # (C24: live tensors are not cache: PyTorch says it caches nothing, the read is sent lend's bit 4
+                # (nothingCached) and decodes on the host in one library call, nothing given back)
+                check(first[0] == 'right' and host in last('first') and notes == 1 and r['gave back'] == [] and r.get('first calls') == 1
+                      and first[1] == 0,
+                      f"{label}, live tensors holding the GPU ({r['free']} MiB free, nothing cached): the first read {first[0][:200]}, "
+                      f"{'on the host' if host in last('first') else 'NOT on the host'}, the note {notes} time(s), given back {r['gave back']}, "
+                      f"library calls {r.get('first calls')}, num_ooms +{first[1]}")
+                # (the second read: its kind small (the first reported the host route's need), so a keep call with the bit:
+                # in the short second it takes the CPU route with no look at the free memory for the start, no allocator
+                # asked, one library call. Its queries: those of the slots' own buffers, which this keep call makes since
+                # the first read, lent nothing (keep false), freed its own at its end; at most 2)
+                asks2 = r.get('second asks') or []
+                dq = queries(last('second')) - queries(last('first'))
+                print(f"{label}: the second read's profile line: {last('second')[:400]}")
+                check(second[0] == 'right' and r['gave back after'] == [] and r.get('second calls') == 1 and asks2 == [] and second[1] == 0 and
+                      0 <= dq <= 2 and not nv(last('second')),
+                      f"{label}: a second read within the second (nothing cached): {second[0][:200]}, given back {r['gave back after']}, num_ooms "
+                      f"+{second[1]}, free-memory queries {queries(last('first'))} then {queries(last('second'))}, the wrapper's asks (MiB, given) "
+                      f"{asks2}, library calls {r.get('second calls')}")
             else:
                 check(first[0] == 'right' and host in last('first') and notes == 1 and r['gave back'] == ["(0, 'zstd decompressor')"],
                       f"{label}, live tensors holding the GPU ({r['free']} MiB free): the first read {first[0][:200]}, "
@@ -2959,6 +3008,15 @@ os.environ.pop('CPPTIFF_GPU_LEND', None)
 os.environ.pop('CPPTIFF_GPU_TIMEOUT', None)
 from cpptiff import cpptiffwrappers as wr
 _lend_device_of0 = wr._lend_device_of
+# (start 5: every bit _lend_nothing_cached gives, noted from here: no case before the start cases sees one set, as their
+# allocators say nothing of what they cache)
+_lnc0 = wr._lend_nothing_cached
+lnc_seen = []
+def _lnc_rec(device, first):
+    b = _lnc0(device, first)
+    lnc_seen.append((device, first, b))
+    return b
+wr._lend_nothing_cached = _lnc_rec
 _lend_rooms0, _lend_cached0 = wr._lend_rooms, wr._lend_cached
 MiB = 1 << 20
 NEED = 100 * MiB
@@ -5228,6 +5286,236 @@ if hasattr(signal, 'setitimer') and threading.current_thread() is threading.main
               and all(g.get('outer') == (1, '') for g in r6t.values()) and used['cupy'] == 0}
 else:
     print('lend line 6t skipped: no signal.setitimer here, or not the main thread', file=sys.stderr)
+# start 5. no case before these saw lend's bit 4 (GpuTiffScratch::nothingCached): their allocators say nothing of what
+# they cache, so their lend values are what they were (0, 1, -1)
+before_start = [x for x in lnc_seen if x[2]]
+res['start 5 earlier cases sent no bit'] = {'answers': len(lnc_seen), 'with the bit': before_start[:5],
+                                            'ok': len(lnc_seen) > 0 and not before_start}
+# The start cases: a stand-in of what each allocator says it caches free on a GPU ((allocator, device): bytes, None: it
+# cannot say), the times it was asked counted by GPU
+known_cache, known_asks = {}, {}
+_known0 = wr._lend_cached_known
+def known_q(m, device):
+    known_asks[device] = known_asks.get(device, 0) + 1
+    return known_cache.get((m, device))
+wr._lend_cached_known = known_q
+def lends(name, dev, n, need, kind='r', nb=MiB):
+    # (n calls of one kind on GPU dev, each needing need: (lend, a block, its MiB) of each binding call)
+    out = []
+    for i in range(n):
+        c = make_call(name, 0.0, need=need)
+        wr._lent_call(c, T(dev), kind, nb, 0, [1], None, None)
+        out.extend(c.n['seen'])
+    return out
+# start 1. every allocator of the call's chain on its GPU says 0 cached: a first call is sent lend 4 (lent nothing, 0
+# | 4), a small call 5 (1 | 4); an allocator that cannot say, or one that caches 5 MiB, or a chain with one allocator
+# that caches: 0 and 1, as before
+reset(10 * NEED)
+wr._lend_nothing.clear()
+known_cache.update({('torch', 20): 0, ('cupy', 20): 0, ('torch', 22): 5 * MiB, ('torch', 23): 0, ('cupy', 23): 5 * MiB})
+wr._lend_lenders[23] = ('torch', 'cupy')
+s1 = {d: lends('start1', d, 2, 3 * MiB) for d in (20, 21, 22, 23)}
+res['start 1 the bit where every allocator says 0'] = {
+    'got': {str(d): v for d, v in s1.items()},
+    'ok': s1[20] == [(4, False, 0), (5, False, 0)] and all(s1[d] == [(0, False, 0), (1, False, 0)] for d in (21, 22, 23))
+          and used['torch'] == 0}
+# start 2. a block given back clears the bit for its GPU at once; a second later, 0 cached, it is set again; the
+# allocators asked at most once a second for a GPU: a kind that needs a block on GPU 24 (its first call lent nothing,
+# then lent), a call at once after a block was given back, a call 1.05 s later; and 10 small calls on GPU 25 in a row
+reset(10 * NEED)
+wr._lend_nothing.clear(); known_asks.clear()
+known_cache.update({('torch', 24): 0, ('cupy', 24): 0, ('torch', 25): 0, ('cupy', 25): 0})
+s2a = lends('start2', 24, 3, NEED)
+asks24a = known_asks.get(24, 0)
+time.sleep(1.05)
+s2b = lends('start2', 24, 1, NEED)
+asks24b = known_asks.get(24, 0)
+s2c = lends('start2s', 25, 11, 3 * MiB)
+res['start 2 cleared by a give-back, refreshed after a second'] = {
+    'got': {'GPU 24': s2a + s2b, 'asked then': [asks24a, asks24b], 'GPU 25 small': sorted(set(s2c)), 'asked 25': known_asks.get(25, 0)},
+    'ok': s2a == [(4, False, 0), (4, True, NEED >> 20), (0, True, NEED >> 20)] and s2b == [(4, True, NEED >> 20)]
+          and asks24a == 1 and asks24b == 2 and s2c[0] == (4, False, 0) and set(s2c[1:]) == {(5, False, 0)}
+          and known_asks.get(25, 0) == 1 and used['torch'] == 0}
+# start 3. a return with the give-back words teaches the wrapper nothing: a kind's first call returns the words with
+# needed 155 MiB, and its call made again works with needed 32 MiB: the next call of the kind is small (lend 1), not lent
+# the 155 MiB block
+def words_then(needs):
+    n = {'seen': []}
+    def call(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        n['seen'].append((lend, ptr != 0, nbytes >> 20))
+        i = len(n['seen']) - 1
+        text, need = needs[min(i, len(needs) - 1)]
+        outcome[1] = need
+        outcome[0] = text or True
+        calls.pop(id(outcome), None)
+        if text:
+            raise RuntimeError(text)
+    call.n = n
+    return call
+reset(10 * NEED)
+_total3 = wr._lend_total
+wr._lend_total = lambda m, device: 1 << 40
+c3 = words_then([(SIZED + WORDS, 155 * MiB), ('', 32 * MiB)])
+try:
+    wr._lent_call(c3, T(26), 'r', MiB, 0, [1], None, None)
+    e3 = ''
+except Exception as x:
+    e3 = f'{type(x).__name__}: {x}'
+wr._lend_total = _total3
+c3b = make_call('start3 next', 0.0, need=32 * MiB)
+wr._lent_call(c3b, T(26), 'r', MiB, 0, [1], None, None)
+res['start 3 the give-back words not learnt'] = {
+    'got': {'first': c3.n['seen'], 'error': e3[:120], 'next': c3b.n['seen']},
+    'ok': not e3 and len(c3.n['seen']) == 2 and c3b.n['seen'] == [(1, False, 0)] and used['torch'] == 0}
+# start 4. the answer is kept by GPU: a block given back on GPU 27 clears its bit and not GPU 28's
+reset(10 * NEED)
+wr._lend_nothing.clear()
+known_cache.update({('torch', 27): 0, ('cupy', 27): 0, ('torch', 28): 0, ('cupy', 28): 0})
+s4a = lends('start4', 27, 1, NEED) + lends('start4', 28, 1, NEED)
+s4b = lends('start4', 27, 1, NEED)
+s4c = lends('start4', 28, 1, NEED) + lends('start4', 27, 1, NEED)
+res['start 4 kept by GPU'] = {
+    'got': {'firsts': s4a, 'GPU 27 lent': s4b, 'then 28, 27': s4c},
+    'ok': s4a == [(4, False, 0), (4, False, 0)] and s4b == [(4, True, NEED >> 20)]
+          and s4c == [(4, True, NEED >> 20), (0, True, NEED >> 20)] and used['torch'] == 0}
+# start 6. a call that reports the CPU route for want of nvCOMP's start (startShort, its outcome's item 3) has the
+# allocators asked again at once: on GPU 30, whose answer "nothing cached" is kept from a call before the caller's own
+# code filled PyTorch's cache (5 MiB), the next call is sent no bit (asked for the give-back); on GPU 31, where nothing
+# is cached still, the bit stays
+def start_short_call(flag):
+    n = {'seen': []}
+    def call(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        n['seen'].append((lend, ptr != 0, nbytes >> 20))
+        outcome[1] = 3 * MiB
+        if len(outcome) > 3:
+            outcome[3] = flag
+        outcome[0] = True
+        calls.pop(id(outcome), None)
+    call.n = n
+    return call
+reset(10 * NEED)
+wr._lend_nothing.clear(); known_asks.clear()
+got6s = {}
+for dv in (30, 31):
+    known_cache.update({('torch', dv): 0, ('cupy', dv): 0})
+    seen = []
+    for i, flag in enumerate((False, False, True, False)):
+        if i == 2 and dv == 30:
+            # (the caller's own code fills PyTorch's cache after the answer was kept)
+            known_cache[('torch', dv)] = 5 * MiB
+        c = start_short_call(flag)
+        wr._lent_call(c, T(dv), 'r', MiB, 0, [1], None, None)
+        seen.extend(c.n['seen'])
+    got6s[dv] = {'seen': seen, 'asked': known_asks.get(dv, 0)}
+res['start 6 a CPU route for the start asks the allocators again'] = {
+    'got': {str(k): v for k, v in got6s.items()},
+    'ok': [x[0] for x in got6s[30]['seen']] == [4, 5, 5, 1] and [x[0] for x in got6s[31]['seen']] == [4, 5, 5, 5]
+          and got6s[30]['asked'] == 2 and got6s[31]['asked'] == 2 and used['torch'] == 0}
+# start 7. an emptied cache is asked about again at once: on GPU 32 (CuPy's memory), the pool caching 5 MiB (no bit), the
+# wrapper's own free_all_blocks (_lend_cupy_back, with a stand-in cupy module whose pool then caches 0): the next call,
+# within the second, carries the bit; on GPU 33 (PyTorch's), its cache 5 MiB, a call whose block PyTorch refuses (its
+# cache then emptied, 0 left): that same call is sent the bit (its request's refusal comes before its binding call)
+import types as _t7
+reset(10 * NEED)
+wr._lend_nothing.clear()
+known_cache.update({('cupy', 32): 5 * MiB, ('torch', 32): 0})
+s7a = []
+c = make_call('start7 c1', 0.0, need=3 * MiB); wr._lent_call(c, C(32), 'r', MiB, 0, [1], None, None); s7a += c.n['seen']
+class _Pool7:
+    def malloc(self, n):
+        return None
+    def free_all_blocks(self):
+        known_cache[('cupy', 32)] = 0
+_pool7 = _Pool7()
+class _Dev7:
+    def __init__(self, d):
+        pass
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+fc7 = _t7.ModuleType('cupy')
+fc7.cuda = _t7.SimpleNamespace(Device=_Dev7, get_allocator=lambda: _pool7.malloc)
+had7 = sys.modules.get('cupy')
+sys.modules['cupy'] = fc7
+try:
+    back7 = wr._lend_cupy_back(32)
+finally:
+    if had7 is None:
+        sys.modules.pop('cupy', None)
+    else:
+        sys.modules['cupy'] = had7
+c = make_call('start7 c2', 0.0, need=3 * MiB); wr._lent_call(c, C(32), 'r', MiB, 0, [1], None, None); s7a += c.n['seen']
+known_cache.update({('torch', 33): 5 * MiB, ('cupy', 33): 0})
+_alloc7 = wr._lend_alloc
+def alloc7(m, n, device, stream):
+    if device == 33 and m == 'torch' and n >= NEED:
+        known_cache[('torch', 33)] = 0
+        asks.append((m, n >> 20, False))
+        raise RuntimeError('CUDA out of memory (a stand-in)')
+    return _alloc7(m, n, device, stream)
+s7b = []
+c = make_call('start7 t1', 0.0); wr._lent_call(c, T(33), 'r', MiB, 0, [1], None, None); s7b += c.n['seen']
+wr._lend_alloc = alloc7
+c = make_call('start7 t2', 0.0); wr._lent_call(c, T(33), 'r', MiB, 0, [1], None, None); s7b += c.n['seen']
+wr._lend_alloc = _alloc7
+res['start 7 an emptied cache asked again at once'] = {
+    'got': {'CuPy, free_all_blocks': [back7, s7a], 'PyTorch, a refusal': s7b},
+    'ok': back7 is True and [x[0] for x in s7a] == [0, 5] and len(s7b) >= 2 and s7b[0][0] == 0 and s7b[1][0] & 4 == 4 and used['torch'] == 0}
+# start 9. the call made again after the give-back words carries no bit 4, though the give-back has just left the
+# allocators saying 0 cached: it was asked, and must plan nvCOMP's start as a lender's (with the bit it took the CPU
+# route in the short second)
+reset(10 * NEED)
+wr._lend_nothing.clear()
+known_cache.update({('torch', 35): 0, ('cupy', 35): 0})
+_total9 = wr._lend_total
+wr._lend_total = lambda m, device: 1 << 40
+c9 = words_then([(SIZED + WORDS, 32 * MiB), ('', 32 * MiB)])
+try:
+    wr._lent_call(c9, T(35), 'r', MiB, 0, [1], None, None)
+    e9 = ''
+except Exception as x:
+    e9 = f'{type(x).__name__}: {x}'
+wr._lend_total = _total9
+res['start 9 the call made again after a give-back carries no bit'] = {
+    'got': {'calls': c9.n['seen'], 'error': e9[:120]},
+    'ok': not e9 and len(c9.n['seen']) == 2 and c9.n['seen'][1][0] & 4 == 0 and used['torch'] == 0}
+wr._lend_cached_known = _known0
+wr._lend_nothing.clear()
+wr._lend_lenders.pop(23, None)
+# start 8. PyTorch's "nothing cached" is what empty_cache() could give back: reserved less active less the free parts of
+# split segments (inactive_split), from memory_stats_as_nested_dict (a stand-in torch module): 300 MiB reserved, 120
+# allocated and active, 180 in split segments' free parts: 0, and lend's bit 4 set; with 100 of them in split segments:
+# 80 MiB, no bit (reserved less allocated, 180 both times, never set it)
+import types as _t8
+st8 = {'inactive': 180 * MiB}
+def nested8(device=None):
+    a = {'current': 120 * MiB}
+    return {'reserved_bytes': {'all': {'current': 300 * MiB}}, 'allocated_bytes': {'all': a}, 'active_bytes': {'all': a},
+            'inactive_split_bytes': {'all': {'current': st8['inactive']}}}
+ft8 = _t8.ModuleType('torch')
+ft8.cuda = _t8.SimpleNamespace(memory_stats_as_nested_dict=nested8)
+had8 = sys.modules.get('torch')
+sys.modules['torch'] = ft8
+try:
+    wr._lend_nothing.clear()
+    m8a, b8a = wr._lend_cached_known('torch', 36), wr._lend_nothing_cached(36, 'torch')
+    st8['inactive'] = 100 * MiB
+    wr._lend_nothing.clear()
+    m8b, b8b = wr._lend_cached_known('torch', 36), wr._lend_nothing_cached(36, 'torch')
+finally:
+    if had8 is None:
+        sys.modules.pop('torch', None)
+    else:
+        sys.modules['torch'] = had8
+    wr._lend_nothing.clear()
+res['start 8 PyTorch caches what empty_cache could free'] = {
+    'got': {'split covers it': [m8a, b8a], '80 MiB releasable': [m8b >> 20 if m8b else m8b, b8b]},
+    'ok': m8a == 0 and b8a == 4 and m8b == 80 * MiB and b8b == 0}
 # 6a. PyTorch's cache asked once, unflattened: with a stand-in torch module whose memory_stats, memory_reserved and
 # memory_allocated count their calls, _lend_cached and the wrapper's own _lend_rooms call none of them and give what
 # memory_reserved - memory_allocated gives (and that plus the device's free memory)

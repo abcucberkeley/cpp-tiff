@@ -50,6 +50,16 @@
 //   X1c (C1) in another new context, with 40 MiB free: a lent read gets the give-back words, then a read that lends
 //      nothing finds the start short and starts the short second; the memory given back (the wrapper's give-back), the
 //      lent read again within that second plans nvCOMP's start, which it now has room for: right, and nvCOMP's
+//   X2a (C24) in a new context with 40 MiB free, a read whose caller says its allocators cache nothing (nothingCached,
+//      no block, keep false): right in one call, decoded on the host, needed less than the GPU route's; then a lent read
+//      without it still gets the give-back words (nothing used up)
+//   X2b the same with keep true
+//   X2c a zstd write with nothingCached, 3 MiB free (as X1w): compressed on the host in one call; then one without it gets
+//      the compressor's give-back words
+//   X2d in the short second a read with nothingCached asks no more free memory than a read with no scratch there
+//   X2e a lent read without it: the give-back words, then made again on the host it reports that route's need, less
+//      than the GPU route's
+//   X2f the startShort each of X2a, X2b, X2c and X2e's read made again reported (true), and a read at ease's (false)
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
 //      0's strips copied back one by one): the file reads right each time
@@ -907,6 +917,148 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
         }
     }
+
+    // X2a-X2e (C24): a caller that says its allocators cache nothing (GpuTiffScratch::nothingCached), each in a new
+    // context (nvCOMP not started there, nothing asked yet) with 40 MiB free (X2c's write: 3 MiB, as X1w)
+    if(nvRead){
+        NoStrict ns;
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        // (what such a read needs at ease, the GPU route's, in the primary context)
+        GpuTiffScratch s0 = scratchOf(0, 0, false);
+        read(pV, out1, 2*slice, &s0);
+        const char* words = "gives that back to the device and calls once more";
+        // (body(o, b) in a new context with o (2 slices, the data in it) and b (s0.needed), the device filled to free
+        // bytes free from the primary context meanwhile)
+        auto inNewCtx = [&](const char* name, uint64_t free, auto body){
+            CUcontext nc = nullptr;
+            if(!create || !destroy || create(&nc, 0, dev)){ note(std::string(name) + " not run: no cuCtxCreate"); return; }
+            const CUdeviceptr o = alloc(2*slice), b = alloc(s0.needed);
+            ck(A->cuMemcpyHtoDAsync(o, data.data(), 2*slice, nullptr), "cuMemcpyHtoDAsync");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(free);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            body(o, b);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            A->cuMemFree(o);
+            A->cuMemFree(b);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(nc);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        };
+        auto bitOf = [&](bool keep){ GpuTiffScratch s = scratchOf(0, 0, keep); s.nothingCached = true; return s; };
+        // (X2f: the calls' startShort, what each reported: X2a's and X2b's reads, X2c's write, X2e's read made again, and a
+        // read at ease, which must not say it)
+        int shortSaid[5] = {-1, -1, -1, -1, -1};
+        {
+            GpuTiffScratch se = scratchOf(0, 0, false);
+            read(pV, out1, 2*slice, &se);
+            shortSaid[4] = se.startShort;
+        }
+        // X2a, X2b: a read with the bit, keep false and true: right in one call, decoded on the host, no error, needed
+        // less than the GPU route's; then a lent read without the bit still gets the give-back words (the asked-once state
+        // untouched)
+        for(const bool keep : {false, true}){
+            const char* name = keep ? "X2b" : "X2a";
+            inNewCtx(name, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b){
+                GpuTiffScratch s = bitOf(keep);
+                const uint8_t r = read(pV, o, 2*slice, &s);
+                const std::string e = err, l = line.text;
+                const bool host = !r && right(o, data.data(), 2*slice) && line.nvMB == 0 &&
+                                  has(l, "nvCOMP's start short of GPU memory: its strips decoded on the host");
+                shortSaid[keep ? 1 : 0] = s.startShort;
+                GpuTiffScratch t = scratchOf(b, s0.needed, false);
+                const uint8_t r2 = read(pV, o, 2*slice, &t);
+                const std::string e2 = err;
+                const bool asked = r2 && has(e2, words);
+                check(host && s.needed > 0 && s.needed < s0.needed && asked,
+                      std::string(name) + " a read with nothingCached, keep " + (keep ? "true" : "false") + ", 40 MiB free: " +
+                      (r ? "FAILED: " + e.substr(0, 200) : host ? std::string("right in one call, on the host") : "NOT on the host or WRONG: " + l.substr(0, 160)) +
+                      ", needed " + mib(s.needed) + " (the GPU route's " + mib(s0.needed) + "); then a lent read without it: " +
+                      (asked ? std::string("the give-back words") : r2 ? "\"" + e2.substr(0, 160) + "\"" : std::string("NO words, it worked")));
+            });
+        }
+        // X2c: a zstd write with the bit (keep false, no block), 3 MiB free: compressed on the host in one call, the file
+        // right; then a write without the bit gets the compressor's give-back words
+        inNewCtx("X2c", 3*MiB, [&](CUdeviceptr o, CUdeviceptr){
+            const std::string pX = pW + ".x2c.tif";
+            auto wr1 = [&](GpuTiffScratch* sw){
+                std::remove(pX.c_str());
+                err.clear();
+                const uint8_t r = gpuWriteTiff(pX.c_str(), (const void*)(uintptr_t)o, X, Y, 2, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err, sw);
+                line = lastLine();
+                return r;
+            };
+            GpuTiffScratch s = bitOf(false);
+            const uint8_t w = wr1(&s);
+            const std::string e = err, l = line.text;
+            shortSaid[2] = s.startShort;
+            bool wRight = false;
+            if(!w){
+                void* rb = readTiffParallelWrapperNoXYFlip(pX.c_str());
+                wRight = rb && !std::memcmp(rb, data.data(), 2*slice);
+                std::free(rb);
+            }
+            GpuTiffScratch t = scratchOf(0, 0, false);
+            const uint8_t w2 = wr1(&t);
+            const std::string e2 = err;
+            std::remove(pX.c_str());
+            const bool asked = w2 && has(e2, words);
+            check(!w && wRight && has(l, "zstd on the host") && asked,
+                  std::string("X2c a zstd write with nothingCached, 3 MiB free: ") +
+                  (w ? "FAILED: " + e.substr(0, 200) : std::string(wRight ? "right" : "WRONG") + (has(l, "zstd on the host") ? ", on the host, in one call" :
+                  ", NOT on the host: " + l.substr(0, 120))) + "; then a write without it: " +
+                  (asked ? std::string("the give-back words") : w2 ? "\"" + e2.substr(0, 160) + "\"" : std::string("NO words, it worked")));
+        });
+        // X2d: in the short second (begun by a read with no scratch) a read with the bit asks no more free memory than a
+        // read with no scratch does there (the library's count of its queries): neither plans nvCOMP's start
+        inNewCtx("X2d", 40*MiB, [&](CUdeviceptr o, CUdeviceptr){
+            const uint8_t ra = read(pV, o, 2*slice, nullptr);
+            const bool aHost = !ra && line.nvMB == 0;
+            const unsigned long long qa = line.queries;
+            const uint8_t rb = read(pV, o, 2*slice, nullptr);
+            const unsigned long long qb = line.queries;
+            GpuTiffScratch s = bitOf(false);
+            const uint8_t rc = read(pV, o, 2*slice, &s);
+            const std::string ec = err, lc = line.text;
+            const unsigned long long qc = line.queries;
+            const bool cHost = !rc && right(o, data.data(), 2*slice) && line.nvMB == 0;
+            check(aHost && !rb && cHost && qc - qb <= qb - qa,
+                  "X2d in the short second a read with nothingCached asks " + std::to_string(qc - qb) + " free-memory queries, a read with no scratch " +
+                  std::to_string(qb - qa) + " (the first read " + (aHost ? "on the host" : "NOT on the host") + "); the read " +
+                  (rc ? "FAILED: " + ec.substr(0, 160) : cHost ? std::string("right, on the host") : "NOT on the host or WRONG: " + lc.substr(0, 160)));
+        });
+        // X2e: part 1 alone: a lent read without the bit gets the give-back words; made again it decodes on the host and
+        // reports that route's need, less than the GPU route's (before: the GPU route's plan)
+        inNewCtx("X2e", 40*MiB, [&](CUdeviceptr o, CUdeviceptr b){
+            GpuTiffScratch s = scratchOf(b, s0.needed, false);
+            const uint8_t r0 = read(pV, o, 2*slice, &s);
+            const bool asked = r0 && has(err, words);
+            const uint64_t n0 = s.needed;
+            s = scratchOf(b, s0.needed, false);
+            const uint8_t r1 = read(pV, o, 2*slice, &s);
+            const std::string e1 = err;
+            const bool host = !r1 && right(o, data.data(), 2*slice) && line.nvMB == 0;
+            shortSaid[3] = s.startShort;
+            check(asked && host && s.needed > 0 && s.needed < s0.needed,
+                  std::string("X2e a lent read's give-back words (needed ") + mib(n0) + "), then the read again: " +
+                  (r1 ? "FAILED: " + e1.substr(0, 160) : host ? std::string("on the host") : std::string("NOT on the host or WRONG")) +
+                  ", needed " + mib(s.needed) + " (the GPU route's " + mib(s0.needed) + ")" + (asked ? "" : "; NO words first"));
+        });
+        // X2f: startShort said by every call above that did its codec work on the CPU for want of nvCOMP's start, and
+        // not by a read at ease
+        auto said = [&](int i){ return shortSaid[i] < 0 ? std::string("not run") : shortSaid[i] ? std::string("yes") : std::string("NO"); };
+        check(shortSaid[0] == 1 && shortSaid[1] == 1 && shortSaid[2] == 1 && shortSaid[3] == 1 && shortSaid[4] == 0,
+              "X2f startShort: X2a's read " + said(0) + ", X2b's " + said(1) + ", X2c's write " + said(2) + ", X2e's read made again " + said(3) +
+              "; a read at ease " + (shortSaid[4] == 0 ? std::string("no") : std::string("YES")));
+    }
+    else note("X2a-X2f not run: zstd reads do not use nvCOMP here");
 
     // X2: a zstd write lent what it needed; lent 1 MiB less; that with packalloc:0
     {

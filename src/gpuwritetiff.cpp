@@ -105,7 +105,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                          const uint64_t bits, const uint64_t samples, const uint16_t sampleFormat,
                          const std::string &compression, const char* modeGiven, const bool flipXY, const uint64_t tileSize,
                          void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch, CallMark &mk){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->startShort = false; }
     errString.clear();
     const std::string name = fileName ? fileName : "";
     std::string comp(compression);
@@ -462,7 +462,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             // (within the second after a start was found short in c: short, the driver not asked, see nvShortFor)
             // (but not for a caller that lends while it may still be asked to give its cache back: see giveBackKinds)
             // (a call passed lent memory, keep or not, see giveBackKinds)
-            const bool lending = scratch != nullptr;
+            // (and not one whose caller says its allocators cache nothing: as a call with no scratch, GpuTiffScratch's
+            // point 10)
+            const bool lending = scratch != nullptr && !scratch->nothingCached;
             // (in the short second, see shortSecondRule: a call that lends and was not asked yet goes through; one asked
             // already asks the free memory once, nvCOMP where it holds the start, else the host at once, no room made; a
             // call that lends nothing takes the host, the driver not asked)
@@ -511,6 +513,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 hostFree = f;
                 hostForMemory = true;
                 how = OnHost;
+                // (the caller told: GpuTiffScratch's point 11)
+                if(scratch) scratch->startShort = true;
                 // (the short second: the writes and reads in c for the next second do the same without asking)
                 if(!shortNow) nvShortFor(c, 1.0, startNeed, f);
             }
@@ -659,7 +663,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             dropDevice(*slots[0], dev);
             dropDevice(*slots[1], dev);
         }, turn, timeout, "write", false,
-           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr);
+           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr && !scratch->nothingCached);
         // The buffers the parts share, in the first slot: the strips gathered, nvCOMP's output and its temporary memory,
         // each sized once for the biggest part. Kept a pair for each slot, they held 17.6 GB of a B200's memory after
         // a write of zstd strips (nvCOMP's temporary memory is about twice a part); shared, a part's GPU work waits for

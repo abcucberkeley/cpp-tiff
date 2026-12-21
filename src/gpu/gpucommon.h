@@ -710,6 +710,9 @@ struct Lent {
         leave(owner);
         for(int k = 0; k < 2; k++) if(wantOwner[k] == owner){ wantOwner[k] = 0; wantBytes[k] = 0; }
     }
+    // The call turned to another route (a read to the CPU for want of nvCOMP's start): needed counts from the places in
+    // flight now on, and no longer what the parts of the route it left wanted
+    void restart(){ needed = wantBytes[0] + wantBytes[1] ? wantBytes[0] + wantBytes[1] + 8192 : 0; }
     void note(){ used = std::max<uint64_t>(used, (ownerLo ? endLo - lo : 0) + (ownerHi ? hi - startHi : 0)); }
 };
 

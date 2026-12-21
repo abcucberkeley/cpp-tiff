@@ -1302,6 +1302,16 @@ def _lend_torch_cached(torch, device):
             s.get('allocated_bytes', {}).get('all', {}).get('current', 0))
 
 
+def _lend_torch_releasable(torch, device):
+    # (what empty_cache() could give back to the device from PyTorch's cache on device: its reserved bytes less those of
+    # live blocks and of the free parts of split segments that hold a live block, which it cannot release. Reserved less
+    # allocated counts those free parts too, so that with live tensors the cache never read 0 and lend's bit 4 was never
+    # set. The same expression as cpp-zarr's)
+    s = torch.cuda.memory_stats_as_nested_dict(device)
+    cur = lambda k: s.get(k, {}).get('all', {}).get('current', 0)
+    return max(0, cur('reserved_bytes') - cur('active_bytes') - cur('inactive_split_bytes'))
+
+
 def _lend_asker(k):
     # The lock of the one write that asks allocator k[0] on device k[1] for its block (see admit, 6c)
     lk = _lend_askers.get(k)
@@ -1334,6 +1344,9 @@ def _lend_idle_clear(m, device, before=None):
     # (the old items are removed one by one, each removal one operation on the list: give() appends and the pops take
     # items without a lock, and a list read and written back whole lost a block given back in between, or put back an
     # item another call had just taken)
+    # (and the answer "nothing cached" kept for that GPU forgotten: asked again by the next call there, see
+    # _lend_nothing_cached)
+    _lend_nothing.pop(device, None)
     for k in [k for k in list(_lend_idle) if k[0] == m and k[1] == device]:
         lst = _lend_idle.get(k)
         if lst is not None:
@@ -1361,6 +1374,67 @@ def _lend_cached(m, device):
             return cupy.cuda.get_allocator().__self__.free_bytes()
     except Exception:
         return 0
+
+
+# device: (the bit, when, the allocators asked) of the wrapper's last answer to "does no allocator a call borrows from
+# cache free GPU memory there": see _lend_nothing_cached
+_LEND_NOTHING_CACHED = 4
+_lend_nothing = {}
+
+
+def _lend_cached_known(m, device):
+    # What allocator m caches free on device, as its library counts it, or None when it cannot say (its library not
+    # loaded, or it raised): no driver call, nothing imported
+    try:
+        if m == 'torch':
+            torch = sys.modules.get('torch')
+            return _lend_torch_releasable(torch, device) if torch is not None else None
+        cupy = sys.modules.get('cupy')
+        if cupy is None:
+            return None
+        with cupy.cuda.Device(device):
+            return cupy.cuda.get_allocator().__self__.free_bytes()
+    except Exception:
+        return None
+
+
+def _lend_nothing_cached(device, first):
+    # The bit a lent or small call's lend carries (GpuTiffScratch::nothingCached): 4 when every allocator a call on
+    # device borrows from (first, and the device's other lenders) is loaded and says it caches nothing free there now,
+    # else 0. The library then asks the call for no give-back where nvCOMP's start is short of GPU memory, and treats
+    # it there as a call with no scratch: a fresh process whose GPU is full made its first read twice, the wrapper
+    # asking each allocator for the whole device in between to empty a cache that held nothing. The answer is kept for
+    # a second at most (PyTorch's statistics take 0.11 to 0.14 ms), and is "no" from the moment the wrapper gives a
+    # block back to an allocator there (_Lend.give)
+    e = _lend_nothing.get(device)
+    now = time.monotonic()
+    if e is not None and now - e[1] < 1.0 and first in e[2]:
+        return e[0]
+    chain = (first,) + tuple(m for m in (_lend_lenders.get(device) or ()) if m != first)
+    bit = _LEND_NOTHING_CACHED if all(_lend_cached_known(m, device) == 0 for m in chain) else 0
+    _lend_nothing[device] = (bit, now, chain)
+    return bit
+
+
+def _lend_nothing_refresh(device, first):
+    # A call on device that did its codec work on the CPU for want of GPU memory for nvCOMP's start (the library's
+    # startShort, item 3 of its outcome): the allocators asked again at once whether they cache nothing there, so that an
+    # answer kept from before the caller's own code filled a cache (kept for up to a second) does not keep the next call
+    # from being asked for the give-back
+    _lend_nothing.pop(device, None)
+    _lend_nothing_cached(device, first)
+
+
+def _lend_learnt(lend, got):
+    # What a lent call's return teaches (its needed, got[1]): nothing where its error carries the give-back words, as
+    # the call is made again at once and that return is the one learnt: the first return's need is the GPU route's,
+    # which kept the kind lent, and its allocator asked for that block, for the next 8 to 16 calls
+    if not (got[0] and _GIVE_BACK in got[0]):
+        lend.learn(got[1])
+    # (and a return that did its codec work on the CPU for want of nvCOMP's start: the allocators asked again at once,
+    # see _lend_nothing_refresh)
+    if len(got) > 3 and got[3] and lend.device is not None and lend.frm is not None:
+        _lend_nothing_refresh(lend.device, lend.frm)
 
 
 def _lend_cupy_lock(device):
@@ -1401,6 +1475,8 @@ def _lend_cupy_back(device):
         _lend_idle_clear('cupy', device)
         with cupy.cuda.Device(device):
             cupy.cuda.get_allocator().__self__.free_all_blocks()
+        # (asked again once the pool has freed: see _lend_idle_clear)
+        _lend_nothing.pop(device, None)
         return True
     except Exception:
         return False
@@ -1785,6 +1861,13 @@ class _Lend:
             self.unfly()
             self.line_up(want)
 
+    def sent(self):
+        # The lend the binding is called with: the mode, and for a call with a scratch the bit that says the allocators
+        # it borrows from cache nothing on its GPU (_lend_nothing_cached)
+        if self.mode < 0 or self.device is None or self.frm is None:
+            return self.mode
+        return self.mode | _lend_nothing_cached(self.device, self.frm)
+
     def unfly(self):
         # No longer under way (a call about to line up): the head of the line looks again
         t = self.turn
@@ -2120,6 +2203,8 @@ class _Lend:
             # (a block the binding kept after an interrupt before the library ran, see _gpu_call_ended: given back here)
             _kept_forget(held)
             _lend_free(self.by, held)
+            # (that allocator caches a block there now: see _lend_nothing_cached)
+            _lend_nothing[self.device] = (0, time.monotonic(), self.chain)
             # (one more block of that size in that allocator's cache, and when: see _lend_idle, _lend_idle_clear)
             _lend_idle.setdefault((self.by, self.device, n), []).append(time.monotonic())
         del held
@@ -2169,7 +2254,7 @@ def _gpu_bound(run, keep, lend, ptr, nbytes, last=None):
     # the binding raises (its own checks, an interrupt) is raised on, after _gpu_call_ended. last: a list whose item 0 is
     # set to the call's outcome list before the binding runs, for the caller's finally (an interrupt can skip everything
     # after the binding).
-    outcome = [None, 0, 0]
+    outcome = [None, 0, 0, False]
     if last is not None:
         last[0] = outcome
     _in_gpu_calls[id(outcome)] = (outcome, keep)
@@ -2178,9 +2263,9 @@ def _gpu_bound(run, keep, lend, ptr, nbytes, last=None):
     except BaseException as e:
         _gpu_call_ended(e, outcome, keep)
         if isinstance(e, RuntimeError) and type(outcome[0]) is str:
-            return outcome[0], outcome[1], outcome[2]
+            return outcome[0], outcome[1], outcome[2], outcome[3]
         raise
-    return '', outcome[1], outcome[2]
+    return '', outcome[1], outcome[2], outcome[3]
 
 
 def _lend_refused_scratch(run, keep, lend, mem, got, last):
@@ -2220,8 +2305,8 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
             if lend.mode == 0:
                 lend.admit()
             gen[0] = _lend_losses[0]
-            got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
-            lend.learn(got[1])
+            got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.sent(), lend.ptr, lend.bytes, last)
+            _lend_learnt(lend, got)
             got = _lend_refused_scratch(run, keep, lend, mem, got, last)
         got = _lend_give_back(run, keep, lend, mem, got, last, gen)
         note = ''
@@ -2256,8 +2341,8 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
                 lend.give()
                 got = _gpu_bound(run, keep, -1, 0, 0, last)
             else:
-                got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
-                lend.learn(got[1])
+                got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.sent(), lend.ptr, lend.bytes, last)
+                _lend_learnt(lend, got)
                 got = _lend_refused_scratch(run, keep, lend, mem, got, last)
                 got = _lend_give_back(run, keep, lend, mem, got, last, gen)
                 if (got[0] and _START_SHORT in got[0] and _NO_MEMORY.match(got[0]) and not _work_may_run(got[0])
@@ -2344,8 +2429,10 @@ def _lend_give_back(run, keep, lend, mem, got, last, gen):
         else:
             lend.again(got[1])
         gen[0] = _lend_losses[0]
+        # (with lend's mode alone, not bit 4: the give-back just emptied the caches, so the allocators say 0 now, and a
+        # call made again with the bit took the CPU route in the short second instead of trying nvCOMP's start)
         got = _gpu_bound(run, keep + [lend.held] if lend.held is not None else keep, lend.mode, lend.ptr, lend.bytes, last)
-        lend.learn(got[1])
+        _lend_learnt(lend, got)
         got = _lend_refused_scratch(run, keep, lend, mem, got, last)
     return got
 
@@ -2588,14 +2675,16 @@ def _read_gpu(requests, order, num_threads, stream):
             for r in reqs:
                 nbytes += math.prod(r[4]) * (_ITEMSIZE.get(r[3]) or _itemsize(r[3]))
         small = ('r', type(outs[0]), nbytes.bit_length())
-        lend = 1 if small in _lend_small else None
+        key = _lend_small.get(small)
+        lend = 1 if key is not None else None
         if lend is None and type(outs[0]) in _lend_never and 'torch' not in sys.modules and 'cupy' not in sys.modules:
             lend = -1
     if lend is not None:
-        outcome = [None, 0, 0]
+        outcome = [None, 0, 0, False]
         _in_gpu_calls[id(outcome)] = (outcome, outs)
         try:
-            pybind11_read_tiff_gpu(reqs, order, threads, handle, (outcome, outs, _kept_after_lost_work, _in_gpu_calls), lend)
+            pybind11_read_tiff_gpu(reqs, order, threads, handle, (outcome, outs, _kept_after_lost_work, _in_gpu_calls),
+                                   lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]))
         except BaseException as e:
             _gpu_call_ended(e, outcome, outs)
             if outcome[0] is False:
@@ -2620,6 +2709,8 @@ def _read_gpu(requests, order, num_threads, stream):
                 raise
         else:
             if lend == 1:
+                if outcome[3]:
+                    _lend_nothing_refresh(key[2], key[1])
                 if outcome[1] >= _LEND_MIN:
                     _lend_grew(small, outcome[1])
                 if _lend_lost or _lend_kept:
@@ -2977,15 +3068,17 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         # (the compression, the order and whether it is tiled change a write's need, in its keys too: see _Lend)
         variant = (compression, order, bool(tile))
         small = ('w', type(data), nbytes.bit_length()) + variant
-        lend = 1 if small in _lend_small else None
+        key = _lend_small.get(small)
+        lend = 1 if key is not None else None
         if lend is None and type(data) in _lend_never and 'torch' not in sys.modules and 'cupy' not in sys.modules:
             lend = -1
     if lend is not None:
-        outcome = [None, 0, 0]
+        outcome = [None, 0, 0, False]
         _in_gpu_calls[id(outcome)] = (outcome, keep)
         try:
             pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile, threads, handle,
-                                    (outcome, keep, _kept_after_lost_work, _in_gpu_calls), lend)
+                                    (outcome, keep, _kept_after_lost_work, _in_gpu_calls),
+                                    lend if lend < 0 else lend | _lend_nothing_cached(key[2], key[1]))
         except BaseException as e:
             _gpu_call_ended(e, outcome, keep)
             if outcome[0] is False:
@@ -3008,6 +3101,8 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
                 raise
         else:
             if lend == 1:
+                if outcome[3]:
+                    _lend_nothing_refresh(key[2], key[1])
                 if outcome[1] >= _LEND_MIN:
                     _lend_grew(small, outcome[1])
                 if _lend_lost or _lend_kept:

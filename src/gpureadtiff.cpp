@@ -806,7 +806,7 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
 // (the read itself; gpuReadTiff, below, marks its context "cannot tell" where it must, see CallMark)
 static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
                         std::string &errString, GpuTiffScratch* scratch, CallMark &mk){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; }
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->startShort = false; }
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
@@ -910,9 +910,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     mine[0].from = mine[1].from = 2;
     uint64_t planNeed = 0, ownMade = 0, slotsHold = 0;
     struct Report {
-        GpuTiffScratch* s; const Lent &l; const uint64_t &plan;
-        ~Report(){ if(s){ s->needed = std::max(plan, l.needed); s->used = l.used; } }
-    } report{scratch, lent, planNeed};
+        GpuTiffScratch* s; const Lent &l; const uint64_t &plan; const bool &startShort;
+        ~Report(){ if(s){ s->needed = std::max(plan, l.needed); s->used = l.used; s->startShort = startShort; } }
+    } report{scratch, lent, planNeed, startShortAny};
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -992,7 +992,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         for(size_t i = 0; i < rs.size(); i++){
             const size_t before = units.size();
             // (a call passed lent memory, keep or not: it can be asked to give its allocator's cache back, see nvcompFor)
-            rs[i].lending = scratch != nullptr;
+            // (not one whose caller says its allocators cache nothing: as a call with no scratch, GpuTiffScratch's point 10)
+            rs[i].lending = scratch != nullptr && !scratch->nothingCached;
             rs[i].shortLook = &shortLook;
             if(!planRead(rs[i], (uint32_t)i, a, c, hs, threads, strict, units)){
                 units.resize(before);
@@ -1252,7 +1253,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             dropDevice(*slots[0], dev);
             dropDevice(*slots[1], dev);
         }, turn, timeout, "read", reads.size() > 1,
-           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr);
+           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr && !scratch->nothingCached);
         // (nvCOMP's temporary memory for part p's streams as planned: the most any of its codecs asks (most; 0: none),
         // asked on sl's stream where partFits has not asked, and kept in p; returns nvCOMP's status, 0 when it could say)
         auto tempAsk = [&](Part &p, const Slot &sl, size_t &most) -> int {
@@ -1453,6 +1454,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             againPart = ~(size_t)0;
             tightCap = 0;
             hostStart = true;
+            // (what the read reports as needed is this route's from here on, not the GPU route's plan nor what the
+            // part that found the start short wanted (Lent::restart): no block gives nvCOMP's start its memory, and a
+            // caller told of the GPU route's need asked its allocator, about once a second while the start stayed
+            // short, for a block the device could not give: GpuTiffScratch's point 10)
+            if(scratch){ planNeed = 0; lent.restart(); planLent(); }
         };
         // (the least a read short of GPU memory cuts its parts to: 8 MiB, or a quarter of its limit when that is less)
         const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partMax/4));
@@ -1567,7 +1573,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // calls in c do so without asking: see nvShortFor)
             if(e.extra && !hostStart){
                 const uint64_t nowFree = askFreeMemory(a, c);
-                const bool lending = scratch && !scratch->keep;
+                // (a caller whose allocators cache nothing is neither answered as one that lends nor asked: point 10)
+                const bool lending = scratch && !scratch->keep && !scratch->nothingCached;
                 if(!(lending && nowFree >= e.extra)){
                     // (b) a caller that lends, asked once a codec and context to give its cache back (giveBackKinds): the
                     // sized error with the give-back words; the short second not started, so that the call made once
@@ -1578,7 +1585,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         want[1] = want[1] || (units[i].how == GpuDeflate && c.nvDeflate.load() == NvNotUsed);
                     }
                     // (every call passed lent memory, keep or not: a small call's caller can give its cache back too)
-                    const std::string kinds = giveBackKinds(c, scratch != nullptr, want);
+                    const std::string kinds = giveBackKinds(c, scratch != nullptr && !scratch->nothingCached, want);
                     if(!kinds.empty()){
                         noMemory = true;
                         throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, false, reads.size() > 1, false, e.extra, false,

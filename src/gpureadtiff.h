@@ -323,12 +323,29 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    setup's error with "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives
 //    that back to the device and calls once more (asked at most once a second for this GPU)" after it, at most once a
 //    second for each context.
+// 10. nothingCached (keep or not): the call is not asked to give anything back. Where nvCOMP's start or a slot's setup
+//    finds too little GPU memory it goes on as a call with no scratch does: in the short second the CPU route with the
+//    driver not asked; a start found short once all room is made, its parts cut as for a call with no scratch, then
+//    the CPU route for the codecs not started (a write: the host's compressor) and the short second, with no sized
+//    error for a caller that lends and the asked-once state of point 9 untouched; a setup's error without the give-back
+//    words. And whatever the caller says, a read decoded on the CPU for want of nvCOMP's start reports as needed what
+//    that route needed, not the GPU route's plan, as a write does: no block gives the start its memory (point 8).
+// 11. startShort (set by the call, keep or not): the call did its zstd or deflate work on the CPU because nvCOMP's start
+//    found too little GPU memory (a read's strips decoded on the host, a write's compressed on the host). A caller that
+//    said nothingCached can then look at its allocators again: one whose cache has filled since it said so should be
+//    asked for the give-back by its next call.
 struct GpuTiffScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
     bool keep = false;
     uint64_t needed = 0;
     uint64_t used = 0;
+    // (the caller's word that no allocator it borrows from caches free GPU memory on this GPU now, so that a give-back
+    // would free nothing: see point 10)
+    bool nothingCached = false;
+    // (set by the call: it did its zstd or deflate work on the CPU, a read's strips decoded or a write's compressed on
+    // the host, because nvCOMP's start found too little GPU memory: see point 11)
+    bool startShort = false;
 };
 // gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
