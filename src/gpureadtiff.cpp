@@ -853,8 +853,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         errString = gpuText("GPU reads cannot run here: "+why);
         return 1;
     }
-    // (under way until it returns: counted in the process from here (releaseBuffers), and in its context once that is
-    // known (inFlight.enter, below: see freeOrKeep, RoomTurn))
+    // (under way until its end: counted in the process from here (releaseBuffers), and in its context once that is
+    // known (inFlight.enter, below), until it leaves the counts in the frees at its end, after them or as it keeps its
+    // buffers (see freeOrKeep, RoomTurn), or else as it returns)
     CallInFlight inFlight;
     // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it valid:
     // see CaptureRelaxed; made before Give below, so that it outlives Give's waits and frees)
@@ -1160,7 +1161,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; const CUevent &after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
-            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade; int &nAside;
+            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade; int &nAside; CallInFlight* ending;
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++){
@@ -1217,11 +1218,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         mine[k].b[i] = 0;
                         made = true;
                     }
-                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny); }
+                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny, ending); }
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
-               memChanged, noMemory, mine, ownMade, mk.setAside};
+               memChanged, noMemory, mine, ownMade, mk.setAside, &inFlight};
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const Slot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->small;

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -243,6 +244,153 @@ int main(){
         check(markedKept && into.size() == 1 && into[0] == 1010 && !w[2]->lentOwn,
               "in a context marked \"cannot tell\" they stay the slots', and a slot whose buffers are let go is marked no more");
         w[1]->work = 0; w[1]->workBytes = 0;
+        // (two calls that end together: the first finds the second under way, keeps what it has for later and leaves the
+        // counts under the context's lock; the second then finds no other call and frees both calls' buffers and what a
+        // write with no block left in an idle slot. Left to leave the counts once they had returned, each saw the other
+        // and neither freed)
+        {
+            freed.clear();
+            w[2]->temp = 1012; w[2]->tempBytes = mb; w[2]->lentOwn = true;
+            CallInFlight e1, e2;
+            e1.enter(c); e2.enter(c);
+            std::vector<uint64_t> d1{910}, d2{911}, h1, h2;
+            freeOrKeep(&t, c, d1, h1, false, 0, false, false, &e1);
+            const bool kept1 = freed.empty() && c.callsInFlight.load() == 1;
+            freeOrKeep(&t, c, d2, h2, false, 0, false, false, &e2);
+            check(kept1 && c.callsInFlight.load() == 0 && freed == "911 1012 910 " && !w[2]->temp && c.laterDev.empty(),
+                  "of two calls that end together the first keeps its buffers for later and the second frees both calls' and an idle slot's (freed: " +
+                  freed + ")");
+            freed.clear();
+        }
+        // (a call that ends stays counted until its frees are made: a call that waits for the others' end (RoomTurn) has
+        // its turn only then, and the room it makes next finds the context's lock free. Each free here takes 150 ms; the
+        // waiter notes when its turn came and what its makeRoom did, the stand-in when the first free ended. Out of the
+        // counts before its frees, the ending call let the waiter go on while they were being made: its makeRoom found
+        // the lock held, and freed nothing)
+        {
+            static std::atomic<long long> freeEnd{0};
+            static std::atomic<int> slowFrees{0};
+            auto nowMs = []() -> long long {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            };
+            Api slow{};
+            slow.cuStreamQuery = query;
+            slow.cuMemFree = +[](CUdeviceptr) -> CUresult {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                slowFrees++;
+                // (when the first free of a case ended: the ending call's)
+                long long none = 0;
+                freeEnd.compare_exchange_strong(none, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                          std::chrono::steady_clock::now().time_since_epoch()).count());
+                return 0;
+            };
+            slow.cuMemFreeHost = +[](void*) -> CUresult { return 0; };
+            // (held: a holder of the context's lock for the first 60 ms, so that the ending call finds it held, keeps its
+            // buffer, looks once more and frees then, counted all the while)
+            for(const bool held : {false, true}){
+                Ctx x;
+                x.writeSlots.emplace_back(new WriteSlot());
+                WriteSlot &idleSlot = *x.writeSlots.back();
+                idleSlot.work = 1100; idleSlot.workBytes = mb;   // (a buffer kept for calls that lend nothing: freed only by a call that makes room)
+                slowFrees = 0; freeEnd = 0;
+                CallInFlight ending;
+                ending.enter(x);
+                std::atomic<long long> turnAt{0};
+                std::atomic<int> waiterMade{-1}, countedAtTurn{-1};
+                std::thread waiter([&](){
+                    CallInFlight w; w.enter(x);
+                    RoomTurn rt;
+                    const bool turn = rt.wait(x, 10);
+                    turnAt = turn ? nowMs() : -1;
+                    countedAtTurn = x.callsInFlight.load();
+                    std::vector<uint64_t> wd{1101}, wh;
+                    waiterMade = makeRoom(&slow, x, wd, wh) ? 1 : 0;
+                });
+                const auto t0 = std::chrono::steady_clock::now();
+                while(x.callsWaiting.load() < 1 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::thread holder;
+                std::atomic<bool> holding{false};
+                if(held){
+                    holder = std::thread([&](){
+                        std::unique_lock<std::mutex> g(x.m);
+                        holding = true;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                    });
+                    while(!holding.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                std::vector<uint64_t> ed{1102}, eh;
+                freeOrKeep(&slow, x, ed, eh, false, 0, false, false, &ending);
+                const long long endedAt = freeEnd.load();
+                const int freesOfEnd = slowFrees.load();
+                waiter.join();
+                if(holder.joinable()) holder.join();
+                // (the ending call freed its buffer, one free; the waiter had its turn after that free was done, alone in
+                // the counts, and its makeRoom then freed its own buffer and the idle slot's: three frees in all)
+                check(freesOfEnd >= 1 && turnAt.load() > 0 && turnAt.load() >= endedAt && countedAtTurn.load() == 1 && waiterMade.load() == 1 &&
+                      slowFrees.load() == 3 && !idleSlot.work && x.laterDev.empty() && x.callsInFlight.load() == 0,
+                      std::string("a call that waits for the others' end has its turn only once an ending call's frees are made") +
+                      (held ? ", also where that call found the context's lock held and looked once more" : "") + ", and then makes its room (turn " +
+                      std::to_string(turnAt.load() - endedAt) + " ms after the free ended, " + std::to_string(slowFrees.load()) + " frees, its makeRoom " +
+                      std::to_string(waiterMade.load()) + ")");
+            }
+            // (a call that waits for the others' end and sees the ending call leave the counts, in the moment between that
+            // and its letting go of the context's lock: its turn comes once that lock is free, and the room it makes
+            // then frees. Here a holder of the lock takes the ending call out of the counts and keeps the lock 200 ms.
+            // Back from its wait at once, the waiter found the lock held, kept its buffers for later and freed nothing)
+            {
+                Ctx x;
+                x.writeSlots.emplace_back(new WriteSlot());
+                WriteSlot &idleSlot = *x.writeSlots.back();
+                idleSlot.work = 1200; idleSlot.workBytes = mb;
+                slowFrees = 0;
+                CallInFlight ending;
+                ending.enter(x);
+                std::atomic<long long> turnAt{0}, releasedAt{0};
+                std::atomic<int> waiterMade{-1};
+                std::thread waiter([&](){
+                    CallInFlight w; w.enter(x);
+                    RoomTurn rt;
+                    const bool turn = rt.wait(x, 10);
+                    turnAt = turn ? nowMs() : -1;
+                    std::vector<uint64_t> wd{1201}, wh;
+                    waiterMade = makeRoom(&slow, x, wd, wh) ? 1 : 0;
+                });
+                const auto t0 = std::chrono::steady_clock::now();
+                while(x.callsWaiting.load() < 1 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                {
+                    std::unique_lock<std::mutex> g(x.m);
+                    ending.end();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    releasedAt = nowMs();
+                }
+                waiter.join();
+                check(turnAt.load() > 0 && turnAt.load() >= releasedAt.load() && waiterMade.load() == 1 && slowFrees.load() == 2 && !idleSlot.work &&
+                      x.laterDev.empty() && x.callsInFlight.load() == 0,
+                      "a call that waits for the others' end and sees one leave the counts before it lets go of the context's lock has its turn once "
+                      "that lock is free, and then makes its room (turn " + std::to_string(turnAt.load() - releasedAt.load()) + " ms after the lock was let go, " +
+                      std::to_string(slowFrees.load()) + " frees, its makeRoom " + std::to_string(waiterMade.load()) + ")");
+            }
+            // (a call that has left the counts and comes to the frees at its end again, as after an exception past them:
+            // beside a call under way it frees nothing and keeps its buffers for later; with none under way it frees)
+            {
+                Ctx x;
+                slowFrees = 0;
+                CallInFlight gone, running;
+                gone.enter(x); running.enter(x);
+                gone.end();
+                std::vector<uint64_t> gd{1103}, gh;
+                freeOrKeep(&slow, x, gd, gh, false, 0, false, false, &gone);
+                const bool kept = slowFrees.load() == 0 && x.laterDev.size() == 1 && x.callsInFlight.load() == 1 && !gone.countedIn(x) && running.countedIn(x);
+                running.end();
+                std::vector<uint64_t> gd2{1104}, gh2;
+                freeOrKeep(&slow, x, gd2, gh2, false, 0, false, false, &gone);
+                check(kept && slowFrees.load() == 2 && x.laterDev.empty() && x.callsInFlight.load() == 0,
+                      "a call that has left the counts and comes to its end's frees again frees nothing beside a call under way, and frees with none (" +
+                      std::to_string(slowFrees.load()) + " frees)");
+            }
+        }
         // (the parts of a write with no block: cut to half their limit at most, and its buffers left in its slots only
         // with parts no smaller than a plan for a device short of memory has)
         check(writeMinPart(16*mb, false) == 4*mb && writeMinPart(16*mb, true) == 8*mb && writeMinPart(256*mb, false) == 8*mb &&

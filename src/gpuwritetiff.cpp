@@ -197,8 +197,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         errString = gpuText("GPU writes cannot run here: "+why);
         return 1;
     }
-    // (under way until it returns, or a tiled write's copy to the host has ended: counted in the process from here
-    // (releaseBuffers), and in its context once that is known (inFlight.enter, below: see freeOrKeep, RoomTurn))
+    // (under way until its end, or a tiled write's copy to the host has ended: counted in the process from here
+    // (releaseBuffers), and in its context once that is known (inFlight.enter, below), until it leaves the counts in the
+    // frees at its end, after them or as it keeps its buffers (see freeOrKeep, RoomTurn), or else as it returns)
     CallInFlight inFlight;
     // (the thread's capture mode relaxed for the call, so that it runs beside a CUDA graph capture and leaves it valid:
     // see CaptureRelaxed; made before finish below, so that it outlives both its calls)
@@ -350,9 +351,12 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             memChanged = true;
         }
         if(tookSlots || !laterDev.empty() || !laterHost.empty()){
-            try{ freeOrKeep(a, *cx, laterDev, laterHost, false, 0, memChanged, noMemory && setAsideN == 0); }
+            try{ freeOrKeep(a, *cx, laterDev, laterHost, false, 0, memChanged, noMemory && setAsideN == 0, &inFlight); }
             catch(...){}
         }
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=endlinger:0: the call stays 0.3 s after the frees at its end, so that another
+        // call's end falls beside it)
+        if(testHook("endlinger", 0)) std::this_thread::sleep_for(std::chrono::milliseconds(300));
     };
     size_t nParts = 0;
     uint64_t gpuBytes = 0, pinnedBytes = 0;   // (the slots' buffers, for CPPTIFF_GPU_PROFILE)

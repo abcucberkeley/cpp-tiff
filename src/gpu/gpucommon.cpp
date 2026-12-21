@@ -711,9 +711,14 @@ void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
     moveAll(dev, c.laterDev);
     moveAll(host, c.laterHost);
 }
-// The frees of freeOrKeep (see there), under its locks; whether any were made now, and whether c was found reset
+// The frees of freeOrKeep (see there), under its locks; whether any were made now, and whether c was found reset.
+// ending: the call's own entry in the counts, at its end (null: a call under way that makes room, or one that has none).
+// It leaves the counts here, under the context's lock and after its frees. last (with ending): where the context's lock
+// was not free the call leaves the counts once it has kept its buffers; else it stays counted, for freeOrKeep to look
+// once more (contended set).
 void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
-                      uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now){
+                      uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now, CallInFlight* ending = nullptr,
+                      bool last = true, bool* contended = nullptr){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -728,6 +733,10 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         if(!c.stale) keepLater(c, dev, host);
         dev.clear();
         host.clear();
+        if(contended) *contended = true;
+        // (a call that ends: counted still, its buffers in the lists, when freeOrKeep looks once more; else out of the
+        // counts here, under the context's lock)
+        if(ending && (last || stale)) ending->end();
         return;
     }
     // (a context found reset: its buffers went with it, and their addresses may be new allocations')
@@ -735,10 +744,16 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     if(c.stale){
         dev.clear();
         host.clear();
+        if(ending) ending->end();
         return;
     }
-    if(!freesNow(c)){
+    // (whether no other call is under way: beside the caller itself, which is counted, but a call at its end that has
+    // left the counts already (one that comes here a second time): that one frees only with no call at all under way)
+    const int self = ending && !ending->countedIn(c) ? 0 : 1;
+    if(setAsideIn(c) || c.callsInFlight.load() - c.callsWaiting.load() > self){
         keepLater(c, dev, host);
+        // (out of the counts under the context's lock: the next call to end finds it gone, and frees, see freeOrKeep)
+        if(ending) ending->end();
         return;
     }
     // (the GPU buffers that writes lent memory with no block left in idle slots go now, with the buffers kept for later:
@@ -772,13 +787,22 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
     host.clear();
+    // (a call that ends leaves the counts only now, its frees made and the context's lock still held: a call that waits
+    // for the others' end (RoomTurn) goes on once the memory is back and its own frees can have the lock. Out of the
+    // counts before its frees, it let that call take its turn while they were still being made: the call then found
+    // the lock held, kept its own buffers for later, freed nothing, and went on with what was free)
+    if(ending) ending->end();
 }
 }  // namespace
 
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo,
-                bool changed, bool idle){
-    bool freed = false, stale = false, now = false;
-    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now);
+                bool changed, bool idle, CallInFlight* ending){
+    bool freed = false, stale = false, now = false, contended = false;
+    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, !ending, &contended);
+    // (the context's lock was held, by another call's frees or for a moment by a call that took or gave a slot: this
+    // call's buffers are in the lists and it is counted still; looked at once more, so that the last call to end frees
+    // also then, and out of the counts there)
+    if(ending && contended && !stale) freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, true);
     // (the free memory asked again, with neither lock held, when the call allocated or this freed: the figure the next
     // call sizes its parts by is then the one its own query would have had. While a slot of c is set aside its work
     // may still run, and the figure is forgotten instead: the next call asks)
@@ -1000,6 +1024,10 @@ bool RoomTurn::wait(Ctx &c, const double seconds){
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    // (the context's lock taken and let go once: a call that ends leaves the counts under that lock, after its frees, so
+    // that a call that saw it leave them in that moment makes its room only once that lock is free, rather than find it
+    // held and keep for later what it would have freed. Only a call that waited for its turn comes here)
+    { std::lock_guard<std::mutex> g(c.m); }
     return true;
 }
 

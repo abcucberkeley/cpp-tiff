@@ -33,6 +33,8 @@
 //   L12 one zstd write with no block at a time over 25 levels of free memory around what its GPU route needs: on the
 //      GPU with its parts as planned (its buffers in its slots) or halved (buffers of its own), never smaller, 8 MiB of
 //      the device left beside them, else on the host at once; every file right, nothing kept after
+//   L13 two zstd writes with no block that end together (a test hook holds each 0.3 s after its frees): nothing of
+//      theirs is left on the device once both have returned
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -1240,6 +1242,37 @@ int main(int argc, char** argv){
               " otherwise" + (first.empty() ? "" : " (the first: " + first + ")") + "; " + said + (r1 ? ": " + err : ""));
     }
     else note("L12 skipped: zstd strips are not compressed on the GPU here");
+
+    // L13: two zstd writes with no block that end together (CPPTIFF_GPU_TEST_FAIL=endlinger:0: each stays 0.3 s after
+    // the frees at its end, so that each makes its frees with the other still there): once both have returned nothing of
+    // theirs is left on the device. (Counted until it had left, each saw the other under way, and neither freed.)
+    if(zstdOnGpu){
+        gpuReleaseTiffBuffers();
+        const uint64_t f0 = freeNow();
+        setenv("CPPTIFF_GPU_TEST_FAIL", "endlinger:0", 1);
+        uint8_t r13[2] = {1, 1};
+        std::string e13[2];
+        const std::string p13 = pW + ".b.tif";
+        auto one = [&](int k, const std::string &p){
+            GpuTiffScratch s = scratchOf(0, 0, false);
+            std::remove(p.c_str());
+            r13[k] = gpuWriteTiff(p.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, e13[k], &s);
+        };
+        std::thread t1([&]{ one(0, pW); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::thread t2([&]{ one(1, p13); });
+        t1.join();
+        t2.join();
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        lastLine();
+        const uint64_t f1 = freeNow();
+        const bool back13 = !r13[0] && !r13[1] && readsBack(pW, false) && readsBack(p13, false);
+        std::remove(p13.c_str());
+        gpuReleaseTiffBuffers();
+        check(back13 && near(f0, f1), "L13 two zstd writes with no block that end together: free " + mib(f0) + " before, " + mib(f1) +
+              " once both have returned" + (back13 ? "" : "; A WRITE FAILED OR A FILE IS WRONG: " + e13[0] + e13[1]));
+    }
+    else note("L13 skipped: zstd strips are not compressed on the GPU here");
 
     // X7: a lent read in a child made by fork() after the parent used CUDA
     {

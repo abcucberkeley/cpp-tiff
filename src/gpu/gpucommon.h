@@ -373,6 +373,8 @@ struct CallInFlight {
     ~CallInFlight();
     void enter(Ctx &c);
     void end();
+    // (whether it is counted in c still: entered there and not ended)
+    bool countedIn(const Ctx &c) const { return counted && in == &c; }
     CallInFlight(const CallInFlight&) = delete;
     CallInFlight& operator=(const CallInFlight&) = delete;
 private:
@@ -698,8 +700,15 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
 // aside (its work may still run); a context found reset asks nothing. Calls that wait for the others' end for want
 // of GPU memory (RoomTurn) do not count as under way here. idle (a call that failed for want of GPU memory): when the
 // frees are made now, the GPU buffers of c's idle slots, reads' and writes', are freed with them.
+// ending: the call's own entry in the counts, for the frees at its end. The frees are made when no other call is under
+// way, and the call leaves the counts here, under the context's lock: after its frees, or as it keeps its buffers for
+// later. Left to leave them once it had returned, a call that ended in the same moment as another saw that one under
+// way, as that one saw it, and neither freed: what they left, up to a write's whole set of GPU buffers, stayed until a
+// later call ended alone. It stays counted through its frees, so that a call that waits for the others' end (RoomTurn)
+// goes on only once they are made; where the context's lock was held it looks once more, counted still; and a call that
+// has left the counts already and comes here again frees only when no call at all is under way.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
-                uint64_t keepUpTo = 0, bool changed = false, bool idle = false);
+                uint64_t keepUpTo = 0, bool changed = false, bool idle = false, CallInFlight* ending = nullptr);
 
 // The pinned buffer a read keeps for a part of one unit (strip or tile), staging staging bytes, as it ends alone (the
 // keepUpTo of freeOrKeep): where that unit is decoded on the host and alone stages more than the read's parts may
