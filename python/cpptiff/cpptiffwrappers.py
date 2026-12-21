@@ -796,9 +796,18 @@ _lend_refused = {}
 # second for as much or more (see admit)
 _lend_short = {}
 # (allocator, device, bytes): one item for each block of that size the wrapper gave back to that allocator and has not
-# taken again (append and pop only), so that a write that finds one takes its block without asking (see admit); a
-# refusal of that allocator on that device empties its lists (the refusal emptied its cache)
+# taken again, the time it was given back (0.0: put back by a write that did not take it), so that a write that finds
+# one takes its block without asking (see admit; CuPy's only where the pool's free bytes hold it); each list is changed
+# by append, pop and remove alone, each one operation on the list, with no lock. A refusal of that allocator on that
+# device empties its lists (the refusal emptied its cache), and one of CuPy's pool forgets only the items of the blocks
+# given back before its request (see _lend_idle_clear)
 _lend_idle = {}
+# device: the lock a call holds while it asks whether CuPy's pool holds its block and takes it (see _Lend.take; an
+# RLock, so that the call can tell whether it holds it, see there), and the threads that are asking, or about to,
+# there: a call made on such a thread meanwhile (by a finalizer that the pool's garbage collection runs, or a signal
+# handler) does not wait for its own thread's lock, and does not take it
+_lend_cupy_locks = {}
+_lend_cupy_asking = {}
 # (allocator, device): the lock a write holds while it asks that allocator for its block (see admit, 6c)
 _lend_askers = {}
 # (allocator, device): the thread that holds that lock, while it holds it: a lent call that the caller's own code makes
@@ -1129,8 +1138,10 @@ def _lend_sizes(n, below=None):
 # and _LEND_WRITE_SPARE more: asked once), else it runs with no block on what the device has, and a zstd write short of
 # GPU memory compresses on the CPU as it does without lending; its run once more waits in the line as any call's. After a wait, the call's own stream and capture checks run again (recheck, from the call's
 # site), and no block is asked of an allocator whose current stream is being captured. Nothing is added to a call when
-# no call is lined up but a dict insert and delete. One line per GPU and process for cpp-tiff's calls: the sibling
-# library cpp-zarr's wrapper keeps its own.
+# no call is lined up but a dict insert and delete, and for a call that lends from CuPy's pool what its rule asks (see
+# take: a read's first run takes a lock and asks the pool's free bytes and, short of them or of a counted block, the
+# device's free memory; a write's first run with a counted block asks the pool's free bytes). One line per GPU and
+# process for cpp-tiff's calls: the sibling library cpp-zarr's wrapper keeps its own.
 # What a write's first run leaves on the device beside a block the device must give (3d). The writes that get no block
 # need a little device memory all the same, whatever compresses their strips: a write slot of the library that is not set
 # up yet makes its stream and its events there, and a write that cannot have that fails "Not enough GPU memory ... for
@@ -1186,6 +1197,8 @@ def _lend_forked():
     _lend_lost.clear()
     del _lend_kept[:]
     _lend_idle.clear()
+    _lend_cupy_locks.clear()
+    _lend_cupy_asking.clear()
     _lend_askers.clear()
     _lend_asking.clear()
     _lend_short.clear()
@@ -1299,12 +1312,29 @@ def _lend_idle_pop(m, device, n):
     return False
 
 
-def _lend_idle_clear(m, device):
-    # (a refusal of allocator m on device emptied its cache there: its counts emptied)
+def _lend_idle_clear(m, device, before=None):
+    # (a refusal of allocator m on device emptied its cache there: its counts emptied. before: only the blocks given back
+    # before then, the moment the refused request was made (an item is the time its block was given back): a block
+    # given back while the allocator was refusing, after it had emptied its cache, is in the cache.
+    # The count is not exact there: CuPy's pool frees its free chunks only after the device has refused it, during the
+    # request, so a block given back by another thread after before and ahead of that freeing keeps its item though the
+    # pool freed it, and an item put back as 0.0 (admit) is forgotten by any later refusal, even one that began before
+    # its block came back. What guards a call from such an item is the check of the pool's free bytes before an item is
+    # gone by (_lend_cupy_holds, admit): a block the pool no longer holds is not asked for on its count.)
+    # (the old items are removed one by one, each removal one operation on the list: give() appends and the pops take
+    # items without a lock, and a list read and written back whole lost a block given back in between, or put back an
+    # item another call had just taken)
     for k in [k for k in list(_lend_idle) if k[0] == m and k[1] == device]:
         lst = _lend_idle.get(k)
         if lst is not None:
-            del lst[:]
+            if before is None:
+                del lst[:]
+            else:
+                for t in [t for t in list(lst) if t < before]:
+                    try:
+                        lst.remove(t)
+                    except ValueError:
+                        pass
 
 
 def _lend_cached(m, device):
@@ -1321,6 +1351,67 @@ def _lend_cached(m, device):
             return cupy.cuda.get_allocator().__self__.free_bytes()
     except Exception:
         return 0
+
+
+def _lend_cupy_lock(device):
+    lk = _lend_cupy_locks.get(device)
+    if lk is None:
+        # (an RLock: take's finally lets it go only when this thread holds it, which a plain Lock cannot say)
+        lk = _lend_cupy_locks.setdefault(device, threading.RLock())
+    return lk
+
+
+def _lend_cupy_cannot(device, n):
+    # Whether CuPy's pool must refuse a block of n bytes on device, as far as the wrapper can tell without asking
+    # (_lend_cupy_holds's rule, with nothing taken): no block of n bytes counted as given back to it there that its free
+    # bytes still hold, and fewer than n bytes free on the device itself. False where the pool or the device cannot say
+    try:
+        cached = _lend_cached('cupy', device)
+        if cached >= n and _lend_idle.get(('cupy', device, n)):
+            return False
+        room = _lend_rooms(('cupy',), device).get('cupy')
+        return room is not None and room - cached < n
+    except Exception:
+        return False
+
+
+def _lend_cupy_back(device):
+    # CuPy's pool gives what it caches on device back to the device itself (free_all_blocks: that GPU's free chunks only,
+    # no garbage collection, no other GPU's work waited for), and the wrapper's count of blocks given back to it there is
+    # emptied: what a refused request makes it do, without the request. A run once more used to ask it for the call's
+    # whole need, and nvCOMP's start for as much as the device holds, to be refused: in a new process whose device had
+    # 64 MiB free before its first read (nvCOMP's start needs 56), a zstd read into CuPy memory took 197 ms and the next
+    # 360 ms, with three refused requests of 97 to 133 ms, where they took 54 and 18 ms with CPPTIFF_GPU_LEND=0; with
+    # 160 MiB free the first took 178 ms against 57. False where the pool is not CuPy's own or cannot do it (it is then
+    # asked, as before)
+    try:
+        cupy = sys.modules.get('cupy')
+        if cupy is None:
+            return False
+        _lend_idle_clear('cupy', device)
+        with cupy.cuda.Device(device):
+            cupy.cuda.get_allocator().__self__.free_all_blocks()
+        return True
+    except Exception:
+        return False
+
+
+def _lend_cupy_holds(device, n):
+    # Whether CuPy's pool gives a block of n bytes on device without being refused by the device: 1 for a block of
+    # exactly n bytes that the wrapper gave back to it (counted in _lend_idle; its item taken here, so that no other call
+    # counts on it), 2 for n bytes free on the device itself, else 0. Its free bytes do not say: a chunk that a smaller
+    # block split serves no whole one, and a pool that finds none asks the device, is refused, frees every free chunk,
+    # runs Python's garbage collector and asks again, which took 68 ms for a thread's first request and 11 ms for later
+    # ones (the most 408 ms), the other threads held up meanwhile, where PyTorch's allocator answers in 0.05 to 0.7 ms.
+    # They do say when a counted block is not there: with fewer than n bytes free in the pool (its chunks freed behind
+    # the count, by the pool itself or its user, or the block's chunk split for a smaller block that is still out) the
+    # count is left as it is and not gone by.
+    cached = _lend_cached('cupy', device)
+    if cached >= n and _lend_idle_pop('cupy', device, n):
+        return 1
+    # (the device's own free memory: the room CuPy's pool has, less what it caches; one that cannot say is asked)
+    room = _lend_rooms(('cupy',), device).get('cupy')
+    return 2 if room is None or room - cached >= n else 0
 
 
 def _lend_refusals(m, device, want):
@@ -1593,10 +1684,15 @@ class _Lend:
             # not ask the allocator again from inside its request)
             if _lend_asking.get(k) == threading.get_ident():
                 return
+            # (a counted block of CuPy's pool is gone by only where the pool's free bytes hold it, as _lend_cupy_holds
+            # has it: its chunk freed or split behind the count, the pool asked for it asks the device and, short, frees
+            # its chunks and collects garbage before it refuses. Else the item stays, and the write asks as for a block
+            # not counted; here and below)
             if t.queue:
                 want = 0
             else:
-                known = _lend_idle_pop(self.frm, self.device, want)
+                known = ((self.frm != 'cupy' or _lend_cached('cupy', self.device) >= want)
+                         and _lend_idle_pop(self.frm, self.device, want))
                 short = None if known else _lend_short.get(k)
                 if short is not None and want >= short[0] and time.monotonic() - short[1] < 1.0:
                     # (a room found short, or a refusal, in the last second: nothing asked)
@@ -1611,7 +1707,8 @@ class _Lend:
                         # (looked at again, once it is this write's turn to ask: the write before it may have given a
                         # block back, or found the room short)
                         short = _lend_short.get(k)
-                        if _lend_idle_pop(self.frm, self.device, want):
+                        if ((self.frm != 'cupy' or _lend_cached('cupy', self.device) >= want)
+                                and _lend_idle_pop(self.frm, self.device, want)):
                             known = True
                         elif short is not None and want >= short[0] and time.monotonic() - short[1] < 1.0:
                             want = 0
@@ -1624,9 +1721,9 @@ class _Lend:
                                 want = 0
                     if want and self.capturing(self.frm):
                         if known:
-                            _lend_idle.setdefault((self.frm, self.device, want), []).append(1)
+                            _lend_idle.setdefault((self.frm, self.device, want), []).append(0.0)
                         want = 0
-                    if want and not self.take(want, known):
+                    if want and not self.take(want, known, True):
                         # (a refusal: the short second starts; it gave the allocator's cache back to the device: the
                         # head of the line looks again)
                         _lend_short[k] = (want, time.monotonic())
@@ -1657,7 +1754,7 @@ class _Lend:
             self.unfly()
             self.line_up(want, below=min(n for n, _ in refused))
             return
-        if not self.take(want):
+        if not self.take(want, False, True):
             # (the refusal gave the allocator's cache back to the device: the head of the line looks again)
             self.unfly()
             self.line_up(want)
@@ -1671,14 +1768,14 @@ class _Lend:
             with t.cond:
                 t.cond.notify_all()
 
-    def take_from(self, m, n, room=0):
+    def take_from(self, m, n, room=0, fits=False):
         # A block of n bytes of allocator m (not while its current stream is being captured); room: the room m had just
-        # before, noted with a refusal
+        # before, noted with a refusal; fits: as take's
         if self.capturing(m):
             return False
         self.frm, self.room = m, room or 0
         try:
-            return self.take(n)
+            return self.take(n, False, fits)
         finally:
             self.frm, self.room = self.chain[0], 0
 
@@ -1727,6 +1824,11 @@ class _Lend:
                         # (what it needed, asked of each of its allocators: a refusal gives that one's cache back)
                         if want:
                             for m in self.chain:
+                                # (CuPy's pool where it must refuse: not asked, its cache given back without the
+                                # refusal, see _lend_cupy_back)
+                                if m == 'cupy' and _lend_cupy_cannot(self.device, want):
+                                    _lend_cupy_back(self.device)
+                                    continue
                                 if self.take_from(m, want):
                                     break
                         break
@@ -1743,7 +1845,7 @@ class _Lend:
                     for m in self.chain:
                         if rooms[m] is not None and (rooms[m] < want or _lend_refused_still(m, self.device, want, rooms[m])):
                             continue
-                        if self.take_from(m, want, rooms[m]):
+                        if self.take_from(m, want, rooms[m], True):
                             given = True
                             break
                         rooms = _lend_rooms(self.chain, self.device)
@@ -1762,7 +1864,7 @@ class _Lend:
                             self.frm, self.room = m, room or 0
                             try:
                                 for n in sizes:
-                                    if self.take(n):
+                                    if self.take(n, False, True):
                                         break
                             finally:
                                 self.frm, self.room = first, 0
@@ -1853,6 +1955,9 @@ class _Lend:
                 continue
             # (its cache there emptied: the count of blocks given back to it there too, see _lend_idle)
             _lend_idle_clear(m, self.device)
+            # (CuPy's pool gives its cache back itself, where it can: see _lend_cupy_back)
+            if m == 'cupy' and _lend_cupy_back(self.device):
+                continue
             mode = pybind11_gpu_relax_capture_mode()
             try:
                 held, _ = _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream)
@@ -1873,11 +1978,58 @@ class _Lend:
                 return True
         return False
 
-    def take(self, n, known=False):
+    def take(self, n, known=False, fits=False):
+        # (known and fits are passed by place: the tests' stand-ins for take are (self, n, *a))
         # A block of n bytes of the allocator frm, on the call's stream; False when it has none to give (a refusal:
         # noted, so that for a second it is not asked for as much again at once, and the count of blocks given back to
         # that allocator there emptied). known: admit took an item of the count for it already
+        if not (fits and not known and self.frm == 'cupy'):
+            return self.take_now(n, known)
+        # (fits, a call's first run and its turn in the line: CuPy's pool is asked only for a block it holds, see
+        # _lend_cupy_holds; not asked, it has refused nothing and freed nothing. The run once more asks whatever it
+        # holds, as its refusal is what gives the pool's memory back to the device)
+        # (one call at a time on a GPU asks whether the pool holds its block and takes it: of two that asked at once,
+        # both were told of the device's room for one block, and the second was refused it, which is what the rule is
+        # there to avoid. Not a call made on a thread that is asking already, which goes on without the lock; and a wait
+        # for the lock of more than 2 s is given up, the call going on without it)
+        # (an interrupt in here leaves neither the lock held nor the thread among the askers, but for one instant: the
+        # thread is entered inside the try, and the finally lets the lock go wherever this thread holds it, not where
+        # acquire said so, as an interrupt can come after acquire has taken it and before its answer is stored. Its first
+        # call is the release itself, which raises RuntimeError where this thread does not hold the lock (an acquire that
+        # gave up, an interrupt before it): a check of the hold first was a call at whose end a KeyboardInterrupt skipped
+        # the release. What is left is an interrupt raised in the bytecodes that lead to that call. The release never
+        # lets go of a hold this call did not take: a call made on a thread that is asking already (a nested one, or one
+        # made between an outer call's acquire and its release) has no lock here and neither takes nor lets go of it)
+        me = threading.get_ident()
+        asking = _lend_cupy_asking.get(self.device)
+        if asking is None:
+            asking = _lend_cupy_asking.setdefault(self.device, set())
+        lk = None if me in asking else _lend_cupy_lock(self.device)
+        try:
+            if lk is not None:
+                asking.add(me)
+                lk.acquire(timeout=2.0)
+            holds = _lend_cupy_holds(self.device, n)
+            if not holds:
+                self.asked.append((n, False))
+                return False
+            return self.take_now(n, holds == 1)
+        finally:
+            try:
+                if lk is not None:
+                    try:
+                        lk.release()
+                    except RuntimeError:
+                        pass
+            finally:
+                if lk is not None:
+                    asking.discard(me)
+
+    def take_now(self, n, known=False):
+        # (take's request of the allocator)
         m = self.frm
+        # (when it was made: a refusal of CuPy's pool forgets the blocks given back before it only, see _lend_idle_clear)
+        asked_at = time.monotonic()
         mode = pybind11_gpu_relax_capture_mode()
         try:
             self.held, self.ptr = _lend_alloc(m, n, self.device, self.stream)
@@ -1902,7 +2054,7 @@ class _Lend:
                     d.pop(k, None)
                 d[n] = (now, self.room)
                 self.refusals += 1
-                _lend_idle_clear(m, self.device)
+                _lend_idle_clear(m, self.device, asked_at if m == 'cupy' else None)
             return False
         finally:
             pybind11_gpu_restore_capture_mode(mode)
@@ -1942,8 +2094,8 @@ class _Lend:
             # (a block the binding kept after an interrupt before the library ran, see _gpu_call_ended: given back here)
             _kept_forget(held)
             _lend_free(self.by, held)
-            # (one more block of that size in that allocator's cache: see _lend_idle)
-            _lend_idle.setdefault((self.by, self.device, n), []).append(1)
+            # (one more block of that size in that allocator's cache, and when: see _lend_idle, _lend_idle_clear)
+            _lend_idle.setdefault((self.by, self.device, n), []).append(time.monotonic())
         del held
 
 

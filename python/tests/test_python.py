@@ -4704,6 +4704,272 @@ res['6e a lent write made inside another one\'s request'] = {
     'got': got6,
     'ok': all(g['returned'] and g['nested'] == 'returned' and g['inner'] == [(0, False, 0)] and g['outer'] is not None
               and g['s'] < 5 for g in got6.values())}
+# 6g. CuPy's pool is asked only for a block it holds: with the device holding half a block and nothing given back, a read
+# of CuPy memory is not refused its whole block first (the pool would ask the device, free its chunks and collect garbage
+# before it refused): it asks for the half at once; with a block of its size given back, it asks for that
+reset(0, 10 * NEED)
+lent('g warm', C(), kind='r'); lent('g warm', C(), kind='r')
+reset(0, NEED // 2)
+r_g1 = lent('g half', C(), hold=0.0, kind='r')
+a_g1 = list(asks)
+reset(0, NEED)
+r_g2 = lent('g whole', C(), hold=0.0, kind='r')
+asks.clear()
+r_g3 = lent('g again', C(), hold=0.0, kind='r')
+a_g3 = list(asks)
+res['6g CuPy asked only for what it holds'] = {
+    'got': {'half': [r_g1, a_g1], 'whole then again': [r_g2, r_g3, a_g3]},
+    'ok': r_g1[1] == '' and a_g1 == [('cupy', (NEED // 2) >> 20, True)] and r_g2[1] == '' and r_g3[1] == ''
+          and a_g3 == [('cupy', NEED >> 20, True)] and used['cupy'] == 0}
+# 6h. A counted block that the pool no longer holds is not asked for: after a block was given back, CuPy's pool emptied
+# behind the count (its free bytes 0) and the device holding half a block, a read asks for the half at once and is
+# refused nothing (gone by the count alone, the whole block was asked for and refused)
+# (reads of a size of their own, 3 MiB, so that the block asked for is what these cases' calls need: learnt at ease)
+_cached_real = wr._lend_cached
+pool_free = {'n': 0}
+wr._lend_cached = lambda m, device: pool_free['n'] if m == 'cupy' else _cached_real(m, device)
+NBH = 3 * MiB
+reset(0, 10 * NEED)
+lent('h warm', C(), hold=0.0, kind='r', nb=NBH); lent('h warm', C(), hold=0.0, kind='r', nb=NBH)
+reset(0, NEED)
+r_h0 = lent('h whole', C(), hold=0.0, kind='r', nb=NBH)
+budget['cupy'] = NEED // 2
+asks.clear()
+r_h1 = lent('h emptied', C(), hold=0.0, kind='r', nb=NBH)
+a_h1 = list(asks)
+# (and with the pool's free bytes holding it, the counted block is asked for although the device has no room for it)
+reset(0, NEED)
+r_h2 = lent('h whole', C(), hold=0.0, kind='r', nb=NBH)
+pool_free['n'] = NEED
+_rooms_h = wr._lend_rooms
+wr._lend_rooms = lambda chain, device: {m: pool_free['n'] for m in chain}
+asks.clear()
+r_h3 = lent('h counted', C(), hold=0.0, kind='r', nb=NBH)
+a_h3 = list(asks)
+wr._lend_rooms = _rooms_h
+pool_free['n'] = 0
+res['6h a counted block the pool no longer holds is not asked for'] = {
+    'got': {'emptied': [r_h0, r_h1, a_h1], 'held': [r_h2, r_h3, a_h3]},
+    'ok': r_h0[1] == '' and r_h1[1] == '' and a_h1 == [('cupy', (NEED // 2) >> 20, True)] and r_h2[1] == '' and r_h3[1] == ''
+          and a_h3 == [('cupy', NEED >> 20, True)] and used['cupy'] == 0}
+# 6i. A block given back while the pool was refusing another request is not forgotten: a request of twice the block is
+# refused (the stand-in gives a block back, as a call that ended meanwhile, before it refuses); the next read is lent
+# that block whole, the device having no room for it (forgotten, the block was never asked for again while the device
+# was short: every later read took a part of it, for good)
+reset(0, NEED)
+r_i0 = lent('i whole', C(), hold=0.0, kind='r', nb=NBH)
+_alloc_i = wr._lend_alloc
+def alloc_i(m, n, device, stream):
+    if n > NEED:
+        # (a call's end during the refusal: its block back in the pool, counted)
+        wr._lend_idle.setdefault(('cupy', device, NEED), []).append(time.monotonic())
+        pool_free['n'] = NEED
+        asks.append((m, n >> 20, False))
+        raise RuntimeError('CUDA out of memory (a stand-in)')
+    return _alloc_i(m, n, device, stream)
+wr._lend_alloc = alloc_i
+ld = wr._Lend(C(), 'r', NBH, 0)
+ld.frm = 'cupy'
+took_i = ld.take(2 * NEED)
+wr._lend_alloc = _alloc_i
+wr._lend_rooms = lambda chain, device: {m: pool_free['n'] for m in chain}
+asks.clear()
+wr._lend_refused.clear()
+r_i1 = lent('i after', C(), hold=0.0, kind='r', nb=NBH)
+a_i1 = list(asks)
+wr._lend_rooms = _rooms_h
+pool_free['n'] = 0
+res['6i a block given back during a refusal is not forgotten'] = {
+    'got': [r_i0, took_i, r_i1, a_i1],
+    'ok': r_i0[1] == '' and took_i is False and r_i1[1] == '' and a_i1 == [('cupy', NEED >> 20, True)] and used['cupy'] == 0}
+# 6j. One call at a time asks whether CuPy's pool holds its block and takes it: of two reads that start together with
+# the device holding one block (the stand-in takes 0.1 s to give it to the first; the second would hold it 0.3 s), one
+# is lent it and the other asks for nothing it is refused; and a read made on the asking thread from inside the request
+# (as by a finalizer) returns, with no wait
+reset(0, NEED)
+slow_j, nested_j = {'on': True}, {}
+def alloc_j(m, n, device, stream):
+    if slow_j['on'] and n == NEED:
+        slow_j['on'] = False
+        t0 = time.monotonic()
+        nested_j['r'] = lent('j nested', C(), hold=0.0, kind='r', nb=NBH)
+        nested_j['s'] = time.monotonic() - t0
+        time.sleep(0.1)
+    return _alloc_i(m, n, device, stream)
+wr._lend_alloc = alloc_j
+got_j = {}
+tj = [threading.Thread(target=lambda k=k: got_j.__setitem__(k, lent(f'j {k}', C(), hold=0.3 if k else 0.05, kind='r', nb=NBH))) for k in range(2)]
+tj[0].start(); time.sleep(0.02); tj[1].start()
+[t.join(30) for t in tj]
+wr._lend_alloc = _alloc_i
+a_j = list(asks)
+res['6j one call at a time asks CuPy for its block'] = {
+    'got': [got_j, a_j, nested_j],
+    'ok': all(got_j.get(k, (0, '?'))[1] == '' for k in range(2)) and not any(not ok for _, _, ok in a_j)
+          and nested_j.get('r', (0, '?'))[1] == '' and nested_j.get('s', 9) < 1 and used['cupy'] == 0}
+# 6k. A refusal's forgetting of the old items keeps what other threads do to the count meanwhile: a block given back (an
+# item appended, as give() does) and an item taken (a pop), each landing while _lend_idle_clear has read the list and
+# not yet changed it (a list whose iteration runs the other thread's step after it has read every item). The block given
+# back stays counted and the item taken stays taken (a list read and written back whole lost the one and restored the
+# other)
+class _ListK(list):
+    def __init__(self, items, step):
+        super().__init__(items)
+        self.step = step
+    def __iter__(self):
+        items = [x for x in super().__iter__()]
+        step, self.step = self.step, None
+        if step is not None:
+            step(self)
+        return iter(items)
+t_k = time.monotonic()
+kk = ('cupy', 7, NEED)
+wr._lend_idle[kk] = _ListK([t_k - 2.0, t_k - 1.0], lambda l: l.append(time.monotonic()))
+wr._lend_idle_clear('cupy', 7, t_k)
+k_give = list(wr._lend_idle[kk])
+wr._lend_idle[kk] = _ListK([t_k - 1.0, t_k + 1.0, t_k + 2.0], lambda l: l.pop())
+wr._lend_idle_clear('cupy', 7, t_k)
+k_pop = list(wr._lend_idle[kk])
+wr._lend_idle.pop(kk, None)
+res['6k a refusal forgets old items only, beside a give-back and a pop'] = {
+    'got': {'give-back': k_give, 'pop': [round(x - t_k, 3) for x in k_pop]},
+    'ok': len(k_give) == 1 and k_give[0] >= t_k and k_pop == [t_k + 1.0]}
+# 6l. An interrupt inside take's CuPy rule leaves neither the lock held nor the thread among the askers: one that comes
+# just after the lock is taken (a lock whose acquire takes it and then raises KeyboardInterrupt, as a signal handler run
+# before acquire's answer is stored), and one in the thread's entry among the askers (a set whose add raises after it
+# has added), and one at the end of the first call the rule's finally makes (a lock whose release, and whose _is_owned,
+# raise KeyboardInterrupt once done, as a signal handled at that call's end: a check of the hold before the release let
+# such an interrupt skip the release). After each, another thread takes the lock at once, and the thread is not among
+# the askers (it was, and a later call on it would skip the lock: so it is for nested calls only)
+reset(0, NEED)
+ld_l = wr._Lend(C(), 'r', NBH, 0)
+ld_l.frm = 'cupy'
+dev_l = ld_l.device
+real_l = wr._lend_cupy_lock(dev_l)
+class _LockL:
+    def acquire(self, *a, **k):
+        real_l.acquire(*a, **k)
+        raise KeyboardInterrupt
+    def release(self):
+        real_l.release()
+    def _is_owned(self):
+        return real_l._is_owned()
+class _LockL3:
+    def acquire(self, *a, **k):
+        return real_l.acquire(*a, **k)
+    def release(self):
+        real_l.release()
+        raise KeyboardInterrupt
+    def _is_owned(self):
+        owned = real_l._is_owned()
+        raise KeyboardInterrupt
+class _SetL(set):
+    def add(self, x):
+        set.add(self, x)
+        raise KeyboardInterrupt
+def lock_free_l():
+    got = []
+    def other():
+        ok = real_l.acquire(blocking=False)
+        got.append(ok)
+        if ok:
+            real_l.release()
+    th = threading.Thread(target=other)
+    th.start(); th.join(10)
+    return got == [True]
+got_l = {}
+for where in ('acquire', 'add', 'first call in the finally'):
+    if where == 'acquire':
+        wr._lend_cupy_locks[dev_l] = _LockL()
+    elif where == 'add':
+        wr._lend_cupy_asking[dev_l] = _SetL()
+    else:
+        wr._lend_cupy_locks[dev_l] = _LockL3()
+    try:
+        ld_l.take(NEED, False, True)
+        raised = 'nothing'
+    except KeyboardInterrupt:
+        raised = 'KeyboardInterrupt'
+    # (a block taken before the interrupt given back)
+    ld_l.give()
+    wr._lend_cupy_locks[dev_l] = real_l
+    free_l = lock_free_l()
+    asking_l = threading.get_ident() in wr._lend_cupy_asking.get(dev_l, set())
+    got_l[where] = {'raised': raised, 'lock free': free_l, 'still asking': asking_l}
+    # (as it was, for the cases after: a lock left held let go, the askers emptied)
+    if not free_l:
+        try:
+            real_l.release()
+        except Exception:
+            pass
+    wr._lend_cupy_asking[dev_l] = set()
+res['6l an interrupt in the CuPy rule leaves no lock held'] = {
+    'got': got_l,
+    'ok': all(g['raised'] == 'KeyboardInterrupt' and g['lock free'] and not g['still asking'] for g in got_l.values())
+          and used['cupy'] == 0}
+# 6m. A write's first run trusts a counted block of CuPy's pool only where the pool's free bytes hold it: with a block
+# given back and counted, the pool emptied behind the count (its free bytes 0) and the device short of the block and its
+# spare, the write asks for nothing, is refused nothing and runs with no block, the item kept (gone by the count alone,
+# the pool was asked for the block and refused it, which collects garbage); with the pool's free bytes holding it, the
+# write takes the counted block without asking the device's room (and gives it back: one item again)
+reset(0, 10 * NEED)
+lent('m warm', C(), hold=0.0, kind='w', nb=NBH); lent('m warm', C(), hold=0.0, kind='w', nb=NBH)
+wm = [n for m, n, ok in asks if m == 'cupy' and ok]
+WM = (wm[-1] if wm else NEED >> 20) * MiB
+km = ('cupy', 0, WM)
+reset(0, WM // 2, keep_idle=True)
+wr._lend_idle[km] = [time.monotonic()]
+pool_free['n'] = 0
+r_m1 = lent('m stale', C(), hold=0.0, kind='w', nb=NBH)
+a_m1 = list(asks)
+n_m1 = len(wr._lend_idle.get(km, []))
+reset(0, WM, keep_idle=True)
+wr._lend_idle[km] = [time.monotonic()]
+pool_free['n'] = WM
+_rooms_m = wr._lend_rooms
+rooms_m = []
+def rooms_mq(chain, device):
+    rooms_m.append(device)
+    return {m: 0 for m in chain}
+wr._lend_rooms = rooms_mq
+r_m2 = lent('m held', C(), hold=0.0, kind='w', nb=NBH)
+a_m2 = list(asks)
+n_m2 = len(wr._lend_idle.get(km, []))
+wr._lend_rooms = _rooms_m
+pool_free['n'] = 0
+res['6m a write trusts a counted CuPy block only where the pool holds it'] = {
+    'got': {'block MiB': WM >> 20, 'emptied': [r_m1, a_m1, n_m1], 'held': [r_m2, a_m2, n_m2, len(rooms_m)]},
+    'ok': r_m1[1] == '' and not any(not ok for _, _, ok in a_m1) and a_m1 == [] and n_m1 == 1
+          and r_m2[1] == '' and a_m2 == [('cupy', WM >> 20, True)] and n_m2 == 1 and used['cupy'] == 0}
+# 6n. A run once more does not ask CuPy's pool for a block it must refuse: after a sized error, with nothing cached in
+# the pool and no room on the device for the call's whole need, the pool is asked for nothing and gives its cache back
+# itself (a refused request ran Python's garbage collector, 97 to 133 ms a request); with the block counted and held by
+# the pool it is asked, and gives it
+backs = []
+_back_real = wr._lend_cupy_back
+wr._lend_cupy_back = lambda device: (backs.append(device), True)[1]
+_rooms_n = wr._lend_rooms
+wr._lend_rooms = lambda chain, device: {m: pool_free['n'] for m in chain}
+pool_free['n'] = 0
+reset(0, 0)
+asks.clear()
+r_n1 = lent('n short', C(), hold=0.0, kind='r', nb=NBH, fail_first='free it (a stand-in)')
+a_n1, b_n1 = list(asks), list(backs)
+# (the pool holds the whole need, counted as given back: asked, and granted)
+reset(0, NEED)
+pool_free['n'] = NEED
+wr._lend_idle.setdefault(('cupy', 0, NEED), []).append(time.monotonic())
+asks.clear(); del backs[:]
+r_n2 = lent('n held', C(), hold=0.0, kind='r', nb=NBH, fail_first='free it (a stand-in)')
+a_n2, b_n2 = list(asks), list(backs)
+wr._lend_rooms = _rooms_n
+wr._lend_cupy_back = _back_real
+pool_free['n'] = 0
+res['6n a run once more does not ask CuPy for a block it must refuse'] = {
+    'got': {'short': [r_n1, a_n1, b_n1], 'held': [r_n2, a_n2, b_n2]},
+    'ok': r_n1 == (2, '') and not any(m == 'cupy' and not ok for m, _, ok in a_n1) and b_n1 == [0]
+          and r_n2 == (2, '') and ('cupy', NEED >> 20, True) in a_n2 and not any(not ok for _, _, ok in a_n2) and b_n2 == [] and used['cupy'] == 0}
+wr._lend_cached = _cached_real
 # 6a. PyTorch's cache asked once, unflattened: with a stand-in torch module whose memory_stats, memory_reserved and
 # memory_allocated count their calls, _lend_cached and the wrapper's own _lend_rooms call none of them and give what
 # memory_reserved - memory_allocated gives (and that plus the device's free memory)
