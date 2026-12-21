@@ -773,12 +773,13 @@ def _default_read_stream(outs, seen):
 # allocator empties before it refuses a request. CPPTIFF_GPU_LEND=0 turns it off (the library's own buffers, kept
 # between calls, as through 1.9.0). Memory with no allocator the wrapper knows borrows from another one: see "who
 # lends", below.
-# How much a call is lent: the most that the last 8 to 16 calls of its kind (read or write), allocator, device and size
-# of memory (a power of two) needed, which every call reports; the block keeps its size while that need stays within a
+# How much a call is lent: the most that the last 8 to 16 calls of its kind (read, or write of its compression, order
+# and tiling), allocator, device and size of memory (a power of two) needed, which every call reports; the block keeps its size while that need stays within a
 # quarter below it (a need that moves a little, or drops when a call is cut for want of memory, would otherwise ask the
 # allocator for blocks its cache cannot serve, and a refusal empties the cache), and follows a need above it at once. A call of a kind whose calls needed less than _LEND_MIN
 # keeps its buffers in the library's slots (small calls: a lent one-chunk read took 2-3% longer), which one lookup
-# decides (_lend_small: by the kind, the type of the memory's object and its size), before anything else is looked for;
+# decides (_lend_small: by the kind, a write's compression, order and tiling, the type of the memory's object and its
+# size), before anything else is looked for;
 # a first call of a kind and size is lent nothing and frees the buffers it makes at its end (a write's, made in the
 # library's slots, serve the writes with no block that overlap it and are freed by the first call that ends alone). The block is taken on the
 # stream the call runs on, after the wrapper's capture checks, before the GIL is let go, with the thread's capture mode
@@ -810,9 +811,14 @@ _lend_cupy_locks = {}
 _lend_cupy_asking = {}
 # (allocator, device): the lock a write holds while it asks that allocator for its block (see admit, 6c)
 _lend_askers = {}
-# (allocator, device): the thread that holds that lock, while it holds it: a lent call that the caller's own code makes
-# on that thread meanwhile (an allocator's out-of-memory observer, a memory hook, a finalizer, a signal handler) takes
-# no block, rather than wait on its own thread (see admit, 6e)
+# (allocator, device): the set of the threads that take, hold or have just let go of that lock, each noted before it
+# takes it and taken out only after it has let go: a lent write that the caller's own code makes on such a thread
+# meanwhile (an allocator's out-of-memory observer, a memory hook, a finalizer, a signal handler, also one that runs
+# just after the lock is taken or just before it is let go) takes no block, rather than wait on its own thread, and
+# its run once more neither waits in the line nor asks an allocator (see admit and _lent_call, 6e). The lock stays a
+# plain Lock: a nested write must not ask from inside the outer's request. A write made on a thread noted in
+# _lend_cupy_asking for its GPU (inside a call's question or request of CuPy's pool, a read's too) is nested the same
+# way: either record, each kept by its own lock's holder, marks it, and it takes neither lock
 _lend_asking = {}
 # (device: the generation (_lend_kept_gen) at which a call's work was last lost there: no lending on that GPU until
 # the library finds the work set aside on that device ended, in every CUDA context of the process, see _lend_check)
@@ -833,7 +839,11 @@ _lend_never = {}
 # (how many times work was lost on any GPU (_lend_lose): a give-back decided before a loss is not made after it)
 _lend_losses = [0]
 # (one lock for what more than one thread finds and changes: an entry of _kept_after_lost_work found and deleted, a
-# pause entry of _lend_lost compared and taken out, and a loss entered)
+# pause entry of _lend_lost compared and taken out, and a loss entered. It stays a plain Lock, not an RLock: a nested
+# _kept_forget, run by a signal handler or a finalizer between another's search and its deletion on the same thread,
+# would shift the index that one found and have it delete another entry, memory kept because its GPU work may still
+# run let go early. The known limit: such code (no callback of the caller's runs under the lock, only dict and list
+# operations) that makes a lent call or lets kept memory go while its own thread holds the lock waits on it for ever)
 _kept_lock = threading.Lock()
 
 
@@ -1569,15 +1579,18 @@ class _Lend:
     # from, its first first; frm: the one take asks; by: the one that gave its block. want: the block a lent call asks
     # for (0: none, a first call of its kind); turn, queued: its GPU's line, and whether it is in it; waited: whether it
     # has waited in line (a capture may have begun since the wrapper's checks: recheck runs them again); small: its key
-    # in _lend_small; give_back: its run once more first makes its allocators give their caches back (caches_back)
+    # in _lend_small; give_back: its run once more first makes its allocators give their caches back (caches_back);
+    # nested: a write made on a thread that was asking its allocator (see admit, 6e)
     __slots__ = ('mode', 'ptr', 'bytes', 'held', 'device', 'stream', 'key', 'asked', 'refusals', 'want', 'turn', 'queued',
                  'seconds', 'check_capture', 'recheck', 'own', 'chain', 'frm', 'by', 'waited', 'room', 'small', 'nbytes',
-                 'thread', 'expires', 'done', 'give_back')
+                 'thread', 'expires', 'done', 'give_back', 'nested')
 
-    def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None):
-        # (small: the call's key in _lend_small, as _lent_call made it; CPPTIFF_GPU_LEND=0 is _lent_call's to look at)
+    def __init__(self, mem, kind, nbytes, stream, check_capture=False, recheck=None, small=None, variant=()):
+        # (small: the call's key in _lend_small, as _lent_call made it; CPPTIFF_GPU_LEND=0 is _lent_call's to look at;
+        # variant: what else of the call changes its need, in its key: a write's compression, order and whether it is
+        # tiled (8): a zstd write after LZW writes of its size was decided small, or lent the LZW block)
         self.mode, self.ptr, self.bytes, self.held, self.key, self.device, self.small = -1, 0, 0, None, None, None, None
-        self.give_back = None
+        self.give_back, self.nested = None, False
         self.asked, self.refusals, self.nbytes, self.stream = [], 0, nbytes, 0
         self.want, self.turn, self.queued, self.seconds = 0, None, False, None
         self.check_capture, self.recheck = check_capture, recheck
@@ -1617,13 +1630,13 @@ class _Lend:
         self.own, self.chain, self.frm, self.device = own, chain, chain[0], device
         self.stream = 0 if stream == 1 else stream
         bits = max(int(nbytes), 1).bit_length()
-        self.key = (kind, chain[0], device, bits)
+        self.key = (kind, chain[0], device, bits) + tuple(variant)
         hint = _lend_hints.get(self.key)
         want = max(hint[1], hint[2]) if hint else 0
         if hint is not None and want < _LEND_MIN:
             self.mode = 1
             # (the next such call decided by one lookup: _lent_call)
-            self.small = small if small is not None else (kind, type(mem), bits)
+            self.small = small if small is not None else (kind, type(mem), bits) + tuple(variant)
             if len(_lend_small) > 256:
                 _lend_small.clear()
             _lend_small[self.small] = self.key
@@ -1681,8 +1694,11 @@ class _Lend:
             t.flying[self] = None
             # (6e: a write made on a thread that is itself asking that allocator, by the caller's own code that runs
             # inside the question or the request, takes no block: it would wait on its own thread for ever, and it does
-            # not ask the allocator again from inside its request)
-            if _lend_asking.get(k) == threading.get_ident():
+            # not ask the allocator again from inside its request; marked nested, its run once more does neither either.
+            # So also a write made inside a call's question or request of CuPy's pool on that GPU: see _lend_asking)
+            me = threading.get_ident()
+            if me in _lend_asking.get(k, ()) or me in _lend_cupy_asking.get(self.device, ()):
+                self.nested = True
                 return
             # (a counted block of CuPy's pool is gone by only where the pool's free bytes hold it, as _lend_cupy_holds
             # has it: its chunk freed or split behind the count, the pool asked for it asks the device and, short, frees
@@ -1699,10 +1715,14 @@ class _Lend:
                     want = 0
             if not want:
                 return
-            with _lend_asker(k):
-                # (the asking thread noted, and cleared on every way out: see _lend_asking)
-                _lend_asking[k] = threading.get_ident()
-                try:
+            # (the asking thread noted before it takes the lock, and taken out only after it has let go, on every way
+            # out: see _lend_asking)
+            asking = _lend_asking.get(k)
+            if asking is None:
+                asking = _lend_asking.setdefault(k, set())
+            try:
+                asking.add(me)
+                with _lend_asker(k):
                     if not known:
                         # (looked at again, once it is this write's turn to ask: the write before it may have given a
                         # block back, or found the room short)
@@ -1712,13 +1732,19 @@ class _Lend:
                             known = True
                         elif short is not None and want >= short[0] and time.monotonic() - short[1] < 1.0:
                             want = 0
-                        elif _lend_cached(self.frm, self.device) < want:
-                            # (3d: a block that the device must give is asked for only where _LEND_WRITE_SPARE stays
-                            # beside it)
-                            room = _lend_rooms((self.frm,), self.device).get(self.frm)
-                            if room is not None and room < want + _LEND_WRITE_SPARE:
-                                _lend_short[k] = (want, time.monotonic())
-                                want = 0
+                        else:
+                            cached = _lend_cached(self.frm, self.device)
+                            if cached < want:
+                                # (3d: a block that the device must give is asked for only where _LEND_WRITE_SPARE stays
+                                # beside it: in the device's free memory and the allocator's cache together, and in the
+                                # device's free memory alone where that holds the block, as the allocator then takes it
+                                # from there (its cache serves no block from pieces): free memory of the block and up to
+                                # _LEND_WRITE_SPARE more would give it the device's last pages)
+                                room = _lend_rooms((self.frm,), self.device).get(self.frm)
+                                if room is not None and (room < want + _LEND_WRITE_SPARE or
+                                                         want <= room - cached < want + _LEND_WRITE_SPARE):
+                                    _lend_short[k] = (want, time.monotonic())
+                                    want = 0
                     if want and self.capturing(self.frm):
                         if known:
                             _lend_idle.setdefault((self.frm, self.device, want), []).append(0.0)
@@ -1731,8 +1757,8 @@ class _Lend:
                             t.gen = next(_lend_gen)
                             with t.cond:
                                 t.cond.notify_all()
-                finally:
-                    _lend_asking.pop(k, None)
+            finally:
+                asking.discard(me)
             return
         # (under way before the line is looked at, and out again where the call lines up: a call that comes to the head
         # of the line puts itself in the line first and then counts the calls under way, so that one of the two sees
@@ -2173,12 +2199,12 @@ def _lend_refused_scratch(run, keep, lend, mem, got, last):
     return _gpu_bound(run, keep, -1, 0, 0, last)
 
 
-def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capture=False, recheck=None):
+def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capture=False, recheck=None, variant=()):
     # The slow path of a GPU read or write with lending on (its callers decide CPPTIFF_GPU_LEND=0 and the small calls
     # themselves, inline: see _read_gpu): a call of a kind not known to be small, lent GPU memory for GPU memory mem (a
     # read's first out, or the data) of nbytes on stream (a handle); or a small call that failed (got: its (error,
     # needed, used)), for its run once more. run(lend, ptr, nbytes, book): the binding call. keep: the outs, or the data
-    # and its copy. small: the call's key in _lend_small. The library's own error is raised
+    # and its copy. small: the call's key in _lend_small; variant: see _Lend. The library's own error is raised
     # here as a new RuntimeError of its text, after the run once more with what the allocators refused and lent.
     last = [None]
     lend = None
@@ -2189,7 +2215,7 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
     # is caught by the pause test at the head of the line)
     gen = [_lend_losses[0]]
     try:
-        lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small)
+        lend = _Lend(mem, kind, nbytes, stream, check_capture, recheck, small, variant)
         if got is None:
             if lend.mode == 0:
                 lend.admit()
@@ -2207,9 +2233,19 @@ def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capt
                 _lend_check(mem, lend.device)
             needed = got[1]
             start = _START_SHORT in got[0]
-            lend.again(needed)
+            if not lend.nested:
+                lend.again(needed)
             gen[0] = _lend_losses[0]
-            if start and (lend.held is None or lend.bytes < needed):
+            if lend.nested:
+                # (R1: a write made on a thread that was asking its allocator, inside the outer's question or request:
+                # its run once more neither waits in the line, where the writes of other threads waiting for this
+                # thread's asker lock count as under way and it would wait out its whole limit, nor asks an allocator
+                # from inside the outer's request. It runs with no scratch, as with CPPTIFF_GPU_LEND=0, so that the
+                # library's rules decide)
+                lend.give()
+                lend.mode = -1
+                got = _gpu_bound(run, keep, -1, 0, 0, last)
+            elif start and (lend.held is None or lend.bytes < needed):
                 # (an error naming nvCOMP's start, and no block, or one short of what the library said the call needs: the
                 # run once more lends nothing, with no scratch at all, as with CPPTIFF_GPU_LEND=0, so that the library's
                 # rules for a call that lends nothing decide it (the CPU route where only the start is short, the sized
@@ -2275,6 +2311,12 @@ def _lend_give_back(run, keep, lend, mem, got, last, gen):
     # wrapper has not made that give-back for that GPU and start before (the library says the words only while no GPU of
     # the process has work that may still run), else none (the call made again then does that codec's work on the CPU)
     n = 0
+    if got[0] and lend.nested and lend.mode >= 0 and _GIVE_BACK in got[0] and not _work_may_run(got[0]):
+        # (R2: a nested write (see admit, 6e) makes no give-back, which would run inside the outer's request, nor waits
+        # in the line: made again with no scratch, as with CPPTIFF_GPU_LEND=0, so that the library's rules decide)
+        lend.give()
+        lend.mode = -1
+        return _gpu_bound(run, keep, -1, 0, 0, last)
     while got[0] and lend.mode >= 0 and _GIVE_BACK in got[0] and not _work_may_run(got[0]) and n < 3:
         n += 1
         m = _GIVE_BACK_KINDS.search(got[0])
@@ -2927,12 +2969,14 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
     off = _lend_off
     if off is None:
         off = _lend_env()
-    nbytes, small, failed = 0, None, None
+    nbytes, small, failed, variant = 0, None, None, ()
     if off:
         lend = -1
     else:
         nbytes = x * y * z * spp * (_ITEMSIZE.get(typestr) or _itemsize(typestr))
-        small = ('w', type(data), nbytes.bit_length())
+        # (the compression, the order and whether it is tiled change a write's need, in its keys too: see _Lend)
+        variant = (compression, order, bool(tile))
+        small = ('w', type(data), nbytes.bit_length()) + variant
         lend = 1 if small in _lend_small else None
         if lend is None and type(data) in _lend_never and 'torch' not in sys.modules and 'cupy' not in sys.modules:
             lend = -1
@@ -2987,7 +3031,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
         pybind11_write_tiff_gpu(file_name, ptr, typestr, x, y, z, spp, compression, order == 'F', tile, threads, handle, book,
                                 lend, lptr, nb)
     try:
-        _lent_call(run, data, 'w', nbytes, handle, keep, small, failed, False, recheck)
+        _lent_call(run, data, 'w', nbytes, handle, keep, small, failed, False, recheck, variant)
     except GpuError:
         raise
     except RuntimeError as e:

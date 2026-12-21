@@ -550,8 +550,9 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bo
 // MiB free, in a new process) left four of the other seven writes of its round short for their setup: each waited for
 // its turn alone, and the calls behind them at the gate (rounds of 0.9 to 1.4 s where others took 0.55 s). With 8 MiB
 // left, as with 4 and with 16, no call waited so in 33 new processes of 3 rounds each where the buffers just fit; a
-// bigger spare only widens the range of free memory in which such a write compresses on the host instead. The Python
-// wrapper leaves 16 MiB beside a block the device must give (_LEND_WRITE_SPARE).
+// bigger spare only widens the range of free memory in which such a write compresses on the host instead. None with
+// CPPTIFF_GPU_STRICT, where such a write would fail rather than compress on the host. The Python wrapper leaves 16 MiB
+// beside a block the device must give (_LEND_WRITE_SPARE).
 constexpr uint64_t lentWriteSpare = (uint64_t)8 << 20;
 
 // The turn of a call that found too little GPU memory even for its smallest part while other calls were under way in its

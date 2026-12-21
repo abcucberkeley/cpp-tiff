@@ -276,10 +276,12 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    with a block the others), and are freed, with the buffers kept for later, by the first call that ends alone in
 //    that context. So where the device has room for one more write's buffers but the caller has no block of that
 //    size, that write is compressed on the GPU by one call after another, as with no scratch, and nothing of it is
-//    kept between calls that do not overlap. With its parts cut smaller such a write makes buffers of its own, and a
-//    zstd write cuts them to half their limit at most (8 MiB of 16) before it compresses on the host, where a write
-//    with no scratch cuts to a quarter. A write passed a scratch (keep false) leaves 8 MiB of the device free beside
-//    the buffers it makes itself for the GPU's compressor, in its slots or its own, for the calls beside it.
+//    kept between calls that do not overlap. With its parts cut smaller such a write makes buffers of its own (what it
+//    made in its slots before the cut becoming its own first), and a zstd write cuts them to half their limit at most
+//    (8 MiB of 16) before it compresses on the host, where a write with no scratch cuts to a quarter. A write passed a
+//    scratch (keep false) leaves 8 MiB of the device free beside the buffers it makes itself for the GPU's compressor,
+//    in its slots or its own, for the calls beside it (none with CPPTIFF_GPU_STRICT=1, under which it also cuts its parts
+//    to a quarter).
 //    The library never frees or registers any part of the block, and no pointer into it enters a slot, nor any buffer a
 //    read, or a write that holds a block, made for itself. In a context marked "cannot tell" (see gpuTiffSetAsideOn),
 //    which frees nothing, a part the

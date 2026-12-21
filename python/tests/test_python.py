@@ -2943,7 +2943,12 @@ def test_lend_line():
     (6b) is emptied by a refusal, also after the user emptied the cache behind it; one write at a time asks its allocator,
     so that two at once are not told of the same room (6c); a call is under way before it looks at the line, so that
     a call that comes to its head meanwhile waits for it (6d); PyTorch's cache asked with one call of
-    unflattened statistics (6a). Kept blocks released (P12): by a call begun after the block was
+    unflattened statistics (6a); a write made inside another's allocator request takes no block (6e), and its run once
+    more, after "Not enough GPU memory" or the give-back words, neither waits in the line nor asks an allocator (6o); so
+    also just after the asker lock is taken and just before it is let go (6p), and inside a read's request of CuPy's
+    pool (6s); a block the device must give leaves 16 MiB of the device's own free memory beside it (6q); a zstd write
+    after LZW writes of its size is lent its own need (6r); a lent call made by a signal handler while its thread waits
+    for CuPy's asking lock does not wait for it, a read taking its block and a write none (6t). Kept blocks released (P12): by a call begun after the block was
     kept, on a tensor, also one that failed short of memory, and not by one begun before or on interface-only memory;
     a tensor out kept after lost work let go the same way, one known only by its interface kept."""
     import json
@@ -3414,7 +3419,7 @@ res['lost work in a forked child'] = {'got': fork_answer, 'ok': fork_answer == (
 # lock is a new one, free, and no thread is noted as asking)
 ka = ('torch', 9)
 assert wr._lend_asker(ka).acquire(timeout=5), 'the asker lock could not be taken before the reset'
-wr._lend_asking[ka] = -1
+wr._lend_asking.setdefault(ka, set()).add(-1)
 wr._lend_forked()
 asker_free = wr._lend_asker(ka).acquire(timeout=1)
 if asker_free:
@@ -3975,7 +3980,8 @@ reset(10 * NEED)
 wr._lend_lenders[0] = ('torch', 'cupy')
 bits = (8 * 8 * 8 * 2).bit_length()
 for kind in 'rw':
-    wr._lend_hints[(kind, 'torch', 0, bits)] = [1, 2 * MiB, 0]
+    # (a write's key has its compression, order and tiling too: see _Lend)
+    wr._lend_hints[(kind, 'torch', 0, bits) + (('none', 'C', False) if kind == 'w' else ())] = [1, 2 * MiB, 0]
 made = {'n': 0}
 _Lend0 = wr._Lend
 class CountedLend(_Lend0):
@@ -4970,6 +4976,258 @@ res['6n a run once more does not ask CuPy for a block it must refuse'] = {
     'ok': r_n1 == (2, '') and not any(m == 'cupy' and not ok for m, _, ok in a_n1) and b_n1 == [0]
           and r_n2 == (2, '') and ('cupy', NEED >> 20, True) in a_n2 and not any(not ok for _, _, ok in a_n2) and b_n2 == [] and used['cupy'] == 0}
 wr._lend_cached = _cached_real
+# 6o. (R1, R2) a lent write made inside another one's allocator request (as an out-of-memory observer would), while a
+# write of another thread is under way and waits for the asker lock the first thread holds, whose first run fails "Not
+# enough GPU memory" (or with the give-back words): its run once more neither waits in the line (where the waiting write
+# counts as under way: the line's whole limit, here CPPTIFF_GPU_TIMEOUT=3) nor asks an allocator from inside the outer's
+# request: it runs at once with no scratch, as with CPPTIFF_GPU_LEND=0. On GPU 6, the outer write on a thread of its own
+os.environ['CPPTIFF_GPU_TIMEOUT'] = '3'
+def write6o(name, fail=None):
+    seen = []
+    def call(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        seen.append((lend, ptr != 0, nbytes >> 20))
+        time.sleep(0.01)
+        outcome[1] = NEED
+        if fail is not None and len(seen) == 1:
+            outcome[0] = 'GPU: GPU write of "a b.tif": Not enough GPU memory for this write (9 MiB more needed, 1 MiB free): ' + fail
+            calls.pop(id(outcome), None)
+            raise RuntimeError(outcome[0])
+        outcome[0] = True
+        calls.pop(id(outcome), None)
+    try:
+        wr._lent_call(call, T(6), 'w', 64 * MiB, 0, [1], None, None)
+        return seen, ''
+    except Exception as e:
+        return seen, str(e)[:200]
+armed6o, got6o = {'fail': None}, {}
+_alloc6o = wr._lend_alloc
+def alloc6o(m, n, device, stream):
+    fail = armed6o['fail']
+    if fail is not None and device == 6:
+        armed6o['fail'] = None
+        tb = threading.Thread(target=write6o, args=('beside',), daemon=True)
+        tb.start()
+        time.sleep(0.2)
+        a0 = len(asks)
+        t0 = time.monotonic()
+        seen, err = write6o('inner', fail)
+        got6o['inner'] = {'runs': seen, 'error': err, 's': round(time.monotonic() - t0, 2), 'asks': asks[a0:]}
+        got6o['beside'] = tb
+    return _alloc6o(m, n, device, stream)
+wr._lend_alloc = alloc6o
+r6o = {}
+for case, fail in (('short', 'x'), ('give back', "x; nvCOMP's zstd compressor has not started on this GPU: " + wr._GIVE_BACK)):
+    reset(10 * NEED)
+    got6o.clear()
+    armed6o['fail'] = fail
+    th = threading.Thread(target=write6o, args=('outer',), daemon=True)
+    th.start()
+    th.join(10)
+    tb = got6o.get('beside')
+    if tb is not None:
+        tb.join(10)
+    r6o[case] = {**got6o.get('inner', {}), 'outer returned': not th.is_alive(),
+                 'beside returned': tb is not None and not tb.is_alive()}
+wr._lend_alloc = _alloc6o
+os.environ.pop('CPPTIFF_GPU_TIMEOUT')
+res['6o a nested write run once more at once, with no scratch'] = {
+    'got': r6o,
+    'ok': all(g.get('runs') == [(0, False, 0), (-1, False, 0)] and g.get('error') == '' and g.get('s', 9) < 1.0 and g.get('asks') == []
+              and g['outer returned'] and g['beside returned'] for g in r6o.values()) and used['torch'] == 0}
+# 6p. the asker lock's two windows: a lent write made on the asking thread just after it has taken the asker lock, and
+# just before it lets it go (a stand-in lock that makes it there, as a signal handler or a finalizer could): it sees its
+# thread noted as asking, takes no block and returns, and so does the outer write (noted only once the lock was taken and
+# taken out before it was let go, the nested write waited for ever on its own thread's lock). On GPU 6, the outer write on
+# a thread of its own, given 5 s
+_asker0 = wr._lend_asker
+armed6p, got6p = {'at': None}, {}
+class Windowed:
+    def __init__(self, lk, k):
+        self.lk, self.k = lk, k
+    def __enter__(self):
+        self.lk.acquire()
+        if armed6p['at'] == 'after the acquire' and self.k[1] == 6:
+            armed6p['at'] = None
+            got6p['after the acquire'] = write6o('inner after the acquire')
+        return self
+    def __exit__(self, *a):
+        try:
+            if armed6p['at'] == 'before the release' and self.k[1] == 6:
+                armed6p['at'] = None
+                got6p['before the release'] = write6o('inner before the release')
+        finally:
+            self.lk.release()
+        return False
+wr._lend_asker = lambda k: Windowed(_asker0(k), k)
+r6p = {}
+for where in ('after the acquire', 'before the release'):
+    reset(10 * NEED)
+    armed6p['at'] = where
+    t0 = time.monotonic()
+    th = threading.Thread(target=write6o, args=('outer ' + where,), daemon=True)
+    th.start()
+    th.join(5)
+    r6p[where] = {'returned': not th.is_alive(), 's': round(time.monotonic() - t0, 2), 'inner': got6p.get(where)}
+wr._lend_asker = _asker0
+res['6p a write nested in the asker lock\'s windows'] = {
+    'got': r6p,
+    'ok': all(g['returned'] and g['s'] < 5 and g['inner'] == ([(0, False, 0)], '') for g in r6p.values()) and used['torch'] == 0}
+# 6q. (finding 2) a block the device must give is asked for only where 16 MiB of the device's free memory stay beside it:
+# with the allocator's cache holding 50 MiB in pieces (less than the block), the device's free memory and the cache
+# together hold the block and the spare, but the device's free memory alone holds the block and only 8 MiB more: no
+# block, nothing asked; with 24 MiB more the block is asked for and lent
+_cached6q, _rooms6q = wr._lend_cached, wr._lend_rooms
+free6q = {'n': 0}
+wr._lend_cached = lambda m, device: 50 * MiB
+wr._lend_rooms = lambda chain, device: {m: free6q['n'] + 50 * MiB for m in chain}
+b6q = {}
+def w6q(name):
+    def call(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        b6q.setdefault(name, []).append((lend, ptr != 0, nbytes >> 20))
+        outcome[0], outcome[1] = True, NEED
+        calls.pop(id(outcome), None)
+    wr._lent_call(call, T(4), 'w', 64 * MiB, 0, [1], None, None)
+reset(10 * NEED)
+w6q('warm'); w6q('warm')
+r6q = {}
+for extra in (8, 24):
+    reset(10 * NEED)
+    free6q['n'] = NEED + extra * MiB
+    w6q(f'{extra}')
+    r6q[f'free = block + {extra} MiB'] = [b6q.get(f'{extra}'), list(asks)]
+wr._lend_cached, wr._lend_rooms = _cached6q, _rooms6q
+res['6q the spare kept in the device\'s free memory'] = {
+    'got': r6q,
+    'ok': r6q['free = block + 8 MiB'] == [[(0, False, 0)], []]
+          and r6q['free = block + 24 MiB'] == [[(0, True, NEED >> 20)], [('torch', NEED >> 20, True)]] and used['torch'] == 0}
+# 6r. (finding 8) a write's need is keyed by its compression (and order and tiling) too: after LZW writes of a size that
+# need 8 MiB (decided small, kept on the library's slots), the first zstd write of that size is not decided small inline
+# (it is the first of its kind, lent nothing) and the next one is lent the 430 MiB a zstd write of that size needs; an
+# LZW write after them is still decided small. Through _write_gpu, with a stand-in binding that reports those needs
+lenders6r = dict(wr._lend_lenders)
+wr._lend_lenders[0] = ('torch',)
+class CaiK(CaiR):
+    # (a type of its own: no earlier case has decided calls of it)
+    pass
+seen6r = []
+def b6r(*a):
+    outcome, keep, kept, calls = a[12]
+    seen6r.append((a[7], a[13], len(a) > 14 and a[14] != 0, (a[15] >> 20) if len(a) > 15 else 0))
+    outcome[0] = False
+    outcome[0], outcome[1] = True, (430 if a[7] == 'zstd' else 8) * MiB
+    calls.pop(id(outcome), None)
+_wb6r = wr.pybind11_write_tiff_gpu
+wr.pybind11_write_tiff_gpu = b6r
+reset(10 * NEED)
+for comp in ('lzw', 'lzw', 'lzw', 'zstd', 'zstd', 'lzw'):
+    wr._write_gpu(os.path.join(ldir, 'k.tif'), CaiK(), comp, 0, None, 1, 'C', None)
+wr.pybind11_write_tiff_gpu = _wb6r
+wr._lend_lenders.clear(); wr._lend_lenders.update(lenders6r)
+res['6r a zstd write after LZW writes of its size lent its own need'] = {
+    'got': seen6r,
+    'ok': seen6r == [('lzw', 0, False, 0), ('lzw', 1, False, 0), ('lzw', 1, False, 0), ('zstd', 0, False, 0), ('zstd', 0, True, 430),
+                     ('lzw', 1, False, 0)] and used['torch'] == 0}
+# 6s. a lent write made inside a lent read's question or request of CuPy's pool (the read holding the pool's asking lock
+# for its GPU, as a finalizer that the pool's garbage collection runs could): marked nested as inside a write's request,
+# it takes neither lock, asks no allocator and runs with no block; the read takes its block. On GPU 3, the read on a
+# thread of its own, given 5 s
+reset(0, 10 * NEED)
+lent('o warm', C(3), kind='r'); lent('o warm', C(3), kind='r')
+seen6s = []
+def w6s(lend, ptr, nbytes, book):
+    outcome, keep, kept, calls = book
+    outcome[0] = False
+    seen6s.append((lend, ptr != 0, nbytes >> 20))
+    outcome[0], outcome[1] = True, NEED
+    calls.pop(id(outcome), None)
+wr._lent_call(w6s, C(3), 'w', 64 * MiB, 0, [1], None, None)
+wr._lent_call(w6s, C(3), 'w', 64 * MiB, 0, [1], None, None)
+armed6s, got6s = {'on': False}, {}
+_alloc6s = wr._lend_alloc
+def alloc6s(m, n, device, stream):
+    if armed6s['on'] and device == 3:
+        armed6s['on'] = False
+        seen6s.clear()
+        a0 = len(asks)
+        wr._lent_call(w6s, C(3), 'w', 64 * MiB, 0, [1], None, None)
+        got6s['inner'] = list(seen6s)
+        got6s['asks inside'] = asks[a0:]
+    return _alloc6s(m, n, device, stream)
+wr._lend_alloc = alloc6s
+reset(0, 10 * NEED)
+armed6s['on'] = True
+th = threading.Thread(target=lambda: got6s.setdefault('read', lent('o read', C(3), hold=0.0, kind='r')), daemon=True)
+th.start()
+th.join(5)
+wr._lend_alloc = _alloc6s
+res['6s a write nested in a read\'s CuPy request'] = {
+    'got': {**got6s, 'returned': not th.is_alive()},
+    'ok': not th.is_alive() and got6s.get('inner') == [(0, False, 0)] and got6s.get('asks inside') == [] and got6s.get('read') == (1, '')
+          and used['cupy'] == 0}
+# 6t. A lent call made by a signal handler while its thread waits in take's CuPy rule for the pool's asking lock, which
+# another thread holds for 0.5 s (POSIX: SIGALRM at 0.1 s; skipped where signal.setitimer is missing): the thread is
+# noted as asking, so the nested call does not wait for that lock. A read takes its block at once (it would wait for
+# the other thread's hold, about 0.35 s); a write, marked nested, takes no block and asks no allocator (it would ask the
+# pool from inside the waiting call's request). Each returns within 0.2 s; the waiting read then takes its block. GPU 8
+import signal
+r6t = {}
+if hasattr(signal, 'setitimer') and threading.current_thread() is threading.main_thread():
+    reset(0, 10 * NEED)
+    lent('s warm', C(8), kind='r'); lent('s warm', C(8), kind='r')
+    seen6t = []
+    def w6t(lend, ptr, nbytes, book):
+        outcome, keep, kept, calls = book
+        outcome[0] = False
+        seen6t.append((lend, ptr != 0, nbytes >> 20))
+        outcome[0], outcome[1] = True, NEED
+        calls.pop(id(outcome), None)
+    wr._lent_call(w6t, C(8), 'w', 64 * MiB, 0, [1], None, None)
+    wr._lent_call(w6t, C(8), 'w', 64 * MiB, 0, [1], None, None)
+    for kind in ('r', 'w'):
+        reset(0, 10 * NEED)
+        lk6t = wr._lend_cupy_lock(8)
+        held6t = threading.Event()
+        def holder6t():
+            with lk6t:
+                held6t.set()
+                time.sleep(0.5)
+        got6t = {}
+        def handler6t(sig, frm, kind=kind):
+            got6t['at'] = round(time.monotonic() - t6t, 3)
+            a0 = len(asks)
+            t1 = time.monotonic()
+            if kind == 'r':
+                got6t['nested'] = lent('s nested', C(8), hold=0.0, kind='r')
+            else:
+                seen6t.clear()
+                wr._lent_call(w6t, C(8), 'w', 64 * MiB, 0, [1], None, None)
+                got6t['nested'] = list(seen6t)
+            got6t['s'] = round(time.monotonic() - t1, 3)
+            got6t['asks inside'] = asks[a0:]
+        th6t = threading.Thread(target=holder6t, daemon=True)
+        th6t.start()
+        held6t.wait(5)
+        old6t = signal.signal(signal.SIGALRM, handler6t)
+        t6t = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, 0.1)
+        try:
+            got6t['outer'] = lent('s outer', C(8), hold=0.0, kind='r')
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old6t)
+        th6t.join(5)
+        r6t[kind] = got6t
+    res['6t a lent call made by a signal handler while its thread waits for CuPy\'s asking lock'] = {
+        'got': r6t,
+        'ok': r6t['r'].get('nested') == (1, '') and r6t['r'].get('s', 9) < 0.2 and r6t['r'].get('asks inside') == [('cupy', NEED >> 20, True)]
+              and r6t['w'].get('nested') == [(0, False, 0)] and r6t['w'].get('s', 9) < 0.2 and r6t['w'].get('asks inside') == []
+              and all(g.get('outer') == (1, '') for g in r6t.values()) and used['cupy'] == 0}
+else:
+    print('lend line 6t skipped: no signal.setitimer here, or not the main thread', file=sys.stderr)
 # 6a. PyTorch's cache asked once, unflattened: with a stand-in torch module whose memory_stats, memory_reserved and
 # memory_allocated count their calls, _lend_cached and the wrapper's own _lend_rooms call none of them and give what
 # memory_reserved - memory_allocated gives (and that plus the device's free memory)

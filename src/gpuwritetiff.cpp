@@ -748,6 +748,27 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 mine.b[i] = 0;
             }
         };
+        // (the buffers a write with no block made in its slots for its five, made its own (mine), for parts cut below
+        // writeSeatParts: one it already has of that place goes into laterDev; a slot that holds no GPU buffer then is no
+        // longer marked as holding a no-block write's (its packed strips, made only once the writer runs, stay)
+        auto unseat = [&](){
+            WriteSlot &s0 = *slots[0], &s1 = *slots[1];
+            CUdeviceptr* p[5] = {&s0.in, &s0.out, &s0.temp, &s0.work, &s1.work};
+            size_t* b[5] = {&s0.inBytes, &s0.outBytes, &s0.tempBytes, &s0.workBytes, &s1.workBytes};
+            roomFor(laterDev, 5);
+            for(int i = 0; i < 5; i++){
+                if(!*p[i]) continue;
+                if(mine.p[i]){
+                    laterDev.push_back((uint64_t)mine.p[i]);
+                    ownMade += mine.b[i];
+                }
+                mine.p[i] = *p[i];
+                mine.b[i] = *b[i];
+                *p[i] = 0;
+                *b[i] = 0;
+            }
+            for(WriteSlot* sl : slots) if(!deviceBytes(*sl)) sl->lentOwn = false;
+        };
         // A zstd write whose smallest part has no room for nvCOMP's compressor goes to the host's, as one for want of
         // nvCOMP does: nothing of it is queued and its writer has not started
         auto toHost = [&](uint64_t need, uint64_t freeB){
@@ -874,8 +895,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 if(scratch) lent.want(1, n5);
                 const CUdeviceptr at = scratch ? lent.take(1, n5) : 0;
                 // (what a write lent memory leaves free beside the GPU compressor's buffers it makes itself, in its slots or
-                // its own: see lentWriteSpare; none for a write that keeps the slots' buffers, nor for the host's tables)
-                const uint64_t spare = scratch && !scratch->keep && !c.cannotTell.load() && how == OnGpu ? lentWriteSpare : 0;
+                // its own: see lentWriteSpare; none for a write that keeps the slots' buffers, nor for the host's tables, nor
+                // with CPPTIFF_GPU_STRICT, where a write that found its buffers' room but not the spare's would fail where
+                // the same write with no scratch runs)
+                const uint64_t spare = scratch && !scratch->keep && !c.cannotTell.load() && how == OnGpu && !strict ? lentWriteSpare : 0;
                 const bool held = nIn <= sh.inBytes && nOut <= sh.outBytes && nTemp <= sh.tempBytes && w0 <= slots[0]->workBytes &&
                                   w1 <= slots[1]->workBytes;
                 if(at){
@@ -978,6 +1001,12 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 if(wantB > 0 && roomB > 0 && roomB < wantB) cap = std::min<uint64_t>(cap, (uint64_t)((double)maxBytes*(double)roomB/(double)wantB*0.9));
                 cap = std::max<uint64_t>(cap, minPart);
                 if(!startOnly && maxN > 1 && maxBytes > minPart && cap < maxBytes){
+                    // (a write with no block whose parts as planned had their buffers made in its slots, and are now cut
+                    // below writeSeatParts, makes buffers of its own from here: what its reservations made in the slots
+                    // before the cut, which could not be freed with other calls under way, becomes its own first, where
+                    // the cut parts' reservations use it, rather than stay in the slots beside a second set of its own,
+                    // which could send it to the host sooner. None of its work is queued yet)
+                    if(seatOk && !c.cannotTell.load() && !writeSeatParts(cap, partLimit)) unseat();
                     partCap = cap;
                     triedAgain = false;
                     plan(freeUsed);
