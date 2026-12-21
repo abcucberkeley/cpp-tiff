@@ -1321,21 +1321,44 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         memChanged = memChanged || cold;
         // (the part each slot last took, and the reads in it, for its check)
         long long inSlot[2] = {-1, -1};
+        // (where on the GPU each slot's part keeps what its streams' check found; 0 for a part with no stream to check)
+        CUdeviceptr checkOf[2] = {0, 0};
         auto checkSlot = [&](int k){
             if(inSlot[k] < 0) return;
             Slot &sl = *slots[k];
             const auto tw = std::chrono::steady_clock::now();
-            try{ waitFor(a, sl.done, timeout, "read", callerDone); }
-            catch(const std::exception &e){
-                lostK[k] = true;
-                lostAny = true;
-                lostWhy = e.what();
-                throw;
+            auto waitPart = [&](){
+                try{ waitFor(a, sl.done, timeout, "read", callerDone); }
+                catch(const std::exception &e){
+                    lostK[k] = true;
+                    lostAny = true;
+                    lostWhy = e.what();
+                    throw;
+                }
+            };
+            waitPart();
+            // (what the check of its streams found, copied back only now that the part's GPU work is seen done, never
+            // queued behind it: a copy to the host that cannot start yet holds up other streams' copies, as the driver puts
+            // a context's copies to the host through four queues, each first in, first out whatever the streams (see
+            // gpuwritetiff.cpp's queueSizes). Queued behind the part's decompression, as it was, it held one of them for
+            // as long as the part decompressed, and stood before the part's own placing. It is 8 bytes on a stream whose
+            // work is done: looked for at once, before the wait that sleeps between its looks and bounds it by the read's
+            // time limit. A part with no stream to check, decoded on the host or not compressed, copies nothing)
+            if(checkOf[k]){
+                // (for tests, CPPTIFF_GPU_TEST_FAIL=copyidle:0: the read fails if the copy would be queued behind work not done)
+                if(testHook("copyidle", 0) && a->cuStreamQuery(sl.stream) != 0)
+                    throw GpuFail("a copy to the host would be queued behind GPU work that is not done (a bug)");
+                ck(a, a->cuMemcpyDtoHAsync(sl.small, checkOf[k], 8, sl.stream), "cuMemcpyDtoHAsync");
+                ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+                const auto ts = std::chrono::steady_clock::now();
+                while(a->cuEventQuery(sl.done) == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(ts) < 100e-6){}
+                waitPart();
             }
             tWait += secondsSince(tw);
             // (its GPU work done: its place in lent memory free for the parts after it)
             lent.give((uint64_t)k + 1);
-            const uint32_t bad = reinterpret_cast<const uint32_t*>(sl.small)[0];
+            const uint32_t bad = checkOf[k] ? reinterpret_cast<const uint32_t*>(sl.small)[0] : 0;
+            checkOf[k] = 0;
             if(bad){
                 // (streams nvCOMP could not decompress whole, or whose checksum differs: each read with a unit in that
                 // part is read again on the CPU)
@@ -1880,7 +1903,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 void* args[] = {&st, &got, &want, &n, &badp, &firstp};
                 launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
             }
-            ck(a, a->cuMemcpyDtoHAsync(sl.small, checkAt, 8, ss), "cuMemcpyDtoHAsync");
+            // (what the check found is copied back once the part's work is seen done: see checkSlot)
+            checkOf[k] = nCodecStreams ? checkAt : 0;
             CUdeviceptr unitsDev = pb.p[0] + p.unitsAt, dec = pb.p[1], hostDev = pb.p[0];
             if(nList){
                 CUdeviceptr listDev = pb.p[0] + p.listAt;

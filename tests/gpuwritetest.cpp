@@ -288,6 +288,16 @@ int main(int argc, char** argv){
                       (flip ? " flip" : ""), false);
             setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
         }
+    // (and with CPPTIFF_GPU_TEST_FAIL=copyidle:0, with which a write fails if it queues the copy of a part's compressed
+    // sizes on a stream whose work is not done: each is queued once the part's compression is seen done, so that it
+    // holds up no other stream's copy)
+    if(haveNv){
+        setEnv("CPPTIFF_GPU_TEST_FAIL", "copyidle:0");
+        for(bool flip : {false, true})
+            check({512, 512, 12, 1, 16, SAMPLEFORMAT_UINT}, "zstd", flip, dir, std::string("parts zstd, the sizes copied back on an idle stream")+
+                  (flip ? " flip" : ""), false);
+        setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+    }
     setEnv("CPPTIFF_GPU_PROFILE", nullptr);
     setEnv("CPPTIFF_GPU_WRITE_PART_MB", nullptr);
 

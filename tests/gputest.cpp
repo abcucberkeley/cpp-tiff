@@ -1186,6 +1186,19 @@ int main(int argc, char** argv){
             setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
             compare({path}, {{}}, false, std::string("the read after a failure at ") + f);
         }
+        // (and with CPPTIFF_GPU_TEST_FAIL=copyidle:0, with which a read fails if it queues the copy of what a part's
+        // check found on a stream whose work is not done: it is queued once the part's GPU work is seen done; LZW, zstd
+        // and deflate strips, in parts of 1 MB)
+        setEnv("CPPTIFF_GPU_TEST_FAIL", "copyidle:0");
+        compare({path}, {{}}, false, "LZW parts, the check copied back on an idle stream");
+        for(const uint16_t cc : {(uint16_t)COMPRESSION_ZSTD, (uint16_t)COMPRESSION_ADOBE_DEFLATE}){
+            Spec q = s;
+            q.comp = cc;
+            const std::string pq = fileFor(q);
+            compare({pq}, {{}}, false, std::string(cc == COMPRESSION_ZSTD ? "zstd" : "deflate") + " parts, the check copied back on an idle stream");
+            std::remove(pq.c_str());
+        }
+        setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
         setEnv("CPPTIFF_GPU_PART_MAX_MB", nullptr);
         std::remove(path.c_str());
     }

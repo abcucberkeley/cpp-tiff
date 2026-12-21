@@ -1156,7 +1156,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 CUdeviceptr pl = w + 8*t.outLen, po = w + 8*t.off, pt = w + 8*t.total;
                 void* args[] = {&pl, &po, &nn, &pt};
                 launch(a, c.scan, 1, 1, 1024, 1, sl.stream, args);
-                ck(a, a->cuMemcpyDtoHAsync(sl.res, w + 8*t.hostWords, t.resultBytes(), sl.stream), "cuMemcpyDtoHAsync");
+                // (the tables the GPU filled are copied back once this work is seen done, not behind it: see queueSizes)
             }
             else{
                 // (staged as it is, and its slot marked so: see growWriteStaging)
@@ -1175,6 +1175,32 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
             // (for tests: a failure once part pi's GPU work is queued, CPPTIFF_GPU_TEST_FAIL=writepart:pi)
             testFailure("writepart", pi);
+        };
+        // The tables the GPU filled for a part (its strips' compressed sizes, what queueB packs by) copied back, queued only
+        // once the part's compression is seen done, never behind it: a copy that cannot start yet holds up other streams'
+        // copies. The driver puts a context's copies to the host through four queues, the i-th copy issued in queue i mod
+        // 4 (copies to the device through four of their own; TITAN V and A100, driver 580), each of them first in, first
+        // out whatever the streams, so that a copy that waits for its own stream's kernels holds every copy issued behind
+        // it in its queue until those kernels end. Queued behind each compression, the sizes' copies of four writes held
+        // all four queues for as long as they compressed, and a write the host compresses, which needs the GPU only for
+        // the copy of its part, waited for one of them: with 1,904 MiB of a TITAN V free, the second burst of 8 threads x
+        // 3 zstd writes of 32 MiB took 342 ms lent GPU memory and 330 with CPPTIFF_GPU_LEND=0, and takes 297 and 303 with
+        // the copies queued so. The copy is a few KiB on a stream whose work is done: it ends within microseconds, and is
+        // looked for at once before the wait that sleeps between its looks (waitGpu, which also bounds it by the write's
+        // time limit as it bounds the compression's).
+        auto queueSizes = [&](size_t pi){
+            const Part &p = parts[pi];
+            WriteSlot &sl = *slots[pi % 2];
+            const Tables t(p.end - p.begin, flipXY);
+            // (for tests, CPPTIFF_GPU_TEST_FAIL=copyidle:0: the write fails if the copy would be queued behind work not done)
+            if(testHook("copyidle", 0) && a->cuStreamQuery(sl.stream) != 0)
+                throw GpuFail("a copy to the host would be queued behind GPU work that is not done (a bug)");
+            ck(a, a->cuMemcpyDtoHAsync(sl.res, B.p[3 + pi % 2] + 8*t.hostWords, t.resultBytes(), sl.stream), "cuMemcpyDtoHAsync");
+            ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+            const auto t0 = std::chrono::steady_clock::now();
+            while(a->cuEventQuery(sl.done) == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(t0) < 100e-6){}
+            tGpu += secondsSince(t0);
+            waitGpu(sl);
         };
         // The compressed strips packed together and copied back, once their sizes are known; returns the bytes
         auto queueB = [&](size_t pi){
@@ -1388,7 +1414,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         for(size_t pi = 0; how != OnHost && pi < parts.size(); pi++){
             WriteSlot &sl = *slots[pi % 2];
             waitGpu(sl);
-            if(how == OnGpu) queueB(pi);
+            if(how == OnGpu){
+                queueSizes(pi);
+                queueB(pi);
+            }
             if(pi + 1 < parts.size()){
                 // (the other slot's last part written first: its buffers are the next part's)
                 if(pi >= 1) waitWritten(parts[pi - 1].end);
