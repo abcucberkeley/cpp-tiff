@@ -79,6 +79,19 @@ struct WriteSlot {
     // like it that come before a call ends alone, and go then, with the buffers kept for later (freeOrKeep); set by the
     // write that holds the slot, read under the context's lock once it is given back)
     bool lentOwn = false;
+    // (its pinned staging has held a part as it is, for the host to compress or to write, and so is as large as such a
+    // part, where the staging of a part the GPU compressed holds only its packed strips: set by the write that holds
+    // the slot as it stages such a part, read under the context's lock once the slot is given back, cleared when the
+    // slot's buffers are freed. A write that holds a block and compresses on the GPU leaves such slots to the writes
+    // that stage their parts as they are, see takeWriteSlot's stage0)
+    bool rawStaging = false;
+    // (its staging last held the packed strips of a write lent memory that got no block and made its GPU buffers in
+    // this slot and its pair, WriteSlot::lentOwn: set by that write as it stages them (growWriteStaging), kept when
+    // those buffers go as a call ends alone (dropDevice), cleared when the slot stages a part as it is and when its
+    // buffers are freed; read under the context's lock once the slot is given back. The next write like it takes the
+    // pair first and makes its buffers there again, and a write that holds a block leaves the pair to it: see
+    // takeWriteSlot's seats)
+    bool seatStaging = false;
     // (the place it had in the write that last took it, its second slot or its first, and the other slot of that write:
     // set as it is taken, under the context's lock (takeWriteSlot). A write's first slot holds its pinned staging and its
     // host compression buffers, and the GPU buffers its parts share; its second slot only what its odd parts need, nothing
@@ -347,7 +360,38 @@ extern const char* const lostWorkText;
 // changed, but for the place and the pairing noted here for every write.
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
-WriteSlot& takeWriteSlot(Ctx &c, int pick = 0, WriteSlot* first = nullptr);
+// stage0, stage1 (a write lent memory, pick 1 or -1; the same to both its takes): what the write would stage of its
+// parts as they are, the largest of its even parts, in its first slot's pinned memory, and of its odd parts, in its
+// second's. Given by a write with no block, which the host compresses unless it finds room for GPU buffers of its
+// own, and by a write the GPU does not compress; a write that holds a block and compresses on the GPU stages only its
+// packed strips, and gives none.
+//  - A write that gives them takes as its first slot, of those equal by the rules above down to the count of GPU
+//    buffers, the one for which the least pinned memory must be made anew, in it and in its pair when that is free
+//    (a buffer too small is made anew whole, pinnedSizeFor); then the most pinned staging.
+//  - A write that gives none leaves the slots whose staging has held parts as they are (WriteSlot::rawStaging) to the
+//    writes that stage such parts: as its first slot, after the place each had and before the count of GPU buffers, it
+//    takes a slot that holds other staging, then one of those, then one that holds none (where it would pin anew what
+//    the others hold); as a second slot with no pairing to go by, one of those after the others.
+// seats (a write with no block, pick 1, that the GPU compresses where the device has room for buffers of its own): it
+// takes as its first slot, after a slot that holds such buffers and before the count of pinned memory to make anew, one
+// in which a write like it last made them (WriteSlot::seatStaging), whose staging holds such a write's packed strips.
+//  - Those buffers go when a call ends alone, and the pair then looks like any other that holds packed strips: the
+//    write that made its buffers next sat in a pair the host had staged in (nothing to pin anew there), and a write
+//    the host compressed was left the pair the first had had, and pinned its parts' staging anew (40 MiB for two
+//    parts of 16 MiB, once in the burst after a burst from an empty pool, 8 threads, a TITAN V with 1,904 MiB free).
+//  - A write that holds a block leaves that pair too: it takes a slot that holds other staging, then one of that
+//    pair, then one whose staging has held parts as they are, then an empty one.
+//  - Making the staging of such a write as large as the host would need it, so that every pair the writes with no
+//    block take is alike, cost 16 MiB more to pin in the burst from an empty pool (44 against 28 MiB), while every
+//    other write pins: that burst took 5 to 16 ms longer wherever a write was seated (1.022 to 1.027 of
+//    CPPTIFF_GPU_LEND=0 at 1,904 MiB free).
+// By the most staging alone, a write of two 16 MiB parts that the host compressed found the pairs that hold 20 and 20
+// MiB, which writes like it had made, taken by writes that held a block, whose packed strips need 12 to 15 MiB, and
+// pinned 40 MiB anew in a pair such a write had left (15 and 12): two or three writes did in the first burst of 24
+// that followed a burst from an empty pool (8 threads, a TITAN V with 1,904 MiB free), each 55 to 100 ms longer for
+// it, and that burst took 1.11 to 1.21 times as long as with CPPTIFF_GPU_LEND=0, where a route keeps its slots and
+// no write pinned anything; the burst after it took 1.00 to 1.07 times.
+WriteSlot& takeWriteSlot(Ctx &c, int pick = 0, WriteSlot* first = nullptr, uint64_t stage0 = 0, uint64_t stage1 = 0, bool seats = false);
 // (the GPU buffers a write slot holds, bytes)
 inline uint64_t deviceBytes(const WriteSlot &s){
     return (uint64_t)s.inBytes + s.outBytes + s.tempBytes + s.workBytes + s.packedBytes;
@@ -429,6 +473,13 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
 size_t pinnedSizeFor(const size_t need);
 bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
                      const size_t keep = 0, bool marked = false);
+// A write slot's pinned staging grown to hold need bytes of a part (growPinnedLater's later and marked; returns whether it
+// was grown). raw: the part's bytes as they are, which the host stages to compress or to write it. as: 1, the part is
+// staged as it is (need is raw then): the slot is marked once it holds raw bytes (WriteSlot::rawStaging), and is no
+// longer marked as a seated write's; 2, the packed strips of a write lent memory that got no block, which the GPU
+// compressed in buffers it made in its slots: the slot is marked as such a write's (WriteSlot::seatStaging); 0, the
+// packed strips of any other write: no mark is changed. The staging is made for need in every case.
+bool growWriteStaging(const Api* a, WriteSlot &sl, uint64_t need, uint64_t raw, int as, std::vector<uint64_t> &later, bool marked);
 
 // Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free
 // (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the

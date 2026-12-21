@@ -619,8 +619,18 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // second slot the one its first was last paired with: see takeWriteSlot)
         const bool noBlock = scratch && !scratch->keep && !lent.has();
         const int pick = !scratch || scratch->keep ? 0 : noBlock ? 1 : -1;
-        slots[0] = &takeWriteSlot(c, pick);
-        slots[1] = &takeWriteSlot(c, pick, slots[0]);
+        // (what it would stage of its parts as they are, in each slot's pinned memory: said by a write with no block, which
+        // the host compresses unless it finds room for GPU buffers of its own, and by one the GPU does not compress; a
+        // write that holds a block and compresses on the GPU stages only its packed strips, and says nothing: see
+        // takeWriteSlot's stage0)
+        uint64_t stage[2] = {0, 0};
+        if(pick > 0 || (pick < 0 && how != OnGpu))
+            for(size_t pi = 0; pi < parts.size(); pi++) stage[pi % 2] = std::max(stage[pi % 2], parts[pi].bytes);
+        // (and whether the GPU compresses it where the device has room for buffers of its own: it then takes the pair
+        // in which a write like it last made them first, see takeWriteSlot's seats)
+        const bool seats = noBlock && how == OnGpu;
+        slots[0] = &takeWriteSlot(c, pick, nullptr, stage[0], stage[1], seats);
+        slots[1] = &takeWriteSlot(c, pick, slots[0], stage[0], stage[1], seats);
         // (whether a write with no block may make its GPU buffers in its slots, for the writes that overlap it
         // (WriteSlot::lentOwn): where the slots hold none, or only buffers left so, and not in a context marked "cannot
         // tell", where what a slot holds is kept for good)
@@ -1116,7 +1126,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 ck(a, a->cuMemcpyDtoHAsync(sl.res, w + 8*t.hostWords, t.resultBytes(), sl.stream), "cuMemcpyDtoHAsync");
             }
             else{
-                memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.bytes, laterHost, 0, c.cannotTell.load());
+                // (staged as it is, and its slot marked so: see growWriteStaging)
+                memChanged |= growWriteStaging(a, sl, p.bytes, p.bytes, 1, laterHost, c.cannotTell.load());
                 if(how == OnHost && sl.encBytes < n*encBound){
                     std::free(sl.enc);
                     sl.encBytes = 0;
@@ -1195,7 +1206,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
                 packedAt = mine.p[i];
             }
-            memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, total + 16, laterHost, 0, c.cannotTell.load());
+            // (the staging of its packed strips, of their size also for a write with no block that the GPU compressed in
+            // buffers it made in its slots: its slot is marked as such a write's, for the next write like it, and a write
+            // the host compresses keeps to the pairs that have held parts as they are: see WriteSlot::seatStaging)
+            memChanged |= growWriteStaging(a, sl, total + 16, p.bytes, seated ? 2 : 0, laterHost, c.cannotTell.load());
             if(packedOk){
                 const CUdeviceptr w = B.p[3 + pi % 2];
                 CUdeviceptr ps = w + 8*t.outPtr, pl = w + 8*t.outLen, po = w + 8*t.off, dst = packedAt;

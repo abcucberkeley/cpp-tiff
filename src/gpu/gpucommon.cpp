@@ -305,7 +305,7 @@ void giveSlot(Ctx &c, Slot &s){
     s.busy = false;
 }
 
-WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first){
+WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first, const uint64_t stage0, const uint64_t stage1, const bool seats){
     std::lock_guard<std::mutex> g(c.m);
     // (taken: the place it has in this write noted, and the pair it makes with the write's first slot)
     auto took = [&](WriteSlot &s) -> WriteSlot& {
@@ -325,6 +325,20 @@ WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first){
     }
     // (the GPU buffers a write's parts share: a slot that holds them is a write's whole set, see gpuwritetiff.cpp)
     auto shared = [](const WriteSlot &s){ return (uint64_t)s.inBytes + s.outBytes + s.tempBytes; };
+    // (the pinned memory to make anew for a write's parts staged as they are, in a slot and in its pair when that is
+    // free: see stage0)
+    auto pinAnew = [&](const WriteSlot &x) -> uint64_t {
+        const WriteSlot* m = x.mate;
+        const uint64_t h1 = m && m != &x && m->mate == &x && !m->busy && !m->lost && !m->dead ? m->hostBytes : 0;
+        return (stage0 > x.hostBytes ? pinnedSizeFor((size_t)stage0) : 0) + (stage1 > h1 ? pinnedSizeFor((size_t)stage1) : 0);
+    };
+    // (a write that holds a block and compresses on the GPU leaves the slots whose staging has held parts as they are
+    // to the writes that stage such parts, and the pair in which a write with no block last made GPU buffers of its own
+    // to the next such write, which can sit in any pair where the first cannot: for it, a slot that holds other staging
+    // (0) before one of that pair (1), then one that has held parts as they are (2), and a slot that holds none (3)
+    // last)
+    const bool leaves = pick < 0 && !(stage0 || stage1);
+    auto left = [](const WriteSlot &x){ return x.rawStaging ? 2 : x.seatStaging ? 1 : x.hostBytes ? 0 : 3; };
     // (whether a is to be taken before b, by a write lent memory; equals stay in their order)
     auto before = [&](const WriteSlot &a, const WriteSlot &b){
         const uint64_t da = deviceBytes(a), db = deviceBytes(b);
@@ -337,11 +351,19 @@ WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first){
         if(first){
             // (its second slot, with no pairing to go by: a slot that was a second, with the most pinned staging, for its
             // odd parts; else the first that holds the least)
+            if(leaves && a.rawStaging != b.rawStaging) return !a.rawStaging;
+            if(leaves && a.seatStaging != b.seatStaging) return !a.seatStaging;
             if(a.second != b.second) return a.second;
             return a.second ? a.hostBytes > b.hostBytes : a.hostBytes < b.hostBytes;
         }
         if(a.second != b.second) return !a.second;
+        if(leaves && left(a) != left(b)) return left(a) < left(b);
         if(da != db) return pick > 0 ? da > db : da < db;
+        if(seats && pick > 0 && a.seatStaging != b.seatStaging) return a.seatStaging;
+        if(stage0 || stage1){
+            const uint64_t ga = pinAnew(a), gb = pinAnew(b);
+            if(ga != gb) return ga < gb;
+        }
         return a.hostBytes > b.hostBytes;
     };
     WriteSlot* best = nullptr;
@@ -598,6 +620,8 @@ void freeIdle(const Api* a, Ctx &x){
         s->inBytes = s->outBytes = s->tempBytes = s->workBytes = s->packedBytes = 0;
         s->hostBytes = s->tabBytes = s->resBytes = s->encBytes = 0;
         s->lentOwn = false;
+        s->rawStaging = false;
+        s->seatStaging = false;
     }
 }
 }  // namespace
@@ -1152,6 +1176,15 @@ bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
     p = static_cast<uint8_t*>(q);
     have = n;
     return true;
+}
+
+bool growWriteStaging(const Api* a, WriteSlot &sl, const uint64_t need, const uint64_t raw, const int as, std::vector<uint64_t> &later,
+                      const bool marked){
+    const bool grown = growPinnedLater(a, sl.host, sl.hostBytes, (size_t)need, later, 0, marked);
+    if(as == 1 && sl.hostBytes >= raw) sl.rawStaging = true;
+    if(as == 1) sl.seatStaging = false;
+    if(as == 2) sl.seatStaging = true;
+    return grown;
 }
 
 std::string timeoutText(const char* what, double timeout){

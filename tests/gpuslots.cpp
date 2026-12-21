@@ -261,6 +261,190 @@ int main(){
         check(&p0 == w[0] && &p1 == w[1] && !p0.second && p1.second && p0.mate == &p1,
               "a write that lends nothing takes the first free slots in their order, and is noted as a pair");
     }
+    // The pinned staging a write lent memory finds in its slots (takeWriteSlot's stage0, stage1; WriteSlot::rawStaging).
+    // Four pairs: 0 and 1, of a write the GPU compressed in its block (24 and 12 MiB of packed strips); 2 and 3, of a
+    // write the host compressed in two parts of 16 MiB (20 and 20, marked); 4 and 5, of another the GPU compressed (15
+    // and 12); 6 and 7, with nothing
+    {
+        Ctx c;
+        const size_t mb = (size_t)1 << 20;
+        for(int i = 0; i < 8; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot* v[8];
+        for(int i = 0; i < 8; i++) v[i] = c.writeSlots[i].get();
+        for(int i = 0; i < 8; i += 2){ v[i + 1]->second = true; v[i]->mate = v[i + 1]; v[i + 1]->mate = v[i]; }
+        v[0]->hostBytes = 24*mb; v[1]->hostBytes = 12*mb;
+        v[2]->hostBytes = v[3]->hostBytes = 20*mb; v[2]->rawStaging = v[3]->rawStaging = true;
+        v[4]->hostBytes = 15*mb; v[5]->hostBytes = 12*mb;
+        auto idx = [&](const WriteSlot &s){ for(int i = 0; i < 8; i++) if(v[i] == &s) return std::to_string(i); return std::string("?"); };
+        auto freeAll = [&](){ for(auto &sl : c.writeSlots) sl->busy = false; };
+        // (a write with no block, two parts of 16 MiB: the pair that holds 20 and 20, where nothing is pinned anew; with
+        // that pair in use the pair that holds 24 and 12, where 20 MiB are, before the pairs where 40 are)
+        WriteSlot &t0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb);
+        WriteSlot &t1 = takeWriteSlot(c, 1, &t0, 16*mb, 16*mb);
+        WriteSlot &t2 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb);
+        WriteSlot &t3 = takeWriteSlot(c, 1, &t2, 16*mb, 16*mb);
+        freeAll();
+        check(&t0 == v[2] && &t1 == v[3] && &t2 == v[0] && &t3 == v[1],
+              "a write with no block takes the pair for which the least pinned staging must be made anew for its parts (slots " + idx(t0) + ", " +
+              idx(t1) + ", then " + idx(t2) + ", " + idx(t3) + ")");
+        // (one part of 32 MiB: 40 MiB to pin anew in every pair, and the most staging decides; with nothing said of its
+        // parts the most staging too, as before)
+        WriteSlot &o0 = takeWriteSlot(c, 1, nullptr, 32*mb, 0);
+        freeAll();
+        WriteSlot &o1 = takeWriteSlot(c, 1);
+        freeAll();
+        check(&o0 == v[0] && &o1 == v[0], "with as much to pin anew in every pair, or nothing said of its parts, it takes the most staging (slots " +
+              idx(o0) + ", " + idx(o1) + ")");
+        // (what counts is the memory pinned anew, not the bytes a buffer is short: of a pair that holds 15 and 15, where
+        // both buffers are made anew for two parts of 16 MiB, 20 MiB each, and one that holds 20 and none, the latter)
+        v[2]->busy = v[3]->busy = true;
+        v[0]->hostBytes = v[1]->hostBytes = 15*mb; v[4]->hostBytes = 20*mb; v[5]->hostBytes = 0;
+        WriteSlot &a0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb);
+        freeAll();
+        v[0]->hostBytes = 24*mb; v[1]->hostBytes = 12*mb; v[4]->hostBytes = 15*mb; v[5]->hostBytes = 12*mb;
+        check(&a0 == v[4], "a buffer too small counts whole, as it is made anew whole (slot " + idx(a0) + ")");
+        // (a write that holds a block and compresses on the GPU: the pairs that hold packed strips, the most staging
+        // first, then the pair marked as holding parts as they are, and the pair with nothing last)
+        std::string got;
+        for(int i = 0; i < 4; i++){
+            WriteSlot &b0 = takeWriteSlot(c, -1);
+            WriteSlot &b1 = takeWriteSlot(c, -1, &b0);
+            got += idx(b0) + idx(b1) + " ";
+        }
+        freeAll();
+        check(got == "01 45 23 67 ", "a write that holds a block and compresses on the GPU leaves the staging that has held parts as they are to the "
+              "writes that stage such parts, and takes it before it would pin anew (pairs " + got + ")");
+        // (one that holds a block and is not compressed on the GPU says what it stages, and takes that pair)
+        WriteSlot &u0 = takeWriteSlot(c, -1, nullptr, 16*mb, 16*mb);
+        WriteSlot &u1 = takeWriteSlot(c, -1, &u0, 16*mb, 16*mb);
+        freeAll();
+        check(&u0 == v[2] && &u1 == v[3], "a write that holds a block and stages its parts as they are takes the pair that holds such staging (slots " +
+              idx(u0) + ", " + idx(u1) + ")");
+        // (a second slot with no pairing to go by, for a write that holds a block and compresses on the GPU: 0's pair
+        // is in use, and of the free seconds it takes the one that holds packed strips, 5, not the marked one with more
+        // staging, 3)
+        v[1]->busy = true;
+        WriteSlot &f0 = takeWriteSlot(c, -1);
+        WriteSlot &f1 = takeWriteSlot(c, -1, &f0);
+        freeAll();
+        check(&f0 == v[0] && &f1 == v[5], "its second slot with no pairing to go by is not one whose staging has held parts as they are (slots " +
+              idx(f0) + ", " + idx(f1) + ")");
+        // (a write that lends nothing: the first free slots in their order, as before, whatever staging they hold, however
+        // it is marked and whatever sizes are given; 0 is marked for it, and 2 and 3 stay free)
+        v[0]->rawStaging = true;
+        WriteSlot &z0 = takeWriteSlot(c, 0, nullptr, 16*mb, 16*mb);
+        WriteSlot &z1 = takeWriteSlot(c, 0, &z0, 16*mb, 16*mb);
+        WriteSlot &z2 = takeWriteSlot(c);
+        freeAll();
+        check(&z0 == v[0] && &z1 == v[1] && &z2 == v[2], "a write that lends nothing takes the first free slots in their order, whatever staging they hold "
+              "and however it is marked (slots " + idx(z0) + ", " + idx(z1) + ", " + idx(z2) + ")");
+    }
+    // The pair in which a write with no block last made GPU buffers of its own (WriteSlot::seatStaging), once those
+    // buffers have gone. Four pairs: 0 and 1, of a write that held a block (15 and 12 MiB of packed strips); 2 and 3,
+    // of a write the host compressed (20 and 20, marked as holding parts as they are); 4 and 5, of the seated write (15
+    // and 12, marked as its pair); 6 and 7, of another write that held a block (14 and 11)
+    {
+        Ctx c;
+        const size_t mb = (size_t)1 << 20;
+        for(int i = 0; i < 8; i++) c.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot* v[8];
+        for(int i = 0; i < 8; i++) v[i] = c.writeSlots[i].get();
+        for(int i = 0; i < 8; i += 2){ v[i + 1]->second = true; v[i]->mate = v[i + 1]; v[i + 1]->mate = v[i]; }
+        v[0]->hostBytes = 15*mb; v[1]->hostBytes = 12*mb;
+        v[2]->hostBytes = v[3]->hostBytes = 20*mb; v[2]->rawStaging = v[3]->rawStaging = true;
+        v[4]->hostBytes = 15*mb; v[5]->hostBytes = 12*mb; v[4]->seatStaging = v[5]->seatStaging = true;
+        v[6]->hostBytes = 14*mb; v[7]->hostBytes = 11*mb;
+        auto idx = [&](const WriteSlot &s){ for(int i = 0; i < 8; i++) if(v[i] == &s) return std::to_string(i); return std::string("?"); };
+        auto freeAll = [&](){ for(auto &sl : c.writeSlots) sl->busy = false; };
+        // (a burst as it starts: two writes that hold a block, then one with no block that the GPU may compress, then
+        // one the host is to compress: the first two take the pairs of writes like them, the third the seated write's
+        // pair, where nothing is pinned for packed strips, and the last the pair that has held parts as they are)
+        std::string got;
+        for(int i = 0; i < 2; i++){
+            WriteSlot &b0 = takeWriteSlot(c, -1);
+            WriteSlot &b1 = takeWriteSlot(c, -1, &b0);
+            got += idx(b0) + idx(b1) + " ";
+        }
+        WriteSlot &s0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb, true);
+        WriteSlot &s1 = takeWriteSlot(c, 1, &s0, 16*mb, 16*mb, true);
+        WriteSlot &h0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb, true);
+        WriteSlot &h1 = takeWriteSlot(c, 1, &h0, 16*mb, 16*mb, true);
+        freeAll();
+        check(got == "01 67 ", "a write that holds a block leaves the pair in which a write with no block made its GPU buffers (pairs " + got + ")");
+        check(&s0 == v[4] && &s1 == v[5], "a write with no block that the GPU may compress takes the pair in which a write like it last made its GPU "
+              "buffers (slots " + idx(s0) + ", " + idx(s1) + ")");
+        check(&h0 == v[2] && &h1 == v[3], "and the next one the pair for which the least pinned staging must be made anew (slots " + idx(h0) + ", " + idx(h1) + ")");
+        // (a write with no block that the GPU does not compress, LZW or none: it stages its parts as they are whatever
+        // the device holds, and takes the pair that has held such parts, not the seated write's)
+        WriteSlot &l0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb);
+        freeAll();
+        check(&l0 == v[2], "a write with no block that the GPU does not compress takes the staging that has held parts as they are (slot " + idx(l0) + ")");
+        // (a third write that holds a block, the two pairs of writes like it in use: the seated write's pair before the
+        // one that has held parts as they are, since the seated write fits that one and the host fits only that one)
+        v[0]->busy = v[1]->busy = v[6]->busy = v[7]->busy = true;
+        WriteSlot &b4 = takeWriteSlot(c, -1);
+        WriteSlot &b5 = takeWriteSlot(c, -1, &b4);
+        freeAll();
+        check(&b4 == v[4] && &b5 == v[5], "a write that holds a block takes that pair before one whose staging has held parts as they are (slots " +
+              idx(b4) + ", " + idx(b5) + ")");
+        // (its second slot with no pairing to go by: 0's pair in use, and of the free slots the second of a write like
+        // it, 7; with that pair in use too the seated write's second, 5, before one that has held parts as they are, 3)
+        v[1]->busy = true;
+        WriteSlot &f0 = takeWriteSlot(c, -1);
+        WriteSlot &f1 = takeWriteSlot(c, -1, &f0);
+        freeAll();
+        v[7]->busy = v[6]->busy = v[1]->busy = true;
+        WriteSlot &f2 = takeWriteSlot(c, -1);
+        WriteSlot &f3 = takeWriteSlot(c, -1, &f2);
+        freeAll();
+        check(&f0 == v[0] && &f1 == v[7] && &f2 == v[0] && &f3 == v[5], "its second slot with no pairing to go by is the seated write's only after those of "
+              "writes like it, and before one that has held parts as they are (slots " + idx(f0) + ", " + idx(f1) + ", then " + idx(f2) + ", " + idx(f3) + ")");
+        // (a pair that still holds such buffers comes before the marked one whose buffers have gone)
+        v[6]->work = 3001; v[6]->workBytes = mb; v[6]->lentOwn = true;
+        WriteSlot &g0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb, true);
+        freeAll();
+        v[6]->work = 0; v[6]->workBytes = 0; v[6]->lentOwn = false;
+        check(&g0 == v[6], "a slot that holds the GPU buffers of a write with no block comes before the pair such a write sat in (slot " + idx(g0) + ")");
+        // (a write that lends nothing: the first free slots in their order, as before)
+        WriteSlot &z0 = takeWriteSlot(c, 0, nullptr, 16*mb, 16*mb, true);
+        freeAll();
+        check(&z0 == v[0], "a write that lends nothing takes the first free slot, whatever is marked (slot " + idx(z0) + ")");
+    }
+    // The staging a write makes in a slot (growWriteStaging), by the stand-in driver: a part of 16 MiB staged as it is gets
+    // 20 MiB and marks the slot as holding such parts; 12 MiB of packed strips get 15 MiB, with no mark for a write that
+    // holds a block or lends nothing, and the mark of a seated write's staging for a write with no block that the GPU
+    // compressed in buffers it made in its slots; staging that holds a part already is left as it is, and its marks
+    // follow what it last held: a seated write's packed strips, or a part as it is
+    {
+        static std::vector<size_t> made;
+        Api t{};
+        t.cuMemHostAlloc = +[](void** p, size_t n, unsigned) -> CUresult { made.push_back(n); *p = (void*)(uintptr_t)(0xC000 + made.size()); return 0; };
+        const size_t mb = (size_t)1 << 20;
+        std::vector<uint64_t> later;
+        WriteSlot h, g, n, k, big;
+        const bool gh = growWriteStaging(&t, h, 16*mb, 16*mb, 1, later, false);
+        const bool gg = growWriteStaging(&t, g, 12*mb, 16*mb, 0, later, false);
+        const bool gn = growWriteStaging(&t, n, 12*mb, 16*mb, 2, later, false);
+        check(gh && h.hostBytes == 20*mb && h.rawStaging && !h.seatStaging, "a part staged as it is marks its slot's staging (" + std::to_string(h.hostBytes/mb) + " MiB)");
+        check(gg && g.hostBytes == 15*mb && !g.rawStaging && !g.seatStaging, "the packed strips of a write that holds a block or lends nothing get staging of "
+              "their size, not marked (" + std::to_string(g.hostBytes/mb) + " MiB)");
+        check(gn && n.hostBytes == 15*mb && n.seatStaging && !n.rawStaging, "the packed strips of a write with no block that made its GPU buffers in its slots get "
+              "staging of their size, marked as such a write's (" + std::to_string(n.hostBytes/mb) + " MiB)");
+        // (staging that holds the part already: a seated write's packed strips in 15 MiB that a write with a block left,
+        // marked as its own from then on and not grown; a part of 16 MiB as it is in 24 MiB that a seated write marked,
+        // marked as holding such parts and no longer as a seated write's; packed strips of a write that holds a block in
+        // a seated write's staging, the mark kept)
+        k.host = (uint8_t*)(uintptr_t)0xD000; k.hostBytes = 15*mb;
+        big.host = (uint8_t*)(uintptr_t)0xD001; big.hostBytes = 24*mb; big.seatStaging = true;
+        const bool gk = growWriteStaging(&t, k, 12*mb, 16*mb, 2, later, false);
+        const bool gb = growWriteStaging(&t, big, 16*mb, 16*mb, 1, later, false);
+        const bool gl = growWriteStaging(&t, n, 12*mb, 16*mb, 0, later, false);
+        check(!gk && k.hostBytes == 15*mb && k.seatStaging && !k.rawStaging, "staging that holds a seated write's packed strips is left as it is, and marked as "
+              "such a write's");
+        check(!gb && big.hostBytes == 24*mb && big.rawStaging && !big.seatStaging, "staging that holds a part as it is is marked so, and no longer as a seated "
+              "write's");
+        check(!gl && n.seatStaging && made.size() == 3 && later.empty(), "a write that holds a block leaves the mark of a seated write's staging as it is");
+    }
     // A write lent GPU memory that got no block keeps the GPU buffers it makes in its slots for the calls that overlap it
     // (WriteSlot::lentOwn): the next write like it takes those slots first (takeWriteSlot's pick 1: the most GPU buffers,
     // then the most pinned staging; a slot whose GPU buffers are kept for other calls last), a write that holds a block
@@ -689,8 +873,12 @@ int main(){
         Ctx* c8 = nullptr;
         try{ c8 = &context(&d, (CUcontext)(uintptr_t)0x800); } catch(const Fail&){}
         const bool had = c8 && askFreeMemory(&d, *c8) == (uint64_t)3 << 30 && freeMemoryKnown(*c8) == (uint64_t)3 << 30;
+        // (and the mark of a write slot whose staging had held parts as they are goes with its buffers)
+        if(c8){ c8->writeSlots.emplace_back(new WriteSlot()); c8->writeSlots.back()->rawStaging = c8->writeSlots.back()->seatStaging = true; }
         releaseBuffers(&d);
         check(had && freeMemoryKnown(*c8) == 0, "releaseBuffers forgets the free memory a context kept");
+        check(c8 && !c8->writeSlots.empty() && !c8->writeSlots.back()->rawStaging, "releaseBuffers clears a write slot's mark of staging that held parts as they are");
+        check(c8 && !c8->writeSlots.empty() && !c8->writeSlots.back()->seatStaging, "releaseBuffers clears a write slot's mark of the pair a write with no block sat in");
     }
     // The pinned buffers a read decoded on the host lets go as it ends alone (freeOrKeep with trimPinned): those of idle
     // slots that a part decoding on the host grew, above half of CPPTIFF_GPU_KEEP_MB's cap (64 MiB here) and above
