@@ -19,9 +19,9 @@
 #       fail at once as in (i), and those on GPU 1, the first ones the process makes there (its context is set up
 #       then), work, give the right data, hold as much GPU memory after each step and take as long as with nothing
 #       stuck; gpu_release_buffers() frees GPU 1's buffers and leaves GPU 0's; once the kernel has ended GPU 0 works
-#       again. Work set aside holds up its own GPU (CUDA context) only. With GPU memory lent to the calls (the default:
-#       CuPy's pool lends to reads into CuPy arrays), GPU 1's calls borrow from CuPy's pool on GPU 1 while GPU 0's do not,
-#       and the library keeps no large buffer there; with CPPTIFF_GPU_LEND=0, gpu_release_buffers() frees GPU 1's buffers.
+#       again. Work set aside holds up its own GPU (CUDA context) only. With CPPTIFF_GPU_LEND=1 (CuPy's pool
+#       lends to reads into CuPy arrays), GPU 1's calls borrow from CuPy's pool on GPU 1 while GPU 0's do not,
+#       and the library keeps no large buffer there; without it, gpu_release_buffers() frees GPU 1's buffers.
 # (vii) lending (skipped without CPPTIFF_GPU_LEND=1): a read lent a block of CuPy's pool that times out keeps that block,
 #       with its out, once each, while its work may run; CuPy's pool then gives another block for that size and
 #       stream; no call on that GPU is lent anything while that work runs; the first call there after it ended gives the

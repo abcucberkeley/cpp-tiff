@@ -98,11 +98,11 @@ int main(){
 | `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | `1`: print where each GPU read's or write's time went (stderr) |
-| `CPPTIFF_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy, whose own allocations can then fail (default off) |
+| `CPPTIFF_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy, whose own allocations can then fail; read at the first GPU call (default off) |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 
 Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRITE_HOST`, `CPPTIFF_COPY_DIRECTORIES`,
-`CPPTIFF_LINK_SLICES`, `CPPTIFF_TEST_NVCOMP_VERSION`. Details: `README.md`, `src/gpureadtiff.h`, `src/gpuwritetiff.h`.
+`CPPTIFF_LINK_SLICES`, `CPPTIFF_TEST_NVCOMP_VERSION`. Details: `README.md`, `docs/gpu-memory.md`, `src/gpu*tiff.h`.
 
 ### GPU
 
@@ -115,9 +115,8 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 - The device is that of the memory given (`out=`, the data), or CuPy's current device for `gpu=True`. GPU-path
   failures raise `cpptiff.GpuError` ("GPU: ..."; MATLAB `tiff:gpuError`); a CPU read of the file still works.
 - A child forked after its parent used CUDA (`gpu_available()` too) cannot use the GPU: spawn or forkserver workers.
-- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread and leave them valid; one whose stream
-  (by default the current stream of its memory's library) is being captured, or is the legacy default stream while a
-  blocking stream is captured (CuPy's `Stream()`), raises `GpuError` before it queues anything: `README.md`.
+- GPU calls run beside CUDA graph captures (`torch.cuda.graph`) in any thread; one on a stream being captured (its
+  default one inside `torch.cuda.graph`) raises `GpuError` and queues nothing. Other cases: `docs/gpu-memory.md`.
 
 ### Threads and memory
 
@@ -126,9 +125,8 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 - Python calls release the GIL and run at once from several threads. Forked children (multiprocessing, PyTorch
   DataLoader) work: import `cpptiff` before forking; give each thread or worker a share of the CPUs (`num_threads`).
 - GPU calls keep GPU and pinned buffers (GBs after big zstd calls), which `gpu_release_buffers()` frees; with
-  `CPPTIFF_GPU_LEND=1` Python calls borrow them from PyTorch or CuPy. Short of GPU memory calls wait
-  their turn, free idle buffers and use smaller parts before they raise `GpuError` ("... Not enough GPU memory ..."), up
-  to their limit (reads: 30 s by default). Calls that allocate can wait seconds beside big GPU frees: `README.md`.
+  `CPPTIFF_GPU_LEND=1` Python calls borrow them from PyTorch or CuPy. Short of GPU memory, calls free idle buffers, use
+  smaller parts and wait their turn before they raise `GpuError`. Limits and waits: `docs/gpu-memory.md`.
 
 ### Limits and pitfalls
 
@@ -168,7 +166,7 @@ cmake --install build --prefix install               # the library in install's 
 CMakeLists.txt). Build the module as CI does, against the `install` folder (Linux; macOS and Windows: tests.yml):
 
 ```sh
-python -m pip install numpy pybind11
+python -m pip install numpy "pybind11>=3.1.0"
 EXT=$(python -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
 g++ -O2 -std=c++17 -shared -fPIC $(python -m pybind11 --includes) python/cpptiff.cpp -o python/cpptiff/cpptiff$EXT \
     -Iinstall/include -Linstall/lib -lcppTiff -Wl,-rpath,$PWD/install/lib -static-libstdc++ -Wl,--exclude-libs,ALL
@@ -201,7 +199,7 @@ python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]"   # [ctk
 export CPPTIFF_NVCOMP_LIBRARY=$(python -c "import site; print(site.getsitepackages()[0])")/nvidia/libnvcomp/lib64/libnvcomp.so.6
 ```
 
-The C++ tests and MATLAB need that variable; without it they try only `libnvcomp.so.6` and `.5` on the loader's path.
+The C++ tests and MATLAB need that variable; without it they try only `libnvcomp.so.6` and `.5` on the loader's path. Run the Python ones again with `CPPTIFF_GPU_LEND=1`.
 
 | Tests | Need | Run |
 |---|---|---|
@@ -213,8 +211,7 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 | MATLAB GPU sections (11, 12 of test_matlab.m) | Parallel Computing Toolbox | the MATLAB line under "Test" (it builds the GPU MEX files too) |
 | release archives: build paths, symbol versions, names shared with cpp-zarr | the archives; both libraries | `python3 .github/scripts/check_release_paths.py <archive>`; `python3 .github/scripts/check_release_abi.py --max GLIBCXX_3.4.28 --max CXXABI_1.3.12 <archive>`; `bash .github/scripts/check_shared_exports.sh <libcppTiff> <cpp-zarr's library>` |
 
-Run the GPU rows after a change to GPU code (`src/gpu/`, `src/gpu*tiff.cpp`, `*gpumex.cpp`, the wrappers' GPU parts)
-and before a release.
+Run the GPU rows before a release and after a change to GPU code (`src/gpu*`, `*gpumex.cpp`, the wrappers' GPU parts).
 
 ### CI
 
@@ -237,8 +234,7 @@ and before a release.
 - The version is in `CMakeLists.txt` (`project(... VERSION ...)`) and `python/setup.py` (`version=`), and in this
   file's "Checked against release" line.
 - A release is a tag `vX.Y.Z`, a GitHub release with notes and the MATLAB archives, and wheels on PyPI; a CI/build
-  server builds the archives and wheels (cibuildwheel settings in `python/pyproject.toml`). Agents prepare a
-  release; tagging, uploading and publishing happen only on a maintainer's go for that release.
+  server builds the archives and wheels (cibuildwheel settings in `python/pyproject.toml`). Agents only prepare it.
 
 ## Never
 

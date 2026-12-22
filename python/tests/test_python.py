@@ -10,6 +10,7 @@ native library. Exits non-zero on any failure.
 Only numpy is available here (see test-requires in pyproject.toml), so file
 layout is checked with the small TIFF tag reader below.
 """
+import itertools
 import os
 import re
 import struct
@@ -2043,9 +2044,9 @@ def test_gpu_lend_default(tmp, have_torch):
     """Lending off by default, on the GPU (a child process for each value of CPPTIFF_GPU_LEND and each library, PyTorch where it
     is there, and CuPy): reads and writes of 128 MiB with the variable unset or 0 ask that allocator for nothing; with
     the device full but for about 2 MiB, 512 MiB of it cached free by the allocator, such a read fails "Not enough GPU
-    memory" and its error names the idle memory; with live memory in place of the cache it fails without that, and so it does
-    with 384 MiB of it left as the rest of a block of PyTorch's in use (of CuPy's, its pool counts them as free: named); with
-    1 the read beside the cache is right."""
+    memory" and its error ends with the hint at the variable, as it does with live memory in place of the cache (the
+    hint looks at nothing) and with 384 MiB left as the rest of a block in use; with 1 the reads beside the cache and beside
+    that rest are right, and no error has the hint."""
     import json
     import subprocess
     code = r"""
@@ -2118,7 +2119,6 @@ os._exit(0)
     label = "lending off by default, on the GPU"
     before = len(_failures)
     for lib in (('torch', 'cupy') if have_torch else ('cupy',)):
-        holds = 'PyTorch holds ' if lib == 'torch' else "CuPy's pool holds "
         for value in (None, '0', '1'):
             env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'PYTORCH_CUDA_ALLOC_CONF')}
             if value is not None:
@@ -2130,16 +2130,16 @@ os._exit(0)
             except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
                 check(False, f"{label}, {lib}, {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
                 continue
-            short, named = 'GpuError: GPU: Not enough GPU memory for this read (', f'; {holds}512 MiB idle on this GPU: with CPPTIFF_GPU_LEND=1, set '
+            short = lambda t: t.startswith('GpuError: GPU: Not enough GPU memory for this read (')
+            hinted = lambda t: short(t) and t.endswith(cpptiffwrappers._LEND_ADVICE)
             check(r['at ease'] == ['right', 'right'] and (r['asked'] > 0) == (value == '1'),
                   f"{label}, {lib}, CPPTIFF_GPU_LEND {value!r}: at ease {r['at ease']}, {r['asked']} requests of the allocator")
-            check(r['live'].startswith(short) and 'MiB idle' not in r['live'],
+            check(short(r['live']) and 'CPPTIFF_GPU_LEND' not in r['live'] if value == '1' else hinted(r['live']),
                   f"{label}, {lib}, {value!r}, {r['free']} MiB free and live memory beside it: {r['live']}")
-            check(r['idle'] == 'right' if value == '1' else r['idle'].startswith(short) and named in r['idle'],
+            check(r['idle'] == 'right' if value == '1' else hinted(r['idle']),
                   f"{label}, {lib}, {value!r}, {r['free']} MiB free and 512 cached: {r['idle']}")
             # (with 1, the allocator can lend that rest: 384 MiB in one piece)
-            check(r['rest'] == 'right' if value == '1' else r['rest'].startswith(short) and
-                  (f'; {holds}384 MiB idle on this GPU' in r['rest'] if lib == 'cupy' else 'MiB idle' not in r['rest']),
+            check(r['rest'] == 'right' if value == '1' else hinted(r['rest']),
                   f"{label}, {lib}, {value!r}, {r['free']} MiB free and 384 of a block of 512 in use: {r['rest']}")
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'}")
 
@@ -2434,7 +2434,8 @@ def test_gpu_nvcomp_start(tmp, have_torch):
     cache filled: the first zstd read of that kind, a small call (the library's slots), is given back too, and nvCOMP's (Y2).
     Two GPUs (else skipped): a kind found small on GPU 0, where PyTorch then caches nothing, and PyTorch's cache on GPU 1
     filled: the first zstd read of that kind on GPU 1 is given back there, and nvCOMP's. PyTorch's cache filled, a read of too
-    few strips for its 3 threads to be worth it: on the CPU in one call, the cache untouched; then on 2: given back."""
+    few strips for its 3 threads to be worth it: on the CPU in one call, the cache untouched; then on 2: given back.
+    All of it with CPPTIFF_GPU_LEND=1, and with the variable unset, where nothing is lent or given back."""
     import json
     import subprocess
     label = "nvCOMP's start short of GPU memory"
@@ -2589,18 +2590,20 @@ if mode == 'notworth':
 print(json.dumps(res), flush=True)
 os._exit(0)
 """
-    # (CPPTIFF_GPU_LEND passed on: unless it is 1, the calls lend nothing, so nothing is given back, and in the short second
-    # no call asks the driver)
-    env = {k: v for k, v in os.environ.items() if k != 'CPPTIFF_GPU_PROFILE'}
+    # (both values here, whatever this process has: with the variable unset the calls lend nothing, so nothing is given back,
+    # and in the short second no call asks the driver)
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_PROFILE', 'CPPTIFF_GPU_LEND')}
     env['CPPTIFF_GPU_PROFILE'] = '1'
     strict = os.environ.get('CPPTIFF_GPU_STRICT') == '1'
-    lend0 = os.environ.get('CPPTIFF_GPU_LEND') != '1'
     host = "nvCOMP's start short of GPU memory: its strips decoded on the host"
     # (these reads are too small for what the CPUs here decode to be worth asking for the start's room, GpuTiffScratch's
     # point 12: taken as worth it (CPPTIFF_GPU_TEST_FAIL=startworth:0), but in mode notworth, which looks at that)
-    for mode in ('cache25', 'cache80', 'live25', 'twogpu', 'smallkind', 'smallgpu1', 'notworth'):
+    for lend0, mode in itertools.product((True, False), ('cache25', 'cache80', 'live25', 'twogpu', 'smallkind', 'smallgpu1', 'notworth')):
+        env.pop('CPPTIFF_GPU_LEND', None)
+        if not lend0:
+            env['CPPTIFF_GPU_LEND'] = '1'
         if mode == 'notworth' and len(os.sched_getaffinity(0)) < 3:
-            print(f"{label} {mode}  skipped (needs 3 CPUs)")
+            print(f"{label} {mode}, {'lending off' if lend0 else 'CPPTIFF_GPU_LEND=1'}  skipped (needs 3 CPUs)")
             continue
         if mode == 'notworth':
             env.pop('CPPTIFF_GPU_TEST_FAIL', None)
@@ -2611,10 +2614,10 @@ os._exit(0)
             child = subprocess.run([sys.executable, '-c', code, tmp, mode], env=env, capture_output=True, text=True, timeout=600)
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
-            check(False, f"{label} {mode}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+            check(False, f"{label} {mode}, {'lending off' if lend0 else 'CPPTIFF_GPU_LEND=1'}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
             continue
         if 'skipped' in r:
-            print(f"{label} {mode}  skipped ({r['skipped']})")
+            print(f"{label} {mode}, {'lending off' if lend0 else 'CPPTIFF_GPU_LEND=1'}  skipped ({r['skipped']})")
             continue
         # (each read's profile lines, after its marker; the last one's count of free-memory queries)
         lines, at = {}, None
@@ -2635,15 +2638,15 @@ os._exit(0)
             # naming what frees GPU memory, on the host where nvCOMP's start is short)
             okr = lambda x: x[0] == 'right' or 'Not enough GPU memory' in x[0] or (strict and '(CPPTIFF_GPU_STRICT)' in x[0])
             check(okr(first) and first[1] == 0 and r['gave back'] == [] and (mode != 'live25' or strict or second[0] == 'right'),
-                  f"{label}, {mode}, CPPTIFF_GPU_LEND=0 ({r['free']} MiB free): the first read {first[0][:160]}, num_ooms +{first[1]}, given back "
+                  f"{label}, {mode}, lending off ({r['free']} MiB free): the first read {first[0][:160]}, num_ooms +{first[1]}, given back "
                   f"{r['gave back']}; the second {second[0][:100]}")
             if mode == 'live25' and not strict:
                 check(host in last('first') and queries(last('second')) == queries(last('first')) and second[1] == 0 and not nv(last('second')),
-                      f"{label}, CPPTIFF_GPU_LEND=0: the first read {'on the host' if host in last('first') else 'NOT on the host'}; a second read within "
+                      f"{label}, lending off: the first read {'on the host' if host in last('first') else 'NOT on the host'}; a second read within "
                       f"the second: free-memory queries {queries(last('first'))} then {queries(last('second'))}, num_ooms +{second[1]}")
             if mode == 'live25':
                 check(r['third'][0] == 'right' and nv(last('third')),
-                      f"{label}, CPPTIFF_GPU_LEND=0: with the tensors freed and 1.1 s later: {r['third'][0][:200]}")
+                      f"{label}, lending off: with the tensors freed and 1.1 s later: {r['third'][0][:200]}")
         elif mode == 'smallgpu1':
             check(r.get('small kind') and r.get('cached on GPU 0') == 0 and (r.get('cached before') or 0) > 0 and first[0] == 'right' and
                   nv(last('first')) and r['gave back'] == ["(1, 'zstd decompressor')"] and first[1] == 1 and second[0] == 'right' and second[1] == 0,
@@ -2906,6 +2909,8 @@ os._exit(0)
               f"{'right' if right else 'WRONG ' + err[:120]}, the free memory {f0 >> 20} MiB before, {f1 >> 20} MiB after")
         cpptiff.gpu_release_buffers()
         del o
+    else:
+        print(f"{label}, a shortfall not of nvCOMP's start  skipped (CPPTIFF_GPU_LEND is not 1)")
     print(f"{label} checked: " + '; '.join(f"{k}: lent {'right' if v['lent']['right'] else 'error'}{' (host)' if v['lent']['host'] else ''}, "
                                           f"CPPTIFF_GPU_LEND=0 {'right' if v['0']['right'] else 'error'}{' (host)' if v['0']['host'] else ''}"
                                           for k, v in got.items()))
@@ -3058,9 +3063,9 @@ elif mode == 'writes':
             try:
                 cpptiff.write_tiff(f'{q}_{i}_{k}.tif', xs[i], 'zstd')
                 good = True
-            except cpptiff.GpuError as e:
+            except Exception as e:
                 good = False
-                errs.append(str(e)[:200])
+                errs.append(('' if isinstance(e, cpptiff.GpuError) else type(e).__name__ + ': ') + str(e)[:200])
             with lock:
                 counts[0 if good else 1] += 1
     th = [threading.Thread(target=writer, args=(i,)) for i in range(NT)]
@@ -3069,15 +3074,21 @@ elif mode == 'writes':
     [t.join(300) for t in th]
     secs = time.monotonic() - t0
     raw_free(blocks)
-    right = 0
+    right, bad = 0, []
     for i in range(NT):
         for k in range(N):
             try:
-                right += np.array_equal(cpptiff.read_tiff(f'{q}_{i}_{k}.tif'), xs[i].cpu().numpy())
-            except Exception:
-                pass
+                y, w = cpptiff.read_tiff(f'{q}_{i}_{k}.tif'), xs[i].cpu().numpy()
+                if np.array_equal(y, w):
+                    right += 1
+                    continue
+                d = np.argwhere(y != w) if y.shape == w.shape else []
+                bad.append(f'write {k} of thread {i}: ' + (f'{len(d)} values wrong, the first at {d[0].tolist()}, the last at {d[-1].tolist()}' if len(d) else f'shape {y.shape}'))
+            except Exception as e:
+                bad.append(f'write {k} of thread {i} does not read back: {type(e).__name__}: {str(e)[:160]}')
     res = {'ok': right, 'total': NT * N, 'room': room >> 20, 'left': round(left / MiB, 1), 'need_kib': need >> 10,
-           'borrows': need >= wr._LEND_MIN, 'secs': round(secs, 3), 'errors': errs[:2], 'in use': [before, in_use()],
+           'borrows': need >= wr._LEND_MIN, 'secs': round(secs, 3), 'errors': errs[:2], 'bad': bad[:3],
+           'temp free': os.statvfs(tmp).f_bavail * os.statvfs(tmp).f_frsize >> 20, 'in use': [before, in_use()],
            'lent': sum(1 for b, _ in taught if b), 'planned more': sum(1 for b, n in taught if not b and before and n > before[0] * MiB)}
 elif mode == 'emptied':
     # (a write's block given back, PyTorch's cache then emptied by the caller, and the device left with the block's
@@ -3259,6 +3270,11 @@ print(json.dumps(res))
         f'lent {sl.get("ok")} of {sl.get("total")} ({sl.get("left")} MiB free after the fill), with CPPTIFF_GPU_LEND=0 {sk.get("ok")} '
         f'({sk.get("left")} MiB) {sl.get("errors", "")}{sk.get("errors", "")}{sl.get("failed", "")}{sk.get("failed", "")}')
     ml, mk = p14_secs(pls), p14_secs(pks)
+    # (the rounds with a write that is not right, or not at the first round's level of free memory, said by round: the text's
+    # figures are the first round's)
+    odd14 = [f"{arm}, round {i + 1}: {x.get('ok')} of {x.get('total')} right, {x.get('left')} MiB free after the fill, {x.get('temp free')} MiB in the temp folder {x.get('errors', '')}{x.get('bad', '')}{x.get('failed', '')}"
+             for arm, xs in (('lent', pls), ('LEND=0', pks)) for i, x in enumerate(xs)
+             if 'total' not in x or x['ok'] != x['total'] or not same_level(x, pl)]
     # (with CPPTIFF_GPU_STRICT=1 the writes may wait: one that finds no block at once, and no room for nvCOMP's compressor
     # beside its buffers, may not go to the CPU: it fails, and its run once more waits in the line, as any call's)
     strict14 = os.environ.get('CPPTIFF_GPU_STRICT', '0') not in ('', '0')
@@ -3267,7 +3283,7 @@ print(json.dumps(res))
         and ml is not None and mk is not None and ml <= 1.5 * mk,
         f'lent {pl.get("ok")} of {pl.get("total")} a round, the median of 5 rounds {ml} s ({[x.get("secs") for x in pls]}, '
         f'{[x.get("waited") for x in pls]} waited in line), with CPPTIFF_GPU_LEND=0 {pk.get("ok")}, the median {mk} s '
-        f'({[x.get("secs") for x in pks]}) ({level_note(pl, pk)}) {pl.get("errors", "")}{pk.get("errors", "")}{pl.get("failed", "")}'
+        f'({[x.get("secs") for x in pks]}) ({level_note(pl, pk)}){f", rounds not as the first: {odd14}" if odd14 else ""} {pl.get("errors", "")}{pk.get("errors", "")}{pl.get("failed", "")}'
         f'{pk.get("failed", "")}')
     rows["a write with no block leaves its kind's block size as it is"] = (
         'total' in size and size['ok'] == size['total'] and (not size['borrows'] or (size['in use'][0] == size['in use'][1] and
@@ -8362,26 +8378,27 @@ def test_lend_default():
     for the binding, PyTorch and CuPy (no GPU needed), a child process for each value: unset, empty, 0, "false", "off", "01" and "1 " lend
     nothing (the binding called with no scratch, lend -1, and neither allocator asked anything), for reads and writes of
     PyTorch's and CuPy's memory and of others'; 1 takes such a call to the lending path; the value is read once a process.
-    With lending off, "Not enough GPU memory" ends with what the memory's own library holds idle on that GPU (PyTorch's
-    or CuPy's, on its device; other memory: the one of the two that holds more), where that is at least what the call
-    lacked. It stays as the library made it with 1 byte less, or where the idle memory is the rest of PyTorch's blocks in use
-    (CuPy's pool counts such a rest as free, and so does the sentence), or only the other library's; for nvCOMP's start, a setup, a need
-    that names no lack, and another error; while timed-out work may still run (this call's, another's, cpp-zarr's); and
-    where the allocator raises, is not the standard one or is not loaded. A GpuError in every case."""
+    With lending off, "Not enough GPU memory" for the call's own buffers ends with the fixed hint at CPPTIFF_GPU_LEND=1 where
+    PyTorch or CuPy is loaded, for any memory. It stays as the library made it for nvCOMP's start, a setup, pinned memory and
+    another error (a write's file name that holds the words included), while timed-out work may still run, and with neither
+    loaded. The hint asks nobody: the stand-ins' figures, allocators, contexts and streams are noted when asked and the
+    first answer takes 5 s (as PyTorch's can behind another thread's empty_cache()), nothing is imported, and each error comes within 2 s. A
+    GpuError in every case."""
     import json
     import subprocess
     code = r"""
-import contextlib, json, os, sys, tempfile, types
+import json, os, sys, tempfile, time, types
 from cpptiff import cpptiffwrappers as wr
 import cpptiff
 import numpy as np
-MiB = 1 << 20
-asked, idle, rest = [], {'torch': 0, 'cupy': 0}, {'torch': 5 * MiB, 'cupy': 0}
-def said(m, device):
-    asked.append((m, device))
-    if isinstance(idle[m], Exception):
-        raise idle[m]
-    return idle[m]
+asked, slow = [], [5]
+def asks(what):
+    # (whatever of PyTorch or CuPy is asked: noted, the first time slow too, as behind another thread's empty_cache())
+    def ask(*a, **k):
+        asked.append(what)
+        time.sleep(slow.pop() if slow else 0)
+        return 1 << 30
+    return ask
 class Dev:
     def __init__(self, i):
         self.index = self.id = i
@@ -8389,36 +8406,19 @@ class Dev:
         return self
     def __exit__(self, *a):
         pass
-def stats(device=None):
-    # (64 MiB more reserved for live blocks, and rest beside them in their segments, which cannot be given back)
-    n = said('torch', device)
-    cur = lambda v: {'all': {'current': v}}
-    return {'reserved_bytes': cur(n + 64 * MiB + rest['torch']), 'allocated_bytes': cur(64 * MiB), 'active_bytes': cur(64 * MiB),
-            'inactive_split_bytes': cur(rest['torch'])}
-backend = ['native']
-torch = types.ModuleType('torch')
-torch.cuda = types.SimpleNamespace(memory_stats_as_nested_dict=stats, get_allocator_backend=lambda: backend[0], is_initialized=lambda: True,
-                                   memory_reserved=lambda device=None: said('torch', device))
-class MemoryPool:
-    on = [None]
-    def malloc(self, n):
-        asked.append(('cupy', 'malloc'))
-        raise MemoryError
-    def free_bytes(self):
-        return said('cupy', self.on[-1]) + rest['cupy']
-    total_bytes = free_bytes
-pool = MemoryPool()
-@contextlib.contextmanager
-def on(device):
-    MemoryPool.on.append(device)
-    try:
-        yield
-    finally:
-        MemoryPool.on.pop()
-get = [lambda: pool.malloc]
-cupy = types.ModuleType('cupy')
-cupy.cuda = types.SimpleNamespace(MemoryPool=MemoryPool, get_allocator=lambda: get[0](), Device=on, get_current_stream=lambda: types.SimpleNamespace(ptr=0))
-sys.modules['torch'], sys.modules['cupy'] = torch, cupy
+class Library(types.ModuleType):
+    # (any attribute looked up is one that is slow to answer)
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        asks(f'{self.__name__}.{name}')()
+class Importer:
+    # (an import of either is noted, and fails)
+    def find_spec(self, name, path=None, target=None):
+        if name.split('.')[0] in ('torch', 'cupy'):
+            asked.append('import ' + name)
+sys.meta_path.insert(0, Importer())
+sys.modules['torch'], sys.modules['cupy'] = Library('torch'), Library('cupy')
 class Interface:
     def __init__(self, device=1):
         self.device = Dev(device)
@@ -8431,12 +8431,10 @@ class Array(Interface):
 class Other(Interface):
     __module__ = 'elsewhere'
 wr._find_nvcomp = lambda: None
-wr._check_current_stream = lambda *a, **k: None
+wr._check_current_stream = wr._check_library_stream = lambda *a, **k: None
 wr._default_read_stream = lambda *a, **k: 0
 wr._stream_of = lambda *a, **k: 0
 wr._lend_device_of = lambda mem: mem.device.id
-nothing = [1]
-wr.pybind11_gpu_nothing_set_aside = lambda: nothing[0]
 calls, fail = [], [None]
 def binding(k):
     def b(*a):
@@ -8457,12 +8455,12 @@ wr._lent_slow_read = wr._lent_call = lends
 d = tempfile.mkdtemp()
 name = os.path.join(d, 'a.tif')
 open(name, 'wb').close()
-def one(mem, write, text=None):
+def one(mem, write, text=None, name_w='w.tif'):
     del asked[:], calls[:]
     fail[0] = text
     try:
         if write:
-            wr._write_gpu(os.path.join(d, 'w.tif'), mem, 'none', 0, None, 1, 'C', None)
+            wr._write_gpu(name_w, mem, 'none', 0, None, 1, 'C', None)
         else:
             wr._read_gpu([(name, [], mem)], 'C', 1, None)
         return 'worked'
@@ -8472,7 +8470,6 @@ def one(mem, write, text=None):
         return str(e)
     except Exception as e:
         return f'{type(e).__name__}: {e}'
-idle.update(torch=300 * MiB, cupy=200 * MiB)
 res = {'route': {}, 'said': []}
 for i in range(2):
     for cls in (Tensor, Array, Other):
@@ -8483,60 +8480,44 @@ for i in range(2):
     os.environ['CPPTIFF_GPU_LEND'] = '0' if os.environ.get('CPPTIFF_GPU_LEND') == '1' else '1'
 if wr._lend_off:
     words = 'Not enough GPU memory for this read (57 MiB more needed, 1 MiB free, for its smallest part): cpp-tiff freed its own'
-    lack = lambda w: {False: 'GPU: ' + w, True: 'GPU: GPU write of "a b.tif": ' + w.replace('this read', 'this write')}
-    tail = (" MiB idle on this GPU: with CPPTIFF_GPU_LEND=1, set before the process's first GPU read or write, the library can borrow "
-            'it. Do that only if the program allocates no GPU memory while reads or writes run: its own allocations can fail beside them')
-    P, Q = '; PyTorch holds ', "; CuPy's pool holds "
-    def case(what, mem, want, asks, text=words, **levels):
-        idle.update(torch=0, cupy=0)
-        idle.update(levels)
-        for write in (False, True):
-            t = lack(text)[write]
-            got = one(mem, write, t)
-            ok = got == (t + want + tail if want else t) and asked == asks and calls == [(-1, False)]
-            res['said'].append([f"{what}, {'write' if write else 'read'}", ok, got, list(asked)])
-    T, C, both = [('torch', 1)], [('cupy', 1)], [('torch', 1), ('cupy', 1)]
-    big = dict(torch=300 * MiB, cupy=200 * MiB)
-    case('a tensor, both idle', Tensor(), P + '300', T, **big)
-    case('a CuPy array, both idle', Array(2), Q + '200', [('cupy', 2)], **big)
-    case('other memory, PyTorch holds more', Other(), P + '300', both, **big)
-    case('other memory, CuPy holds more', Other(), Q + '200', both, torch=60 * MiB, cupy=200 * MiB)
-    case('a tensor, only CuPy idle', Tensor(), '', T, cupy=200 * MiB)
-    case('a CuPy array, only PyTorch idle', Array(), '', C, torch=300 * MiB)
-    case('nothing idle, a tensor', Tensor(), '', T)
-    case('nothing idle, a CuPy array', Array(), '', C)
-    case('PyTorch, as much as it lacked', Tensor(), P + '57', T, torch=57 * MiB)
-    case('PyTorch, a byte less', Tensor(), '', T, torch=57 * MiB - 1)
-    case('CuPy, as much as it lacked', Array(), Q + '57', C, cupy=57 * MiB)
-    case('CuPy, a byte less', Array(), '', C, cupy=57 * MiB - 1)
-    rest.update(torch=400 * MiB, cupy=400 * MiB)
-    case('PyTorch, the rest of blocks in use', Tensor(), '', T, torch=20 * MiB)
-    case('PyTorch, whole blocks beside such a rest', Tensor(), P + '60', T, torch=60 * MiB)
-    case("CuPy, such a rest counted", Array(), Q + '420', C, cupy=20 * MiB)
-    rest.update(torch=5 * MiB, cupy=0)
-    case("nvCOMP's start", Tensor(), '', [], words.replace('needed,', "needed (56 MiB of it for nvCOMP's start on this GPU),"), **big)
-    case('a setup', Tensor(), '', [], words.replace('57 MiB more needed, 1 MiB free, for its smallest part', '1 MiB free, for its setup'), **big)
-    case('no lack named', Tensor(), '', [], words.replace('57 MiB more needed, 1 MiB free', '57 MiB needed; the driver reported 60 MiB free but could '
-         'not allocate it'), **big)
-    case('pinned memory', Tensor(), '', [], words.replace('GPU memory', 'pinned host memory'), **big)
-    case('another error', Tensor(), '', [], 'nvCOMP could not decompress strip 3 (57 MiB more needed)', **big)
-    case('its own work may still run', Tensor(), '', [], words + '; its work may still write into out', **big)
-    case('its own work may still run, a write', Tensor(), '', [], words + '; its work may still read the data', **big)
-    nothing[0] = 0
-    case("another call's work may still run", Tensor(), '', [], **big)
-    nothing[0] = 1
-    sys.modules['cppzarr.cppzarrwrappers'] = types.SimpleNamespace(_gpu_lost_work=lambda device: device is None)
-    case("cpp-zarr's work may still run", Tensor(), '', [], **big)
-    del sys.modules['cppzarr.cppzarrwrappers']
-    case('PyTorch raises', Tensor(), '', T, torch=RuntimeError('no'))
-    case('CuPy raises', Array(), '', C, cupy=RuntimeError('no'))
-    get[0] = lambda: (lambda n: None)
-    case("not CuPy's pool", Array(), '', [], **big)
-    backend[0] = 'cudaMallocAsync'
-    del wr._lend_torch_native[:]
-    case("not PyTorch's native allocator", Tensor(), '', [], **big)
-    del sys.modules['torch'], sys.modules['cupy']
-    case('neither loaded', Other(), '', [], **big)
+    hint = ("; if PyTorch or CuPy holds memory idle on this GPU, CPPTIFF_GPU_LEND=1, set before the process's first GPU read or write, "
+            'lets the library borrow it. Set it only if the program allocates no GPU memory while reads or writes run and leaves '
+            'some free: see README.md')
+    def case(what, mem, said, text=words, names=('a b.tif',)):
+        for given in (None,) + names:
+            name_w = given if given is None else os.fsdecode(given)
+            t = 'GPU: ' + text if name_w is None else f'GPU: GPU write of "{name_w}": ' + text.replace('this read', 'this write')
+            t0 = time.monotonic()
+            got = one(mem, given is not None, t, given)
+            took = time.monotonic() - t0
+            ok = got == (t + hint if said else t) and asked == [] and calls == [(-1, False)] and took < 2
+            res['said'].append([f"{what}, {'read' if name_w is None else 'write of ' + repr(given)}", ok, got, list(asked), round(took, 1)])
+    # (names that hold the words looked for, or end what stands before them, and one given as bytes, which python -bb, as
+    # this child runs, lets nothing format as text)
+    odd = ('x (57 MiB more needed).tif', 'x": Not enough GPU memory for this write (5 MiB more needed, 1 MiB free).tif', "of it for nvCOMP's start.tif",
+           'may still.tif', 'work is stuck.tif', 'until that work ends.tif', '\u00e9 \u6f22.tif', '\u00e9 b.tif'.encode(), '')
+    case('a tensor', Tensor(), True, names=('a b.tif',) + odd)
+    case('a CuPy array', Array(2), True)
+    case('other memory', Other(), True)
+    case('a need the driver could not serve', Tensor(), True, words.replace('57 MiB more needed, 1 MiB free', '57 MiB needed; the driver reported 60 '
+         'MiB free but could not allocate it'))
+    case("nvCOMP's start", Tensor(), False, words.replace('needed,', "needed (56 MiB of it for nvCOMP's start on this GPU),"))
+    case('a setup', Tensor(), False, words.replace('57 MiB more needed, 1 MiB free, for its smallest part', '1 MiB free, for its setup'))
+    case('pinned memory', Tensor(), False, words.replace('GPU memory', 'pinned host memory'))
+    case('another error', Tensor(), False, 'nvCOMP could not decompress strip 3 (57 MiB more needed)', names=('a b.tif',) + odd)
+    case('its own work may still run', Tensor(), False, words + '; its work may still write into out')
+    case('its own work may still run, a write', Tensor(), False, words + '; its work may still read the data')
+    case("an earlier call's work may still run", Tensor(), False, words.replace('cpp-tiff freed its own', 'cpp-tiff could not free its own kept GPU '
+         'buffers while the work of a call that timed out may still run'))
+    case("another context's work is stuck", Tensor(), False, words + " (PyTorch's cache cannot be given back while another CUDA context's work is stuck)")
+    case("another call's work still runs, this one's buffers freed before it", Tensor(), False, words + ' kept GPU buffers first; GPU memory that '
+         'PyTorch or CuPy cache on this GPU cannot be given back until that work ends (a free there waits for it)')
+    del sys.modules['torch']
+    case('CuPy loaded alone', Other(), True)
+    del sys.modules['cupy']
+    case('neither loaded', Other(), False)
+    sys.modules['torch'] = Library('torch')
+    case('PyTorch loaded alone', Other(), True)
 print(json.dumps(res))
 """
     label = "lending off by default"
@@ -8547,7 +8528,7 @@ print(json.dumps(res))
             env['CPPTIFF_GPU_LEND'] = value
         child = None
         try:
-            child = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=300)
+            child = subprocess.run([sys.executable, '-bb', '-c', code], env=env, capture_output=True, text=True, timeout=300)
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
@@ -8556,7 +8537,7 @@ print(json.dumps(res))
         bad = {k: v for k, v in r['route'].items() if v != want}
         check(len(r['route']) == 12 and not bad, f"{label}: CPPTIFF_GPU_LEND {value!r}: not {want}: {bad}")
         wrong = [s for s in r['said'] if not s[1]]
-        check(len(r['said']) == (0 if value == '1' else 58) and not wrong,
+        check(len(r['said']) == (0 if value == '1' else 50) and not wrong,
               f"{label}: CPPTIFF_GPU_LEND {value!r}: what the error says: {len(wrong)} of {len(r['said'])} wrong: {wrong[:3]}")
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'}")
 

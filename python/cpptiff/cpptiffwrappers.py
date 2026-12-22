@@ -3160,7 +3160,7 @@ def _read_gpu(requests, order, num_threads, stream):
                 failed = (outcome[0], outcome[1], outcome[2])
             else:
                 if isinstance(e, RuntimeError):
-                    _raise_gpu_error(e, outs[0] if off else None)
+                    _raise_gpu_error(e, off)
                 raise
         else:
             if lend == 1:
@@ -3296,8 +3296,7 @@ class GpuError(RuntimeError):
     parent used CUDA, a CUDA error, too little GPU or pinned host memory (for GPU memory: after the library freed its
     idle buffers and tried smaller parts, a zstd write having compressed on the CPU instead unless CPPTIFF_GPU_STRICT=1;
     the message, "GPU: Not enough GPU memory for this read (...", says what is needed, what is free and what gives
-    memory back, and, with lending off, what PyTorch or CuPy holds idle there if that is as much
-    as the call lacked;
+    memory back, and, with lending off and PyTorch or CuPy loaded, that CPPTIFF_GPU_LEND=1 may help;
     a call that borrowed GPU memory from PyTorch or CuPy has been run once more, its turn waited for, and
     its message ends with what their allocators refused and lent), nvCOMP failing to run, its GPU work not
     finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
@@ -3436,51 +3435,36 @@ def _check_library_stream(module, device, what):
     return None
 
 
-# (what a call lacked, in the library's "Not enough GPU memory" error; a setup's error names no size)
-_MORE_NEEDED = re.compile(r'\((\d+) MiB more needed')
+# With lending off, what the error of a GPU read or write short of GPU memory for its own buffers ends with where PyTorch or
+# CuPy is loaded (cpp-zarr's words too): a hint that asks nobody, since the libraries' own figures can wait for another
+# thread's empty_cache() with the GIL held, and asking CuPy changes the calling thread's CUDA context
+_LEND_ADVICE = ("; if PyTorch or CuPy holds memory idle on this GPU, CPPTIFF_GPU_LEND=1, set before the process's first GPU read or "
+                "write, lets the library borrow it. Set it only if the program allocates no GPU memory while reads or writes run "
+                "and leaves some free: see README.md")
+# (that error's start, after the prefix and a write's file name; a setup's names no need, pinned memory's another memory)
+_BUFFERS_SHORT = re.compile(r'Not enough GPU memory for this (?:read|write) \(\d+ MiB (?:more )?needed')
+# (the library's words for GPU work that has not ended: this call's, an earlier one's here, or in another CUDA context)
+_WORK_LEFT = ('may still', 'work is stuck', 'until that work ends')
 
 
-def _lend_idle_shown(m, device):
-    # What allocator m holds idle on device: of PyTorch's cache what empty_cache() could give back (not the free rests of
-    # blocks in use), of CuPy's pool all it counts free, those rests among it, as it cannot tell them apart (a call can be
-    # lent such a rest where it is big enough). None: it cannot say
-    if m not in sys.modules or not _lend_standard_allocator(m):
-        return None
-    return _lend_cached_known(m, device)
+def _lend_advice(err, name):
+    # What err, the library's error of a call made with lending off, gets added: _LEND_ADVICE, or '' where the call lacked
+    # memory for nvCOMP's start or a setup too, where work may still run, or with neither library loaded. From the words
+    # of err and sys.modules alone. name: a write's file name, which stands in err and is not looked at; None for a read
+    start = _GPU_ERROR_PREFIX if name is None else f'{_GPU_ERROR_PREFIX}GPU write of "{name}": '
+    said = err[len(start):] if err.startswith(start) else ''
+    if (_BUFFERS_SHORT.match(said) and _START_SHORT not in said and not any(w in said for w in _WORK_LEFT) and
+            ('torch' in sys.modules or 'cupy' in sys.modules)):
+        return _LEND_ADVICE
+    return ''
 
 
-def _lend_advice(err, mem):
-    # With lending off, what the error err of a GPU read or write on memory mem gets added where borrowing could have served
-    # the call: it lacked GPU memory, by a size the error names and not for nvCOMP's start or a setup (which no borrowed
-    # block serves), and the allocator it would have borrowed from (its memory's library's; for other memory PyTorch's or
-    # CuPy's) holds idle as much on that GPU. Asked on this error's path only: the allocators' own figures, nothing
-    # imported. '' while timed-out work may still run anywhere in the process, and when in doubt: the library's error is
-    # raised whatever happens here. (The words are cpp-zarr's too)
-    try:
-        more = _MORE_NEEDED.search(err)
-        if (not more or not _NO_MEMORY.match(err) or _START_SHORT in err or _work_may_run(err) or
-                not pybind11_gpu_nothing_set_aside() or _sibling_lost(None)):
-            return ''
-        own, device = type(mem).__module__.split('.')[0], _lend_device(mem)
-        if device is None:
-            return ''
-        idle, m = max((_lend_idle_shown(m, device) or 0, m) for m in ((own,) if own in ('torch', 'cupy') else ('torch', 'cupy')))
-        if idle < max(1, int(more.group(1))) << 20:
-            return ''
-        whose = 'PyTorch' if m == 'torch' else "CuPy's pool"
-        return (f"; {whose} holds {idle >> 20} MiB idle on this GPU: with CPPTIFF_GPU_LEND=1, set before the process's first GPU "
-                "read or write, the library can borrow it. Do that only if the program allocates no GPU memory while reads or "
-                "writes run: its own allocations can fail beside them")
-    except Exception:
-        return ''
-
-
-def _raise_gpu_error(e, mem=None):
-    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run (mem:
-    # the GPU memory of a call made with lending off, see _lend_advice)
+def _raise_gpu_error(e, off=False, name=None):
+    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run (off:
+    # the call was made with lending off; name: a write's file name; see _lend_advice)
     message = str(e)
     if message.startswith(_GPU_ERROR_PREFIX):
-        raise GpuError(message if mem is None else message + _lend_advice(message, mem)) from None
+        raise GpuError(message + _lend_advice(message, name) if off else message) from None
 
 
 def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stream):
@@ -3601,7 +3585,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
                 failed = (outcome[0], outcome[1], outcome[2])
             else:
                 if isinstance(e, RuntimeError):
-                    _raise_gpu_error(e, data if off else None)
+                    _raise_gpu_error(e, off, os.fsdecode(file_name))
                 raise
         else:
             if lend == 1:

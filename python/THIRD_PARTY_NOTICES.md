@@ -17,7 +17,7 @@ Where things end up:
 | zlib | 1.3.1 | Zlib | `licenses/zlib-1.3.1/LICENSE` |
 | libdeflate | 1.25 | MIT | `licenses/libdeflate-1.25/COPYING` |
 | Zstandard (zstd) | 1.6.0 | BSD-3-Clause (zstd is dual-licensed BSD-3-Clause OR GPL-2.0-only; cpp-tiff uses it under BSD-3-Clause) | `licenses/zstd-1.6.0/LICENSE` |
-| pybind11 | the latest at build time (`pybind11>=2.10.0`) | BSD-3-Clause | `licenses/pybind11/LICENSE` |
+| pybind11 | the latest at build time (`pybind11>=3.1.0`) | BSD-3-Clause | `licenses/pybind11/LICENSE` |
 | GCC runtime libraries (libstdc++, libgcc, libgomp) | see below | GPL-3.0-or-later WITH GCC-exception-3.1 | `licenses/gcc-runtime/COPYING3`, `licenses/gcc-runtime/COPYING.RUNTIME` |
 | mingw-w64 winpthreads | mingw-w64 v10 | MIT AND BSD-3-Clause | `licenses/mingw-w64-winpthreads/COPYING` |
 | mingw-w64 runtime | mingw-w64 v10 | ZPL-2.1, with parts under other permissive licenses (see the file) | `licenses/mingw-w64-runtime/COPYING.MinGW-w64-runtime.txt` |
@@ -51,7 +51,7 @@ offered under either BSD-3-Clause or GPL-2.0-only; cpp-tiff uses it under BSD-3-
 
 Source: https://pypi.org/project/pybind11/ (https://github.com/pybind/pybind11)
 
-The build takes `pybind11>=2.10.0`, so the latest release at build time. Its support code is compiled into the
+The build takes `pybind11>=3.1.0`, so the latest release at build time. Its support code is compiled into the
 module, in every wheel; it is not in the MATLAB folders.
 
 ## GCC runtime libraries
