@@ -410,6 +410,90 @@ void giveWriteSlot(Ctx &c, WriteSlot &s){
 }
 
 namespace {
+// (under c.m) A pair whose first slot last staged a part as it is and has the host's compression buffers, free, the two
+// still each other's mates, and with none of the GPU buffers a write's parts share
+bool isHostPair(const WriteSlot &s){
+    auto idle = [](const WriteSlot &x){ return !x.busy && !x.lost && !x.dead && !(x.inBytes + x.outBytes + x.tempBytes); };
+    const WriteSlot* const m = s.mate;
+    return idle(s) && !s.second && s.rawStaging && s.hostBytes && s.encBytes && m && m != &s && m->mate == &s && idle(*m);
+}
+const int mostHostOffers = 4;
+// (under c.m) No offer stands any more, nor what was noted for one
+void endOffers(Ctx &c){
+    c.hostOffers = 0;
+    c.passedOver = false;
+}
+}  // namespace
+
+bool ZstdPlace::enter(Ctx &c, const bool mayHost, WriteSlot** const pair){
+    leave();
+    std::lock_guard<std::mutex> g(c.m);
+    ctx = &c;
+    held = true;
+    if(mayHost && c.hostOffers > 0 && !c.cannotTell.load()){
+        // (fills: this write would fill the GPU again; second: beside one other on the host, for the write passed over)
+        const bool fills = c.zstdHeld == c.zstdFull - 1, oneShort = c.zstdHeld == c.zstdFull - 2 && c.mostRefused == 1,
+                   second = fills && c.zstdOnHost == 1 && c.passedOver;
+        if(second || (!c.zstdOnHost && (fills || oneShort))) for(auto &s : c.writeSlots){
+            if(!isHostPair(*s)) continue;
+            s->busy = s->mate->busy = true;
+            pair[0] = s.get();
+            pair[1] = s->mate;
+            host = true;
+            c.hostOffers--;
+            c.zstdOnHost++;
+            c.zstdByOffer++;
+            if(second) c.passedOver = false;
+            break;
+        }
+        if(fills && !host && c.zstdOnHost && !c.zstdByOffer) c.passedOver = true;
+    }
+    if(++c.zstdHeld > c.zstdFull) endOffers(c);
+    return host;
+}
+
+void ZstdPlace::onGpu(){
+    if(!ctx || !host) return;
+    std::lock_guard<std::mutex> g(ctx->m);
+    ctx->zstdOnHost--;
+    ctx->zstdByOffer--;
+    host = false;
+}
+
+void ZstdPlace::refused(Ctx &c){
+    leave();
+    std::lock_guard<std::mutex> g(c.m);
+    ctx = &c;
+    host = wasRefused = true;
+    heldThen = c.zstdHeld;
+    c.zstdOnHost++;
+    c.mostRefused = std::max(c.mostRefused, c.zstdOnHost - c.zstdByOffer);
+}
+
+void ZstdPlace::leave(const bool worked){
+    if(!ctx) return;
+    std::lock_guard<std::mutex> g(ctx->m);
+    out(worked);
+}
+
+void ZstdPlace::out(const bool worked){
+    Ctx &c = *ctx;
+    if(host) c.zstdOnHost--;
+    if(host && !wasRefused) c.zstdByOffer--;
+    if(held) c.zstdHeld--;
+    if(worked && wasRefused){
+        c.zstdFull = std::max(heldThen, c.zstdHeld);
+        c.hostOffers = std::min(c.hostOffers + 1, mostHostOffers);
+    }
+    if(!c.zstdHeld){
+        endOffers(c);
+        c.mostRefused = 0;
+    }
+    ctx = nullptr;
+    held = host = wasRefused = false;
+}
+
+namespace {
 template <typename S>
 void setAsideLocked(Ctx &c, S &s){
     // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
@@ -457,6 +541,7 @@ void setAside(const Api* a, Ctx &c, WriteSlot &s, CUstream alsoOn){
     std::lock_guard<std::mutex> g(c.m);
     if(alsoOn && !c.stale) s.lostAlsoOn = alsoOn;
     setAsideLocked(c, s);
+    endOffers(c);
 }
 
 bool lostWorkPendingLocked(const Api* a, Ctx &c){
@@ -781,6 +866,25 @@ void moveAll(std::vector<uint64_t> &from, std::vector<uint64_t> &to){
     to.insert(to.end(), from.begin(), from.end());
     from.clear();
 }
+// The most that freeing these buffers gives the device back: each GPU buffer's size to the 2 MiB the driver hands memory
+// out by, and 2 MiB for a pinned buffer's page tables. 0 where the driver does not say a size
+uint64_t givenBack(const Api* a, const std::vector<uint64_t> &dev, const std::vector<uint64_t> &host){
+    const uint64_t two = (uint64_t)2 << 20;
+    uint64_t t = two*host.size();
+    for(const uint64_t d : dev){
+        CUdeviceptr at = 0;
+        size_t n = 0;
+        if(!a->cuMemGetAddressRange || a->cuMemGetAddressRange(&at, &n, (CUdeviceptr)d) || !n) return 0;
+        t += alignUp(n, two);
+    }
+    return t;
+}
+// n bytes added to the free memory c keeps; false where it keeps none, or n is 0
+bool addFreeMemory(Ctx &c, const uint64_t n){
+    uint64_t f = c.freeKnown.load();
+    while(n && f) if(c.freeKnown.compare_exchange_weak(f, f + n)) return true;
+    return false;
+}
 void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
     moveAll(dev, c.laterDev);
     moveAll(host, c.laterHost);
@@ -789,10 +893,10 @@ void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
 // ending: the call's own entry in the counts, at its end (null: a call under way that makes room, or one that has none).
 // It leaves the counts here, under the context's lock and after its frees. last (with ending): where the context's lock
 // was not free the call leaves the counts once it has kept its buffers; else it stays counted, for freeOrKeep to look
-// once more (contended set).
+// once more (contended set). given: what the frees made give the device back at most (givenBack)
 void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
                       uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now, CallInFlight* ending = nullptr,
-                      bool last = true, bool* contended = nullptr){
+                      bool last = true, bool* contended = nullptr, uint64_t* given = nullptr){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -857,6 +961,7 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     // start meanwhile meet the entry gate)
     if(idle && testHook("roomdelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(1));
     freed = !dev.empty() || !host.empty();
+    if(given) *given = givenBack(a, dev, host);
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
     dev.clear();
@@ -872,17 +977,27 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo,
                 bool changed, bool idle, CallInFlight* ending){
     bool freed = false, stale = false, now = false, contended = false;
-    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, !ending, &contended);
+    uint64_t given = 0;
+    freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, !ending, &contended, changed ? nullptr : &given);
     // (the context's lock was held, by another call's frees or for a moment by a call that took or gave a slot: this
     // call's buffers are in the lists and it is counted still; looked at once more, so that the last call to end frees
     // also then, and out of the counts there)
-    if(ending && contended && !stale) freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, true);
+    if(ending && contended && !stale) freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, true, nullptr, changed ? nullptr : &given);
     // (the free memory asked again, with neither lock held, when the call allocated or this freed: the figure the next
     // call sizes its parts by is then the one its own query would have had. While a slot of c is set aside its work
     // may still run, and the figure is forgotten instead: the next call asks)
+    // (a call that allocated nothing and frees what others left, as the last of several calls lent memory at once does:
+    // every call that allocated has asked since, and what the frees give back is added to that figure instead. The query
+    // waits behind other processes' driver calls, 10 ms at a time on a busy machine, and with no other call under way the
+    // caller waits for it. The figure is then too high by less than 2 MiB a buffer, or by what they gave back where another
+    // call's query saw them first; that can only make parts too large, which costs nothing: the figure kept only sizes
+    // parts, and a call asks the driver before it allocates (askAgain, reserveDevice), which then cuts them. It is too low by
+    // what they gave back where another call's query was answered before them and kept only after, until a call next asks,
+    // and by what another process gave back since the last query, as where that is given back between two calls: parts that
+    // a call's buffers hold may then be smaller than they could be)
     if(stale || (!changed && !freed)) return;
     if(setAsideIn(c)) forgetFreeMemory(c);
-    else askFreeMemory(a, c);
+    else if(changed || !addFreeMemory(c, given)) askFreeMemory(a, c);
 }
 
 bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
@@ -1369,6 +1484,14 @@ bool growWriteStaging(const Api* a, WriteSlot &sl, const uint64_t need, const ui
     if(as == 1) sl.seatStaging = false;
     if(as == 2) sl.seatStaging = true;
     return grown;
+}
+
+bool stageAhead(const Api* a, WriteSlot &sl, const uint64_t beside, const uint64_t raw, const uint64_t share, std::vector<uint64_t> &later,
+                const bool marked){
+    const uint64_t likely = std::min(raw, (raw/1024 + 1)*share);
+    // (not made: no failure of the write, whose staging is then made once the sizes are known, of the bytes its strips need)
+    try{ return share && !sl.hostBytes && growWriteStaging(a, sl, std::min(beside, likely + 16), raw, 0, later, marked); }
+    catch(const GpuFail&){ return false; }
 }
 
 std::string timeoutText(const char* what, double timeout){

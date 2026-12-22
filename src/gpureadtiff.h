@@ -307,6 +307,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    there before it plans it (nvCOMP's start short of GPU memory) reports the host route's. The next call is then
 //    lent too little, at most once: the parts the block cannot hold go as above (with keep false, the slots' own buffers
 //    where they already hold them, else buffers the call makes and frees), and it reports the GPU route's needed.
+//    A zstd write passed a block (keep false) may be compressed on the host all the same: while the GPU is as full of such
+//    writes as when one of them was last refused memory, one or two at a time go there, in the slots refused ones used (not
+//    with CPPTIFF_GPU_STRICT=1). It reports needed 0, which says nothing of what the next write needs.
 // 3. The block is one range of device memory in the outputs' context, of any alignment (the library aligns inside
 //    it; needed counts that). Its contents are ignored and left undefined. Nothing else reads or writes it during the
 //    call. It may still be in use by work queued on stream before the call, which the library's work starts after;

@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -270,6 +271,319 @@ int main(){
         check(&p0 == w[0] && &p1 == w[1] && !p0.second && p1.second && p0.mate == &p1,
               "a write that lends nothing takes the first free slots in their order, and is noted as a pair");
     }
+    // The offers that send one zstd write lent memory to the host while the GPU is full of them (ZstdPlace, gpucommon.h)
+    {
+        const size_t mb = (size_t)1 << 20;
+        // (a context with the pair of slots a write refused memory leaves, and n more pairs without host buffers)
+        struct Full {
+            Ctx c;
+            std::vector<std::unique_ptr<ZstdPlace>> held;
+            WriteSlot* pair[2] = {nullptr, nullptr};
+            void addPair(bool host){
+                for(int k = 0; k < 2; k++){
+                    c.writeSlots.emplace_back(new WriteSlot());
+                    WriteSlot &w = *c.writeSlots.back();
+                    w.second = k == 1;
+                    if(host){ w.hostBytes = (size_t)20 << 20; w.rawStaging = true; w.enc = (uint8_t*)std::malloc(16); w.encBytes = 16; }
+                }
+                WriteSlot &a = *c.writeSlots[c.writeSlots.size() - 2], &b = *c.writeSlots.back();
+                a.mate = &b;
+                b.mate = &a;
+                if(host && !pair[0]){ pair[0] = &a; pair[1] = &b; }
+            }
+            // (n writes that hold memory; one more refused it, which then ends: well (worked) or not)
+            explicit Full(int n, bool worked = true, int refusals = 1){
+                addPair(false);
+                addPair(true);
+                for(int i = 0; i < n; i++) hold();
+                for(int i = 0; i < refusals; i++) refuse(worked);
+            }
+            bool hold(bool mayHost = false, WriteSlot** out = nullptr){
+                WriteSlot* got[2] = {nullptr, nullptr};
+                held.emplace_back(new ZstdPlace());
+                const bool r = held.back()->enter(c, mayHost, got);
+                if(out){ out[0] = got[0]; out[1] = got[1]; }
+                return r;
+            }
+            void refuse(bool worked){ ZstdPlace p; p.refused(c); p.leave(worked); }
+            void end(){ held.pop_back(); }
+        };
+        // O1 no offer without a refusal, and none taken while the GPU is as full as it was
+        {
+            Full f(3, true, 0);
+            const bool none = !f.hold(true) && f.c.hostOffers == 0 && f.c.zstdHeld == 4;
+            Full g(3);
+            const bool full = g.c.hostOffers == 1 && g.c.zstdFull == 3 && !g.hold(true) && g.c.hostOffers == 0;
+            check(none && full, "O1 a write goes to the host by an offer only: none without a refused write, none beside as many as when the GPU was full, "
+                  "and more than that ends the offers (there is room again)");
+        }
+        // O2 the write that would fill the GPU again takes the offer and the refused write's pair
+        {
+            Full f(3);
+            f.end();
+            WriteSlot* got[2];
+            const bool r = f.hold(true, got);
+            check(r && got[0] == f.pair[0] && got[1] == f.pair[1] && got[0]->busy && got[1]->busy && f.c.hostOffers == 0 && f.c.zstdHeld == 3 && f.c.zstdOnHost == 1,
+                  "O2 a write that would fill the GPU again takes the offer and the pair of the refused write, its first slot first, and counts as "
+                  "holding its memory and as the host's");
+            f.end();
+            check(f.c.zstdHeld == 2 && f.c.zstdOnHost == 0, "O2 and as neither once it has ended");
+        }
+        // (two writes refused memory at once, which then work)
+        auto refuseTwo = [](Full &f){
+            ZstdPlace a, b;
+            a.refused(f.c);
+            b.refused(f.c);
+            a.leave(true);
+            b.leave(true);
+        };
+        // O3 not two short of full where two writes were refused at once, and not when it may not (CPPTIFF_GPU_STRICT=1): the
+        // offers stand
+        {
+            Full f(4, true, 0);
+            refuseTwo(f);
+            f.c.hostOffers = 1;
+            f.end();
+            f.end();
+            const bool two = !f.hold(true) && f.c.hostOffers == 1;
+            f.end();
+            f.hold();
+            const bool may = !f.hold(false) && f.c.hostOffers == 1;
+            check(two && may, "O3 a write two short of a full GPU where two were refused at once, or one that may not go to the host, leaves the offer as it is");
+        }
+        // (a GPU full with 4, offers for all, three pairs with the host's buffers; with beside, two of the 4 end while two refused
+        // writes are compressed and the two after them, which may go to the host, are passed over. Then three times one of the 4
+        // ends and the next starts: H on the host, G on the GPU)
+        auto four = [](Full &f, const bool beside){
+            f.addPair(true);
+            f.addPair(true);
+            bool over = true;
+            {
+                ZstdPlace a, b;
+                if(beside){
+                    a.refused(f.c);
+                    b.refused(f.c);
+                    f.end();
+                    over = !f.hold(true) && f.c.passedOver;
+                    f.held.erase(f.held.begin());
+                    over = over && !f.hold(true);
+                }
+            }
+            f.end();
+            return over;
+        };
+        auto next = [](Full &f){
+            const bool r = f.hold(true);
+            f.held.erase(f.held.begin());
+            return r;
+        };
+        // O4 one at a time on the host: not while a refused write, or one that took an offer, is compressed there
+        {
+            Full f(4, true, 4);
+            four(f, false);
+            std::string got;
+            for(int i = 0; i < 3; i++) got += next(f) ? 'H' : 'G';
+            const bool none = f.c.hostOffers == 3 && f.c.zstdOnHost == 1 && f.c.zstdByOffer == 1 && !f.c.passedOver;
+            Full g(4, true, 2);
+            g.end();
+            ZstdPlace refused;
+            refused.refused(g.c);
+            const bool beside = !g.hold(true) && g.c.hostOffers == 2;
+            check(got == "HGG" && none && beside, "O4 no offer is taken while the host compresses another zstd write of the context, by an offer (" + got +
+                  ", and none is noted as passed over) or refused (" + std::to_string(beside) + ")");
+        }
+        // O13 a second write at once, one only, after one was passed over while the host compressed refused writes alone
+        {
+            Full f(4, true, 4);
+            const bool over = four(f, true);
+            std::string got;
+            for(int i = 0; i < 3; i++) got += next(f) ? 'H' : 'G';
+            const bool two = f.c.zstdOnHost == 2 && f.c.zstdByOffer == 2 && f.c.hostOffers == 2;
+            // (one of the two on the host ends, and the GPU is one short of full again beside the other)
+            f.held.erase(f.held.begin());
+            f.hold();
+            const bool once = f.c.zstdOnHost == 1 && !f.hold(true);
+            f.held.clear();
+            check(over && got == "HHG" && two && once && !f.c.zstdOnHost && !f.c.zstdByOffer && !f.c.mostRefused,
+                  "O13 a write passed over beside refused ones on the host lets one more take an offer beside another later, once (" + got + "), every count 0 at the end");
+        }
+        // O14 what was noted of a write passed over goes with the offers: with the last write that holds memory, once there is room
+        // again, and when a slot is set aside after a timeout
+        {
+            std::string got;
+            for(int how = 0; how < 3; how++){
+                Full f(4, true, 4);
+                const bool over = four(f, true);
+                if(how == 0){ f.held.clear(); for(int i = 0; i < 4; i++) f.hold(); }
+                else if(how == 1){ f.hold(); f.hold(); f.end(); }
+                else{
+                    WriteSlot &lost = *f.c.writeSlots[0];
+                    lost.busy = true;
+                    lost.stream = streamAnswering(600);
+                    setAside(&fake, f.c, lost, nullptr);
+                    lost.stream = streamAnswering(0);
+                    lostWorkPendingLocked(&fake, f.c);
+                    f.hold();
+                }
+                const bool gone = !f.c.hostOffers && !f.c.passedOver;
+                for(int i = 0; i < 3; i++) f.refuse(true);
+                f.end();
+                got += over && gone ? "" : "!";
+                for(int i = 0; i < 2; i++) got += next(f) ? 'H' : 'G';
+                got += how < 2 ? " " : "";
+            }
+            check(got == "HG HG HG", "O14 a write passed over is forgotten with the offers of its time (" + got + ")");
+        }
+        // O15 two short of full where writes were refused one at a time only, since the GPU was last free of them
+        {
+            auto two = [&](const bool both, const bool freeBetween){
+                Full f(4, true, both ? 0 : 2);
+                if(both){
+                    refuseTwo(f);
+                    f.refuse(true);
+                }
+                if(freeBetween){
+                    f.held.clear();
+                    for(int i = 0; i < 4; i++) f.hold();
+                    f.refuse(true);
+                }
+                f.end();
+                f.end();
+                return f.hold(true);
+            };
+            // (refused beside one that went to the host by an offer: still one refused at a time)
+            Full f(4, true, 2);
+            f.end();
+            const bool taken = f.hold(true);
+            f.refuse(true);
+            const bool one = two(false, false), both = two(true, false), later = two(true, true);
+            check(one && !both && later && taken && f.c.mostRefused == 1, "O15 an offer is taken two short of a full GPU where no two writes were refused at once (" + std::to_string(one) +
+                  std::to_string(both) + std::to_string(later) + "), one by an offer not counted (" + std::to_string(f.c.mostRefused) + ")");
+        }
+        // O5 only a write that worked leaves an offer: not one that failed, one whose thread was ended, nor one nvCOMP cannot start for
+        {
+            Full f(3, false);
+            const bool failed = f.c.hostOffers == 0 && f.c.zstdOnHost == 0;
+            try{ ZstdPlace p; p.refused(f.c); throw 1; } catch(int){}
+            const bool thrown = f.c.hostOffers == 0 && f.c.zstdOnHost == 0;
+            { ZstdPlace p; WriteSlot* got[2]; p.enter(f.c, true, got); p.leave(true); }
+            check(failed && thrown && f.c.hostOffers == 0 && f.c.zstdHeld == 3, "O5 a refused write that fails leaves no offer, nor does a write that was not refused; the counts are right after both");
+        }
+        // O9 one that held memory ended while the refused write was still compressed: the GPU was full with as many as then
+        {
+            Full f(3, true, 0);
+            ZstdPlace p;
+            p.refused(f.c);
+            f.end();
+            p.leave(true);
+            check(f.c.zstdFull == 3 && f.hold(true), "O9 the GPU counts as full with the writes that held memory as one was refused it, also where one of them ended before the refused one did");
+        }
+        // O6 the offers end with the writes that filled the GPU, and a refusal with nothing else there leaves none
+        {
+            Full f(2);
+            f.end();
+            const bool stands = f.c.hostOffers == 1;
+            f.end();
+            const bool gone = f.c.hostOffers == 0;
+            f.refuse(true);
+            const bool alone = f.c.hostOffers == 0;
+            Full g(3, true, 9);
+            check(stands && gone && alone && g.c.hostOffers == 4, "O6 the offers go with the last write that holds memory; a write refused beside none leaves none; 4 stand at most");
+        }
+        // O7 the pair: not one in use, set aside, dead, paired anew, without its host buffers or with GPU buffers in it
+        {
+            auto taken = [&](const std::function<void(Full&)> &change){
+                Full f(3);
+                f.end();
+                change(f);
+                WriteSlot* got[2];
+                const bool r = f.hold(true, got);
+                return r || f.c.hostOffers != 1 || f.c.zstdOnHost != 0 || got[0] || got[1];
+            };
+            std::string bad;
+            const std::pair<const char*, std::function<void(Full&)>> cases[] = {
+                {"first in use", [](Full &f){ f.pair[0]->busy = true; }}, {"second in use", [](Full &f){ f.pair[1]->busy = true; }},
+                {"first set aside", [](Full &f){ f.pair[0]->lost = true; }}, {"second set aside", [](Full &f){ f.pair[1]->lost = true; }},
+                {"first dead", [](Full &f){ f.pair[0]->dead = true; }}, {"second dead", [](Full &f){ f.pair[1]->dead = true; }},
+                {"paired anew", [](Full &f){ f.pair[1]->mate = f.c.writeSlots[0].get(); }}, {"now a second slot", [](Full &f){ f.pair[0]->second = true; }},
+                {"staging freed", [](Full &f){ f.pair[0]->hostBytes = 0; f.pair[0]->rawStaging = false; }}, {"compression buffers freed", [](Full &f){ f.pair[0]->encBytes = 0; }},
+                {"packed strips' staging", [](Full &f){ f.pair[0]->rawStaging = false; }},
+                {"GPU buffers in the first", [&](Full &f){ f.pair[0]->outBytes = mb; }}, {"GPU buffers in the second", [&](Full &f){ f.pair[1]->tempBytes = mb; }}};
+            for(const auto &x : cases) if(taken(x.second)) bad += std::string(bad.empty() ? "" : ", ") + x.first;
+            check(bad.empty() && !Full(1).pair[0]->busy, "O7 an offer is taken only with a pair that is free, whole and as the refused write left it, else it stands" + (bad.empty() ? "" : " (taken: " + bad + ")"));
+        }
+        // O8 after a timeout: a slot set aside ends the offers; a context marked "cannot tell" gives none out
+        {
+            Full f(3);
+            f.end();
+            WriteSlot &lost = *f.c.writeSlots[0];
+            lost.busy = true;
+            lost.stream = streamAnswering(600);
+            setAside(&fake, f.c, lost, nullptr);
+            const bool aside = f.c.hostOffers == 0 && !f.hold(true);
+            lost.stream = streamAnswering(0);
+            lostWorkPendingLocked(&fake, f.c);
+            Full g(3);
+            g.end();
+            g.c.cannotTell = true;
+            const bool mark = !g.hold(true) && g.c.hostOffers == 1;
+            g.c.cannotTell = false;
+            check(aside && mark && counted(f.c), "O8 a write's slot set aside after a timeout ends the offers, and a context marked \"cannot tell\" gives none out");
+        }
+        // O10 the contexts' own: an offer in one is not taken in another, whose writes are as many
+        {
+            Full f(3), g(3, true, 0);
+            g.c.zstdFull = 3;
+            f.end();
+            g.end();
+            const bool other = !g.hold(true);
+            check(other && f.c.hostOffers == 1 && f.hold(true), "O10 an offer is its context's own");
+        }
+        // O11 the pair did not hold the write: given back, it counts as the GPU's
+        {
+            Full f(3);
+            f.end();
+            WriteSlot* got[2];
+            const bool r = f.hold(true, got);
+            for(WriteSlot* x : got) if(x) giveWriteSlot(f.c, *x);
+            f.held.back()->onGpu();
+            check(r && f.c.zstdOnHost == 0 && f.c.zstdByOffer == 0 && f.c.zstdHeld == 3 && f.c.hostOffers == 0, "O11 a write whose offer's pair does not hold it goes on on the GPU, the offer gone");
+        }
+        // O12 many threads at once: no pair given to two writes, never three on the host by an offer, and every count 0 at the end
+        {
+            Full f(0, true, 0);
+            for(int i = 0; i < 3; i++) f.addPair(true);
+            Ctx &x = f.c;
+            std::atomic<int> byOffer{0}, thrice{0}, taken{0};
+            std::vector<std::thread> th;
+            for(int t = 0; t < 8; t++) th.emplace_back([&, t](){
+                for(int i = 0; i < 4000; i++){
+                    ZstdPlace p;
+                    if((i*7 + t) % 5 == 0){
+                        p.refused(x);
+                        if(i % 3) std::this_thread::yield();
+                        p.leave(i % 11 != 0);
+                        continue;
+                    }
+                    WriteSlot* got[2] = {nullptr, nullptr};
+                    if(p.enter(x, true, got)){
+                        taken++;
+                        if(byOffer.fetch_add(1) > 1) thrice++;
+                        std::this_thread::yield();
+                        for(WriteSlot* sl : got) giveWriteSlot(x, *sl);
+                        byOffer--;
+                    }
+                    else std::this_thread::yield();
+                    p.leave(true);
+                }
+            });
+            for(auto &q : th) q.join();
+            bool busy = false;
+            for(auto &sl : x.writeSlots) busy = busy || sl->busy;
+            check(!thrice && !busy && !x.zstdHeld && !x.zstdOnHost && !x.zstdByOffer && !x.mostRefused && !x.hostOffers && !x.passedOver && taken > 0,
+                  "O12 8 threads: never three writes on the host by an offer at once, every slot given back and every count 0 at the end (" + std::to_string(taken.load()) + " offers taken)");
+        }
+    }
     // The pinned staging a write lent memory finds in its slots (takeWriteSlot's stage0, stage1; WriteSlot::rawStaging).
     // Four pairs: 0 and 1, of a write the GPU compressed in its block (24 and 12 MiB of packed strips); 2 and 3, of a
     // write the host compressed in two parts of 16 MiB (20 and 20, marked); 4 and 5, of another the GPU compressed (15
@@ -462,6 +776,74 @@ int main(){
         check(!gb && big.hostBytes == 24*mb && big.rawStaging && !big.seatStaging, "staging that holds a part as it is is marked so, and no longer as a seated "
               "write's");
         check(!gl && n.seatStaging && made.size() == 3 && later.empty(), "a write that holds a block leaves the mark of a seated write's staging as it is");
+        // A1 the staging of a write's packed strips made ahead (stageAhead), for a part of 16 MiB: of the 12 MiB its block holds
+        // beside the five (15 MiB, a quarter more); of the part where the block holds more; none in a slot that has some,
+        // however little, nor for a write with no block or whose five are not in it; no mark is changed
+        made.clear();
+        WriteSlot s1, s2, s3, s4;
+        s3.host = (uint8_t*)(uintptr_t)0xD002; s3.hostBytes = mb;
+        s2.seatStaging = true;
+        const bool a1 = stageAhead(&t, s1, 12*mb, 16*mb, 1024, later, false), a2 = stageAhead(&t, s2, 40*mb, 16*mb, 1024, later, false);
+        const bool a3 = stageAhead(&t, s3, 12*mb, 16*mb, 1024, later, false), a4 = stageAhead(&t, s4, 0, 16*mb, 1024, later, false);
+        check(a1 && s1.hostBytes == 15*mb && a2 && s2.hostBytes == 20*mb + 20 && !a3 && s3.hostBytes == mb && !a4 && !s4.hostBytes && made.size() == 2 &&
+              later.empty() && !s1.rawStaging && !s1.seatStaging && s2.seatStaging && !s2.rawStaging,
+              "A1 the packed strips' staging is made ahead of what the block holds beside the five, the part's at most, only in a slot with none (" +
+              std::to_string(s1.hostBytes/mb) + ", " + std::to_string(s2.hostBytes/mb) + " MiB, " + std::to_string(made.size()) + " made)");
+        // A2 what the block holds beside the five (Lent::beside): all of the rest, also where the strips of the part before
+        // are still in it; none where the five are not at its start
+        Lent l, no;
+        l.set((void*)(uintptr_t)0x100000, 100*mb);
+        const uint64_t before = l.beside(1);
+        l.take(1, 60*mb);
+        const uint64_t alone = l.beside(1);
+        l.take(2, 10*mb);
+        const uint64_t both = l.beside(1), other = l.beside(2);
+        l.give(1);
+        check(!no.beside(1) && !no.beside(0) && !l.beside(0) && !before && alone == 40*mb && both == 40*mb && !other && !l.beside(1),
+              "A2 the block's room beside the five: the rest of it, whatever else is in use there, none without them (" + std::to_string(alone/mb) + ", " +
+              std::to_string(both/mb) + " MiB)");
+        // A3 staging the driver has no room for ahead: nothing is thrown, the slot is as it was, and the smaller staging the
+        // strips turn out to need is made as ever
+        auto* const works = t.cuMemHostAlloc;
+        t.cuMemHostAlloc = +[](void**, size_t, unsigned) -> CUresult { return 2; };
+        WriteSlot s5;
+        bool threw = false, ahead = true;
+        try{ ahead = stageAhead(&t, s5, 12*mb, 16*mb, 1024, later, false); } catch(const std::exception&){ threw = true; }
+        const bool asWas = !s5.host && !s5.hostBytes && !s5.rawStaging && !s5.seatStaging && later.empty();
+        t.cuMemHostAlloc = works;
+        const bool then = growWriteStaging(&t, s5, 4*mb, 16*mb, 0, later, false);
+        check(!threw && !ahead && asWas && then && s5.hostBytes == 5*mb,
+              "A3 staging that cannot be made ahead does not fail the write: it is made for what the strips need (" + std::to_string(s5.hostBytes/mb) + " MiB)");
+        // A4 a write whose GPU work is lost (a timeout) after its staging was made ahead: the staging stays in the slot set
+        // aside with it, taken by no other write and not freed while that work may run; once it has ended the next write has it
+        static std::vector<uintptr_t> freed4;
+        t.cuMemFreeHost = +[](void* p) -> CUresult { freed4.push_back((uintptr_t)p); return 0; };
+        t.cuStreamQuery = query;
+        Ctx c4;
+        c4.writeSlots.emplace_back(new WriteSlot());
+        WriteSlot &s6 = *c4.writeSlots.back();
+        s6.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY)
+        s6.busy = true;
+        std::vector<uint64_t> dev4, host4;
+        const bool made4 = stageAhead(&t, s6, 12*mb, 16*mb, 1024, host4, false);
+        const uintptr_t p6 = (uintptr_t)s6.host;
+        setAside(&t, c4, s6);
+        const bool held4 = lostWorkPendingLocked(&t, c4), roomThen = makeRoom(&t, c4, dev4, host4);
+        const bool kept4 = &takeWriteSlot(c4) != &s6 && (uintptr_t)s6.host == p6 && s6.hostBytes == 15*mb && freed4.empty();
+        for(auto &s : c4.writeSlots) s->busy = false;
+        s6.stream = streamAnswering(0);
+        const bool ended4 = !lostWorkPendingLocked(&t, c4), again4 = &takeWriteSlot(c4) == &s6 && (uintptr_t)s6.host == p6 && s6.hostBytes == 15*mb;
+        check(made4 && p6 && held4 && !roomThen && kept4 && ended4 && again4 && !stageAhead(&t, s6, 12*mb, 16*mb, 1024, host4, false) && host4.empty() && freed4.empty(),
+              "A4 staging made ahead of a write whose work is lost stays with its slot, no other write's until that work has ended, then the next one's");
+        // A5 staging made ahead is of what the part would pack to as the last one did: none while that is not known, 1 MiB for a
+        // part of 256 MiB of which a thousandth was left, 15 MiB for one of 16 MiB of which three quarters were, what the
+        // block holds beside the five where that is less
+        WriteSlot s7, s8, s9, s10;
+        const bool a7 = stageAhead(&t, s7, 300*mb, 256*mb, 0, later, false), a8 = stageAhead(&t, s8, 300*mb, 256*mb, 1, later, false);
+        const bool a9 = stageAhead(&t, s9, 300*mb, 16*mb, 768, later, false), a10 = stageAhead(&t, s10, 4*mb, 16*mb, 768, later, false);
+        check(!a7 && !s7.host && a8 && s8.hostBytes == mb && a9 && s9.hostBytes >= 15*mb && s9.hostBytes < 15*mb + 4096 && a10 && s10.hostBytes == 5*mb,
+              "A5 the staging made ahead is of what the part would pack to as the last one did, none where that is not known (" + std::to_string(s7.hostBytes/mb) + ", " +
+              std::to_string(s8.hostBytes/mb) + ", " + std::to_string(s9.hostBytes/mb) + ", " + std::to_string(s10.hostBytes/mb) + " MiB)");
     }
     // A write lent GPU memory that got no block keeps the GPU buffers it makes in its slots for the calls that overlap it
     // (WriteSlot::lentOwn): the next write like it takes those slots first (takeWriteSlot's pick 1: the most GPU buffers,
@@ -1187,6 +1569,97 @@ int main(){
         lostWorkPendingLocked(&t, elsewhere);
         c.laterDev.clear();
         check(c.lostCount.load() == 0 && elsewhere.lostCount.load() == 0, "(those slots back to use)");
+    }
+    // A call that ends alone, allocated nothing and frees what others left adds what it freed to the free memory kept, and
+    // does not ask the driver (freeOrKeep, givenBack), where the driver says the buffers' sizes: not where it does not, where
+    // no figure is kept, where the call allocated, nor where a slot is set aside
+    {
+        static std::string order;
+        static CUresult sizeResult = 0;
+        const uint64_t mb = (uint64_t)1 << 20, gb = (uint64_t)1 << 30;
+        Api t{};
+        t.cuStreamQuery = query;
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { order += 'd'; return 0; };
+        t.cuMemFreeHost = +[](void*) -> CUresult { order += 'h'; return 0; };
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { order += 'q'; *f = (size_t)9 << 30; *tot = (size_t)16 << 30; return 0; };
+        // (sizes by address: 0x5000 5000 bytes, 0x6000 3 MiB, others 4 MiB; each asked before any free)
+        t.cuMemGetAddressRange = +[](CUdeviceptr* at, size_t* n, CUdeviceptr p) -> CUresult {
+            order += 's';
+            *at = p;
+            *n = p == 0x5000 ? 5000 : p == 0x6000 ? (size_t)3 << 20 : (size_t)4 << 20;
+            return sizeResult;
+        };
+        auto endsAlone = [&](Ctx &c, std::vector<uint64_t> dev, std::vector<uint64_t> host, bool changed){
+            order.clear();
+            CallInFlight self;
+            self.enter(c);
+            freeOrKeep(&t, c, dev, host, false, 0, changed, false, &self);
+            return c.freeKnown.load();
+        };
+        Ctx c;
+        c.freeKnown = 2*gb;
+        const uint64_t a1 = endsAlone(c, {0x5000, 0x6000}, {}, false);
+        const std::string o1 = order;
+        check(a1 == 2*gb + 6*mb && o1 == "ssdd", "F1 a call that ends alone and only frees adds what it freed to the free memory kept, each buffer to 2 MiB, and asks nothing (" + o1 + ", " + std::to_string((a1 - 2*gb)/mb) + " MiB)");
+        // (what another call kept for later, and pinned memory)
+        c.freeKnown = 2*gb;
+        c.laterDev = {0x7000};
+        c.laterHost = {0x20000};
+        const uint64_t a2 = endsAlone(c, {}, {}, false);
+        check(a2 == 2*gb + 6*mb && order == "sdh", "F1 also where another call kept them for later, 2 MiB for a pinned buffer (" + order + ")");
+        c.freeKnown = 2*gb;
+        const uint64_t a3 = endsAlone(c, {0x5000}, {}, true);
+        const std::string o3 = order;
+        c.freeKnown = 0;
+        const uint64_t a4 = endsAlone(c, {0x5000}, {}, false);
+        const std::string o4 = order;
+        c.freeKnown = 2*gb;
+        sizeResult = 1;
+        const uint64_t a5 = endsAlone(c, {0x5000}, {}, false);
+        const std::string o5 = order;
+        sizeResult = 0;
+        t.cuMemGetAddressRange = nullptr;
+        c.freeKnown = 2*gb;
+        const uint64_t a6 = endsAlone(c, {0x5000}, {}, false);
+        check(a3 == 9*gb && o3 == "dq" && a4 == 9*gb && o4 == "sdq" && a5 == 9*gb && o5 == "sdq" && a6 == 9*gb && order == "dq",
+              "F2 it asks where the call allocated (and there not the buffers' sizes, which it has no use for), where no figure is kept, and where the driver does not say a size (" + o3 + ", " + o4 + ", " + o5 + ", " + order + ")");
+        // (another call's query sees the frees before they are added: counted twice, the figure is too high, and a
+        // reservation that it would hold and the device does not asks the driver and is refused)
+        static Ctx* asker = nullptr;
+        t.cuMemGetAddressRange = +[](CUdeviceptr* at, size_t* n, CUdeviceptr p) -> CUresult { *at = p; *n = (size_t)4 << 20; return 0; };
+        t.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult { order += 'a'; *p = 0x9000; return 0; };
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult {
+            order += 'd';
+            Api other{};
+            other.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)3 << 30; *tot = (size_t)16 << 30; return 0; };
+            askFreeMemory(&other, *asker);
+            return 0;
+        };
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { order += 'q'; *f = (size_t)3 << 30; *tot = (size_t)16 << 30; return 0; };
+        asker = &c;
+        c.freeKnown = 2*gb;
+        const uint64_t twice = endsAlone(c, {0x7000}, {}, false);
+        order.clear();
+        CUdeviceptr w4 = 0;
+        size_t have4 = 0;
+        const Want want4[1] = {{&w4, &have4, (size_t)(3*gb + 2*mb), (size_t)(3*gb + 2*mb)}};
+        bool exact4 = false, idle4 = false, refused4 = false;
+        FreeCount fc4;
+        std::vector<uint64_t> dev4, host4;
+        try{ reserveDevice(&t, c, want4, 1, false, exact4, fc4, dev4, host4, idle4); }
+        catch(const NoGpuMemory &){ refused4 = true; }
+        check(twice == 3*gb + 4*mb && refused4 && order == "q" && c.freeKnown.load() == 3*gb,
+              "F4 frees counted twice, as another call's query saw them first, leave the figure too high; a reservation asks the driver, is refused what the device lacks, and the figure is right again (" + order + ")");
+        t.cuMemFree = +[](CUdeviceptr) -> CUresult { order += 'd'; return 0; };
+        // (another call still under way: nothing freed, asked or added)
+        c.freeKnown = 2*gb;
+        {
+            CallInFlight other;
+            other.enter(c);
+            const uint64_t a7 = endsAlone(c, {0x5000}, {}, false);
+            check(a7 == 2*gb && order.empty() && c.laterDev.size() == 1, "F3 beside another call it frees and adds nothing (" + order + ")");
+        }
+        c.laterDev.clear();
     }
     // growDeviceLater and growPinnedLater say whether they allocated; growDeviceLater given failed keeps a failed
     // cuMemAlloc's error there, throwing nothing, and throws GpuFail without it; either way a failed allocation leaves the

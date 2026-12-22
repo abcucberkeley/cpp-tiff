@@ -8922,6 +8922,10 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
             return [k for k in real_kept if k is not None and not is_block(k) and not any(k is b for b in before)]
         b0 = list(kept)
         timed_out = []
+        # (zeros written once without the limit: where the write's slots hold no pinned memory for the packed strips, it is
+        # pinned between the start of the GPU's work and the wait for it, which the limit counts, and as much as the last
+        # data took could take longer to pin than this work takes the GPU)
+        cpptiff.write_tiff(os.path.join(tmp, "gw_before.tif"), cupy.zeros((8, 2048, 2048), dtype=cupy.uint16), 'zstd')
         # (the limit restored however the calls end)
         os.environ['CPPTIFF_GPU_TIMEOUT'] = '0.001'
         try:

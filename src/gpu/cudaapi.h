@@ -55,6 +55,8 @@ struct Api {
     CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);
     CUresult (*cuMemFree)(CUdeviceptr);
     CUresult (*cuMemGetInfo)(size_t*, size_t*);
+    // (optional, null in a driver without it: a buffer's start and size, which the driver's library knows by itself)
+    CUresult (*cuMemGetAddressRange)(CUdeviceptr*, size_t*, CUdeviceptr);
     CUresult (*cuMemHostAlloc)(void**, size_t, unsigned int);
     CUresult (*cuMemFreeHost)(void*);
     CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);

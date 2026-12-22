@@ -161,6 +161,12 @@ struct Ctx {
     std::atomic<int> lostCount{0};
     std::vector<std::unique_ptr<Slot>> slots;
     std::vector<std::unique_ptr<WriteSlot>> writeSlots;
+    // (what ZstdPlace counts, under m: the zstd writes that hold lent memory for nvCOMP's compressor now, one that took an
+    // offer among them, its block idle meanwhile; how many did when a write was last refused that memory, the GPU full;
+    // those the host compresses now, refused or by an offer, and those of them by an offer; the most refused ones there at
+    // once since the GPU was last free of such writes; the offers that stand; and whether a write was passed over)
+    int zstdHeld = 0, zstdFull = 0, zstdOnHost = 0, zstdByOffer = 0, mostRefused = 0, hostOffers = 0;
+    bool passedOver = false;
     // (buffers calls outgrew while a slot of this context was set aside or another call was under way in it, GPU and
     // pinned host memory: freed once neither is so, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
@@ -176,6 +182,9 @@ struct Ctx {
     // orders the queries and their stores (a leaf lock, held only around the query: never with m or the contexts'
     // lock); a call that only reads the figure takes no lock.
     std::atomic<uint64_t> freeKnown{0};
+    // What the last part of a zstd write that the GPU compressed here packed to, in 1024ths of its bytes and rounded up (0:
+    // none yet), as the next part is taken to: see stageAhead
+    std::atomic<uint64_t> packedShare{0};
     std::mutex memM;
     // nvCOMP's start in this context: its zstd and deflate decompressors and its zstd compressor (NvNotUsed: not used
     // here yet; NvStarted; NvCannotStart). At a context's first decompression or compression there the driver enlarges
@@ -410,10 +419,11 @@ void setAlignments(const Api* a, Ctx &c);
 // The free memory of c's GPU the library knows (Ctx::freeKnown): the figure a GPU read or write sizes its parts by.
 // A call asks the driver (askFreeMemory) only when it has no figure (a context's first call, after releaseBuffers or a
 // reset), when its parts do not fit the buffers it holds (asked before its first allocation, and its parts planned
-// again from the answer, as 1.9.1 planned every call), and as it ends when it allocated or freed GPU or pinned memory
-// (after its frees and its locks, so that the figure kept is the one the next call would have asked for); a call that
-// ends while a slot of its context is set aside forgets the figure instead (forgetFreeMemory). A call whose parts fit
-// asks nothing.
+// again from the answer, as 1.9.1 planned every call), and as it ends when it allocated GPU or pinned memory (after its
+// frees and its locks, so that the figure kept is the one the next call would have asked for); a call that only frees some
+// as it ends adds what that gave back to the figure, and asks only where there is none or the driver does not tell the
+// buffers' sizes. A call that ends while a slot of its context is set aside forgets the figure instead (forgetFreeMemory).
+// A call whose parts fit asks nothing.
 // freeMemoryKnown: the figure kept (0: none). askFreeMemory: asks the driver (c current), under c.memM, counts the
 // query (freeMemoryAsked) and keeps and returns the free memory; 0, keeping nothing, when the driver lacks the function
 // or the query fails (not known); 1, keeping nothing, when it reports none free.
@@ -534,6 +544,53 @@ inline bool writeSeatParts(const uint64_t partCap, const uint64_t partLimit){
 }
 void giveWriteSlot(Ctx &c, WriteSlot &s);
 
+// The place of a zstd write lent GPU memory (GpuTiffScratch, keep false) among those of its context, and the offers that
+// send one of them to the host while the GPU is full of them. A write refused memory for nvCOMP's compressor is compressed
+// on the host, and its pair of slots then has all such a write needs: pinned staging, tables, compression buffers. With no
+// lent memory the route goes with the slots, so that a later write that takes that pair by its place goes to the host too,
+// although the GPU has room for it again: a GPU full of writes then runs one fewer, and each of the others ends sooner. A
+// lent write's route goes with its block, so that the pair lay unused: 8 threads that wrote 3 stacks of 32 MiB each with
+// 3600 MiB of a TITAN V free took 1.07 to 1.10 times as long as with no lent memory. So a write refused memory leaves an
+// offer as it ends, and one later write that holds a block takes it, and that pair, instead of filling the GPU again. Such a write
+// allocates nothing, on the GPU or pinned. Its block lies idle until it ends: a write that starts meanwhile and is refused
+// a block for want of room is compressed on the host, as it would be with that block in use.
+// An offer is left only by a write that was refused memory and then worked, while others hold memory; 4 stand at most. It
+// is taken by a write that would fill the GPU again (one fewer holds memory than when it was full) while the host
+// compresses no other of them (each takes a team of threads). That alone sends fewer to the host than the slots' order
+// does with no lent memory, by two cases, so that an offer is also taken
+//   - beside one other write on the host, once, after a write that would have filled the GPU was passed over because the
+//     host compressed refused writes, and none by an offer (passedOver): by its slots that write had gone to the host;
+//   - by a write that leaves the GPU one short of full, where no two writes were refused at once (mostRefused): only one
+//     pair has the host's buffers then, and with no lent memory the write that takes it goes to the host however many
+//     others are on the GPU.
+// So the host compresses two of them at most, beside those refused. The pair must be free, whole and without GPU buffers,
+// and the context not marked "cannot tell". All offers go, and what was noted of a write passed over, once none holds
+// memory any more or more do than when the GPU was full (there is room again), and when a slot of a write is set aside.
+// Counts and offers are the context's own, so that they end with one found reset; a child made by fork() makes no GPU call
+// and so takes none.
+class ZstdPlace {
+public:
+    // A write that holds a block and that nvCOMP is to compress: counted, or, where it may go to the host (mayHost) and an
+    // offer stands for it, given the offer's pair (true: pair's two slots taken, the first the one with the host buffers)
+    bool enter(Ctx &c, bool mayHost, WriteSlot** pair);
+    // The pair did not hold what the write needs (the caller has given it back): counted as compressed by nvCOMP after all
+    void onGpu();
+    // The write was refused memory, and the host compresses it
+    void refused(Ctx &c);
+    // The write has ended, its slots given back, or nvCOMP does not compress it after all; worked: it wrote its file (one
+    // refused memory then leaves an offer)
+    void leave(bool worked = false);
+    ZstdPlace() = default;
+    ~ZstdPlace(){ leave(); }
+    ZstdPlace(const ZstdPlace&) = delete;
+    ZstdPlace& operator=(const ZstdPlace&) = delete;
+private:
+    void out(bool worked);   // (under the context's lock)
+    Ctx* ctx = nullptr;
+    bool held = false, host = false, wasRefused = false;
+    int heldThen = 0;        // (how many held memory as it was refused)
+};
+
 // Sets a slot aside whose GPU work, on its stream (a write slot's also on alsoOn, the other slot's stream, whose work
 // uses its buffers), may still run, and gives it back, both under c.m: no call takes it, and every GPU read and write
 // in c fails at once until that work has ended (see context), however long it runs; calls in other contexts go on. A
@@ -604,6 +661,17 @@ bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need,
 // compressed in buffers it made in its slots: the slot is marked as such a write's (WriteSlot::seatStaging); 0, the
 // packed strips of any other write: no mark is changed. The staging is made for need in every case.
 bool growWriteStaging(const Api* a, WriteSlot &sl, uint64_t need, uint64_t raw, int as, std::vector<uint64_t> &later, bool marked);
+
+// The staging of the packed strips of a write that holds a block, made once a part's compression is queued, for a slot that
+// has none yet (as after gpuReleaseTiffBuffers); true when it was made. Made only once the compressed sizes were known, the
+// staging of writes that started together was made one after another, as the driver makes one buffer at a time, with the GPU
+// idle: 38 to 65 ms of a first burst of 24 writes of 32 MiB by 8 threads that took 490 to 650 ms on a TITAN V. beside: what the
+// block holds beside the compressor's five buffers (Lent::beside), which is what the packed strips of a write like it took;
+// never more than a part of raw bytes packs to at share 1024ths (Ctx::packedShare), and none while that is not known (0): of
+// the whole part, it took 120 ms to make for 256 MiB that packed to next to nothing and took 19 ms in all to write. Where
+// that is too little, or the driver has no room for it (nothing is thrown then), growWriteStaging makes it once the sizes
+// are known.
+bool stageAhead(const Api* a, WriteSlot &sl, uint64_t beside, uint64_t raw, uint64_t share, std::vector<uint64_t> &later, bool marked);
 
 // Thrown where a part of a read or a write cannot have its GPU buffers: need more bytes of GPU memory, with freeB free
 // (0: not asked). The call then makes room and works in smaller parts (see reserveDevice, makeRoom, RoomTurn and the
@@ -847,6 +915,8 @@ struct Lent {
     // The call turned to another route (a read to the CPU for want of nvCOMP's start): needed counts from the places in
     // flight now on, and no longer what the parts of the route it left wanted
     void restart(){ needed = wantBytes[0] + wantBytes[1] ? wantBytes[0] + wantBytes[1] + 8192 : 0; }
+    // What the block holds beside owner's place at its start, whoever uses it now (0 when owner has none there)
+    uint64_t beside(const uint64_t owner) const { return owner && ownerLo == owner ? hi - endLo : 0; }
     void note(){ used = std::max<uint64_t>(used, (ownerLo ? endLo - lo : 0) + (ownerHi ? hi - startHi : 0)); }
 };
 
@@ -913,7 +983,8 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
 // parts grew stay, as 1.8.2 kept every one. keepUpTo (soloPinnedKeep's): the buffers up to this many bytes, and never
 // more than keptPinnedCap(), stay too. Then, after both locks are let go: when the call allocated (changed) or this
 // freed anything, the free memory is asked again and kept (askFreeMemory), or forgotten while a slot of c is set
-// aside (its work may still run); a context found reset asks nothing. Calls that wait for the others' end for want
+// aside (its work may still run); where the call allocated nothing, what the frees gave back is added to the figure kept,
+// the driver not asked, if it says the buffers' sizes; a context found reset asks nothing. Calls that wait for the others' end for want
 // of GPU memory (RoomTurn) do not count as under way here. idle (a call that failed for want of GPU memory): when the
 // frees are made now, the GPU buffers of c's idle slots, reads' and writes', are freed with them.
 // ending: the call's own entry in the counts, for the frees at its end. The frees are made when no other call is under

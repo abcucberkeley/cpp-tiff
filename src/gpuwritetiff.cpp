@@ -269,13 +269,17 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
     mine.from = 2;
     uint64_t planFive = 0, planPacked = 0, packedSeen = 0, ownMade = 0;
     bool plannedGpu = false;
+    // (its place among the zstd writes lent memory, and whether it went to the host by an offer: see ZstdPlace)
+    ZstdPlace place;
+    bool byOffer = false;
     // (what the write needed: a write that planned zstd on the GPU the five and its packed strips, as it packed them when
     // it packed on the GPU and cut no part, else the planned estimate (also after a switch to the host's compressor: the
     // GPU route's need, so that the next call is lent enough); else what its places needed (a write the route check sent
-    // to the host before it planned the GPU route: the host route's, see gpureadtiff.h); a tiled write none)
+    // to the host before it planned the GPU route: the host route's, see gpureadtiff.h); a tiled write none, nor one that
+    // went to the host by an offer, whose block was of the right size as far as it knows)
     auto report = [&](){
         if(!scratch) return;
-        uint64_t n = lent.needed;
+        uint64_t n = byOffer ? 0 : lent.needed;
         if(plannedGpu) n = std::max(n, planFive + (packedSeen && !partCap ? al4k(packedSeen + 16) : planPacked) + 8192);
         scratch->needed = n;
         scratch->used = lent.used;
@@ -633,8 +637,48 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // (and whether the GPU compresses it where the device has room for buffers of its own: it then takes the pair
         // in which a write like it last made them first, see takeWriteSlot's seats)
         const bool seats = noBlock && how == OnGpu;
-        slots[0] = &takeWriteSlot(c, pick, nullptr, stage[0], stage[1], seats);
-        slots[1] = &takeWriteSlot(c, pick, slots[0], stage[0], stage[1], seats);
+        // (a zstd write that holds a block may be sent to the host by an offer, in the pair of slots that comes with it: its
+        // strips' rows are the host's then, and its parts no bigger than the pair's staging and compression buffers hold,
+        // so that it allocates nothing. One whose tables or gathered strips have no room there, which nothing but slots of
+        // very different writes brings about, stays on the GPU, planned as it was)
+        if(how == OnGpu && pick < 0 && place.enter(c, !strict && !noCpu, slots)){
+            const uint64_t gpuRows = g.rows;
+            how = OnHost;
+            g.rows = rowsCpu;
+            derive();
+            partCap = std::min<uint64_t>(slots[0]->hostBytes, slots[0]->encBytes/encBound*maxStrip);
+            if(slots[1]->hostBytes) partCap = std::min({partCap, (uint64_t)slots[1]->hostBytes, slots[1]->encBytes/encBound*maxStrip});
+            if(partCap >= maxStrip){
+                plan(freeMem);
+                uint64_t most = 0;
+                size_t tables[2] = {0, 0};
+                byOffer = true;
+                for(size_t pi = 0; pi < parts.size(); pi++){
+                    const Part &p = parts[pi];
+                    const WriteSlot &sl = *slots[pi % 2];
+                    const Tables t(p.end - p.begin, flipXY);
+                    most = std::max(most, p.bytes);
+                    tables[pi % 2] = std::max<size_t>(tables[pi % 2], 8*t.words + 8);
+                    byOffer = byOffer && p.bytes <= sl.hostBytes && (p.end - p.begin)*encBound <= sl.encBytes &&
+                              8*t.hostWords + 8 <= sl.tabBytes && t.resultBytes() + 8 <= sl.resBytes;
+                }
+                const size_t n[3] = {gathers ? (size_t)(most + 16) : 0, tables[0], tables[1]};
+                byOffer = byOffer && lentBytes(n, 3) + 8192 <= lent.room();
+            }
+            if(!byOffer){
+                for(WriteSlot* &sl : slots){ giveWriteSlot(c, *sl); sl = nullptr; }
+                place.onGpu();
+                how = OnGpu;
+                g.rows = gpuRows;
+                partCap = 0;
+                derive();
+                plan(freeMem);
+            }
+        }
+        if(!byOffer){
+            slots[0] = &takeWriteSlot(c, pick, nullptr, stage[0], stage[1], seats);
+            slots[1] = &takeWriteSlot(c, pick, slots[0], stage[0], stage[1], seats);
+        }
         // (whether a write with no block may make its GPU buffers in its slots, for the writes that overlap it
         // (WriteSlot::lentOwn): where the slots hold none, or only buffers left so, and not in a context marked "cannot
         // tell", where what a slot holds is kept for good)
@@ -689,6 +733,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             if(strict) throw GpuFail("CPPTIFF_GPU_STRICT is set, and the zstd strips would be compressed on the host: nvCOMP is not available ("+why+")");
             if(noCpu) throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: nvCOMP is not available ("+why+")");
             noteNoNvcomp(why, "GPU writes on that GPU compress zstd strips");
+            // (not for want of memory: no longer counted, and it leaves no offer)
+            place.leave();
             how = OnHost;
             g.rows = rowsCpu;
             derive();
@@ -801,7 +847,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         };
         // A zstd write whose smallest part has no room for nvCOMP's compressor goes to the host's, as one for want of
         // nvCOMP does: nothing of it is queued and its writer has not started
-        auto toHost = [&](uint64_t need, uint64_t freeB){
+        // (full: it is short of memory for its buffers, not for nvCOMP's start alone; one lent memory, or asked to do with none,
+        // leaves an offer then, see ZstdPlace)
+        auto toHost = [&](uint64_t need, uint64_t freeB, bool full){
             if(noCpu) throw Fail("CPPTIFF_GPU_TEST_NO_CPU is set, and the zstd strips would be compressed on the host: too little GPU memory "
                                  "for nvCOMP's compressor");
             // (said once the host route's own buffers are made: see below)
@@ -809,6 +857,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             hostFree = freeB;
             hostForMemory = true;
             how = OnHost;
+            if(full && scratch && !scratch->keep) place.refused(c);
+            else place.leave();
             g.rows = rowsCpu;
             derive();
             // (the GPU route's buffers are of no use to it: let go when they can be freed now)
@@ -834,7 +884,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             }
             nvShortFor(c, 1.0, startNeed, f);
             if(scratch) scratch->startShort = true;
-            toHost(startNeed, f);
+            toHost(startNeed, f, false);
         }
         // (whether the parts fit the buffers the slots hold, the shared ones and each part's own: the conditions of the
         // allocations below and of queueA's; queueB's, which the compressed sizes decide, are not foreseen. If they do
@@ -1053,7 +1103,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 if(how == OnGpu && !strict){
                     // (nvCOMP 5, whose start is its first compression: the start alone short here)
                     if(startOnly && scratch) scratch->startShort = true;
-                    toHost(need, freeB);
+                    toHost(need, freeB, !startOnly);
                     triedAgain = false;
                     continue;
                 }
@@ -1221,6 +1271,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+            // (its packed strips' staging, while the GPU compresses: see stageAhead)
+            if(how == OnGpu) memChanged |= stageAhead(a, sl, lent.beside(1), p.bytes, c.packedShare.load(), laterHost, c.cannotTell.load());
             // (for tests: a failure once part pi's GPU work is queued, CPPTIFF_GPU_TEST_FAIL=writepart:pi)
             testFailure("writepart", pi);
         };
@@ -1263,6 +1315,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                                std::to_string((p.begin + k)/g.perSlice)+" ("+why+")");
             }
             const uint64_t total = res[t.total - t.hostWords];
+            c.packedShare.store(total*1024/std::max<uint64_t>(1, p.bytes) + 1);
             // (packed on the GPU into one buffer and copied back at once; where no GPU memory is left for that buffer, as
             // when other memory on the GPU was taken since the free memory the parts were sized by was asked, each strip
             // is copied back from nvCOMP's output to the same place instead, the shared buffers in use until the last copy.
@@ -1497,11 +1550,14 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             pinnedBytes += sl->hostBytes + sl->tabBytes + sl->resBytes;
         }
         finish(false);
+        // (its slots given back first: an offer is of a pair that is free)
+        place.leave(true);
     }
     CPPTIFF_RETHROW_FORCED_UNWIND
     catch(...){
         failed = true;
         finish(true);
+        place.leave();
         // (the exception: every one thrown is a std::exception, but should another be, its error still says first that
         // GPU work may still read the data, below, rather than the exception leaving the call without that)
         const std::exception* e = nullptr;
@@ -1549,7 +1605,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                      totalBytes/1e6, how == OnGpu ? "zstd on the GPU" : how == OnHost ? (comp+" on the host").c_str() : "uncompressed",
                      nParts, total, tGpu, tWriter, tEncode, gpuBytes/1e6, pinnedBytes/1e6, (unsigned long long)partLimit,
                      (unsigned long long)freeUsed, freeHow, (unsigned long long)freeMemoryAsked(),
-                     hostForMemory ? " | short of GPU memory: zstd strips compressed on the host"
+                     byOffer ? " | on the host by choice: the GPU is full of other writes"
+                     : hostForMemory ? " | short of GPU memory: zstd strips compressed on the host"
                      : tight ? " | short of GPU memory: idle buffers freed, in smaller parts where needed"
                      : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
                      tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "",
