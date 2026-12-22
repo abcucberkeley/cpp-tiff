@@ -363,9 +363,13 @@ std::string kernelsTakenText(const std::string &what);
 // by the load of a module of our own (startPtx in gpucommon.cpp): a load that finds no room changes nothing for good, where
 // nvCOMP keeps a start that found none for the rest of the process. StartRefused: the driver refused it that memory twice
 // although it reported enough free (freeB: after that). NoKernelMemory is thrown where the kernels' memory is gone. With
-// startAtEase more free, nothing can take the start's room in the 20 ms it takes but something that takes that much too:
-// the module is not loaded then, as its load makes a process's first zstd read 2 to 6 ms longer, and on an RTX 6000 Ada
-// every read after it took 1.03 times as long (not on a V100; the same with the module unloaded again)
+// startAtEase more free, the module is not loaded, as its load makes a process's first zstd read 2 to 6 ms longer (1 to 40 ms
+// where CUDA's compile cache is in a home folder on network storage). On an RTX 6000 Ada, warm zstd reads of 32 MiB after it
+// also took 1.03 to 1.04 times as long one at a time, the same with the module unloaded again, but 1.01 times eight at once,
+// and zstd writes 1.00 times; on a TITAN V such reads took 1.003 times as long (LZW and other sizes: not measured). The
+// start's room is then safe unless other code takes that much between this look and the end of the start, which waits for
+// the GPU work under way in the context (20 ms with none; 5.7 s behind a kernel of 6 s on an A100). Where other code does,
+// the start fails and the codec stays on the CPU for the rest of the process, as in 1.9.1 at any amount of free memory
 constexpr uint64_t startAtEase = (uint64_t)1 << 30;
 enum : int { StartReady = 0, StartShort = 1, StartRefused = 2 };
 int startRoom(const Api* a, Ctx &c, CUstream s, bool zstdDecompressor, uint64_t &freeB);

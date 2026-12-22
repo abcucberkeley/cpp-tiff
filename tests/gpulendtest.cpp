@@ -1526,7 +1526,8 @@ int main(int argc, char** argv){
             setenv("CPPTIFF_GPU_STRICT", "1", 1);
             const std::string loud = did(z8, o, size8, 8, &s9);
             unsetenv("CPPTIFF_GPU_STRICT");
-            check(has(loud, "would be decoded on the host"), "X9b the same within that second with CPPTIFF_GPU_STRICT=1: " + loud);
+            // (the whole error, which loud cuts short: it names the file first, whose path may be long)
+            check(has(err, "would be decoded on the host"), "X9b the same within that second with CPPTIFF_GPU_STRICT=1: " + (err.empty() ? loud : err));
             did(z8, o, size8, 8, &s9);
             const uint8_t r = gpuReadTiff({GpuTiffRead{pS[0], {0, 1}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &s9);
             line = lastLine();
@@ -2622,9 +2623,10 @@ int main(int argc, char** argv){
             setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
             char said[96];
             std::snprintf(said, sizeof said, "%.2f s, then %llu allocation control calls", took, (unsigned long long)rose);
-            check(!n23 && r23 && has(e23, "its work may still read the data") && runs && took < 2 && !r24 && rose == 0 && readsBack(pW, false),
+            // (the limit's error, not a CUDA error's, which ends with the same words; and once the limit, not twice)
+            check(!n23 && r23 && has(e23, "within CPPTIFF_GPU_TIMEOUT (0.5 s); its work may still read the data") && runs && took >= 0.5 && took < 1 && !r24 && rose == 0 && readsBack(pW, false),
                   std::string("L23 a write whose work the GPU cannot start within its limit fails at the limit, its staging pinned meanwhile: ") + said +
-                  (r23 ? "" : "; IT DID NOT FAIL") + (runs ? "" : "; the kernel had ended") + (r24 ? "; THE NEXT WRITE FAILED: " + err : ""));
+                  (!r23 ? "; IT DID NOT FAIL" : has(e23, "within CPPTIFF_GPU_TIMEOUT (0.5 s)") ? "" : "; ANOTHER ERROR: " + e23) + (runs ? "" : "; the kernel had ended") + (r24 ? "; THE NEXT WRITE FAILED: " + err : ""));
         }
         else note("L23 skipped: zstd strips are not compressed on the GPU here");
         (void)mod;

@@ -181,6 +181,7 @@ except cpptiff.GpuError as e:
 - **While a GPU is stuck** do not free memory on it, and do not call `torch.cuda.empty_cache()` at all: both wait for that work.
 - **A failed write** can leave a file with only the slices finished before the error, which opens normally. Write it again. A write that fails with "Not enough GPU memory" has not touched the file.
 - **Errors about the file or the arguments** are ordinary exceptions, not GpuError. Damaged data that makes nvCOMP hang or fail with a CUDA error does raise GpuError.
+- **A damaged deflate file can make the GPU unusable for the whole process,** PyTorch and CuPy included, as seen on a B200: only a new process helps, and `CPPTIFF_NVCOMP=0` avoids it (see [Damaged files](docs/gpu-memory.md#damaged-files)).
 
 #### GPU memory
 GPU reads and writes need working memory on the GPU beside your arrays. The library keeps these buffers for the next call, along with some pinned host memory (memory the GPU can copy from directly). On a TITAN V with nvCOMP 6.0 it kept 1.5 GiB after reading a 256 MiB zstd stack and 1.2 GiB after writing it; after big zstd writes it can be several GB. PyTorch and CuPy cannot use that memory.

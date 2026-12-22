@@ -148,7 +148,7 @@ Some special cases:
 - **Other kernels** of the process may already have made the room that a start takes. cpp-tiff cannot tell, so a first zstd read may use the CPU where nvCOMP could have started.
 - **Waiting.** A first use waits, inside nvCOMP, for the GPU work already under way in its context. `CPPTIFF_GPU_TIMEOUT` does not count this: it took 5.7 s behind a kernel of 6 s on an A100. The driver holds up all GPU memory allocations in that context meanwhile, your own too.
 - **Other calls** of the library take no GPU memory on that GPU while a start is made. They wait up to `CPPTIFF_GPU_TIMEOUT`, by default 30 s, and then go on.
-- **A start that fails all the same** leaves that codec to the CPU on that GPU for the rest of the process. With `CPPTIFF_GPU_STRICT=1` the calls fail, the first with "GPU: nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and nvCOMP does not let it start there again in this process: ...".
+- **A start that fails all the same** leaves that codec to the CPU on that GPU for the rest of the process. This can happen even where memory was plentiful when the call looked, if the program or another process fills the GPU while the start waits for running GPU work. With `CPPTIFF_GPU_STRICT=1` the calls fail, the first with "GPU: nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and nvCOMP does not let it start there again in this process: ...".
 - **nvCOMP 5** starts its compressor after a write has begun. If that fails, the zstd writes compressing for the first time on that GPU at that moment fail once. Such a file holds the slices finished before the error, each right. Write it again.
 - **A context your own code made** with cuCtxCreate: nvCOMP's start there also makes the GPU's primary context if there is none, 308 MiB more on a TITAN V and 422 MiB on an A100. cpp-tiff does not count this. With less free, zstd or deflate reads there use the CPU until the process ends.
 
@@ -343,6 +343,7 @@ A call's GPU work runs on the library's own streams. On your stream it queues on
 
 - **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop.
 - **deflate:** each strip's Adler-32 checksum is checked on the GPU, since nvCOMP checks none.
+- **Damaged deflate data on GPUs where nvCOMP uses a hardware decoder for deflate:** a damaged file can make the CUDA context unusable, for PyTorch and CuPy too. Only a new process helps. This was seen on a B200 with driver 595.91 and nvCOMP 5.3, 6.0 and 6.1, where CUDA reported "unspecified launch failure", and not on an A100 with driver 580. For deflate files that may be damaged, set `CPPTIFF_NVCOMP=0` before the process's first GPU call: zstd and deflate strips are then decompressed on the CPU, which reports the damage.
 - **Sizes and offsets** past the end of the file send the read to the CPU reader, which reports them. A stored size bigger than any encoder makes of a strip sends the strip to the CPU's decoder.
 
 ## Messages on stderr

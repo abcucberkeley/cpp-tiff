@@ -1192,6 +1192,115 @@ print('RESULT', r1, r2, bool(np.array_equal(t2.cpu().numpy(), want)), bool(np.ar
     return good
 
 
+def test_gpu_cold_reads(tmp, have_torch):
+    """8 and 16 first reads into GPU memory at once, each of a file of its own: every pixel right and every call over within
+    60 s, 4 rounds each. A process of its own for each count, so that the first round is its first use of the GPU; before
+    each later round the library's buffers and the caches of PyTorch and CuPy are freed. Files of 96 and 8 MiB, zstd, LZW and
+    uncompressed, into new CuPy arrays, CuPy arrays and PyTorch tensors, with CPPTIFF_GPU_LEND unset and 1. Needs 6 GiB of
+    free GPU memory (skipped otherwise)."""
+    import json
+    import shutil
+    import subprocess
+    code = r"""
+import json, os, sys, threading, time
+import numpy as np, cupy, cpptiff
+if sys.argv[3] == '1':
+    import torch
+else:
+    torch = None
+tmp, n = sys.argv[1], int(sys.argv[2])
+def say(**r):
+    print(json.dumps(r), flush=True)
+    os._exit(0)
+free = cupy.cuda.runtime.memGetInfo()[0]
+if free < 6 << 30:
+    say(skip=f'{free >> 20} MiB of GPU memory free, 6144 needed')
+files = [os.path.join(tmp, f'cold_{i}.tif') for i in range(n)]
+want = [np.load(f[:-4] + '.npy') for f in files]
+bad, slowest, calls = [], 0.0, 0
+for rnd in range(4):
+    if rnd:
+        cpptiff.gpu_release_buffers()
+        cupy.get_default_memory_pool().free_all_blocks()
+        if torch is not None:
+            torch.cuda.empty_cache()
+    # (which kind of memory a file goes into changes from round to round; filled with a value no file holds)
+    outs = []
+    for i, w in enumerate(want):
+        kind = (i // 2 + rnd) % 3
+        if kind == 0 or (kind == 2 and torch is None):
+            outs.append(None)
+        elif kind == 1:
+            outs.append(cupy.full(w.shape, -1, dtype=cupy.int16))
+        else:
+            outs.append(torch.full(w.shape, -1, dtype=torch.int16, device='cuda'))
+    got, took, go = [None] * n, [None] * n, threading.Barrier(n + 1)
+    def read(i, outs=outs, got=got, took=took, go=go):
+        go.wait()
+        t = time.monotonic()
+        try:
+            if outs[i] is None:
+                got[i] = cpptiff.read_tiff(files[i], gpu=True, num_threads=2)
+            else:
+                cpptiff.read_tiff(files[i], out=outs[i], num_threads=2)
+                got[i] = outs[i]
+        except BaseException as e:
+            got[i] = f'{type(e).__name__}: {e}'[:200]
+        took[i] = time.monotonic() - t
+    threads = [threading.Thread(target=read, args=(i,), daemon=True) for i in range(n)]
+    for t in threads:
+        t.start()
+    go.wait()
+    end = time.monotonic() + 60
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    if any(t.is_alive() for t in threads):
+        say(calls=calls, slowest=60, bad=bad + [f'round {rnd}: calls of files {[i for i, t in enumerate(threads) if t.is_alive()]} not over after 60 s'])
+    slowest, calls = max(slowest, max(took)), calls + n
+    for i, g in enumerate(got):
+        if isinstance(g, str):
+            bad.append(f'round {rnd}, file {i}: {g}')
+            continue
+        g = cupy.asnumpy(g) if isinstance(g, cupy.ndarray) else g.cpu().numpy()
+        if g.dtype != want[i].dtype or not np.array_equal(g, want[i]):
+            wrong = int((g != want[i]).sum()) if g.shape == want[i].shape else 'all'
+            bad.append(f'round {rnd}, file {i}: {wrong} pixels wrong, {g.dtype} {g.shape}')
+    del got, outs, threads, read, g
+say(calls=calls, slowest=round(slowest, 2), bad=bad)
+"""
+    label = "8 and 16 first GPU reads at once of different files"
+    folder = os.path.join(tmp, "cold_reads")
+    os.makedirs(folder)
+    before, said = len(_failures), []
+    try:
+        for i in range(16):
+            shape = (48 if i % 2 == 0 else 4, 1024, 1024)
+            x = ((np.arange(np.prod(shape), dtype=np.int64) // (3 + i) + 1009 * i) % 2999).astype(np.int16).reshape(shape)
+            np.save(os.path.join(folder, f"cold_{i}.npy"), x)
+            cpptiff.write_tiff(os.path.join(folder, f"cold_{i}.tif"), x, ("zstd", "lzw", "none")[i // 2 % 3])
+        for value in (None, '1'):
+            for n in (8, 16):
+                env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT')}
+                if value is not None:
+                    env['CPPTIFF_GPU_LEND'] = value
+                name, child = f"CPPTIFF_GPU_LEND {value or 'unset'}, {n} reads", None
+                try:
+                    child = subprocess.run([sys.executable, '-c', code, folder, str(n), '1' if have_torch else '0'], env=env,
+                                           capture_output=True, text=True, timeout=400)
+                    r = json.loads(child.stdout.strip().splitlines()[-1])
+                except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+                    check(False, f"{label}, {name}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+                    continue
+                if 'skip' in r:
+                    print(f"{label}  skipped: {r['skip']}")
+                    return
+                said.append(f"{name}: slowest call {r['slowest']} s")
+                check(not r['bad'] and r['calls'] == 4 * n, f"{label}, {name}: {len(r['bad'])} calls wrong, {r['calls']} of {4 * n} over: {r['bad'][:4]}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({'; '.join(said)})")
+
+
 def test_gpu_memory(tmp, have_torch):
     """GPU reads and writes with too little free GPU memory, in a process of its own that fills the GPU with raw CUDA
     allocations (CuPy's runtime, no pool), on a 256 MiB stack in zstd: reads with 0.99 to 0.05 of what one takes at ease,
@@ -1269,6 +1378,14 @@ cpptiff.read_tiff(src, [0, 4], out=small)
 cpptiff.write_tiff(os.path.join(tmp, 'gpu_mem_w0.tif'), small, 'zstd')
 out.fill(0xabab)
 cupy.asnumpy(small)
+# (four reads at once, as below: the driver keeps memory for each further call at work at the same time, once: 6 MiB for
+# these on a B200, and none in three more rounds of the calls below)
+ts = [threading.Thread(target=cpptiff.read_tiff, args=(src,), kwargs={'out': cupy.empty(SHAPE, dtype=np.uint16)}) for _ in range(4)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+del ts, t
 reset()
 f_start = free()
 nvcomp = cpptiff.gpu_nvcomp_version()[0] is not None
@@ -1606,9 +1723,12 @@ if part == 'first':
     print(json.dumps(res))
     sys.exit(0)
 
-# A: after reads of 128 MiB, the caller asks for all that was free before them, but 64 MiB
+# A: after reads of 128 MiB, the caller asks for all that was free before them, but 64 MiB (a read first: what the first
+# one takes for good, the kernels and nvCOMP's start, is not the calls' buffers: 76 MiB on a B200)
 for lib in ('torch', 'cupy'):
     out = tout(SHAPE) if lib == 'torch' else cupy.empty(SHAPE, dtype=np.uint16)
+    cpptiff.read_tiff(p, out=out)
+    reset()
     f0 = free()
     for _ in range(2):
         cpptiff.read_tiff(p, out=out)
@@ -6268,6 +6388,74 @@ for exc in (KeyboardInterrupt, TimeoutError, ValueError):
         except BaseException as e:
             got.append(type(e).__name__)
     r7o[exc.__name__] = [got, len(set7o), len(looks7o)]
+# 7x. sixteen first calls at once make one search and go on once the path is set; where it raises, one more is made and no
+# more. (The lock's limit is noted here and made 20 s, so that a slow machine changes nothing.) The lock held by somebody else,
+# as an interrupt can leave it, or in a child forked while a thread held it: each call searches after the wrapper's own limit
+real7x, limits7x, r7x = w7._nvcomp_lock, [], {}
+class Lock7x:
+    def acquire(self, timeout=-1):
+        limits7x.append(timeout)
+        return real7x.acquire(timeout=20)
+    def release(self):
+        real7x.release()
+def many7x(count, search=0.05, raises=0):
+    fresh7()
+    raise7o.extend(ValueError() for _ in range(raises))
+    start, ended = threading.Barrier(count), []
+    def first():
+        start.wait()
+        t = time.monotonic()
+        try:
+            w7._find_nvcomp()
+            ended.append(['', len(set7o) > 0, time.monotonic() - t])
+        except ValueError:
+            ended.append(['ValueError', len(set7o) > 0, time.monotonic() - t])
+    pause7x[0] = search
+    ts = [threading.Thread(target=first, daemon=True) for _ in range(count)]
+    [t.start() for t in ts]; [t.join(25) for t in ts]
+    return ended
+pause7x = [0.05]
+def dist7x(name):
+    looks7o.append(name)
+    time.sleep(pause7x[0])
+    if raise7o:
+        raise raise7o.pop()
+    return Dist7()
+_md7.distribution = dist7x
+w7._nvcomp_lock = Lock7x()
+e7x = many7x(16)
+r7x['16 at once'] = [len(e7x), all(e[:2] == ['', True] for e in e7x), len(looks7o), len(set7o)]
+e7x = many7x(16, raises=3)
+r7x['16 at once, a search that raises'] = [len(e7x), sorted(e[0] for e in e7x)[-3:], len(looks7o), real7x.locked()]
+r7x['a limit each time'] = bool(limits7x) and all(0 < x <= 1 for x in limits7x)
+w7._nvcomp_lock = real7x
+real7x.acquire()
+e7x = many7x(4)
+r7x['4 at once, the lock held'] = [len(e7x), all(e[:2] == ['', True] and 0.15 < e[2] < 20 for e in e7x), 1 <= len(looks7o) <= 4, real7x.locked()]
+if hasattr(os, 'fork'):
+    fresh7()
+    pid7x = os.fork()
+    if not pid7x:
+        t7x = time.monotonic()
+        try:
+            w7._find_nvcomp()
+            w7._find_nvcomp()
+            os._exit(0 if len(looks7o) == 1 and set7o == [lib7o] and 0.15 < time.monotonic() - t7x < 20 else 3)
+        finally:
+            os._exit(4)
+    end7x, how7x = time.monotonic() + 25, (0, None)
+    while how7x[0] == 0 and time.monotonic() < end7x:
+        time.sleep(0.02)
+        how7x = os.waitpid(pid7x, os.WNOHANG)
+    if how7x[0] == 0:
+        os.kill(pid7x, 9); os.waitpid(pid7x, 0)
+    r7x['a child forked while it is held'] = how7x[1]
+real7x.release()
+want7x = {'16 at once': [16, True, 1, 1], '16 at once, a search that raises': [16, ['', 'ValueError', 'ValueError'], 2, False],
+          'a limit each time': True, '4 at once, the lock held': [4, True, True, True]}
+if hasattr(os, 'fork'):
+    want7x['a child forked while it is held'] = 0
+res['7x one search for nvCOMP by many first calls, and none waits without a limit'] = {'got': r7x, 'ok': r7x == want7x}
 _md7.distribution = _dist7
 if _set7 is not None:
     w7.pybind11_gpu_set_nvcomp = _set7
@@ -9795,6 +9983,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         test_gpu_lending(tmp, torch is not None)
         test_gpu_lending_contexts(tmp, torch is not None)
         test_gpu_nvcomp_start(tmp, torch is not None)
+        test_gpu_cold_reads(tmp, torch is not None)
         test_gpu_lend_short(tmp, torch is not None)
         test_gpu_lending_pressure(tmp, torch is not None)
     else:

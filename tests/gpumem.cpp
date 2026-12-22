@@ -48,10 +48,10 @@
 //   on, right, its strips decoded on the host (strict: it fails, saying that nvCOMP cannot start again there), then with
 //   the memory back a read is right, decoded on the host, a strict one
 //   fails saying why, and the primary context's reads are nvCOMP's as before; N3 a zstd write as the context's first
-//   use of the compressor with next to nothing free is compressed on the host, and with the memory back by nvCOMP;
+//   use of the compressor with 6 MiB that can be allocated left is compressed on the host, and with the memory back by nvCOMP;
 //   N4 a deflate file's first read in a context with 48 MiB free is nvCOMP's (deflate's start has its 16 MiB: the
 //   reserve's large part is zstd's decompressor's alone); N5 a zstd write whose compressor's start fails (the reserve
-//   off, 2 MiB that can be allocated left) goes to the host, the file right, a zstd read in the primary context right after is right and nvCOMP's
+//   off, 2 MiB that can be allocated left, or 4 where 2 do not hold its setup) goes to the host, the file right, a zstd read in the primary context right after is right and nvCOMP's
 //   (the error nvCOMP hands its next call is tried once more), and a later write in that context is compressed on the
 //   host; N6 with CPPTIFF_GPU_STRICT=1 such a write with 2 MiB that can be allocated left fails with the sized error
 //   naming nvCOMP's start, the file not made, and with the memory back it is nvCOMP's. N2 fills to the read's own
@@ -1722,7 +1722,11 @@ int main(int argc, char** argv){
                     std::free(b);
                     return same;
                 };
-                std::vector<CUdeviceptr> blocks = fillAll();
+                // (6 MiB left that can be allocated: a write in a new context that goes to the host takes 4 MiB of a B200's
+                // memory in steps of 2 MiB (with 4 left, 4.56, 2.56 and 0.56 MiB free), 2 of an A100's, and fails for its
+                // setup on a B200 with 2 left; less than the library asks for before the compressor's start, 2 MiB and 0.445
+                // MiB a multiprocessor: 37 MiB or more with the 80 or more multiprocessors of the GPUs tried)
+                std::vector<CUdeviceptr> blocks = fillLeaving(6*MiB);
                 const uint64_t f = freeNow();
                 const uint8_t r1 = writeV();
                 const std::string e1 = err;
@@ -1823,10 +1827,20 @@ int main(int argc, char** argv){
                 setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0", 1);
                 // (2 MiB left that can be allocated, room for the write's own buffers and not for the compressor's start;
                 // the free figure the driver reports is more by what it cannot hand out: about 0.3-2.3 MiB on a TITAN V
-                // and up to 4 MiB on an A100)
+                // and up to 4 MiB on an A100. Where the write's setup does not fit there, as on a B200, once more in a new
+                // context with 4 MiB: not with more at first, since the start itself takes little: with 6 MiB left it went
+                // through on an A100, and the last check below then fails)
                 std::vector<CUdeviceptr> blocks = fillLeaving(2*MiB);
-                const uint64_t f = freeNow();
-                const uint8_t r1 = writeV();
+                uint64_t f = freeNow();
+                uint8_t r1 = writeV();
+                if(r1 && has(err, "for its setup)")){
+                    unfill(blocks);
+                    done(cx);
+                    fresh(cx, o, src);
+                    blocks = fillLeaving(4*MiB);
+                    f = freeNow();
+                    r1 = writeV();
+                }
                 const std::string e1 = err;
                 unsetenv("CPPTIFF_GPU_TEST_FAIL");
                 unfill(blocks);
@@ -1847,7 +1861,7 @@ int main(int argc, char** argv){
                 check(ok1, "N5 the reserve off, a context's first zstd write with " + mib(f) + " free, the compressor's start failing: " +
                       (r1 ? "FAILED: " + e1.substr(0, 160) : ok1 ? std::string("on the host, the file right") : std::string("WRONG")));
                 check(ok2, "N5 a zstd read in the primary context right after is right and nvCOMP's" + (r2 ? ": " + e2.substr(0, 160) : ok2 ? std::string() : std::string(": not right, or not nvCOMP's")));
-                check(ok3, "N5 a later zstd write in that context is compressed on the host, the file right" + (r3 ? ": " + err.substr(0, 160) : std::string()));
+                check(ok3, "N5 a later zstd write in that context is compressed on the host, the file right" + (r3 ? ": " + err.substr(0, 160) : ok3 ? std::string() : has(line, "zstd on the GPU") ? std::string(": on the GPU, so the start did not fail with " + mib(f) + " free") : std::string(": the file wrong")));
                 done(cx);
             }
             // N6

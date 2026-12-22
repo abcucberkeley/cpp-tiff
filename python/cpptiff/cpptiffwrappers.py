@@ -2917,6 +2917,7 @@ def _lent_slow_read(reqs, order, threads, handle, outs, nbytes, small, failed, s
 
 _nvcomp_looked = False
 _nvcomp_failed = False
+_nvcomp_lock = threading.Lock()
 
 
 def _find_nvcomp():
@@ -2926,17 +2927,27 @@ def _find_nvcomp():
     # on (CUDA 13 builds need a Turing or newer one), then the CUDA 13 one and the older nvidia-nvcomp layout.
     # CPPTIFF_NVCOMP_LIBRARY, when set, comes first.
     # Noted as done only after it: the library looks for nvCOMP once, so a call of another thread that went on while the
-    # first was still searching would leave the process without it (two threads may both search). One that an exception
-    # ended is made once more, in case a signal handler raised it, and then no more
+    # first was still searching would leave the process without it. One that an exception ended is made once more, in case
+    # a signal handler raised it, and then no more.
+    # One thread searches while the others wait for it: 8 first calls that all searched at once took 23-69 ms, one 5 ms.
+    # They wait 0.2 s at most and then search too, since the lock can stay held: by an interrupt that comes as it is taken
+    # or let go, and in a child made by fork() while another thread searched
     global _nvcomp_looked, _nvcomp_failed
     if _nvcomp_looked:
         return
+    got = _nvcomp_lock.acquire(timeout=0.2)
     try:
-        _look_for_nvcomp()
-    except Exception:
-        _nvcomp_looked, _nvcomp_failed = _nvcomp_failed, True
-        raise
-    _nvcomp_looked = True
+        if _nvcomp_looked:
+            return
+        try:
+            _look_for_nvcomp()
+        except Exception:
+            _nvcomp_looked, _nvcomp_failed = _nvcomp_failed, True
+            raise
+        _nvcomp_looked = True
+    finally:
+        if got:
+            _nvcomp_lock.release()
 
 
 def _look_for_nvcomp():
