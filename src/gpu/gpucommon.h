@@ -34,9 +34,28 @@ struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
 inline std::string gpuText(const std::string &m){ return CPPTIFF_GPU_ERROR_PREFIX+m; }
 inline bool isGpuText(const std::string &m){ return m.rfind(CPPTIFF_GPU_ERROR_PREFIX, 0) == 0; }
 struct GpuFail : Fail { explicit GpuFail(const std::string &m) : Fail(gpuText(m)){} };
+// A kernel, ours or a started nvCOMP's, that found no GPU memory to run in: the memory the driver keeps for the context's
+// kernels was let go and taken (see Ctx::roomM). The call takes it back and queues the part once more (kernelsBack)
+struct NoKernelMemory : GpuFail { using GpuFail::GpuFail; };
+// A start of nvCOMP's that failed for good in its context (nvStartRetry)
+struct NvStartFailed : GpuFail { using GpuFail::GpuFail; };
 
-// Throws GpuFail (what: the driver's error) unless r is 0
+// Throws GpuFail (what: the driver's error) unless r is 0. ckKernel: for what the driver runs as a kernel (a launch, a
+// memset): NoKernelMemory where it found no GPU memory to run in
 void ck(const Api* a, CUresult r, const char* what);
+void ckKernel(const Api* a, CUresult r, const char* what);
+
+// What nvCOMP writes about each strip of a part, its status and the bytes it made, all set to 0xFF on s before nvCOMP is
+// asked. Were it to return 0 though its work did not run (not seen: a launch of its that found no GPU memory has come back
+// as an error), the reports of the part before, in the same buffer, would pass for this one's, and that part's data with
+// them. No status of nvCOMP's is nvNoReport, and no strip has nvNoSize bytes
+constexpr int nvNoReport = -1;
+constexpr uint64_t nvNoSize = ~(uint64_t)0;
+void clearNvReports(const Api* a, CUdeviceptr at, size_t bytes, CUstream s);
+// Why a strip that nvCOMP compressed into room for most bytes cannot be used, from what it reported (empty: it can)
+std::string nvReportWhy(int status, uint64_t bytes, uint64_t most);
+// Said once in a process: a read whose strips nvCOMP left with no report (nvNoReport), read again on the CPU
+void noteNoReport();
 
 // A part of a GPU read's reusable buffers
 struct Slot {
@@ -129,6 +148,9 @@ struct Ctx {
     CUfunction scan = nullptr, pack = nullptr;
     int sms = 1;
     int cc = 0;                      // (its device's compute capability, major * 10 + minor; 0 when not known)
+    // (whether the driver loads a module's kernels all at once, as with CUDA_MODULE_LOADING=EAGER and in drivers before
+    // 535, rather than each at its first use: the first of nvCOMP's codecs to start then loads the kernels of all)
+    bool eager = false;
     NvcompAlignments align[NCodecs];   // (nvCOMP's, set once nvCOMP is loaded: alignsSet)
     bool alignsSet = false;
     // (its slots, taken, given back and set aside under it; held by the frees at a call's end, see freeOrKeep)
@@ -164,12 +186,37 @@ struct Ctx {
     // not: nvCOMP keeps the failed start in its own state (another context, and a second image of its library in the
     // same context, work; nvCOMP 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a context's first use is
     // made only with nvStartNeed free beyond the call's buffers (nvStartExtra: a call that finds less is short of GPU
-    // memory like any other, and nvCOMP is left to start later), and a start that fails all the same is remembered here
-    // (nvStartRetry): calls in this context then do without that part of nvCOMP, as where nvCOMP is not installed. A
-    // first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the GPU work under way in its context.
+    // memory like any other, and nvCOMP is left to start later), under the context's room lock and, for zstd's
+    // decompressor where memory is short, with that memory taken by a module of our own first (roomM, startRoom); and a
+    // start that fails all the same is remembered here (nvStartRetry): that call and the later ones in this context do
+    // without that part of nvCOMP, as where nvCOMP is not installed. A first use also waits, inside nvCOMP and outside
+    // CPPTIFF_GPU_TIMEOUT, for the GPU work under way in its context.
     std::atomic<int> nvZstd{0}, nvDeflate{0}, nvComp{0};
     // (one first use at a time of each of them, see NvStartGuard: zstd's decompressor, deflate's, the compressor)
     std::mutex nvStartM[3];
+    // The room lock (RoomLock): one call at a time in a context asks what GPU memory is free and takes it (reserveDevice,
+    // growDeviceLater), or starts a part of nvCOMP there (from the check of its room to nvCOMP's return). Asked and taken
+    // with no such lock, a start's room was free at its check and gone by the time the driver wanted it, taken by the
+    // other first calls of the process (the start takes 17 to 22 ms alone and up to 230 beside them): with 250 to 500 MiB
+    // free on a TITAN V, a new process whose 8 threads each read a zstd file lost at least one read in half the runs.
+    // And the driver keeps memory for a context's kernels (250 MiB on a TITAN V, 338 on an A100), which nvCOMP's zstd
+    // decompressor makes it enlarge: an enlargement that fails lets go of all of it, other calls find it free and take
+    // it, and until as much is free again no kernel of the context runs (cuLaunchKernel: out of memory). kernelsHere
+    // takes it back, where it can, before a call takes memory; the start's enlargement is made by a module of our own
+    // (startRoom).
+    // Order: a call may hold NvStartGuard's locks and its turn (RoomTurn) as it takes this one, never a context's lock
+    // (m) or the contexts' lock; under it only memM is taken, nothing is freed, no other call and no Python is waited
+    // for, and the GPU only as nvCOMP's start itself waits: the driver enlarges the kernels' memory once the context's
+    // GPU work under way has ended, 5.3 s beside a kernel of 5 s, and holds up every cuMemAlloc of the context meanwhile,
+    // with this lock or without. So the wait for it has a limit (gateSeconds: CPPTIFF_GPU_TIMEOUT, else 30 s), after
+    // which a call goes on without it
+    std::mutex roomM;
+    // (under roomM: the module whose load took the memory of zstd's start, kept for the context's life, and whether that
+    // was tried: StartNotTaken, StartTaken, or StartOther where its load did not take that memory (other kernels had made
+    // the room already, or a driver on which it does nothing) or the driver refused it for another reason than memory:
+    // nvCOMP's own start takes it then, as before)
+    CUmodule startModule = nullptr;
+    std::atomic<int> startMemory{0};
     // The short second (nvShortNow, nvShortFor): until this steady-clock time (nanoseconds), a codec not started here is
     // taken as short of GPU memory for its start without asking the driver, its work done on the CPU (a strict call
     // fails); and the need and free memory last seen short, for the reason given
@@ -184,13 +231,26 @@ struct Ctx {
 };
 
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
+enum : int { StartNotTaken = 0, StartTaken = 1, StartOther = 2 };
 inline std::atomic<int>& nvDecState(Ctx &c, int codec){ return codec == Zstd ? c.nvZstd : c.nvDeflate; }
 // The GPU memory a context's first use of nvCOMP must find free beyond the call's own buffers: 16 MiB (a first use
 // takes 2, and with up to 5.9 MiB counted free one failed), and while zstd's decompressor is among the first uses 0.5
 // MiB a multiprocessor more (it takes 0.445): 56 MiB on a TITAN V's 80, 70 on an A100's 108
-const uint64_t nvStartBase = (uint64_t)16 << 20, nvStartPerSm = (uint64_t)512 << 10;
+// With eager module loading (Ctx::eager) the first codec to start, whichever, takes what zstd's takes and 12 to 20 MiB
+// more for all of nvCOMP's kernels (62 to 70 MiB on an A100 with nvCOMP 5.3, 6.0 and 6.1, 58 on a TITAN V), and those
+// after it nothing: 24 MiB more, and zstd's share, for the first; a context made after that has the kernels from its start.
+// Not counted: in a context made by cuCtxCreate, while its device's primary one is not active, nvCOMP's start makes that
+// one too (308 MiB on a TITAN V, 422 on an A100); a start that fails there leaves the codec to the host (NvStartFailed)
+const uint64_t nvStartBase = (uint64_t)16 << 20, nvStartPerSm = (uint64_t)512 << 10, nvStartEager = (uint64_t)24 << 20;
 inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor){
-    return nvStartBase + (zstdDecompressor ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+    if(c.eager){
+        const bool first = c.nvZstd.load(std::memory_order_relaxed) != NvStarted && c.nvDeflate.load(std::memory_order_relaxed) != NvStarted &&
+                           c.nvComp.load(std::memory_order_relaxed) != NvStarted;
+        if(!first) return nvStartBase;
+        return nvStartBase + nvStartEager + (c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+    }
+    // (zstd's share once: not again when the start's memory was taken, see startRoom)
+    return nvStartBase + (zstdDecompressor && c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
 }
 // What reserveDevice is given as extra for a part in c that uses nvCOMP's zstd decompressor (zstd), its deflate
 // decompressor (deflate) or its zstd compressor (comp): nvStartNeed once for the part when any of those has not started
@@ -201,8 +261,8 @@ uint64_t nvStartExtra(Ctx &c, bool zstd, bool deflate, bool comp = false);
 // NvStarted, false. nvCOMP's CUDA error (1000) before the state is NvStarted, or right after a start failed in the
 // process (in any state, the flag then taken): true the first time (again false), for the caller to make the call once
 // more, as nvCOMP reports an earlier call's error, another codec's and another context's too, at its next call. The
-// second time (again true), before the state is NvStarted, it becomes NvCannotStart and GpuFail(nvStartFailedText) is
-// thrown. Anything else is left to the caller: false.
+// second time (again true), before the state is NvStarted, it becomes NvCannotStart and NvStartFailed(nvStartFailedText)
+// is thrown. Anything else is left to the caller: false.
 bool nvStartRetry(std::atomic<int> &state, int status, bool again, const char* what);
 // (whether a start failed in the process and nvCOMP's next call may report its error: set by nvStartRetry; tests)
 bool nvStartStale();
@@ -218,6 +278,66 @@ struct NvStartGuard {
     void release(){ for(auto &l : held) if(l.owns_lock()) l.unlock(); }
     bool holds() const { return held[0].owns_lock() || held[1].owns_lock() || held[2].owns_lock(); }
 };
+// What the calling thread's GPU read or write has waited for other calls so far, in seconds: its waits for the room lock
+// (RoomLock) and for its turn (RoomTurn) share one limit, each taking what the ones before it left, so that a call of
+// many parts does not wait the whole limit at each. But a call waits for the lock up to 1 s in all however long it waited
+// for its turn: a start of nvCOMP's holds it 17 to 230 ms, and a call that goes on without it can take that start's room.
+// Made at the call's start, on its thread (as HookScope); a wait on a thread with none has its whole limit
+struct WaitScope {
+    double spent = 0;
+    double lock = 0;                 // (of it, for the room lock)
+    WaitScope* prev;
+    WaitScope();
+    ~WaitScope();
+    WaitScope(const WaitScope&) = delete;
+    WaitScope& operator=(const WaitScope&) = delete;
+};
+// For tests, CPPTIFF_GPU_TEST_FAIL=startslow:0: 0.1 s between the check of the room of nvCOMP's start and the start, with
+// the room lock held, in which what the lock does not keep from that room takes it; startslow:<n>, n from 1 to 9, n tenths
+// of a second, said on stderr as it begins and as it ends, with the steady clock's nanoseconds
+void slowStartForTests();
+// A context's room lock (Ctx::roomM, which says what may be held and taken around it) held from take to release or the
+// object's end. take waits seconds at most (0 or less: gateSeconds(0)), less what the call has waited (WaitScope, which
+// leaves it 1 s), and returns whether it has the lock: a call that does not get it goes on all the same. (It tries each
+// 0.2 ms, as RoomTurn does each millisecond, rather than with a timed mutex, whose wait can bring in a function of glibc
+// newer than the ones the wheels promise)
+struct RoomLock {
+    std::unique_lock<std::mutex> held;
+    RoomLock() = default;
+    explicit RoomLock(Ctx &c, double seconds = 0){ take(c, seconds); }
+    bool take(Ctx &c, double seconds = 0);
+    void release(){ if(held.owns_lock()) held.unlock(); }
+    bool holds() const { return held.owns_lock(); }
+};
+// (under c's room lock, c current) Whether the memory the driver keeps for the context's kernels is there, taken back if
+// it was let go (see Ctx::roomM): one of our kernels launched over no elements, on s (20 to 50 microseconds; true,
+// launching nothing, for a context without its kernels, as in tests). s: the stream of a slot of the call's, made before it
+// first allocates; nothing waits for the launch. Not a stream of the library's own for it: a full GPU has room for few (9
+// more in a new process on an RTX 6000 Ada), and the call, or other code, that finds none for its stream fails.
+// Made before a call that must allocate asks what is free: with the memory back, what is free no longer counts it.
+// false: no room for it now. reserveDevice allocates all the same, its buffers then perhaps from what the kernels need:
+// the launch that finds none says so (NoKernelMemory), and the call looks for it (kernelsBack)
+bool kernelsHere(const Api* a, Ctx &c, CUstream s);
+// After a launch found no memory for the kernels (NoKernelMemory), the call's own GPU work ended where it can: kernelsHere,
+// again each 2 ms, for 0.1 s at most, the room lock let go in between
+bool kernelsBack(const Api* a, Ctx &c, CUstream s);
+// The text of a call that gives up as kernelsBack found none: what, its failure ("cuLaunchKernel: out of memory", nvCOMP's
+// status 1000; the prefix of a GpuFail's taken off), then "; the GPU memory the driver keeps for running kernels was given
+// up when the GPU ran out, and other code has taken it: free GPU memory that other code holds (for example ...) and try
+// again", without the examples while work is set aside or a context marked "cannot tell" anywhere, as in noMemoryText:
+// they would wait for that work
+std::string kernelsTakenText(const std::string &what);
+// (under c's room lock and its NvStartGuard) The room of nvCOMP's start in c: nvStartNeed free (else StartShort, freeB the
+// free memory then), and, for zstd's decompressor, the memory its start makes the driver add to the kernels' taken already
+// by the load of a module of our own (startPtx in gpucommon.cpp): a load that finds no room changes nothing for good, where
+// nvCOMP keeps a start that found none for the rest of the process. StartRefused: the driver refused it that memory twice
+// although it reported enough free (freeB: after that). NoKernelMemory is thrown where the kernels' memory is gone. With
+// startAtEase more free, nothing can take the start's room in the 20 ms it takes but something that takes that much too:
+// the module is not loaded then, as its load makes a process's first zstd read 2 to 6 ms longer, and on an RTX 6000 Ada
+// every read after it took 1.03 times as long (not on a V100; the same with the module unloaded again)
+constexpr uint64_t startAtEase = (uint64_t)1 << 30;
+enum : int { StartReady = 0, StartShort = 1, StartRefused = 2 };
+int startRoom(const Api* a, Ctx &c, CUstream s, bool zstdDecompressor, uint64_t &freeB);
 // nvCOMP's start found too little GPU memory in c (need bytes, freeB free) after the call made room: for seconds from
 // now, calls in c do not ask again and do the work of the codecs not started there on the CPU (nvShortFor); whether that
 // second still runs (nvShortNow: one relaxed load and, when it is set, the clock). nvStartShortWhy: the reason said
@@ -252,7 +372,8 @@ inline bool startFits(uint64_t freeB, uint64_t start){ return !freeB || freeB >=
 // lent (GpuTiffScratch, keep or not) while no context has set-aside work, at most once a second a context, the words
 // appended to the setup's error: "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU
 // memory gives that back to the device and calls once more (asked at most once a second for this GPU)"; else empty
-std::string setupGiveBack(Ctx &c, bool scratch);
+std::string setupGiveBack(std::atomic<int64_t> &askedAt, bool scratch);
+inline std::string setupGiveBack(Ctx &c, bool scratch){ return setupGiveBack(c.setupAskedAt, scratch); }
 // Whether a context of the process is marked "cannot tell" (see markCannotTell): the give-back words are not said then,
 // as while work is set aside anywhere (a cache given back on any GPU could wait for that context's work)
 bool markedAnywhere();
@@ -268,7 +389,8 @@ std::string nvStartFailedText(const char* what);
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup
 // that failed fails the calls after at once with its error, for good when it will recur (the driver cannot load the
 // kernels), else for 3 s, its error then saying it is an earlier attempt's, after which a call tries again: see
-// failedCtxs); c must be current. First, under the
+// failedCtxs; one for want of GPU memory throws NoGpuMemory, for noContextText, and the next call tries again); c must be
+// current. First, under the
 // contexts' lock, fails (GpuFail(lostWorkText)) while the work of a slot set aside in c may still run (lostWorkIn): every
 // GPU read and write calls it before any allocation, free or queued work, since a free (cuMemFree, cuMemFreeHost) waits
 // for the GPU work of the context its memory was made in, on every stream of it, and that work may never end. Work set
@@ -293,8 +415,9 @@ void setAlignments(const Api* a, Ctx &c);
 // ends while a slot of its context is set aside forgets the figure instead (forgetFreeMemory). A call whose parts fit
 // asks nothing.
 // freeMemoryKnown: the figure kept (0: none). askFreeMemory: asks the driver (c current), under c.memM, counts the
-// query (freeMemoryAsked) and keeps and returns the free memory, or 0, keeping nothing, when the driver lacks the
-// function, the query fails or it reports none. forgetFreeMemory: no figure. freeMemoryAsked: the process's count of
+// query (freeMemoryAsked) and keeps and returns the free memory; 0, keeping nothing, when the driver lacks the function
+// or the query fails (not known); 1, keeping nothing, when it reports none free.
+// forgetFreeMemory: no figure. freeMemoryAsked: the process's count of
 // askFreeMemory's queries (CPPTIFF_GPU_PROFILE prints it).
 uint64_t freeMemoryKnown(const Ctx &c);
 uint64_t askFreeMemory(const Api* a, Ctx &c);
@@ -463,12 +586,13 @@ private:
 // bytes, 0), and other errors GpuFail. marked: the call's context is marked "cannot tell" (see markCannotTell), where
 // nothing in later is ever freed: the buffer grows to at least twice its size (exact or not), so that what its
 // growth leaves in later stays under its own size (growPinnedLater too). Room for the old buffer in later is made
-// before the allocation (roomFor), so that a std::bad_alloc there cannot lose the new buffer.
+// before the allocation (roomFor), so that a std::bad_alloc there cannot lose the new buffer. room: the context whose room
+// lock is taken for the allocation, the kernels' memory first (Ctx::roomM; s: kernelsHere's).
 // (room for n more elements in v without a reallocation at the pushes: v's capacity at least doubled when short; a
 // std::bad_alloc here comes before anything is changed)
 void roomFor(std::vector<uint64_t> &v, size_t n);
 bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
-                     CUresult* failed = nullptr, bool exact = false, bool marked = false);
+                     CUresult* failed = nullptr, bool exact = false, bool marked = false, Ctx* room = nullptr, CUstream s = nullptr);
 // The size of the pinned buffer growPinnedLater makes for need bytes (a quarter more, 1 MiB at least)
 size_t pinnedSizeFor(const size_t need);
 bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later,
@@ -539,9 +663,10 @@ bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint
 // only once its new one is made (room for it in dev made before the allocation). In a context marked "cannot tell",
 // where nothing in dev is ever freed: no buffer is let go before the new ones are made (tight sets exact only), and
 // each grows to at least twice its size, exactly or not as elsewhere (else NoGpuMemory of those sizes).
+// The free memory is asked, and the buffers made, under c's room lock, the kernels' memory taken back first (kernelsHere, on s).
 // spare: bytes of the device that must stay free beside the buffers and extra (lentWriteSpare), counted with them in
 // every comparison and thrown with them in NoGpuMemory; with spare the driver is asked whenever a buffer must grow.
-bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
+bool reserveDevice(const Api* a, Ctx &c, CUstream s, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc,
                    std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0, uint64_t spare = 0);
 // What a write lent GPU memory leaves free on the device beside the buffers it makes itself for the GPU's compressor (in
 // its slots or its own: a write that got no block, or more than its block holds). The other calls under way need a
@@ -567,14 +692,19 @@ constexpr uint64_t lentWriteSpare = (uint64_t)8 << 20;
 struct RoomTurn {
     bool held = false;
     bool wanting = false;   // (it raised the gate's counter, see roomWantedNow)
+    size_t waitedAt = 0;    // (the first unit of the part the call last waited for, see mayWait)
     Ctx* ctx = nullptr;
     RoomTurn() = default;
     ~RoomTurn();
     RoomTurn(const RoomTurn&) = delete;
     RoomTurn& operator=(const RoomTurn&) = delete;
-    // Waits up to seconds (0: no limit) for the other calls in c; false when they were still under way then (the gate's
-    // counter lowered again)
+    // Waits up to seconds (0: no limit), less what the call has waited (WaitScope), for the other calls in c; false when
+    // they were still under way then (the gate's counter lowered again)
     bool wait(Ctx &c, double seconds);
+    // Whether a call may wait (again) for the part whose first unit is first (waited: it has waited before): the first
+    // time, and once it has its turn, for a part past the one it last waited for. "Past", not "another": a call can then
+    // never go back and forth between two parts and wait at each, however its parts are planned anew (as cpp-zarr's)
+    bool mayWait(const bool waited, const size_t first) const { return !waited || (held && first > waitedAt); }
     // The call has tried again after its wait: new calls no longer wait at their entry for it (a test of one bool of the
     // call's own when it did not wait)
     void madeRoom(){ if(wanting) lower(); }
@@ -606,7 +736,7 @@ double gateSeconds(uint64_t bytes);
 // The error (without CPPTIFF_GPU_ERROR_PREFIX: throw it as GpuFail) of a read or write ("read", "write") in c that the
 // GPU lacks the memory for: what is needed more, what is free, whether the library freed its own idle buffers first
 // (freed; if not, why: a slot of c set aside, else other calls under way; c null, a call that failed before it had its
-// context: other calls), and what gives memory back (torch.cuda.empty_cache() left out while work is set aside in any
+// context: other calls, or with setup that it has made none there), and what gives memory back (torch.cuda.empty_cache() left out while work is set aside in any
 // context of the process: it frees every GPU's cache and would wait for that work). smallest: its parts
 // were cut down to the smallest (false: memory a smaller part would not help with). several: a read of several files.
 // setup: the call's slot setup had no room (see setupWithRoom): "(<freeB> MiB free, for its setup)", need not said.
@@ -618,6 +748,10 @@ double gateSeconds(uint64_t bytes);
 // inside the parentheses, and in place of the cache advice that such a caller can ask its allocator again.
 std::string noMemoryText(const Ctx* c, const char* what, uint64_t need, uint64_t freeB, bool freed, bool smallest, bool several,
                          bool setup = false, uint64_t startExtra = 0, bool host = false, bool lent = false, uint64_t lentBytes = 0);
+// The same of a call whose context could not be set up for want of GPU memory (context()'s NoGpuMemory, with freeB free):
+// the setup's text, and for a caller that lends the setup's give-back words, at most once a second a process, as there is
+// no Ctx to keep the time in
+std::string noContextText(const char* what, uint64_t freeB, bool several, bool lending);
 
 // ---------------------------------------------------------------- GPU memory lent to a call (GpuTiffScratch)
 // (cpp-zarr's, with its layOut named placeLent here: gpureadtiff.cpp has a layOut of its own)
@@ -861,7 +995,7 @@ std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost,
 // stderr)
 double gpuTimeout(double dflt);
 
-// Launches f on a grid of gx x gy blocks of bx x by threads on stream s
+// Launches f on a grid of gx x gy blocks of bx x by threads on stream s (NoKernelMemory: no GPU memory for it to run in)
 void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, unsigned by, CUstream s, void** args);
 
 // The environment variable name as a whole number of at most most (dflt when unset or empty, and also, with a warning,
@@ -917,7 +1051,7 @@ std::string oldGpuText(int cc);
 // (a GPU read's "part": after queuing part n's GPU work, before its event)
 void testFailure(const char* where, uint64_t n);
 // Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n>, or holds it among hooks separated by commas (for tests: "writetimeout:n",
-// a write's part n timing out)
+// a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0)
 bool testHook(const char* where, uint64_t n);
 // Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
 // context of the device marked so, or a query failed). Two atomic loads when nothing is set aside or marked anywhere;

@@ -53,8 +53,8 @@
 // cuts its parts below it, see gpuReleaseTiffBuffers); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
 // decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression, not running
-// on this GPU or under this driver (a CUDA 13 build) or unable to start on this GPU (see gpuReleaseTiffBuffers), fails
-// instead; reads that go to the
+// on this GPU or under this driver (a CUDA 13 build) or unable to start on this GPU (see gpuReleaseTiffBuffers), or
+// that nvCOMP said it had decoded without writing anything about them, fails instead; reads that go to the
 // CPU for other reasons, such as damaged data, still do); CPPTIFF_NVCOMP=0 (nvCOMP is not loaded even where it is
 // installed: zstd and deflate are decoded on the host; read once, when nvCOMP would first be loaded; any other
 // value means on).
@@ -137,8 +137,9 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its
 // limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
 // memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
-// still has no room, it waits once for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
-// are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT), and tries again (while it waits, a GPU
+// still has no room, it waits for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
+// are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT), and tries again (once a part, one limit for
+// all of a call's waits; while it waits, a GPU
 // read or write that starts on that GPU meanwhile waits before it begins, until that call has made its room and its
 // buffers (or has failed) or the new call's own time limit has passed (30 s by default, and also where CPPTIFF_GPU_TIMEOUT is 0), and then runs as usual:
 // it never fails for it); then it fails with "Not enough GPU memory for this read (<n> MiB more needed, <n> MiB free,
@@ -148,7 +149,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // buffers kept (freed later while other calls are under way; in a context marked "cannot tell", which frees nothing,
 // the slots keep theirs). It never goes to the CPU reader for it. A call whose
 // setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
-// and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)" (a read whose
+// and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)" (so does a CUDA
+// context's first call that finds no room for the library's kernels; the next call tries again) (a read whose
 // setup finds no pinned host memory for its checks: "Not enough pinned host memory for this read (cuMemHostAlloc, for
 // its setup)").
 // nvCOMP's start: nvCOMP sets itself up in a CUDA context at its first use of each codec there (2 MiB of GPU memory,
@@ -156,19 +158,33 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP
 // 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a call that would be a context's first use of an nvCOMP
 // codec with less than 16 MiB free beyond its own buffers, and 0.5 MiB a multiprocessor more for zstd's decompressor
-// (56 MiB on a TITAN V, 70 on an A100), is short of GPU memory as above: it makes room, and if the start is still
+// (56 MiB on a TITAN V, 70 on an A100; 24 more, for whichever codec comes first, where the driver loads modules eagerly,
+// as with CUDA_MODULE_LOADING=EAGER), is short of GPU memory as above: it makes room, and if the start is still
 // short it decodes that codec's strips on the host (a zstd write compresses them there), said once a process on stderr
 // ("cpp-tiff: a GPU read decoded its zstd strips on the CPU, since GPU memory is too short for nvCOMP's start on this
 // GPU (...)") and in CPPTIFF_GPU_PROFILE's line; nvCOMP is not called, and, where the start alone has no room, for a
-// second the calls in that context do the same without asking the driver (a call passed lent memory asks it once, and
-// plans nvCOMP where its start now has room), then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
+// second the calls in that context do the same without asking the driver (a call passed lent memory asks it once, unless its
+// caller says nothingCached, and plans nvCOMP where its start now has room), then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
 // ("... its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP's start on this
 // GPU ... (CPPTIFF_GPU_STRICT)"). A call lent GPU memory (GpuTiffScratch, keep false) where the device has the start's
-// room but not the call's buffers beside it fails with the sized error instead, as its caller can lend it more. Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
-// GPU work already under way in its context. Where its start fails all the same, the call fails with "nvCOMP's zstd
+// room but not the call's buffers beside it fails with the sized error instead, as its caller can lend it more (not one
+// whose caller says nothingCached: it goes to the CPU). Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
+// GPU work already under way in its context, as the driver then does every GPU memory allocation there. While a start is
+// made, the library's other calls in that context take no GPU memory (they wait up to CPPTIFF_GPU_TIMEOUT, by default 30
+// s, and then go on), and, with less than 1 GiB free beyond it, the memory zstd's start needs is first taken by loading a
+// small module of the library's own, whose kernel is never launched: refused, it is tried again a second later, the strips
+// meanwhile decoded on the host. In a context the caller made with cuCtxCreate, while the device's primary one is not
+// active, nvCOMP's start also makes the primary one (308 MiB on a TITAN V, 422 on an A100), which is not in those figures.
+// Where a start fails all the same, that call and the later ones in that context do without that part of nvCOMP, as where
+// it is not installed (said once on stderr); with CPPTIFF_GPU_STRICT=1 they fail, the first with "nvCOMP's zstd
 // decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and
-// nvCOMP does not let it start there again in this process: ..." and later calls in that context do without that
-// part of nvCOMP, as where it is not installed (said once on stderr; they fail with CPPTIFF_GPU_STRICT=1).
+// nvCOMP does not let it start there again in this process: ...".
+// The kernels' memory: the driver keeps GPU memory in a context for its kernels to run in (250 MiB on a TITAN V, 338 on
+// an A100), and lets go of it where a kernel, the caller's own too, makes it enlarge it and there is no room. The library
+// takes it back before it allocates; a call whose kernels find it taken by others takes it back and tries once more, for
+// 0.1 s, and else fails with "cuLaunchKernel: out of memory; the GPU memory the driver keeps for running kernels was given
+// up when the GPU ran out, and other code has taken it: ..." (or the same after nvCOMP's status 1000), with none of its GPU
+// work left running.
 void gpuReleaseTiffBuffers();
 
 // For bindings whose own calls of the GPU's library belong to a read or a write (the Python wrapper makes gpu=True's
@@ -325,13 +341,16 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    second for each context.
 // 10. nothingCached (keep or not): the call is not asked to give anything back. Where nvCOMP's start or a slot's setup
 //    finds too little GPU memory it goes on as a call with no scratch does: in the short second the CPU route with the
-//    driver not asked; a start found short once all room is made, its parts cut as for a call with no scratch, then
+//    driver not asked; a start found short once all room is made, its parts cut as for a call with no scratch (but
+//    a zstd write passed no block keeps to point 2: half its limit at most, 8 MiB of the device left free), then
 //    the CPU route for the codecs not started (a write: the host's compressor) and the short second, with no sized
 //    error for a caller that lends and the asked-once state of point 9 untouched; a setup's error without the give-back
 //    words. And whatever the caller says, a read decoded on the CPU for want of nvCOMP's start reports as needed what
 //    that route needed, not the GPU route's plan, as a write does: no block gives the start its memory (point 8).
-// 11. startShort (set by the call, keep or not): the call did its zstd or deflate work on the CPU because nvCOMP's start
-//    found too little GPU memory (a read's strips decoded on the host, a write's compressed on the host). A caller that
+// 11. startShort (set by the call, keep or not, on every return): the call sent its zstd or deflate work to the CPU
+//    because nvCOMP's start found too little GPU memory (a read's strips decoded on the host, a write's compressed on the
+//    host), whether it then worked or failed. Not set where nvCOMP's start had failed there for good, or where
+//    CPPTIFF_GPU_STRICT=1 made the call fail instead. A caller that
 //    said nothingCached can then look at its allocators again: one whose cache has filled since it said so should be
 //    asked for the give-back by its next call.
 struct GpuTiffScratch {
@@ -343,9 +362,13 @@ struct GpuTiffScratch {
     // (the caller's word that no allocator it borrows from caches free GPU memory on this GPU now, so that a give-back
     // would free nothing: see point 10)
     bool nothingCached = false;
-    // (set by the call: it did its zstd or deflate work on the CPU, a read's strips decoded or a write's compressed on
+    // (set by the call: it sent its zstd or deflate work to the CPU, a read's strips decoded or a write's compressed on
     // the host, because nvCOMP's start found too little GPU memory: see point 11)
     bool startShort = false;
+    // Zero, and ignored for now: room for a later release's fields, which take its place, so that a caller built with this
+    // header still passes a struct as big as the library reads and writes. Each such field's zero must mean what a call
+    // does today. None goes in the padding after the bools above: a caller built with this header need not zero it
+    uint64_t reserved[8] = {};
 };
 // gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,

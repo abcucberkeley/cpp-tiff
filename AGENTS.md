@@ -93,7 +93,7 @@ int main(){
 | `CPPTIFF_NVCOMP_LIBRARY` | path of a libnvcomp file to load (else the `gpu` extra's package is found) |
 | `CPPTIFF_NVCOMP` | `0`: never load nvCOMP; zstd and deflate are then done on the CPU |
 | `CPPTIFF_GPU_STRICT` | `1`: GPU reads and writes fail instead of doing zstd/deflate on the CPU for want of nvCOMP or of GPU memory for nvCOMP (its start, a write's compressor) |
-| `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work, for other calls when short of GPU memory, and at its start while one is (default 30 + 1 per 50 MB; `0`: no limit, but the default at the start) |
+| `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work, for other calls when short of GPU memory or as nvCOMP starts, and at its start while one is (default 30 + 1 per 50 MB; `0`: no limit, but the default at the start) |
 | `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU; smaller when GPU memory is short) |
 | `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |

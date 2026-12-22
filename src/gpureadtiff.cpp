@@ -22,6 +22,10 @@
 
 using namespace ctcuda;
 
+// (the struct as callers built with 1.10.0's header pass it: a later field takes some of reserved, see there)
+static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, reserved) == 48),
+              "GpuTiffScratch has changed its size or its layout");
+
 namespace {
 
 // A strip or tile as the kernels take it (kernels.cu's Unit: 64 bytes)
@@ -884,7 +888,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     // A read that the GPU lacks the memory for (see reserveDevice and again, below). exact: its buffers are made of the
     // bytes asked from now on; tight: one part in flight, in slot one, room made and parts cut (down to tightCap);
     // noMemory: it failed for want of GPU memory, and gives back its slots' GPU buffers as it ends; freedIdle: whether
-    // the library's idle buffers were freed the last time it made room; waited: it has waited for the other calls. fc:
+    // the library's idle buffers were freed the last time it made room; waited: it has waited for the other calls, and
+    // the part it last waited for is in turn, see RoomTurn::mayWait. fc:
     // its count of the free memory (see FreeCount).
     bool exact = false, tight = false, noMemory = false, freedIdle = false, waited = false;
     int one = 0;
@@ -892,7 +897,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     FreeCount fc;
     double tAll = 0, tGate = 0;   // (tGate: the time it waited at its entry for a call short of GPU memory)
     bool done = false;
-    // (whether strips of the read were decoded on the host as nvCOMP's start was short of GPU memory: the profile line)
+    // (whether strips of the read go to the host as nvCOMP's start is short of GPU memory, set as that is decided:
+    // the profile line, and GpuTiffScratch's point 11, also where the read then fails)
     bool startShortAny = false;
     // (why GPU work of the call's may still run as it returns, when it may: its error then says so first; lostAny says
     // so even where the text could not be made, as for want of host memory)
@@ -1004,6 +1010,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // layout the GPU path does not take, goes there whichever of its directories were planned before that was
             // found, so that the answer does not depend on the threads' order)
             else if(!rs[i].strictWhy.empty()) throw GpuFail(rs[i].strictWhy);
+            startShortAny = startShortAny || rs[i].startShort;
         }
         // (each read's last unit, after which its handles are closed)
         std::vector<size_t> lastUnit(rs.size(), 0);
@@ -1037,8 +1044,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // a part that finds no room for them, with nothing of it done or queued, is tried again (again, below): the
         // read's GPU work so far ends, it goes on with one part in flight, frees the library's idle GPU buffers when no
         // other GPU read or write is under way (makeRoom), and cuts its parts down to what the free memory holds (not
-        // below 8 MiB or a quarter of its limit, nor one unit); if its smallest part still has no room it waits once for
-        // the other calls under way to end (RoomTurn, up to its time limit), and then fails with its sizes
+        // below 8 MiB or a quarter of its limit, nor one unit); if its smallest part still has no room it waits for the
+        // other calls under way to end (RoomTurn), once a part and up to its time limit in all, and then fails with its sizes
         // (noMemoryText), keeping none of its GPU buffers. Its buffers are then made of the bytes asked, without the
         // quarter more that calls at ease add. A read at ease does none of this and asks nothing more.
         uint64_t codecBytes = 0, codecUnits = 0;
@@ -1323,6 +1330,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         long long inSlot[2] = {-1, -1};
         // (where on the GPU each slot's part keeps what its streams' check found; 0 for a part with no stream to check)
         CUdeviceptr checkOf[2] = {0, 0};
+        // (and where the statuses of its streams are)
+        CUdeviceptr statusOf[2] = {0, 0};
         auto checkSlot = [&](int k){
             if(inSlot[k] < 0) return;
             Slot &sl = *slots[k];
@@ -1344,22 +1353,34 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // as long as the part decompressed, and stood before the part's own placing. It is 8 bytes on a stream whose
             // work is done: looked for at once, before the wait that sleeps between its looks and bounds it by the read's
             // time limit. A part with no stream to check, decoded on the host or not compressed, copies nothing)
-            if(checkOf[k]){
-                // (for tests, CPPTIFF_GPU_TEST_FAIL=copyidle:0: the read fails if the copy would be queued behind work not done)
-                if(testHook("copyidle", 0) && a->cuStreamQuery(sl.stream) != 0)
-                    throw GpuFail("a copy to the host would be queued behind GPU work that is not done (a bug)");
-                ck(a, a->cuMemcpyDtoHAsync(sl.small, checkOf[k], 8, sl.stream), "cuMemcpyDtoHAsync");
+            const uint32_t* const found = reinterpret_cast<const uint32_t*>(sl.small);
+            bool noReport = false;
+            auto copyFound = [&](const uint32_t at, const CUdeviceptr from, const size_t n){
+                ck(a, a->cuMemcpyDtoHAsync(sl.small + 4*at, from, n, sl.stream), "cuMemcpyDtoHAsync");
                 ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
                 const auto ts = std::chrono::steady_clock::now();
                 while(a->cuEventQuery(sl.done) == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(ts) < 100e-6){}
                 waitPart();
+            };
+            if(checkOf[k]){
+                // (for tests, CPPTIFF_GPU_TEST_FAIL=copyidle:0: the read fails if the copy would be queued behind work not done)
+                if(testHook("copyidle", 0) && a->cuStreamQuery(sl.stream) != 0)
+                    throw GpuFail("a copy to the host would be queued behind GPU work that is not done (a bug)");
+                copyFound(0, checkOf[k], 8);
+                // (a stream found bad: whether its data are damaged or nvCOMP wrote nothing about it, see clearNvReports)
+                if(found[0] && found[1] != 0xFFFFFFFFu){
+                    copyFound(2, statusOf[k] + 4*(uint64_t)found[1], 4);
+                    noReport = (int)found[2] == nvNoReport;
+                }
             }
             tWait += secondsSince(tw);
             // (its GPU work done: its place in lent memory free for the parts after it)
             lent.give((uint64_t)k + 1);
-            const uint32_t bad = checkOf[k] ? reinterpret_cast<const uint32_t*>(sl.small)[0] : 0;
+            const uint32_t bad = checkOf[k] ? found[0] : 0;
             checkOf[k] = 0;
             if(bad){
+                if(noReport && strict) throw GpuFail("nvCOMP could not decompress a strip ("+nvReportWhy(nvNoReport, 0, 0)+") (CPPTIFF_GPU_STRICT)");
+                if(noReport) noteNoReport();
                 // (streams nvCOMP could not decompress whole, or whose checksum differs: each read with a unit in that
                 // part is read again on the CPU)
                 const Part &p = parts[(size_t)inSlot[k]];
@@ -1382,7 +1403,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                                {&sl.temp, &sl.tempBytes, need[3], need[3] ? grownBytes(need[3], false) : 0}};
             // (a context's first use of nvCOMP's decompressor: with nvStartNeed free beyond the part's buffers, else
             // the part is short of GPU memory, and nvCOMP's start is not tried: see Ctx::nvZstd)
-            memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle,
+            memChanged |= reserveDevice(a, c, sl.stream, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle,
                                         nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0));
         };
         // (the buffers of the read itself let go, into laterDev: of slot k's parts, for freeOrKeep or makeRoom to free)
@@ -1420,7 +1441,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t extra = nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0);
             if(const CUdeviceptr at = lent.take((uint64_t)k + 1, p.lentNeed)){
                 placeLent(v, at, need, 4);
-                if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                if(extra) reserveDevice(a, c, sl.stream, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                 return;
             }
             // (keep, or a context marked "cannot tell": the slot's own, grown and kept, as with no scratch. In a marked
@@ -1433,7 +1454,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             if(deviceFits(p, sl)){
                 slotView();
-                if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                if(extra) reserveDevice(a, c, sl.stream, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                 return;
             }
             PartBufs &m = mine[k];
@@ -1441,9 +1462,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                                {&m.p[1], &m.b[1], need[1], grownBytes(need[1], false)},
                                {&m.p[2], &m.b[2], need[2], grownBytes(need[2], false)},
                                {&m.p[3], &m.b[3], need[3], need[3] ? grownBytes(need[3], false) : 0}};
-            memChanged |= reserveDevice(a, c, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+            memChanged |= reserveDevice(a, c, sl.stream, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
             v = m;
         };
+        // (part pi, given up in slot k with some of its work queued: that work ended, as nothing of it is to be read, and its
+        // place in lent memory given back)
+        auto giveUpPart = [&](int k, size_t pi){
+            ck(a, a->cuEventRecord(slots[k]->done, slots[k]->stream), "cuEventRecord");
+            checkOf[k] = 0;
+            inSlot[k] = (long long)pi;
+            checkSlot(k);
+        };
+        // (the part, by its place and its end, queued once more after its kernels found no memory to run in: once a part)
+        size_t kernelsPart = ~(size_t)0, kernelsEnd = 0;
+        std::chrono::steady_clock::time_point kernelsUntil;
         // (the units from part pi's first on planned again in parts of at most cap bytes; false when part pi is as it was)
         auto cutFrom = [&](size_t pi, uint64_t cap){
             const size_t first = parts[pi].begin, end = parts[pi].end;
@@ -1460,6 +1492,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         size_t againPart = ~(size_t)0, againEnd = 0;
         auto toHostDecode = [&](size_t pi){
             const bool zstd = c.nvZstd.load() != NvStarted, deflate = c.nvDeflate.load() != NvStarted;
+            bool changed = false;
             for(size_t i = parts[pi].begin; i < units.size(); i++){
                 Planned &q = units[i];
                 if((q.how == GpuZstd && zstd) || (q.how == GpuDeflate && deflate)){
@@ -1468,6 +1501,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     bGpuOut -= q.decoded;
                     bHost += q.decoded;
                     q.how = Host;
+                    changed = true;
                     q.u.swap = 0;
                     q.u.predictor = PREDICTOR_NONE;
                 }
@@ -1477,6 +1511,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             againPart = ~(size_t)0;
             tightCap = 0;
             hostStart = true;
+            // (the part needs other buffers from here: a read that waited for it already, with its turn, whose start found
+            // its room taken once it had its buffers, may wait for it once more. Else it failed for a few MiB that calls
+            // begun since held: a read in 5 of 164 processes whose 4 threads read at once with 250 or 270 MiB free.
+            // A unit goes to the host once, so the ladder still ends)
+            if(changed) waited = false;
             // (what the read reports as needed is this route's from here on, not the GPU route's plan nor what the
             // part that found the start short wanted (Lent::restart): no block gives nvCOMP's start its memory, and a
             // caller told of the GPU route's need asked its allocator, about once a second while the start stayed
@@ -1570,8 +1609,15 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // ends at once)
             // (a shortfall that is only nvCOMP's start's waits for no other call unless CPPTIFF_GPU_STRICT is set: below,
             // the CPU route is quicker than a wait of up to its time limit for buffers other calls hold)
-            if(!waited && (!freedIdle || othersUnderWay(c)) && (!startOnly || strict)){
+            // (a read that has had its turn waits once more for each later part that finds no room: calls that began once its
+            // first part had its buffers, and the gate was down, hold what the part needs. With one wait a read, 8 threads'
+            // reads of 32 MiB with 130 and 150 MiB free on a TITAN V, nvCOMP started, failed in each of 15 processes, 308 of
+            // 2400 reads (with 100, 112 and 180 MiB free none did); the 164 of them looked at failed at their second part,
+            // after that wait. Once a part, only for a part after the last one waited for, so that the ladder ends however
+            // the parts are planned anew, see RoomTurn::mayWait, and all within one limit, see WaitScope)
+            if(turn.mayWait(waited, parts[pi].begin) && (!freedIdle || othersUnderWay(c)) && (!startOnly || strict)){
                 waited = true;
+                turn.waitedAt = parts[pi].begin;
                 // (its slots' GPU buffers let go for the frees that follow its turn; not while a slot of its context is
                 // set aside, as nothing would free them then and the read would allocate on top of them)
                 if(!setAsideIn(c)){
@@ -1634,9 +1680,18 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                                       why+" (CPPTIFF_GPU_STRICT)");
                     }
                     noteHostDecodeForMemory(why, z && d ? "zstd and deflate" : z ? "zstd" : "deflate");
+                    startShortAny = true;
                     toHostDecode(pi);
                     return;
                 }
+            }
+            // (a part whose kernels' memory was taken: other code gives its memory back in pieces, and the first of them, with
+            // the room of the read's own buffers, can bring that memory back a moment before there is room for the buffers
+            // again. Looked for until 0.1 s after the kernels found none, kernelsBack's time in it)
+            while(kernelsPart == pi && std::chrono::steady_clock::now() < kernelsUntil){
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                const uint64_t f = askFreeMemory(a, c);
+                if(!f || need <= f) return;
             }
             noMemory = true;
             throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, !startOnly, reads.size() > 1, false, e.extra, false,
@@ -1760,8 +1815,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 tempMost = std::max<size_t>({tempMost, temp, 16});
             }
             // (a part whose decompression is a context's first use of a decompressor: one such start at a time in the
-            // context (NvStartGuard, held through the decompression below), and the reserve checked again now, as the
-            // memory may have gone since reservePart; a part that finds it short is tried again as one short of memory)
+            // context (NvStartGuard, held through the decompression below))
             // (for tests, CPPTIFF_GPU_TEST_FAIL=startlost:0: the part's codecs found failed to start, as the call that
             // waited at the guard while another's start failed finds them)
             if(hookStartLost){
@@ -1792,17 +1846,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // and in a context marked "cannot tell", where the read's own would never be freed; else the read's own, which
             // bufs then takes; the block's place is not grown)
             PartBufs &pb = bufs[k];
-            if(tempMost > pb.b[3] || startExtra){
+            if(tempMost > pb.b[3]){
                 try{
                     const bool own = (pb.from == 0 && (!scratch || scratch->keep)) || c.cannotTell.load();
                     const Want w = own ? Want{&sl.temp, &sl.tempBytes, tempMost, grownBytes(tempMost, false)}
                                        : Want{&mine[k].p[3], &mine[k].b[3], tempMost, grownBytes(tempMost, false)};
-                    const bool grow = tempMost > pb.b[3];
-                    memChanged |= reserveDevice(a, c, grow ? &w : nullptr, grow ? 1 : 0, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
-                    if(grow){
-                        pb.p[3] = *w.p;
-                        pb.b[3] = *w.have;
-                    }
+                    memChanged |= reserveDevice(a, c, sl.stream, &w, 1, tight, exact, fc, laterDev, laterHost, freedIdle, startExtra);
+                    pb.p[3] = *w.p;
+                    pb.b[3] = *w.have;
                     turn.madeRoom();
                 }
                 catch(const NoGpuMemory &e){ startGuard.release(); lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k); continue; }
@@ -1844,83 +1895,168 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
 
             // The GPU's work: the copy, the decompression and its check, the predictor, the placing (on the slot's stream)
             const CUstream ss = sl.stream;
-            queuedOn[k] = true;
-            ck(a, a->cuMemcpyHtoDAsync(pb.p[0], host, p.staging, ss), "cuMemcpyHtoDAsync");
-            const CUdeviceptr checkAt = pb.p[2], gotAt = pb.p[2] + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
-            ck(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
-            ck(a, a->cuMemsetD8Async(checkAt + 4, 0xFF, 4, ss), "cuMemsetD8Async");
-            uint32_t base = 0;
-            for(int codec = 0; codec < NCodecs; codec++){
-                const uint32_t n = nActive[codec];
-                if(!n) continue;
-                // (nvCOMP's temporary memory: the slot's, which holds what the part's streams ask, see above)
-                NvcompOpts o{};
-                const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
-                auto decompress = [&](){
-                    return a->decompressAsync[codec](
-                        reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
-                        reinterpret_cast<const size_t*>(arrays + 8*((uint64_t)nCodecStreams + base)),
-                        reinterpret_cast<const size_t*>(arrays + 8*(2*(uint64_t)nCodecStreams + base)),
-                        reinterpret_cast<size_t*>(gotAt + 8*(uint64_t)base), n,
-                        reinterpret_cast<void*>(pb.p[3]), pb.b[3],
-                        reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
-                        reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
-                };
-                // (a context's first decompression is nvCOMP's start there: a CUDA error of it is tried once more, and
-                // then kept as a start that failed, see nvStartRetry)
-                const char* const which = codec == Zstd ? "zstd decompressor" : "deflate decompressor";
-                int dr = decompress();
-                if(nvStartRetry(nvDecState(c, codec), dr, false, which)){
-                    dr = decompress();
-                    nvStartRetry(nvDecState(c, codec), dr, true, which);
+            // (a context's first use of a decompressor, nvCOMP's start there: its room checked and taken again now, as the
+            // memory may have gone since the part's reservation, and the start made, all under the context's room lock,
+            // see startRoom. A part that finds it short, nothing of it queued, is tried again as one short of memory)
+            RoomLock room;
+            try{
+                if(startExtra){
+                    room.take(c);
+                    const bool zstd = nActive[Zstd] > 0 && c.nvZstd.load() == NvNotUsed;
+                    const uint64_t start = nvStartNeed(c, zstd);
+                    uint64_t f = 0;
+                    const int got = startRoom(a, c, ss, zstd, f);
+                    if(got != StartReady){
+                        room.release();
+                        startGuard.release();
+                        lent.give((uint64_t)k + 1);
+                        if(got == StartShort){
+                            turnDelay(turn);
+                            again(NoGpuMemory(start, f, start), pi, k);
+                            continue;
+                        }
+                        // (enough reported free, and refused twice, taken by others meanwhile: the CPU route, and the short
+                        // second, as where it is short; strict: the read fails)
+                        f = std::min(f, start - 1);
+                        const std::string why = nvStartShortWhy(start, start, f);
+                        if(strict)
+                            throw GpuFail("\""+rs[units[p.begin].read].r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "+
+                                          why+" (CPPTIFF_GPU_STRICT)");
+                        nvShortFor(c, 1.0, start, f);
+                        startShortAny = true;
+                        noteHostDecodeForMemory(why, zstd ? "zstd" : "deflate");
+                        toHostDecode(pi);
+                        continue;
+                    }
+                    slowStartForTests();
                 }
-                if(dr) throw GpuFail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
-                // (deflate: each stream's Adler-32 checked, which nvCOMP does not check; see kernels.cu's ct_adler)
-                if(codec == Deflate){
+                queuedOn[k] = true;
+                ck(a, a->cuMemcpyHtoDAsync(pb.p[0], host, p.staging, ss), "cuMemcpyHtoDAsync");
+                const CUdeviceptr checkAt = pb.p[2], gotAt = pb.p[2] + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
+                ckKernel(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
+                // (the first bad stream's index and, after it, what nvCOMP will report of each stream)
+                clearNvReports(a, checkAt + 4, nCodecStreams ? (size_t)(statusAt + 4*(uint64_t)nCodecStreams - checkAt - 4) : 4, ss);
+                uint32_t base = 0;
+                for(int codec = 0; codec < NCodecs; codec++){
+                    const uint32_t n = nActive[codec];
+                    if(!n) continue;
+                    // (nvCOMP's temporary memory: the slot's, which holds what the part's streams ask, see above)
+                    NvcompOpts o{};
+                    const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
+                    auto decompress = [&](){
+                        if(testHook("nvsilent", pi)) return 0;
+                        return a->decompressAsync[codec](
+                            reinterpret_cast<const void* const*>(arrays + 8*(uint64_t)base),
+                            reinterpret_cast<const size_t*>(arrays + 8*((uint64_t)nCodecStreams + base)),
+                            reinterpret_cast<const size_t*>(arrays + 8*(2*(uint64_t)nCodecStreams + base)),
+                            reinterpret_cast<size_t*>(gotAt + 8*(uint64_t)base), n,
+                            reinterpret_cast<void*>(pb.p[3]), pb.b[3],
+                            reinterpret_cast<void* const*>(arrays + 8*(3*(uint64_t)nCodecStreams + base)), o,
+                            reinterpret_cast<int*>(statusAt + 4*(uint64_t)base), ss);
+                    };
+                    // (a context's first decompression is nvCOMP's start there: a CUDA error of it is tried once more, and
+                    // then kept as a start that failed, see nvStartRetry)
+                    const char* const which = codec == Zstd ? "zstd decompressor" : "deflate decompressor";
+                    int dr = decompress();
+                    if(nvStartRetry(nvDecState(c, codec), dr, false, which)){
+                        dr = decompress();
+                        nvStartRetry(nvDecState(c, codec), dr, true, which);
+                    }
+                    // (a CUDA error of a decompressor that has started: as a kernel of ours that finds no memory to run in)
+                    if(dr == 1000) throw NoKernelMemory("nvCOMP could not start decompressing (status 1000)");
+                    if(dr) throw GpuFail("nvCOMP could not start decompressing (status "+std::to_string(dr)+")");
+                    // (deflate: each stream's Adler-32 checked, which nvCOMP does not check; see kernels.cu's ct_adler)
+                    if(codec == Deflate){
+                        CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
+                        CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
+                        CUdeviceptr badp = checkAt;
+                        uint32_t nn = n;
+                        void* args[] = {&ip, &ib, &ob, &op, &nn, &badp};
+                        launch(a, c.adler, std::min<uint32_t>(n, 65535), 1, 256, 1, ss, args);
+                    }
+                    base += n;
+                }
+                // (nvCOMP's start made: the calls that wait for its guard or for GPU memory go on)
+                room.release();
+                startGuard.release();
+                if(nActive[LzwKind]){
+                    const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
                     CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
                     CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
-                    CUdeviceptr badp = checkAt;
-                    uint32_t nn = n;
-                    void* args[] = {&ip, &ib, &ob, &op, &nn, &badp};
-                    launch(a, c.adler, std::min<uint32_t>(n, 65535), 1, 256, 1, ss, args);
+                    CUdeviceptr gp = gotAt + 8*(uint64_t)base, sp = statusAt + 4*(uint64_t)base;
+                    uint32_t n = nActive[LzwKind];
+                    void* args[] = {&ip, &ib, &ob, &op, &gp, &sp, &n};
+                    launch(a, c.lzw, std::min<uint32_t>(n, 65535), 1, 32, 1, ss, args);
+                    base += n;
                 }
-                base += n;
+                if(nCodecStreams){
+                    CUdeviceptr st = statusAt, got = gotAt, want = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
+                    CUdeviceptr badp = checkAt, firstp = checkAt + 4;
+                    uint32_t n = nCodecStreams;
+                    void* args[] = {&st, &got, &want, &n, &badp, &firstp};
+                    launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
+                }
+                // (what the check found is copied back once the part's work is seen done: see checkSlot)
+                checkOf[k] = nCodecStreams ? checkAt : 0;
+                statusOf[k] = statusAt;
+                CUdeviceptr unitsDev = pb.p[0] + p.unitsAt, dec = pb.p[1], hostDev = pb.p[0];
+                if(nList){
+                    CUdeviceptr listDev = pb.p[0] + p.listAt;
+                    void* args[] = {&unitsDev, &listDev, &nList, &dec, &hostDev};
+                    launch(a, c.unpredict, nList, 1, 128, 1, ss, args);
+                }
+                for(int e = 0; e < 4; e++){
+                    uint32_t n = p.esCount[e];
+                    if(!n) continue;
+                    CUdeviceptr tab = unitsDev + (uint64_t)esAt[e]*sizeof(Unit);
+                    void* args[] = {&tab, &n, &dec, &hostDev};
+                    if(flipXY) launch(a, c.placeF[e], n, std::max<uint32_t>(1, std::min<uint32_t>(p.maxTiles[e], 65535)), 32, 8, ss, args);
+                    else launch(a, c.placeC[e], n, std::max<uint32_t>(1, std::min<uint32_t>((p.maxRows[e] + 3)/4, 65535)), 256, 1, ss, args);
+                }
+                testFailure("part", pi);
+                ck(a, a->cuEventRecord(sl.done, ss), "cuEventRecord");
             }
-            if(nActive[LzwKind]){
-                const CUdeviceptr arrays = pb.p[0] + p.arraysAt;
-                CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
-                CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
-                CUdeviceptr gp = gotAt + 8*(uint64_t)base, sp = statusAt + 4*(uint64_t)base;
-                uint32_t n = nActive[LzwKind];
-                void* args[] = {&ip, &ib, &ob, &op, &gp, &sp, &n};
-                launch(a, c.lzw, std::min<uint32_t>(n, 65535), 1, 32, 1, ss, args);
-                base += n;
+            // (a start of nvCOMP's that failed all the same, as where something outside the library took its room: that codec
+            // is done without nvCOMP in this context from now on, and this read goes on as the reads after it do, its strips
+            // decoded on the host. The kernels' memory, which such a start can let go of, taken back first, before the lock
+            // is let go. Strict: the read fails)
+            catch(const NvStartFailed&){
+                if(!room.holds()) room.take(c);
+                kernelsHere(a, c, ss);
+                room.release();
+                startGuard.release();
+                if(strict) throw;
+                giveUpPart(k, pi);
+                const bool zLost = nActive[Zstd] > 0 && c.nvZstd.load() == NvCannotStart;
+                noteNoNvcomp(nvCannotStartWhy(zLost ? "zstd decompressor" : "deflate decompressor"),
+                             zLost ? "GPU reads on that GPU decode zstd strips" : "GPU reads on that GPU decode deflate strips");
+                toHostDecode(pi);
+                continue;
             }
-            if(nCodecStreams){
-                CUdeviceptr st = statusAt, got = gotAt, want = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
-                CUdeviceptr badp = checkAt, firstp = checkAt + 4;
-                uint32_t n = nCodecStreams;
-                void* args[] = {&st, &got, &want, &n, &badp, &firstp};
-                launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
+            // (no memory for the kernels to run in, let go and taken: see Ctx::roomM. The read's GPU work ended, its buffers
+            // and the idle ones freed where they can be, the kernels' memory is taken back and the part queued once more)
+            catch(const NoKernelMemory &e){
+                room.release();
+                startGuard.release();
+                giveUpPart(k, pi);
+                checkSlot(1 - k);
+                if(kernelsPart == pi && kernelsEnd == parts[pi].end) throw;
+                kernelsPart = pi;
+                kernelsEnd = parts[pi].end;
+                kernelsUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                tight = exact = memChanged = true;
+                one = k;
+                if(freesNow(c)){
+                    dropDevice(*slots[0], laterDev);
+                    dropDevice(*slots[1], laterDev);
+                    dropMine(0);
+                    dropMine(1);
+                }
+                freedIdle = makeRoom(a, c, laterDev, laterHost);
+                fc.known = false;
+                if(!kernelsBack(a, c, ss)) throw NoKernelMemory(kernelsTakenText(e.what()));
+                continue;
             }
-            // (what the check found is copied back once the part's work is seen done: see checkSlot)
-            checkOf[k] = nCodecStreams ? checkAt : 0;
-            CUdeviceptr unitsDev = pb.p[0] + p.unitsAt, dec = pb.p[1], hostDev = pb.p[0];
-            if(nList){
-                CUdeviceptr listDev = pb.p[0] + p.listAt;
-                void* args[] = {&unitsDev, &listDev, &nList, &dec, &hostDev};
-                launch(a, c.unpredict, nList, 1, 128, 1, ss, args);
-            }
-            for(int e = 0; e < 4; e++){
-                uint32_t n = p.esCount[e];
-                if(!n) continue;
-                CUdeviceptr tab = unitsDev + (uint64_t)esAt[e]*sizeof(Unit);
-                void* args[] = {&tab, &n, &dec, &hostDev};
-                if(flipXY) launch(a, c.placeF[e], n, std::max<uint32_t>(1, std::min<uint32_t>(p.maxTiles[e], 65535)), 32, 8, ss, args);
-                else launch(a, c.placeC[e], n, std::max<uint32_t>(1, std::min<uint32_t>((p.maxRows[e] + 3)/4, 65535)), 256, 1, ss, args);
-            }
-            testFailure("part", pi);
-            ck(a, a->cuEventRecord(sl.done, ss), "cuEventRecord");
             inSlot[k] = (long long)pi;
             pi++;
         }
@@ -1962,8 +2098,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         tCpu = secondsSince(t0);
         tAll = secondsSince(tStart);
-        startShortAny = hostStart;
-        for(const auto &q : rs) startShortAny = startShortAny || q.startShort;
         // (what its slots hold, for CPPTIFF_GPU_PROFILE's lent part: before they are given back)
         if(scratch && profile)
             for(const Slot* sl : slots) slotsHold += sl->compBytes + sl->decBytes + sl->workBytes + sl->tempBytes;
@@ -1973,8 +2107,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (GPU memory for something other than a part's buffers before its work is queued, which smaller parts do not
         // help with: none is expected, as every reservation is tried again where it is made. Give has run, with
         // noMemory unset: such a read keeps its buffers, as any other failed read does)
-        errString = gpuText(noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra, false,
-                                         scratch && !scratch->keep, lent.room()));
+        // (or for the context's own setup, before the read was counted in it: see context)
+        errString = gpuText(!entered ? noContextText("read", e.freeB, reads.size() > 1, scratch != nullptr && !scratch->nothingCached)
+                                     : noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra, false,
+                                                    scratch && !scratch->keep, lent.room()));
     }
     catch(const Fail &e){
         errString = e.what();
@@ -2035,6 +2171,8 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
                     std::string &errString, GpuTiffScratch* scratch){
     // (the test hooks read once for the call, see HookScope)
     const HookScope hookScope;
+    // (one limit for all its waits for other calls, see WaitScope)
+    const WaitScope waitScope;
     CallMark mk;
     uint8_t r = 1;
     try{

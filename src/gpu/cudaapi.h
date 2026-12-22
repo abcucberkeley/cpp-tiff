@@ -73,6 +73,7 @@ struct Api {
     CUresult (*cuDevicePrimaryCtxReset)(CUdevice);   // (for tests; null when the driver lacks it)
     CUresult (*cuDeviceGetCount)(int*);              // (null when the driver lacks it)
     CUresult (*cuModuleUnload)(CUmodule);            // (null when the driver lacks it)
+    CUresult (*cuModuleGetLoadingMode)(int*);        // (null when the driver lacks it, before CUDA 11.7)
     // Stream capture (CUDA graphs; null when the driver lacks them): the calling thread's capture mode exchanged (see
     // CaptureRelaxed), and whether a stream is being captured (see checkCallerStream in gpucommon.h)
     CUresult (*cuThreadExchangeStreamCaptureMode)(int*) = nullptr;

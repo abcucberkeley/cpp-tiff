@@ -682,7 +682,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // (what the first sizing found after the compressor's guard: its reserve gone (the free memory then), see below)
         uint64_t startGap = 0;
         // (a compressor that cannot start in c, found where the write would size or start it, whether or not the write
-        // holds a start reserve (cpp-zarr's R1): the host route, as the route check takes for it, before anything of the
+        // holds a start reserve: the host route, as the route check takes for it, before anything of the
         // write is queued; with CPPTIFF_GPU_STRICT the write fails)
         auto lostToHost = [&](){
             const std::string why = nvCannotStartWhy("zstd compressor");
@@ -729,16 +729,42 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                     sizeShared();
                     return;
                 }
+                // (the look and the start under the context's room lock, so that no other call of the library's takes the
+                // start's room in between, the kernels' memory there first: see Ctx::roomM)
+                RoomLock room;
                 if(sizes && c.nvComp.load() == NvNotUsed && !testHook("nvstart", 0)){
+                    room.take(c);
+                    kernelsHere(a, c, sh.stream);
                     const uint64_t f = testHook("startgap", 0) ? ((uint64_t)1 << 20) : askFreeMemory(a, c);
                     // (a failed query (0) is not taken as short: unknown, as the route check takes it)
                     if(f && f < nvStartNeed(c, false)){ startGap = f; return; }
+                    slowStartForTests();
                 }
                 // (nvCOMP 5's start is its first compression: see compress, under the guard too)
                 int r = ask();
-                if((sizes || r) && nvStartRetry(c.nvComp, r, false, "zstd compressor")){
+                try{
+                    if((sizes || r) && nvStartRetry(c.nvComp, r, false, "zstd compressor")){
+                        r = ask();
+                        if(sizes || r) nvStartRetry(c.nvComp, r, true, "zstd compressor");
+                    }
+                }
+                // (a start that failed all the same: the write goes on as the writes after it do, its strips compressed on
+                // the host, nothing of it queued; strict: it fails)
+                catch(const NvStartFailed&){
+                    if(!room.holds()) room.take(c);
+                    kernelsHere(a, c, sh.stream);
+                    room.release();
+                    startGuard.release();
+                    if(strict) throw;
+                    lostToHost();
+                    sizeShared();
+                    return;
+                }
+                // (a CUDA error of a compressor that has started: no memory for its kernels to run in, looked for as where a
+                // part is queued (withKernels), and the sizing asked once more)
+                if(r == 1000){
+                    if(!kernelsBack(a, c, sh.stream)) throw GpuFail(kernelsTakenText("nvCOMP could not size its temporary memory (status 1000)"));
                     r = ask();
-                    if(sizes || r) nvStartRetry(c.nvComp, r, true, "zstd compressor");
                 }
                 if(r) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(r)+")");
             }
@@ -807,6 +833,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                               "; CPPTIFF_GPU_STRICT is set: without it this write would compress its zstd strips on the host");
             }
             nvShortFor(c, 1.0, startNeed, f);
+            if(scratch) scratch->startShort = true;
             toHost(startNeed, f);
         }
         // (whether the parts fit the buffers the slots hold, the shared ones and each part's own: the conditions of the
@@ -903,11 +930,15 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // with CPPTIFF_GPU_STRICT, where a write that found its buffers' room but not the spare's would fail where
                 // the same write with no scratch runs)
                 const uint64_t spare = scratch && !scratch->keep && !c.cannotTell.load() && how == OnGpu && !strict ? lentWriteSpare : 0;
+                // (whether what it makes goes in its slots, see below: not once it has a buffer of its own for the strips it
+                // gathers, as a write of MATLAB's layout cut below writeSeatParts and then sent to the host has: it would
+                // make a second one, its own unused until its end)
+                const bool seat = seatOk && writeSeatParts(partCap, partLimit) && !(nIn && mine.p[0]);
                 const bool held = nIn <= sh.inBytes && nOut <= sh.outBytes && nTemp <= sh.tempBytes && w0 <= slots[0]->workBytes &&
                                   w1 <= slots[1]->workBytes;
                 if(at){
                     placeLent(B, at, need5, 5);
-                    if(extra) reserveDevice(a, c, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                    if(extra) reserveDevice(a, c, sh.stream, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
                 }
                 // (a context marked "cannot tell" as keep: nothing is freed there, so buffers of the write's own would be
                 // kept for good, see the read's partBuffers)
@@ -918,10 +949,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // reservation, which can make some of the buffers and then find no room for the rest. With its parts cut
                 // smaller it makes buffers of its own, as before: kept in the slots, they made the next write wait for
                 // the GPU once for each small part)
-                else if(!scratch || scratch->keep || c.cannotTell.load() || held || (seatOk && writeSeatParts(partCap, partLimit))){
-                    const bool seat = seatOk && writeSeatParts(partCap, partLimit);
+                else if(!scratch || scratch->keep || c.cannotTell.load() || held || seat){
                     if(seat && !held) slots[0]->lentOwn = slots[1]->lentOwn = true;
-                    memChanged |= reserveDevice(a, c, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, seat ? spare : 0);
+                    memChanged |= reserveDevice(a, c, sh.stream, w, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, seat ? spare : 0);
                     seated = seat;
                     const CUdeviceptr q[5] = {sh.in, sh.out, sh.temp, slots[0]->work, slots[1]->work};
                     const size_t b[5] = {sh.inBytes, sh.outBytes, sh.tempBytes, slots[0]->workBytes, slots[1]->workBytes};
@@ -933,7 +963,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                                         {&mine.p[2], &mine.b[2], nTemp, (size_t)alignUp(nTemp, two)},
                                         {&mine.p[3], &mine.b[3], w0, grownBytes(w0, false)},
                                         {&mine.p[4], &mine.b[4], w1, w1 ? grownBytes(w1, false) : 0}};
-                    memChanged |= reserveDevice(a, c, wm, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, spare);
+                    memChanged |= reserveDevice(a, c, sh.stream, wm, 5, tight, exact, fc, laterDev, laterHost, freedIdle, extra, spare);
                     for(int i = 0; i < 5; i++){ B.p[i] = mine.p[i]; B.b[i] = mine.b[i]; }
                     B.from = 2;
                 }
@@ -1021,6 +1051,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // memory, which smaller parts do not shrink. The strips are compressed on the host instead, at once,
                 // unless CPPTIFF_GPU_STRICT says that such a write fails)
                 if(how == OnGpu && !strict){
+                    // (nvCOMP 5, whose start is its first compression: the start alone short here)
+                    if(startOnly && scratch) scratch->startShort = true;
                     toHost(need, freeB);
                     triedAgain = false;
                     continue;
@@ -1137,7 +1169,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 launch(a, c.pack, (unsigned)std::min<uint64_t>(n, 65535), 1, 256, 1, sl.stream, args);
             }
             if(how == OnGpu){
+                // (all that the GPU writes of the tables: nvCOMP's statuses and sizes, and what is made of the sizes)
+                clearNvReports(a, w + 8*t.hostWords, t.resultBytes(), sl.stream);
                 auto compress = [&](){
+                    if(testHook("nvsilent", pi)) return 0;
                     return a->compressAsync[Zstd]((const void* const*)(uintptr_t)(w + 8*t.inPtr), (const size_t*)(uintptr_t)(w + 8*t.inLen),
                                                   maxStrip, n, (void*)(uintptr_t)B.p[2], tempNeed,
                                                   (void* const*)(uintptr_t)(w + 8*t.outPtr), (size_t*)(uintptr_t)(w + 8*t.outLen), opts,
@@ -1146,12 +1181,25 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // (as for the compressor's sizing above: its first compression in a context, nvCOMP 5's start, one at a time in c
                 // as nvCOMP 6's sizing is: see NvStartGuard)
                 NvStartGuard compGuard;
-                if(c.nvComp.load() == NvNotUsed) compGuard.take(c, false, false, true);
+                RoomLock room;
+                if(c.nvComp.load() == NvNotUsed){
+                    compGuard.take(c, false, false, true);
+                    // (nvCOMP 5's start: under the context's room lock too, the kernels' memory there first)
+                    if(c.nvComp.load() == NvNotUsed){
+                        room.take(c);
+                        kernelsHere(a, c, sl.stream);
+                        slowStartForTests();
+                    }
+                }
                 int cr = compress();
                 if(nvStartRetry(c.nvComp, cr, false, "zstd compressor")){
                     cr = compress();
-                    nvStartRetry(c.nvComp, cr, true, "zstd compressor");
+                    try{ nvStartRetry(c.nvComp, cr, true, "zstd compressor"); }
+                    catch(const NvStartFailed&){ kernelsHere(a, c, sl.stream); throw; }
                 }
+                room.release();
+                // (a CUDA error of a compressor that has started: as a kernel of ours that finds no memory to run in)
+                if(cr == 1000) throw NoKernelMemory("nvCOMP could not compress (status 1000)");
                 if(cr) throw GpuFail("nvCOMP could not compress (status "+std::to_string(cr)+")");
                 CUdeviceptr pl = w + 8*t.outLen, po = w + 8*t.off, pt = w + 8*t.total;
                 void* args[] = {&pl, &po, &nn, &pt};
@@ -1183,11 +1231,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // out whatever the streams, so that a copy that waits for its own stream's kernels holds every copy issued behind
         // it in its queue until those kernels end. Queued behind each compression, the sizes' copies of four writes held
         // all four queues for as long as they compressed, and a write the host compresses, which needs the GPU only for
-        // the copy of its part, waited for one of them: with 1,904 MiB of a TITAN V free, the second burst of 8 threads x
-        // 3 zstd writes of 32 MiB took 342 ms lent GPU memory and 330 with CPPTIFF_GPU_LEND=0, and takes 297 and 303 with
-        // the copies queued so. The copy is a few KiB on a stream whose work is done: it ends within microseconds, and is
-        // looked for at once before the wait that sleeps between its looks (waitGpu, which also bounds it by the write's
-        // time limit as it bounds the compression's).
+        // the copy of its part, waited for one of them: see the measurements in the commit. The copy is a few KiB on a
+        // stream whose work is done: it ends within microseconds, and is looked for at once before the wait that sleeps
+        // between its looks (waitGpu, which also bounds it by the write's time limit as it bounds the compression's).
         auto queueSizes = [&](size_t pi){
             const Part &p = parts[pi];
             WriteSlot &sl = *slots[pi % 2];
@@ -1211,10 +1257,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             const uint64_t* res = reinterpret_cast<const uint64_t*>(sl.res);
             const int32_t* status = reinterpret_cast<const int32_t*>(res + (t.status - t.hostWords));
             for(uint64_t k = 0; k < n; k++){
-                const uint64_t len = res[t.outLen - t.hostWords + k];
-                if(status[k] || !len || len > outSlot)
+                const std::string why = nvReportWhy(status[k], res[t.outLen - t.hostWords + k], outSlot);
+                if(!why.empty())
                     throw GpuFail("nvCOMP could not compress strip "+std::to_string((p.begin + k) % g.perSlice)+" of slice "+
-                               std::to_string((p.begin + k)/g.perSlice)+" (status "+std::to_string(status[k])+")");
+                               std::to_string((p.begin + k)/g.perSlice)+" ("+why+")");
             }
             const uint64_t total = res[t.total - t.hostWords];
             // (packed on the GPU into one buffer and copied back at once; where no GPU memory is left for that buffer, as
@@ -1234,10 +1280,11 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 packedSeen = std::max(packedSeen, total);
             }
             // (a write lent memory makes a buffer for them itself, in its slot or its own, only where the device keeps its
-            // spare beside it (lentWriteSpare; the driver asked, where one must be made): else each strip is copied back)
+            // spare beside it (lentWriteSpare, none with CPPTIFF_GPU_STRICT, as for the five; the driver asked, where one
+            // must be made): else each strip is copied back)
             auto packedRoom = [&](){
                 const uint64_t f = askFreeMemory(a, c);
-                return !f || grownBytes(total + 16, exact) + lentWriteSpare <= f;
+                return !f || grownBytes(total + 16, exact) + (strict ? 0 : lentWriteSpare) <= f;
             };
             if(noPacked) packedOk = false;
             else if(scratch && (packedAt = lent.take(2, al4k(total + 16)))){}
@@ -1248,7 +1295,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                     // (a write lent memory that got no block, whose five are in its slots: its slot's for the calls that
                     // overlap it, as they are)
                     if(seated) sl.lentOwn = true;
-                    growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact, c.cannotTell.load());
+                    growDeviceLater(a, sl.packed, sl.packedBytes, total + 16, laterDev, &r, exact, c.cannotTell.load(), &c, sl.stream);
                     memChanged = true;
                     if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
                     else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
@@ -1259,7 +1306,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             else{
                 CUresult r = 0;
                 const int i = 5 + (int)(pi % 2);
-                growDeviceLater(a, mine.p[i], mine.b[i], total + 16, laterDev, &r, exact);
+                growDeviceLater(a, mine.p[i], mine.b[i], total + 16, laterDev, &r, exact, false, &c, sl.stream);
                 memChanged = true;
                 if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) packedOk = false;
                 else ck(a, r, "Could not allocate GPU memory (cuMemAlloc)");
@@ -1309,6 +1356,14 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             }
         };
 
+        // A part's work queued (queueA, queueB); where its kernels found no memory to run in, let go and taken (see
+        // Ctx::roomM), that memory is taken back and the work queued once more, over what was queued of it: the same
+        // buffers on the same stream, in order. The writer has begun: a write that still finds none fails
+        auto withKernels = [&](const std::function<void(size_t)> &queue, size_t pi){
+            try{ queue(pi); return; }
+            catch(const NoKernelMemory &e){ if(!kernelsBack(a, c, slots[pi % 2]->stream)) throw NoKernelMemory(kernelsTakenText(e.what())); }
+            queue(pi);
+        };
         // Strips compressed on the host (LZW): a team of threads takes them in order as their parts come back, with no
         // wait at the end of each part (a part's last strips left most threads idle: the write ran 5-7% slower than
         // copying back and writing with the CPU writer), and this thread, which copies the parts back, compresses one
@@ -1349,7 +1404,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             {
                 if(omp_get_thread_num() == 0){
                     try{
-                        queueA(0);
+                        withKernels(queueA, 0);
                         for(size_t pi = 0; pi < parts.size(); pi++){
                             WriteSlot &sl = *slots[pi % 2];
                             const auto tg0 = std::chrono::steady_clock::now();
@@ -1382,7 +1437,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                                     idle();
                                 }
                                 tWriter += secondsSince(tw);
-                                queueA(pi + 1);
+                                withKernels(queueA, pi + 1);
                             }
                         }
                         while(nextStrip.load() < parts.back().end && !failed.load()) idle();
@@ -1410,18 +1465,18 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         };
 
         if(how == OnHost) hostLoop();
-        else queueA(0);
+        else withKernels(queueA, 0);
         for(size_t pi = 0; how != OnHost && pi < parts.size(); pi++){
             WriteSlot &sl = *slots[pi % 2];
             waitGpu(sl);
             if(how == OnGpu){
                 queueSizes(pi);
-                queueB(pi);
+                withKernels(queueB, pi);
             }
             if(pi + 1 < parts.size()){
                 // (the other slot's last part written first: its buffers are the next part's)
                 if(pi >= 1) waitWritten(parts[pi - 1].end);
-                queueA(pi + 1);
+                withKernels(queueA, pi + 1);
             }
             // (for tests: part pi's GPU work timing out, CPPTIFF_GPU_TEST_FAIL=writetimeout:pi)
             if(how == OnGpu && testHook("writetimeout", pi)){ lostW[pi % 2] = true; throw GpuFail(timeoutText("write", timeout)); }
@@ -1455,9 +1510,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         const bool writers = e && dynamic_cast<const WriterFailed*>(e) != nullptr;
         std::string m = writers && !writerWhy.empty() ? writerWhy : e ? std::string(e->what()) : std::string("an unknown exception");
         // (GPU memory for something other than the buffers made before the writer started, which smaller parts do not help
-        // with: none is expected)
+        // with: none is expected; or for the context's own setup, before the write was counted in it: see context)
         if(const NoGpuMemory* nm = e ? dynamic_cast<const NoGpuMemory*>(e) : nullptr)
-            m = gpuText(noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra, false, scratch && !scratch->keep, lent.room()));
+            m = gpuText(!cx ? noContextText("write", nm->freeB, false, scratch != nullptr && !scratch->nothingCached)
+                            : noMemoryText(cx, "write", nm->need, nm->freeB, false, false, false, false, nm->extra, false, scratch && !scratch->keep, lent.room()));
         // (GPU work that may still read the data: said first, whatever the error was; a failure of the GPU path starts
         // with CPPTIFF_GPU_ERROR_PREFIX, before the rest of the message)
         try{ m = gpuCallError(m, lostWhy, setAsideN > 0, "write"); }
@@ -1509,6 +1565,8 @@ CPPTIFF_API uint8_t gpuWriteTiff(const char* fileName, const void* data, const u
                      void* stream, const int threadsGiven, std::string &errString, GpuTiffScratch* scratch){
     // (the test hooks read once for the call, see HookScope)
     const HookScope hookScope;
+    // (one limit for all its waits for other calls, see WaitScope)
+    const WaitScope waitScope;
     CallMark mk;
     uint8_t r = 1;
     try{

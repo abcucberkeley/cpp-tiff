@@ -8,7 +8,7 @@
 // at a call's end, the room a call makes, the free-memory figure and the reason an error gives are as with nothing set
 // aside, the check a call makes first fails that context's calls and no other's (a context set up meanwhile too), and
 // releaseBuffers frees the other contexts and leaves that one. Also CPPTIFF_GPU_KEEP_MB's numbers, a context's setup and its failures (a failure kept
-// for 3 s says it is an earlier attempt's; a sentinel the driver cannot tell the ID of is kept where the setup works and
+// for 3 s says it is an earlier attempt's, one for want of GPU memory is not kept and its error is the setup's sized one; a sentinel the driver cannot tell the ID of is kept where the setup works and
 // freed after the contexts' lock where it fails), which idle slots' pinned buffers a read decoded on the host lets go
 // as it ends alone (CPPTIFF_GPU_KEEP_MB=64), and the buffer it keeps for a strip or tile that alone stages more than its
 // parts may (soloPinnedKeep). And beside CUDA graph captures: checkCallerStream's answers to a stream being captured or
@@ -21,6 +21,7 @@
 #include <new>
 #include <cstdlib>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -33,6 +34,14 @@
 #endif
 
 using namespace ctcuda;
+// (the stream these tests give the look for the kernels' memory, see kernelsHere: a read or a write gives a slot's of its own)
+static const CUstream onStream = (CUstream)(uintptr_t)0x5100, onOther = (CUstream)(uintptr_t)0x5200;
+static bool reserveDevice(const Api* a, Ctx &c, const Want* w, size_t n, bool tight, bool &exact, FreeCount &fc, std::vector<uint64_t> &dev,
+                          std::vector<uint64_t> &host, bool &freedIdle, uint64_t extra = 0, uint64_t spare = 0){
+    return reserveDevice(a, c, onStream, w, n, tight, exact, fc, dev, host, freedIdle, extra, spare);
+}
+static bool kernelsBack(const Api* a, Ctx &c){ return kernelsBack(a, c, onStream); }
+static int startRoom(const Api* a, Ctx &c, bool zstd, uint64_t &freeB){ return startRoom(a, c, onStream, zstd, freeB); }
 
 static int failures = 0, total = 0;
 static void check(bool ok, const std::string &w){
@@ -116,7 +125,7 @@ int main(){
         Slot &again = takeSlot(c);
         check(&again == &sl && sl.compBytes == (size_t)1 << 20, "it is taken again, its buffers kept");
     }
-    // (B3) A write lent GPU memory that got no block takes the free slot with the most pinned staging (takeWriteSlot's
+    // A write lent GPU memory that got no block takes the free slot with the most pinned staging (takeWriteSlot's
     // mostPinned): the slots it compressed on the host with before, not the ones a write that compressed on the GPU has
     // just given back; any other write takes the first free slot, as before
     {
@@ -303,6 +312,15 @@ int main(){
         freeAll();
         v[0]->hostBytes = 24*mb; v[1]->hostBytes = 12*mb; v[4]->hostBytes = 15*mb; v[5]->hostBytes = 12*mb;
         check(&a0 == v[4], "a buffer too small counts whole, as it is made anew whole (slot " + idx(a0) + ")");
+        // (a pair whose second slot is in use lends its staging to nobody: of 2, which holds 20 but whose pair 3 is busy, so
+        // that 20 MiB must be made anew for the second part, and 4, whose pair holds 20 and 20, the latter, though 2 comes
+        // first)
+        v[0]->busy = v[1]->busy = v[3]->busy = true;
+        v[4]->hostBytes = v[5]->hostBytes = 20*mb;
+        WriteSlot &j0 = takeWriteSlot(c, 1, nullptr, 16*mb, 16*mb);
+        freeAll();
+        v[4]->hostBytes = 15*mb; v[5]->hostBytes = 12*mb;
+        check(&j0 == v[4], "a second slot in use does not count as holding staging for the write's second part (slot " + idx(j0) + ")");
         // (a write that holds a block and compresses on the GPU: the pairs that hold packed strips, the most staging
         // first, then the pair marked as holding parts as they are, and the pair with nothing last)
         std::string got;
@@ -519,7 +537,10 @@ int main(){
         }
         w[3]->busy = true;
         w[4]->lost = true;
+        w[2]->seatStaging = true;
         freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(w[2]->seatStaging && !w[2]->lentOwn, "a slot whose GPU buffers go as a call ends alone keeps the mark of the pair a write with no block sat in");
+        w[2]->seatStaging = false;
         check(freed == "1002 1003 1004 " && !w[2]->temp && !w[2]->tempBytes && !w[2]->outBytes && !w[2]->workBytes && !w[2]->lentOwn &&
               w[2]->hostBytes == 12*mb && w[3]->packed == 1006 && w[3]->lentOwn && w[4]->work == 1007 && w[1]->work == 1008,
               "the call that ends alone frees those of idle slots, their pinned staging kept, and not those of a slot in use or set aside, "
@@ -731,8 +752,9 @@ int main(){
         check(keptPinnedCapFrom(nullptr) == dflt && keptPinnedCapFrom("") == dflt && dflt > 0 && dflt <= 1024*mb,
               "CPPTIFF_GPU_KEEP_MB's default: " + std::to_string(dflt/mb) + " MB (memory budget " + std::to_string(memoryBudget()/mb) + " MB)");
     }
-    // A context's setup (a stand-in driver table). A failure that may not recur (kernels or the sentinel allocation out of
-    // memory) is kept for 3 s, the calls meanwhile failing at once without trying again, and then tried again by the next
+    // A context's setup (a stand-in driver table). One that finds no GPU memory (kernels or the sentinel allocation out of
+    // memory) is not kept: the next call tries again. Another failure that may not recur is kept for 3 s, the calls
+    // meanwhile failing at once without trying again, and then tried again by the next
     // call, which works; one that will (invalid PTX, a kernel missing) is kept for good. The module (once loaded) and the
     // sentinel allocation are let go each time. A context found reset drops its set-aside slots from both counts.
     {
@@ -753,7 +775,7 @@ int main(){
         d.cuDeviceGetAttribute = +[](int* v, int what, CUdevice) -> CUresult { *v = what == 75 ? 7 : what == 76 ? 0 : 80; return 0; };
         d.cuMemAlloc = +[](CUdeviceptr* p, size_t) -> CUresult {
             allocs++;
-            if(allocFails > 0){ allocFails--; return (CUresult)2; }
+            if(allocFails > 0){ allocFails--; return failWith; }
             *p = 0x5000;
             return 0;
         };
@@ -800,23 +822,45 @@ int main(){
             return std::string();
         };
         const std::string earlier = "the error of an earlier attempt to set up this GPU";
-        // (kernels out of memory)
-        failWith = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
+        // (out of memory: the sentinel, the kernels, then neither; the error is NoGpuMemory with what the driver says is
+        // free, for the setup's text, which the calls give with the give-back words to a caller that lends, once a second)
+        {
+            d.cuMemGetInfo = +[](size_t* f, size_t* t) -> CUresult { *f = (size_t)3 << 20; *t = (size_t)8 << 30; return 0; };
+            failWith = 2;   // (CUDA_ERROR_OUT_OF_MEMORY)
+            allocFails = loadFails = 1;
+            auto short3 = [&](){
+                try{ context(&d, (CUcontext)(uintptr_t)0x900); } catch(const NoGpuMemory &e){ return e.freeB == (uint64_t)3 << 20; } catch(const Fail&){}
+                return false;
+            };
+            const bool o1 = short3(), first = allocs == 1 && loads == 0 && frees == 0, o2 = short3();
+            check(o1 && first && o2 && allocs == 2 && loads == 1 && frees == 1 && unloads == 0 && works(0x900) && allocs == 3 && loads == 2,
+                  "a setup out of GPU memory, at its sentinel and at its kernels, is tried again by the next call, which then works (allocations " +
+                  std::to_string(allocs) + ", loads " + std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ")");
+            const std::string tr = noContextText("read", (uint64_t)3 << 20, true, true), again = noContextText("write", 0, false, true),
+                              words = "gives that back to the device and calls once more";
+            check(tr.rfind("Not enough GPU memory for this read (3 MiB free, for its setup): cpp-tiff has made no GPU buffers of its own in this CUDA "
+                           "context yet; free GPU memory", 0) == 0 && tr.find(words) != std::string::npos &&
+                  again.rfind("Not enough GPU memory for this write (0 MiB free, for its setup): ", 0) == 0 && again.find(words) == std::string::npos,
+                  "its error, with the give-back words for a caller that lends, once a second: \"" + tr + "\"");
+            loads = frees = unloads = allocs = 0;
+        }
+        // (kernels that fail to load for another reason, which may not recur)
+        failWith = 999;   // (CUDA_ERROR_UNKNOWN)
         loadFails = 1;
         const std::string e1 = error(0x100);
         const int loads1 = loads, frees1 = frees, unloads1 = unloads;
         const std::string e1b = error(0x100);
         check(!e1.empty() && loads1 == 1 && frees1 == 1 && unloads1 == 0 && !e1b.empty() && loads == 1 && allocs == 1,
-              "kernels that ran out of memory: the sentinel let go, no module to unload, the next call within 3 s failing at once (loads " +
+              "kernels that failed to load: the sentinel let go, no module to unload, the next call within 3 s failing at once (loads " +
               std::to_string(loads) + ", sentinel frees " + std::to_string(frees) + ", unloads " + std::to_string(unloads) + ")");
         check(e1.find(earlier) == std::string::npos && e1b.find(earlier) != std::string::npos && e1b.find(e1) == 0,
               "the failure the next call returns says it is an earlier attempt's, the first call's not: \"" + e1b + "\"");
-        // (the sentinel allocation out of memory)
+        // (the sentinel allocation failed)
         loads = frees = unloads = allocs = 0;
         allocFails = 1;
         const bool s1 = fails(0x400), s1b = fails(0x400);
         check(s1 && s1b && allocs == 1 && loads == 0 && frees == 0 && unloads == 0,
-              "a sentinel allocation that ran out of memory fails the setup, the next call within 3 s failing at once (allocations " +
+              "a sentinel allocation that failed fails the setup, the next call within 3 s failing at once (allocations " +
               std::to_string(allocs) + ", loads " + std::to_string(loads) + ")");
         std::this_thread::sleep_for(std::chrono::milliseconds(3100));
         loads = frees = unloads = allocs = 0;
@@ -1492,8 +1536,8 @@ int main(){
               "multiprocessors 324 MiB, a read with 100 MiB free 64 MiB");
     }
     // The free memory a context keeps (askFreeMemory, a stand-in cuMemGetInfo): none in a new context; asked, kept and
-    // counted; read without a query; a driver error, a free figure of 0 and a table without the function give 0, keep
-    // nothing and are counted; forgotten
+    // counted; read without a query; a driver error and a table without the function give 0 (not known), a free figure of
+    // 0 gives 1 (nothing free): each keeps nothing and is counted; forgotten
     {
         static int infoCalls = 0;
         static CUresult infoResult = 0;
@@ -1516,7 +1560,8 @@ int main(){
         infoResult = 0;
         infoFree = 0;
         const uint64_t z = askFreeMemory(&t, c);
-        check(z == 0 && freeMemoryKnown(c) == 0 && infoCalls == 3 && freeMemoryAsked() == q0 + 3, "a free figure of 0 keeps nothing");
+        check(z == 1 && freeMemoryKnown(c) == 0 && infoCalls == 3 && freeMemoryAsked() == q0 + 3,
+              "a free figure of 0 gives 1, unlike a query that fails, and keeps nothing");
         Api none{};
         const uint64_t nn = askFreeMemory(&none, c);
         check(nn == 0 && freeMemoryKnown(c) == 0 && freeMemoryAsked() == q0 + 4, "a table without cuMemGetInfo gives 0, keeps nothing, and is counted");
@@ -1869,6 +1914,377 @@ int main(){
                   "V4 NvStartGuard: a second first use of zstd's decompressor in a context waits for the first's start (" +
                   std::to_string((int)(bWaited*1000)) + " ms) and then holds nothing; other parts' locks are taken at once");
         }
+        // K1 to K6: the room lock of a context (Ctx::roomM), the memory its kernels need and the room of nvCOMP's start, with
+        // a stand-in driver: a launch (l) that finds the kernels' memory let go takes kernelRoom bytes of the device back, and
+        // fails with CUDA_ERROR_OUT_OF_MEMORY (o) where they are not free; a module's load (m, of the start's module) adds
+        // moduleRoom to it, or is refused with moduleFails (n), when it lets go of the kernels' memory (letsGo), as the driver does
+        {
+            static uint64_t kernelRoom = 0, moduleRoom = 0;
+            static bool kernelsThere = true, letsGo = false;
+            static int moduleFails = 0, moduleError = 2;
+            static std::atomic<int> allocMs{0};
+            static std::string loadedPtx;
+            static CUstream launchedOn = nullptr;
+            Api k = t;
+            k.cuStreamCreate = +[](CUstream*, unsigned) -> CUresult { log += 's'; return 1; };
+            k.cuLaunchKernel = +[](CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream on, void**, void**) -> CUresult {
+                launchedOn = on;
+                if(!kernelsThere){
+                    if(used + kernelRoom > capacity){ log += 'o'; return (CUresult)2; }
+                    used += kernelRoom;
+                    kernelsThere = true;
+                }
+                log += 'l';
+                return 0;
+            };
+            k.cuModuleLoadDataEx = +[](CUmodule* m, const void* ptx, unsigned, int*, void**) -> CUresult {
+                loadedPtx = (const char*)ptx;
+                const bool room = moduleError != 2 || used + moduleRoom <= capacity;
+                if(moduleFails > 0 || !room){
+                    if(moduleFails > 0) moduleFails--;
+                    if(letsGo && kernelsThere){ used -= kernelRoom; kernelsThere = false; }
+                    log += 'n';
+                    return (CUresult)moduleError;
+                }
+                used += moduleRoom;
+                *m = (CUmodule)(uintptr_t)0x6000;
+                log += 'm';
+                return 0;
+            };
+            k.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult {
+                log += 'q';
+                *f = (size_t)(capacity - used);
+                *tot = (size_t)capacity;
+                return 0;
+            };
+            static CUresult (*plainAlloc)(CUdeviceptr*, size_t) = nullptr;
+            plainAlloc = t.cuMemAlloc;
+            k.cuMemAlloc = +[](CUdeviceptr* p, size_t n) -> CUresult {
+                if(allocMs.load()) std::this_thread::sleep_for(std::chrono::milliseconds(allocMs.load()));
+                return plainAlloc(p, n);
+            };
+            auto kernels = [](Ctx &c){ c.sms = 80; c.check = (CUfunction)(uintptr_t)0x7000; kernelsThere = true; letsGo = false; moduleFails = 0; moduleError = 2; };
+            // K1 a reservation takes the kernels' memory back before it asks what is free, and so leaves it: of 281 MiB free
+            // once it was let go, 250 of them the kernels', a buffer of 100 MiB is not made; one of 20 is. So does
+            // growDeviceLater given the context
+            {
+                Ctx c;
+                kernels(c);
+                device((uint64_t)281 << 20, 0);
+                kernelRoom = (uint64_t)250 << 20;
+                kernelsThere = false;
+                std::vector<uint64_t> dev, host;
+                bool exact = false, freedIdle = false, threw = false;
+                FreeCount fc;
+                CUdeviceptr p = 0, q = 0;
+                size_t have = 0, have2 = 0;
+                const Want big{&p, &have, 100*mb, 100*mb}, small{&p, &have, 20*mb, 20*mb};
+                try{ reserveDevice(&k, c, &big, 1, false, exact, fc, dev, host, freedIdle); } catch(const NoGpuMemory &e){ threw = e.freeB == 31*mb; }
+                const std::string l1 = log;
+                log.clear();
+                fc = FreeCount();
+                reserveDevice(&k, c, &small, 1, false, exact, fc, dev, host, freedIdle);
+                const std::string l2 = log;
+                log.clear();
+                kernelsThere = false;
+                used -= kernelRoom;
+                CUresult failed = 0;
+                const bool on1 = launchedOn == onStream;
+                growDeviceLater(&k, q, have2, 100*mb, dev, &failed, true, false, &c, onOther);
+                check(on1 && launchedOn == onOther && threw && l1 == "lq" && l2 == "lqa" && have == 20*mb && log == "lx" && failed == 2 && !q && kernelsThere,
+                      "K1 a call that allocates takes the kernels' memory back before it asks what is free, never for its buffers, on the stream it is given (" + l1 + " " + l2 + " " + log + ")");
+                k.cuMemFree(p);
+            }
+            // K2 one call at a time asks and takes: two at once that each find room for one alone, the driver slow to
+            // give it: one is made, the other finds it too little, and the driver is asked for no buffer it lacks (x)
+            {
+                Ctx c;
+                kernels(c);
+                device((uint64_t)100 << 20, 0);
+                allocMs = 60;
+                std::atomic<int> made{0}, shortOf{0};
+                std::vector<std::thread> two;
+                for(int i = 0; i < 2; i++) two.emplace_back([&](){
+                    std::vector<uint64_t> dev, host;
+                    bool exact = false, freedIdle = false;
+                    FreeCount fc;
+                    CUdeviceptr p = 0;
+                    size_t have = 0;
+                    const Want w{&p, &have, 60*mb, 60*mb};
+                    try{ reserveDevice(&k, c, &w, 1, false, exact, fc, dev, host, freedIdle); made++; }
+                    catch(const NoGpuMemory &e){ if(e.freeB == 40*mb) shortOf++; }
+                });
+                for(auto &th : two) th.join();
+                allocMs = 0;
+                check(made == 1 && shortOf == 1 && log.find('x') == std::string::npos,
+                      "K2 two reservations at once that each find room for one: one made, the other short at its question (" + log + ")");
+            }
+            // K3 the wait for the lock has a limit, after which the call goes on without it: a reservation made while
+            // another thread holds the lock ends after CPPTIFF_GPU_TIMEOUT (0.4 s here), its buffer made; a call that finds
+            // the lock let go in time has it; free, it is had at once
+            {
+                Ctx c;
+                kernels(c);
+                device((uint64_t)1 << 30, 0);
+                const char* const was = std::getenv("CPPTIFF_GPU_TIMEOUT");
+                const std::string kept = was ? was : "";
+                setenv("CPPTIFF_GPU_TIMEOUT", "0.4", 1);
+                RoomLock first(c);
+                const bool had = first.holds();
+                double waited = 0;
+                bool made = false;
+                std::thread b([&](){
+                    std::vector<uint64_t> dev, host;
+                    bool exact = false, freedIdle = false;
+                    FreeCount fc;
+                    CUdeviceptr p = 0;
+                    size_t have = 0;
+                    const Want w{&p, &have, 8*mb, 8*mb};
+                    const auto t0 = std::chrono::steady_clock::now();
+                    reserveDevice(&k, c, &w, 1, false, exact, fc, dev, host, freedIdle);
+                    waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    made = have == 8*mb;
+                });
+                b.join();
+                // (one limit for a call's waits: the second reservation of a call that has waited it out waits no more, and
+                // its turn, beside another call under way, only what the lock's wait left)
+                double both[2] = {0, 0}, turnS = 0;
+                bool turned = true;
+                std::thread w([&](){
+                    WaitScope call;
+                    for(double &secs : both){
+                        RoomLock l;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        l.take(c);
+                        secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    }
+                    CallInFlight self, other;
+                    self.enter(c);
+                    other.enter(c);
+                    RoomTurn turn;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    turned = turn.wait(c, 0.6);
+                    turnS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                });
+                w.join();
+                // (a call that waited longer than the limit for its turn: 1 s for the lock still, once)
+                setenv("CPPTIFF_GPU_TIMEOUT", "3", 1);
+                double after[2] = {0, 0};
+                std::thread u([&](){
+                    WaitScope call;
+                    call.spent = 35;
+                    for(double &secs : after){
+                        RoomLock l;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        l.take(c);
+                        secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    }
+                });
+                u.join();
+                check(after[0] >= 0.95 && after[0] < 2.5 && after[1] < 0.1, "K3 a call that waited its limit out for its turn has 1 s for the lock still: " +
+                      std::to_string((int)(after[0]*1000)) + " ms, then " + std::to_string((int)(after[1]*1000)));
+                const bool one = both[0] >= 0.35 && both[1] < 0.1 && !turned && turnS < 0.45 && turnS > 0.05;
+                bool got = false, still = true;
+                std::thread d([&](){ RoomLock l; got = l.take(c, 5); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                first.release();
+                d.join();
+                still = first.holds();
+                if(was) setenv("CPPTIFF_GPU_TIMEOUT", kept.c_str(), 1);
+                else unsetenv("CPPTIFF_GPU_TIMEOUT");
+                check(one, "K3 one limit for all of a call's waits: " + std::to_string((int)(both[0]*1000)) + " ms for the lock, then " + std::to_string((int)(both[1]*1000)) +
+                      ", and " + std::to_string((int)(turnS*1000)) + " of 600 for its turn");
+                check(had && made && waited >= 0.35 && waited < 5 && got && !still && RoomLock(c).holds(),
+                      "K3 a call that waits for the room lock goes on without it after its limit (" + std::to_string((int)(waited*1000)) + " ms), and has it where it is let go before");
+            }
+            // K4 the room of zstd's start: too little free, nothing loaded; enough, the start's module loaded, once a context,
+            // its share of the reserve (40 MiB on 80 multiprocessors) then no longer asked; deflate's and the compressor's
+            // starts load nothing, nor does zstd's with 1 GiB more free. The module can print and launches nothing
+            {
+                Ctx c, other;
+                kernels(c);
+                kernels(other);
+                const uint64_t mib = (uint64_t)1 << 20;
+                kernelRoom = 250*mib;
+                moduleRoom = 38*mib;
+                device(55*mib, 0);
+                uint64_t f = 0;
+                const int g1 = startRoom(&k, c, true, f);
+                const bool ok1 = g1 == StartShort && f == 55*mib && log == "lq" && c.startMemory.load() == StartNotTaken && nvStartNeed(c, true) == 56*mib;
+                device(56*mib, 0);
+                const int g2 = startRoom(&k, c, true, f);
+                const std::string l2 = log;
+                const bool ok2 = g2 == StartReady && l2 == "lqmq" && c.startMemory.load() == StartTaken && c.startModule && nvStartNeed(c, true) == 16*mib &&
+                                 loadedPtx.find("vprintf") != std::string::npos;
+                log.clear();
+                const int g3 = startRoom(&k, c, true, f);
+                const bool ok3 = g3 == StartReady && log == "lq" && f == 18*mib;
+                log.clear();
+                const int g4 = startRoom(&k, other, false, f);
+                const bool ok4 = g4 == StartReady && log == "lq" && other.startMemory.load() == StartNotTaken;
+                Ctx ease, near;
+                kernels(ease);
+                kernels(near);
+                device(56*mib + startAtEase, 0);
+                const int g5 = startRoom(&k, ease, true, f);
+                const std::string l5 = log;
+                device(56*mib + startAtEase - 1, 0);
+                const int g6 = startRoom(&k, near, true, f);
+                const bool ok5 = g5 == StartReady && l5 == "lq" && ease.startMemory.load() == StartNotTaken && g6 == StartReady && log == "lqmq";
+                // (a module that takes nothing, as where other kernels had made the room, or on another driver: loaded
+                // once, and the reserve still whole)
+                Ctx none;
+                kernels(none);
+                moduleRoom = 0;
+                device(100*mib, 0);
+                const int g7 = startRoom(&k, none, true, f);
+                const bool ok6 = g7 == StartReady && none.startMemory.load() == StartOther && nvStartNeed(none, true) == 56*mib && startRoom(&k, none, true, f) == StartReady && log == "lqmqlq";
+                // (eager module loading: 24 MiB more and zstd's share for the first codec, deflate's too, whose module is
+                // loaded as zstd's is; then 16)
+                Ctx eager;
+                kernels(eager);
+                eager.eager = true;
+                moduleRoom = 38*mib;
+                const bool n1 = nvStartNeed(eager, true) == 80*mib && nvStartNeed(eager, false) == 80*mib && nvStartExtra(eager, false, true) == 80*mib &&
+                                nvStartExtra(eager, false, false, true) == 80*mib;
+                device(79*mib, 0);
+                const int g8 = startRoom(&k, eager, false, f);
+                device(80*mib, 0);
+                const int g9 = startRoom(&k, eager, false, f);
+                const bool n2 = nvStartNeed(eager, false) == 40*mib;
+                eager.nvDeflate.store(NvStarted);
+                const bool ok7 = n1 && g8 == StartShort && g9 == StartReady && log == "lqmq" && n2 && nvStartNeed(eager, true) == 16*mib && nvStartNeed(eager, false) == 16*mib;
+                check(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7, "K4 the room of nvCOMP's start: short with 55 MiB free, its memory taken by a module's load with 56, once, and not for deflate's (" + l2 + ")");
+            }
+            // K5 a refused load changes nothing for good: refused once, tried again at once; twice, the start put off, the
+            // kernels' memory, which the load let go of, back each time before anything else; then loaded by a later call. An
+            // error that is not want of memory: the module not tried again, nvCOMP's start as before. The kernels' memory
+            // gone, taken by others: NoKernelMemory
+            {
+                const uint64_t mib = (uint64_t)1 << 20;
+                kernelRoom = 250*mib;
+                moduleRoom = 38*mib;
+                Ctx c;
+                kernels(c);
+                device(350*mib, 250*mib);
+                letsGo = true;
+                moduleFails = 1;
+                uint64_t f = 0;
+                const int g1 = startRoom(&k, c, true, f);
+                const std::string l1 = log;
+                Ctx d;
+                kernels(d);
+                device(350*mib, 250*mib);
+                letsGo = true;
+                moduleFails = 2;
+                const int g2 = startRoom(&k, d, true, f);
+                const std::string l2 = log;
+                const bool ok2 = g2 == StartRefused && d.startMemory.load() == StartNotTaken && kernelsThere && used == 250*mib && f == 100*mib;
+                const int g3 = startRoom(&k, d, true, f);
+                const bool ok3 = g3 == StartReady && d.startMemory.load() == StartTaken;
+                Ctx e;
+                kernels(e);
+                device(350*mib, 250*mib);
+                moduleFails = 1;
+                moduleError = 218;
+                const int g4 = startRoom(&k, e, true, f);
+                log.clear();
+                const int g5 = startRoom(&k, e, true, f);
+                const bool ok4 = g4 == StartReady && g5 == StartReady && log == "lq" && e.startMemory.load() == StartOther && nvStartNeed(e, true) == 56*mib;
+                Ctx g;
+                kernels(g);
+                device(350*mib, 250*mib);
+                kernelsThere = false;
+                bool gone = false;
+                try{ startRoom(&k, g, true, f); } catch(const NoKernelMemory &x){ gone = std::string(x.what()) == "GPU: cuLaunchKernel: out of memory"; }
+                check(g1 == StartReady && l1 == "lqnlmq" && ok2 && l2 == "lqnlnlq" && ok3 && ok4 && gone,
+                      "K5 a load refused changes nothing for good, the kernels' memory back at once (" + l1 + ", " + l2 + ")");
+            }
+            // K6 launch: CUDA_ERROR_OUT_OF_MEMORY is NoKernelMemory, another error a plain GpuFail. kernelsBack: true once
+            // the memory is there again, looked for each 2 ms with the lock let go in between; false after 0.1 s
+            {
+                Ctx c;
+                kernels(c);
+                kernelRoom = (uint64_t)250 << 20;
+                device((uint64_t)300 << 20, (uint64_t)200 << 20);
+                kernelsThere = false;
+                bool noMem = false, other = false;
+                try{ launch(&k, c.check, 1, 1, 1, 1, nullptr, nullptr); } catch(const NoKernelMemory&){ noMem = true; } catch(const GpuFail&){}
+                Api bad = k;
+                bad.cuLaunchKernel = +[](CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void**, void**) -> CUresult { return (CUresult)400; };
+                try{ launch(&bad, c.check, 1, 1, 1, 1, nullptr, nullptr); } catch(const NoKernelMemory&){} catch(const GpuFail&){ other = true; }
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool never = !kernelsBack(&k, c);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::atomic<bool> locked{false};
+                std::thread th([&](){
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    RoomLock l;
+                    locked = l.take(c, 0.05);
+                    used = 0;
+                });
+                const bool back = kernelsBack(&k, c);
+                th.join();
+                check(noMem && other && never && s >= 0.09 && s < 5 && back && locked && kernelsThere,
+                      "K6 a launch that finds no memory for the kernels: told apart, and that memory looked for for 0.1 s (" + std::to_string((int)(s*1000)) + " ms)");
+                // (the text of a call that gives up then, once with the prefix; while work is set aside: L7, Q5b)
+                std::string text;
+                try{ throw NoKernelMemory("cuLaunchKernel: out of memory"); } catch(const NoKernelMemory &e){ text = NoKernelMemory(kernelsTakenText(e.what())).what(); }
+                check(text == "GPU: cuLaunchKernel: out of memory; the GPU memory the driver keeps for running kernels was given up when the GPU ran out, and other code "
+                              "has taken it: free GPU memory that other code holds (for example torch.cuda.empty_cache(), or CuPy's memory pool's free_all_blocks()) and try "
+                              "again" && kernelsTakenText("x").rfind("x; the GPU memory ", 0) == 0,
+                      "K6 the text of a call whose kernels' memory stays taken: \"" + text + "\"");
+            }
+            // K9 with nothing free (0 bytes, an answer and not a failed query) each of nvCOMP's starts is short, also for a
+            // call lent all its buffers, which reserves the start's room alone: zstd's decompressor (no module loaded), deflate's
+            // and the zstd compressor's
+            {
+                const char* const names[3] = {"zstd's decompressor", "deflate's decompressor", "the zstd compressor"};
+                for(int i = 0; i < 3; i++){
+                    Ctx c;
+                    kernels(c);
+                    kernelRoom = (uint64_t)250 << 20;
+                    device(kernelRoom, kernelRoom);
+                    const uint64_t need = nvStartExtra(c, i == 0, i == 1, i == 2);
+                    std::vector<uint64_t> dev, host;
+                    bool exact = false, freedIdle = false, shortOf = false;
+                    FreeCount fc;
+                    CUdeviceptr p = 0;
+                    size_t have = 0;
+                    const Want w{&p, &have, 0, 0};
+                    try{ reserveDevice(&k, c, &w, 1, false, exact, fc, dev, host, freedIdle, need); }
+                    catch(const NoGpuMemory &e){ shortOf = e.need == need && e.extra == need && !(e.freeB >> 20); }
+                    // (and at the start itself, for a call that asked before the memory went)
+                    uint64_t f = 0;
+                    const bool start = i == 2 ? !startFits(askFreeMemory(&k, c), nvStartNeed(c, false)) : startRoom(&k, c, i == 0, f) == StartShort;
+                    check(need && shortOf && start && !c.startModule && kernelsThere,
+                          std::string("K9 nothing free: the start of ") + names[i] + " is short (" + (shortOf ? "" : "not ") + "at the reservation, " +
+                          (start ? "" : "not ") + "at the start)");
+                }
+            }
+        }
+        // K7 a call that asks to wait at the parts that begin at units 5, 7, 5, 7, 5, 7 (back and forth, as no read does)
+        // may wait at the first 5 and the first 7 and never again; without its turn at the first 5 alone
+        {
+            auto asked = [](const bool turnHad){
+                RoomTurn t;
+                std::string got;
+                bool waited = false;
+                t.held = turnHad;
+                for(const size_t first : {5, 7, 5, 7, 5, 7}){
+                    const bool may = t.mayWait(waited, first);
+                    got += may ? '1' : '0';
+                    if(may){
+                        waited = true;
+                        t.waitedAt = first;
+                    }
+                }
+                t.held = false;
+                return got;
+            };
+            const std::string with = asked(true), without = asked(false);
+            check(with == "110000" && without == "100000", "K7 a call asking at units 5, 7, 5, 7, 5, 7 may wait " + with + " with its turn, " + without + " without");
+        }
         // V5 the error of a call short of memory for nvCOMP's start says how much of what it needs is the start's
         {
             Ctx here;
@@ -1904,7 +2320,7 @@ int main(){
             check(both.find("100 MiB free of the 56 MiB") == std::string::npos && both.find("100 MiB free of the 136 MiB they need together, 56 MiB of it") != std::string::npos,
                   "V6 the reason where the start alone has room but not beside the call's buffers names the combined need: \"" + both.substr(0, 150) + "...\"");
         }
-        // V7 (C1) the short second's rules (shortSecondRule): a lending call not yet asked for the give-back goes
+        // V7 the short second's rules (shortSecondRule): a lending call not yet asked for the give-back goes
         // through, and is asked once (giveBackKinds); after that, a lending call asks the free memory once (ShortAsk),
         // nvCOMP where it holds the start (startFits: a failed query, 0, counts as room); a call that lends nothing takes
         // the host without asking (ShortHost); each codec on its own
@@ -2292,7 +2708,7 @@ int main(){
                   std::to_string(freed.size()) + " frees)");
             // L5, L6: work set aside in A holds up A only (a slot of A set aside whose stream stays busy, buffers in both)
             bool l5 = false, l6 = false;
-            std::string eA, tB1, tB2, tA1, tBmid, tBd1, tBd2;
+            std::string eA, tB1, tB2, tA1, tBmid, tBd1, tBd2, tK1, tK2;
             bool dStale = false;
             size_t n1 = 0, n2 = 0;
             if(ok){
@@ -2324,6 +2740,7 @@ int main(){
                 tB1 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
                 // (L7: a call short of memory in A itself, whose work is still pending: the advice for its own context)
                 tA1 = noMemoryText(A, "read", 57 << 20, 17 << 20, false, true, false);
+                tK1 = kernelsTakenText("x");
                 // L6 releaseBuffers: B's buffers freed with B current and its free memory forgotten, nothing of A's
                 freed.clear();
                 releaseBuffers(&x);
@@ -2350,6 +2767,7 @@ int main(){
                 current = nullptr;
                 l6 = part && a2 == A && !sa.lost && !sa.dead && !setAsideIn(*A) && ofA2 == 2 && n2 == 2 && !sa.comp && freeMemoryKnown(*A) == 0;
                 tB2 = noMemoryText(B, "read", 57 << 20, 17 << 20, false, true, false);
+                tK2 = kernelsTakenText("x");
                 // (L7: a context D with a slot set aside whose work is pending, then D destroyed (its sentinel another
                 // allocation's): it counts until then, and not after, and is marked stale)
                 current = (CUcontext)(uintptr_t)0xD1;
@@ -2377,6 +2795,9 @@ int main(){
                   tB2.find("until torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back") != std::string::npos,
                   "L7 while work is set aside in A, the error of a call short of memory in B leaves out torch.cuda.empty_cache() (it frees every "
                   "GPU's cache, A's too, and waits for it); once A's work has ended it is advised again");
+            check(tK1.find("taken it: free GPU memory that other code holds and try again") != std::string::npos && tK1.find("empty_cache") == std::string::npos &&
+                  tK1.find("free_all_blocks") == std::string::npos && tK2.find("holds (for example torch.cuda.empty_cache(), or CuPy's") != std::string::npos,
+                  "L7 nor does the error of a call whose kernels' memory stays taken name them while work is set aside in A (\"" + tK1 + "\")");
             const std::string advised = "until torch.cuda.empty_cache() or cupy.get_default_memory_pool().free_all_blocks() gives it back";
             check(tBmid.find(advised) != std::string::npos,
                   "L7 once A's work has ended, the next error of a call in B advises torch.cuda.empty_cache() again, asking A itself (before any "
@@ -2393,6 +2814,37 @@ int main(){
                   "given back until that work ends: \"" + tA1.substr(tA1.find("): ") + 3, 160) + "\"");
         }
         check(callsInFlightCount() == p0, "X the process's count back to where it was");
+    }
+    // V1 what nvCOMP reports of a part's strips, cleared before it is asked (clearNvReports, a stand-in memset over host
+    // memory that holds the part before's reports): a strip whose status or size, or both, nvCOMP did not write is refused
+    // in words of its own, never by the old ones passing; one with both is taken
+    {
+        auto has = [](const std::string &s, const char* w){ return s.find(w) != std::string::npos; };
+        Api m{};
+        m.cuMemsetD8Async = +[](CUdeviceptr p, unsigned char v, size_t n, CUstream) -> CUresult { std::memset((void*)(uintptr_t)p, v, n); return 0; };
+        struct { uint64_t size[3]; int32_t status[3]; int32_t after; } t;
+        auto after = [&](const bool size, const bool status, const bool clears = true){
+            for(int i = 0; i < 3; i++){ t.size[i] = 900 + i; t.status[i] = 0; }
+            t.after = 7;
+            if(clears) clearNvReports(&m, (CUdeviceptr)(uintptr_t)&t, offsetof(decltype(t), after), nullptr);
+            if(size) t.size[1] = 500;
+            if(status) t.status[1] = 0;
+            return nvReportWhy(t.status[1], t.size[1], 1000);
+        };
+        const std::string none = after(false, false), noStatus = after(true, false), noSize = after(false, true), both = after(true, true),
+                          stale = after(false, false, false);
+        check(none.rfind("no status written although it returned success", 0) == 0 && noStatus == none &&
+              noSize.rfind("no size written although it returned success", 0) == 0 && both.empty() && t.after == 7,
+              "V1 a strip nvCOMP wrote nothing about: \"" + none + "\", no status: " + (noStatus == none ? "the same" : "\"" + noStatus + "\"") + ", no size: \"" +
+              noSize.substr(0, 45) + "...\", both written: \"" + both + "\"");
+        check(stale.empty(), "V1 and with the reports not cleared, the part before's pass");
+        check(nvReportWhy(12, 500, 1000) == "status 12" && nvReportWhy(12, nvNoSize, 1000) == "status 12" && has(nvReportWhy(0, 0, 1000), "0 bytes in room for 1000") &&
+              has(nvReportWhy(0, 1001, 1000), "1001 bytes in room for 1000") && nvReportWhy(0, 1000, 1000).empty() && nvReportWhy(0, 1, 1000).empty(),
+              "V1 a status of nvCOMP's own, no bytes and too many are refused, 1 to all that fit taken");
+        m.cuMemsetD8Async = +[](CUdeviceptr, unsigned char, size_t, CUstream) -> CUresult { return 2; };
+        bool kernels = false;
+        try{ clearNvReports(&m, (CUdeviceptr)(uintptr_t)&t, 8, nullptr); } catch(const NoKernelMemory&){ kernels = true; } catch(const Fail&){}
+        check(kernels, "V1 no GPU memory for the clearing itself: as a kernel that finds none, the part queued once more");
     }
     // M12 a call's slot setup short of GPU memory (setupWithRoom, a stand-in cuStreamCreate): an out-of-memory error is
     // taken as a shortage, room made (the call's own slots' GPU buffers and the idle ones freed when it is alone, else after
@@ -2891,6 +3343,7 @@ int main(){
                     const int rule = shortSecondRule(*cc, true, 0);
                     ok5b = ok5b && t.find("PyTorch's cache cannot be given back while another CUDA context's work is stuck") != std::string::npos &&
                            t.find("torch.cuda.empty_cache() or") == std::string::npos && k.empty() && sg.empty() && rule == ShortAsk;
+                    ok5b = ok5b && kernelsTakenText("x").find("empty_cache") == std::string::npos;
                     texts += (texts.empty() ? "" : " | ") + t.substr(t.find("; ") == std::string::npos ? 0 : t.find("; "), 120);
                 }
                 check(ok5b, "Q5b a context marked elsewhere: an unmarked call's advice on device 7 and on device 3 leaves empty_cache out, no "

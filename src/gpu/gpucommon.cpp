@@ -72,6 +72,11 @@ void ck(const Api* a, CUresult r, const char* what){
     if(r) throw GpuFail(std::string(what)+": "+errorText(a, r));
 }
 
+void ckKernel(const Api* a, CUresult r, const char* what){
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoKernelMemory(std::string(what)+": "+errorText(a, r));
+    ck(a, r, what);
+}
+
 // (the process's count of set-aside slots, every context's lostCount changes with it, and of contexts and devices
 // marked "cannot tell": while both are 0, setAsideOn is two atomic loads)
 static std::atomic<int> setAsideTotal{0};
@@ -159,7 +164,8 @@ Ctx& context(const Api* a, CUcontext c){
     // (the kernels, and the sentinel allocation, whose failure, as on a full GPU, fails the setup too: kept without it, a
     // reset of the context would go unseen. Where the setup fails, the module and the sentinel are let go, after the
     // contexts' lock, as a free can wait for the GPU's work; a failure that will recur is kept for the calls after, which
-    // fail with it at once, and others for retryAfterSeconds, after which a call tries again)
+    // fail with it at once, and others for retryAfterSeconds, after which a call tries again; one for want of GPU memory
+    // is not kept, as below)
     CUresult code = 0;
     std::string why;
     bool failed = false;
@@ -213,6 +219,9 @@ Ctx& context(const Api* a, CUcontext c){
         CUdevice dev = 0;
         ck(a, a->cuCtxGetDevice(&dev), "cuCtxGetDevice");
         a->cuDeviceGetAttribute(&x->sms, 16 /* CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */, dev);
+        // (a driver that cannot say loads eagerly)
+        int mode = 1 /* CU_MODULE_EAGER_LOADING */;
+        x->eager = !a->cuModuleGetLoadingMode || a->cuModuleGetLoadingMode(&mode) || mode == 1;
         x->device = (int)dev;
     }
     catch(const std::exception &e){
@@ -225,11 +234,17 @@ Ctx& context(const Api* a, CUcontext c){
     if(failed){
         if(why.empty()) why = "The GPU kernels could not be loaded (unknown error)";
         if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
-        try{ failedCtxs.push_back({c, why, permanentLoadError(code), std::chrono::steady_clock::now()}); } catch(...){}
+        // (no GPU memory for the sentinel, 2 MiB in a context without any, or for the kernels: the next call tries again, as
+        // memory may be back by then (kept, it failed every call of the process for 3 s after a moment with the GPU full),
+        // which costs a refused cuMemAlloc on a GPU that stays full, the kernels being loaded only once that is there)
+        const bool noRoom = code == 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
+        if(!noRoom) try{ failedCtxs.push_back({c, why, permanentLoadError(code), std::chrono::steady_clock::now()}); } catch(...){}
         g.unlock();
         if(x->mod && a->cuModuleUnload) a->cuModuleUnload(x->mod);
         if(x->sentinel) a->cuMemFree(x->sentinel);
         if(noIdSentinel) a->cuMemFree(noIdSentinel);
+        size_t f = 0, t = 0;
+        if(noRoom) throw NoGpuMemory(0, !a->cuMemGetInfo || a->cuMemGetInfo(&f, &t) ? 0 : f);
         throw GpuFail(why);
     }
     for(int k = 0; k < NCodecs; k++) x->align[k] = {1, 1, 1};
@@ -265,11 +280,19 @@ std::atomic<uint64_t> freeQueries{0};
 uint64_t freeMemoryKnown(const Ctx &c){ return c.freeKnown.load(); }
 
 uint64_t askFreeMemory(const Api* a, Ctx &c){
-    std::lock_guard<std::mutex> g(c.memM);
-    freeQueries++;
-    size_t f = 0, t = 0;
-    const uint64_t v = (a->cuMemGetInfo && !a->cuMemGetInfo(&f, &t)) ? (uint64_t)f : 0;
-    c.freeKnown.store(v);
+    uint64_t v = 0;
+    {
+        std::lock_guard<std::mutex> g(c.memM);
+        freeQueries++;
+        size_t f = 0, t = 0;
+        // (nothing free is an answer too, 1 byte: taken for no answer, a call lent all its buffers started nvCOMP there with
+        // no room, which loses that codec for the process. Not kept: the next call asks again)
+        if(a->cuMemGetInfo && !a->cuMemGetInfo(&f, &t)) v = std::max<uint64_t>(f, 1);
+        c.freeKnown.store(f ? v : 0);
+    }
+    // (for tests, CPPTIFF_GPU_TEST_FAIL=freeslow:0: each answer 50 ms old as the call acts on it, so that other calls
+    // take or give back memory in between)
+    if(testHook("freeslow", 0)) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     return v;
 }
 
@@ -873,14 +896,22 @@ void roomFor(std::vector<uint64_t> &v, const size_t n){
 }
 
 bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t need, std::vector<uint64_t> &later, CUresult* failed,
-                     const bool exact, const bool marked){
+                     const bool exact, const bool marked, Ctx* room, const CUstream s){
     if(need <= have) return false;
     const size_t n = marked ? std::max(grownBytes(need, exact), 2*have) : grownBytes(need, exact);
     // (room for the old buffer in later made before the allocation, so that a want of host memory there cannot lose the
     // new one)
     if(p) roomFor(later, 1);
     CUdeviceptr q = 0;
-    const CUresult r = a->cuMemAlloc(&q, n);
+    CUresult r = 0;
+    {
+        RoomLock lock;
+        if(room){
+            lock.take(*room);
+            kernelsHere(a, *room, s);
+        }
+        r = a->cuMemAlloc(&q, n);
+    }
     if(r && failed){
         *failed = r;
         return true;
@@ -894,7 +925,7 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
     return true;
 }
 
-bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
+bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
                    std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, const uint64_t extra, const uint64_t spare){
     bool grows = false;
     for(size_t i = 0; i < n; i++) grows = grows || w[i].need > *w[i].have;
@@ -903,8 +934,8 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
     // made, and each grows to at least twice its size, exactly or with its quarter as elsewhere)
     const bool marked = c.cannotTell.load();
     auto sizeOf = [&](const Want &x){
-        const size_t s = exact ? grownBytes(x.need, true) : std::max(x.make, x.need);
-        return marked ? std::max(s, 2*(size_t)*x.have) : s;
+        const size_t b = exact ? grownBytes(x.need, true) : std::max(x.make, x.need);
+        return marked ? std::max(b, 2*(size_t)*x.have) : b;
     };
     auto leastOf = [&](const Want &x){
         return marked ? std::max(grownBytes(x.need, true), 2*(size_t)*x.have) : grownBytes(x.need, true);
@@ -929,6 +960,11 @@ bool reserveDevice(const Api* a, Ctx &c, const Want* w, const size_t n, const bo
         }
         exact = true;
     }
+    // (from the question to the last buffer under the context's room lock, so that what one call finds free no other of
+    // the library's takes meanwhile, nor takes it from nvCOMP's start; taken after makeRoom, whose locks and frees must not
+    // come under it. The kernels' memory first: where it was let go, the free memory counts it)
+    RoomLock room(c);
+    kernelsHere(a, c, s);
     uint64_t more = 0, least = 0;
     for(size_t i = 0; i < n; i++){
         if(w[i].need <= *w[i].have) continue;
@@ -992,6 +1028,151 @@ void NvStartGuard::take(Ctx &c, const bool zstd, const bool deflate, const bool 
     }
 }
 
+static thread_local WaitScope* callWaits = nullptr;
+WaitScope::WaitScope() : prev(callWaits){ callWaits = this; }
+WaitScope::~WaitScope(){ callWaits = prev; }
+namespace {
+// (a wait's time added to the call's as it ends, however it ends; forLock: a wait for the room lock)
+struct WaitNoted {
+    const bool forLock;
+    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit WaitNoted(const bool lock = false) : forLock(lock){}
+    double seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+    ~WaitNoted(){
+        if(!callWaits) return;
+        const double s = seconds();
+        callWaits->spent += s;
+        if(forLock) callWaits->lock += s;
+    }
+};
+}  // namespace
+
+void slowStartForTests(){
+    if(testHook("startslow", 0)) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for(int n = 1; n < 10; n++){
+        if(!testHook("startslow", n)) continue;
+        const auto say = [](const char* when){
+            std::fprintf(stderr, "cpptiff test hook startslow: a start held %s %lld\n", when, (long long)
+                         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        say("from");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100*n));
+        say("until");
+    }
+}
+
+bool RoomLock::take(Ctx &c, const double seconds){
+    release();
+    held = std::unique_lock<std::mutex>(c.roomM, std::defer_lock);
+    // (free, as nearly always: no clock read)
+    if(held.try_lock()) return true;
+    const double limit = seconds > 0 ? seconds : gateSeconds(0);
+    // (a call that waited its limit out for its turn, whose limit can be the longer one, has 1 s for the lock still)
+    const double s = callWaits ? std::max(limit - callWaits->spent, std::min(limit, 1.0) - callWaits->lock) : limit;
+    const WaitNoted waited(true);
+    while(!held.try_lock()){
+        if(waited.seconds() > s) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return true;
+}
+
+bool kernelsHere(const Api* a, Ctx &c, const CUstream s){
+    if(!c.check || !a->cuLaunchKernel) return true;
+    // (ct_check over no statuses: it reads and writes nothing)
+    CUdeviceptr none = 0;
+    uint32_t n = 0;
+    void* args[] = {&none, &none, &none, &n, &none, &none};
+    return a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr) != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
+}
+
+bool kernelsBack(const Api* a, Ctx &c, const CUstream s){
+    for(int i = 0; ; i++){
+        {
+            RoomLock room(c);
+            if(kernelsHere(a, c, s)) return true;
+        }
+        if(i == 50) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+std::string kernelsTakenText(const std::string &what){
+    const bool advise = !setAsideAnywhere() && !markedAnywhere();
+    return (isGpuText(what) ? what.substr(std::strlen(CPPTIFF_GPU_ERROR_PREFIX)) : what)+
+           "; the GPU memory the driver keeps for running kernels was given up when the GPU ran out, and other code has taken "
+           "it: free GPU memory that other code holds"+
+           (advise ? " (for example torch.cuda.empty_cache(), or CuPy's memory pool's free_all_blocks())" : "")+" and try again";
+}
+
+namespace {
+// A module whose load makes the driver add to the memory it keeps for a context's kernels what nvCOMP's zstd decompressor
+// needs there: nvCOMP's kernels can print (vprintf), and it is for a kernel that can print that the driver makes this room,
+// as its module is loaded. With it loaded, nvCOMP's starts found all they need with 1.6 MiB free on a TITAN V and 0.9 on
+// an A100 (nvCOMP 5.3, 6.0 and 6.1, NVIDIA's driver 580.173.02; with eager module loading 12 to 20 MiB more, see
+// nvStartNeed). It takes what zstd's start takes without it, 38 and 50 MiB in all, and 4 to 37 ms once a context, and is
+// loaded only where memory is short (startAtEase). Its kernel is never launched, so it prints nothing, and the output and
+// the buffer of a caller's own printf stay as they were. A driver on which it does nothing, or that refuses it, leaves
+// nvCOMP's start as it was: made under the room lock, with nvStartNeed free
+const char* const startPtx = R"CTPTX(
+.version 7.0
+.target sm_70
+.address_size 64
+.extern .func (.param .b32 func_retval0) vprintf (.param .b64 vprintf_param_0, .param .b64 vprintf_param_1);
+.global .align 1 .b8 ct_start_format[1] = {0};
+.visible .entry ct_start_room(.param .u32 ct_start_room_param_0)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<2>;
+	.reg .b64 	%rd<3>;
+	ld.param.u32 	%r1, [ct_start_room_param_0];
+	setp.eq.u32 	%p1, %r1, 0;
+	@%p1 bra 	DONE;
+	mov.u64 	%rd1, ct_start_format;
+	cvta.global.u64 	%rd2, %rd1;
+	{
+	.param .b64 param0;
+	st.param.b64 	[param0+0], %rd2;
+	.param .b64 param1;
+	st.param.b64 	[param1+0], 0;
+	.param .b32 retval0;
+	call.uni (retval0), vprintf, (param0, param1);
+	}
+DONE:
+	ret;
+}
+)CTPTX";
+}  // namespace
+
+int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompressor, uint64_t &freeB){
+    const char* const gone = "cuLaunchKernel: out of memory";
+    if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
+    freeB = askFreeMemory(a, c);
+    // (a failed query (0) is not taken as short: unknown, as elsewhere)
+    if(freeB && freeB < nvStartNeed(c, zstdDecompressor)) return StartShort;
+    if(!(zstdDecompressor || c.eager) || c.startMemory.load() != StartNotTaken || freeB >= nvStartNeed(c, true) + startAtEase) return StartReady;
+    for(int i = 0; i < 2; i++){
+        CUmodule m = nullptr;
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=startmodule:<error>: the driver refuses the module with that error)
+        const CUresult r = testHook("startmodule", 2) ? 2 : testHook("startmodule", 218) ? 218 : a->cuModuleLoadDataEx(&m, startPtx, 0, nullptr, nullptr);
+        if(!r){
+            c.startModule = m;
+            // (whether it took that memory: half of it at least gone from what was free)
+            const uint64_t now = askFreeMemory(a, c);
+            c.startMemory.store(freeB && now && freeB >= now + nvStartPerSm*(uint64_t)std::max(c.sms, 1)/2 ? StartTaken : StartOther);
+            return StartReady;
+        }
+        // (a load that failed can have let go of the kernels' memory: taken back at once)
+        if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
+        if(r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+            c.startMemory.store(StartOther);
+            return StartReady;
+        }
+    }
+    freeB = askFreeMemory(a, c);
+    return StartRefused;
+}
+
 // (a start failed in the process: nvCOMP's next call, of any codec and in any context, may return its error once)
 static std::atomic<bool> nvStale{false};
 bool nvStartStale(){ return nvStale.load(); }
@@ -1012,7 +1193,7 @@ bool nvStartRetry(std::atomic<int> &state, const int status, const bool again, c
     int was = NvNotUsed;
     state.compare_exchange_strong(was, NvCannotStart);
     nvStale.store(true);
-    throw GpuFail(nvStartFailedText(what));
+    throw NvStartFailed(nvStartFailedText(what));
 }
 
 std::string nvCannotStartWhy(const char* what){
@@ -1048,12 +1229,14 @@ RoomTurn::~RoomTurn(){
     madeRoom();
     if(held) ctx->roomTurnM.unlock();
 }
-bool RoomTurn::wait(Ctx &c, const double seconds){
+bool RoomTurn::wait(Ctx &c, const double limit){
     ctx = &c;
+    // (what the call's waits before this one left of the limit; none left: looked for once)
+    const double seconds = limit > 0 ? std::max(1e-3, limit - (callWaits ? callWaits->spent : 0)) : 0;
+    const WaitNoted waited;
     // (the gate up from now until the call has tried again: madeRoom)
     if(!wanting){ wanting = true; c.roomWanted++; }
-    const auto t0 = std::chrono::steady_clock::now();
-    auto late = [&](){ return seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds; };
+    auto late = [&](){ return seconds > 0 && waited.seconds() > seconds; };
     if(!held){
         c.callsWaiting++;
         for(;;){
@@ -1121,6 +1304,7 @@ std::string noMemoryText(const Ctx* c, const char* what, const uint64_t need, co
        : marked ? "cpp-tiff keeps its own GPU buffers in this CUDA context, where work it cannot ask about may still run (a free there "
                   "would wait for it), until the context is reset or destroyed"
        : setAsideHere ? "cpp-tiff could not free its own kept GPU buffers while the work of a call that timed out may still run"
+       : setup && !c ? "cpp-tiff has made no GPU buffers of its own in this CUDA context yet"
        : "cpp-tiff could not free its own kept GPU buffers while other GPU reads or writes were under way (gpu_release_buffers() frees "
          "them between calls)";
     if(pinned) return t+"; free host memory that other code holds or pins (pinned memory is also limited by the system's limit on "
@@ -1280,7 +1464,7 @@ void waitFor(const Api* a, CUevent ev, double timeout, const char* what, CUevent
 }
 
 void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, unsigned by, CUstream s, void** args){
-    ck(a, a->cuLaunchKernel(f, gx, gy, 1, bx, by, 1, 0, s, args, nullptr), "cuLaunchKernel");
+    ckKernel(a, a->cuLaunchKernel(f, gx, gy, 1, bx, by, 1, 0, s, args, nullptr), "cuLaunchKernel");
 }
 
 uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most){
@@ -1371,6 +1555,30 @@ void noteHostForMemory(const uint64_t need, const uint64_t freeB){
                  (unsigned long long)((need + ((1 << 20) - 1)) >> 20), (unsigned long long)(freeB >> 20));
 }
 
+void clearNvReports(const Api* a, const CUdeviceptr at, const size_t bytes, const CUstream s){
+    ckKernel(a, a->cuMemsetD8Async(at, 0xFF, bytes, s), "cuMemsetD8Async");
+}
+
+static const char* const nvNothingRun = "written although it returned success: its work on the GPU did not run, as where that found no GPU memory";
+
+std::string nvReportWhy(const int status, const uint64_t bytes, const uint64_t most){
+    if(status == nvNoReport) return std::string("no status ")+nvNothingRun;
+    if(status) return "status "+std::to_string(status);
+    if(bytes == nvNoSize) return std::string("no size ")+nvNothingRun;
+    if(!bytes || bytes > most) return "status 0, but "+std::to_string(bytes)+" bytes in room for "+std::to_string(most);
+    return "";
+}
+
+void noteNoReport(){
+    // (once a process, as the write's note)
+    static std::atomic<long> saidBy{0};
+    const long me = thisProcess();
+    long was = saidBy.load();
+    if(was == me || !saidBy.compare_exchange_strong(was, me)) return;
+    std::fprintf(stderr, "cpp-tiff: a GPU read was made again on the CPU, since nvCOMP could not decompress a strip (%s); CPPTIFF_GPU_STRICT=1 "
+                 "makes such reads fail instead\n", nvReportWhy(nvNoReport, 0, 0).c_str());
+}
+
 void noteHostDecodeForMemory(const std::string &why, const char* codecs){
     // (once a process, as the write's note)
     static std::atomic<long> saidBy{0};
@@ -1402,14 +1610,19 @@ std::string giveBackWords(const std::string &kinds){
 
 bool markedAnywhere(){ return cannotTellTotal.load() > 0; }
 
-std::string setupGiveBack(Ctx &c, const bool scratch){
+std::string setupGiveBack(std::atomic<int64_t> &askedAt, const bool scratch){
     if(!scratch || markedAnywhere() || setAsideAnywhere()) return "";
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    int64_t was = c.setupAskedAt.load();
+    int64_t was = askedAt.load();
     if(was && now - was < 1000000000) return "";
-    if(!c.setupAskedAt.compare_exchange_strong(was, now)) return "";
+    if(!askedAt.compare_exchange_strong(was, now)) return "";
     return "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives that back to the device and "
            "calls once more (asked at most once a second for this GPU)";
+}
+
+std::string noContextText(const char* what, const uint64_t freeB, const bool several, const bool lending){
+    static std::atomic<int64_t> askedAt{0};
+    return noMemoryText(nullptr, what, 0, freeB, false, false, several, true) + setupGiveBack(askedAt, lending);
 }
 
 int shortSecondRule(const Ctx &c, const bool lending, const int k){
