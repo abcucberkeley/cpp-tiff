@@ -130,10 +130,10 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     other codecs on the CPU; without nvCOMP, zstd and deflate on the CPU too),
     with the GPU work on stream (a PyTorch or CuPy stream, or a CUDA stream
     handle), after the work queued there before, and done when this returns. A
-    read into a tensor or a CuPy array (gpu=True's too) borrows its GPU buffers
-    for the call from that library's allocator and gives them back as it ends,
-    waiting its turn when the GPU is short of memory (README.md;
-    CPPTIFF_GPU_LEND=0: cpp-tiff's own buffers, kept between calls). By
+    read uses cpp-tiff's own GPU buffers, kept between calls. With
+    CPPTIFF_GPU_LEND=1 one into a tensor or a CuPy array (gpu=True's too) borrows
+    them for the call from that library's allocator instead, waiting its turn
+    when the GPU is short of memory (README.md, which says when not to). By
     default stream is the current stream of out's library: PyTorch's on the
     tensor's device for a tensor, CuPy's on the array's device for a CuPy array,
     and on the current device for gpu=True; for other GPU memory the stream its
@@ -256,7 +256,7 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     the data first, given a stream that is being captured (or the legacy default
     stream while a blocking stream is being captured), raises GpuError before it
     copies, as that stream could not wait for the copy. A write from a tensor
-    or a CuPy array borrows its GPU buffers as a read does (read_tiff).
+    or a CuPy array borrows its GPU buffers with CPPTIFF_GPU_LEND=1, as a read does (read_tiff).
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -762,13 +762,14 @@ def _default_read_stream(outs, seen):
     return first
 
 
-# ---- GPU memory lent to GPU reads and writes (GpuTiffScratch in gpureadtiff.h)
+# ---- GPU memory lent to GPU reads and writes (GpuTiffScratch in gpureadtiff.h), with CPPTIFF_GPU_LEND=1 only
+# (Off by default: every call then uses the library's own buffers, kept between calls, as through 1.9.1. While a call
+# holds what it borrowed, the caller's own allocations can fail for want of it, on a GPU that is nearly full.)
 # A read into a PyTorch tensor or a CuPy array (gpu=True's among them), or a write from one, borrows its GPU buffers
 # for the length of the call from the allocator of that memory's library and device (PyTorch's caching allocator,
 # CuPy's memory pool), and gives them back before it returns, so that the library keeps no large GPU buffer between
 # such calls: the memory stays in that allocator's cache, where the caller's own allocations reuse it, and which the
-# allocator empties before it refuses a request. CPPTIFF_GPU_LEND=0 turns it off (the library's own buffers, kept
-# between calls, as through 1.9.0). Memory with no allocator the wrapper knows borrows from another one: see "who
+# allocator empties before it refuses a request. Memory with no allocator the wrapper knows borrows from another one: see "who
 # lends", below.
 # How much a call is lent: the most that the last 8 to 16 calls of its kind (read, or write of its compression, order
 # and tiling), allocator, device and size of memory (a power of two) needed, which every call reports; the block keeps its size while that need stays within a
@@ -824,7 +825,8 @@ _lend_inside = set()
 # that device ended, in every CUDA context of the process, see _lend_check)
 _lend_lost = {}
 _lend_torch_native = []
-# CPPTIFF_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off). Tests
+# CPPTIFF_GPU_LEND, read once a process, at its first GPU read or write (None: not read yet; True: lending is off, as it is
+# unless the variable is 1). Tests
 # set _lend_off = None to have it read again
 _lend_off = None
 # (the bytes of an element by NumPy type string)
@@ -876,7 +878,7 @@ def _lend_nested():
 
 def _lend_env():
     global _lend_off
-    _lend_off = os.environ.get('CPPTIFF_GPU_LEND') == '0'
+    _lend_off = os.environ.get('CPPTIFF_GPU_LEND') != '1'
     return _lend_off
 
 
@@ -2650,7 +2652,7 @@ def _lend_start_short(lend, got):
 
 
 def _lent_call(run, mem, kind, nbytes, stream, keep, small, got=None, check_capture=False, recheck=None, variant=()):
-    # The slow path of a GPU read or write with lending on (its callers decide CPPTIFF_GPU_LEND=0 and the small calls
+    # The slow path of a GPU read or write with lending on (its callers decide lending off and the small calls
     # themselves, inline: see _read_gpu): a call of a kind not known to be small, lent GPU memory for GPU memory mem (a
     # read's first out, or the data) of nbytes on stream (a handle); or a small call that failed (got: its (error,
     # needed, used)), for its run once more. run(lend, ptr, nbytes, book): the binding call. keep: the outs, or the data
@@ -2996,7 +2998,8 @@ def gpu_release_buffers():
     """Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it keep for the next
     call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory. Reads
     into and writes from PyTorch tensors and CuPy arrays borrow their buffers from that library's allocator and keep
-    none, but for calls that need less than 64 MiB (README.md; with CPPTIFF_GPU_LEND=0 every call keeps its own). The
+    none with CPPTIFF_GPU_LEND=1, but for calls that need less than 64 MiB (README.md; without it every call keeps its
+    own). The
     next GPU read or write makes new ones, and asks the driver for the GPU's free memory, which can wait for seconds
     beside another process that frees and allocates much GPU memory (README.md): do not call this in a loop. While
     another GPU read or write is under way in another thread, this frees nothing and returns at once (a free could wait
@@ -3116,7 +3119,7 @@ def _read_gpu(requests, order, num_threads, stream):
     # Everything that raises before the library runs is done first)
     threads = _threads(num_threads)
     # GPU memory lent to the call (see "GPU memory lent to GPU reads and writes"). Decided here, inline, with nothing
-    # else looked for: off (CPPTIFF_GPU_LEND=0, read once a process: the binding called as at 1.9.1, lend -1), or a call
+    # else looked for: off (unless CPPTIFF_GPU_LEND=1, read once a process: the binding called as at 1.9.1, lend -1), or a call
     # of a kind known to need less than _LEND_MIN (one lookup by the kind, the type of the first out's object and the
     # outs' size class: lend 1, the library's own kept buffers, and what it needed reported). Anything else is the slow
     # path's (_lent_call): a first call of its kind, a call that is lent a block, a small call that failed.
@@ -3157,7 +3160,7 @@ def _read_gpu(requests, order, num_threads, stream):
                 failed = (outcome[0], outcome[1], outcome[2])
             else:
                 if isinstance(e, RuntimeError):
-                    _raise_gpu_error(e)
+                    _raise_gpu_error(e, outs[0] if off else None)
                 raise
         else:
             if lend == 1:
@@ -3293,7 +3296,9 @@ class GpuError(RuntimeError):
     parent used CUDA, a CUDA error, too little GPU or pinned host memory (for GPU memory: after the library freed its
     idle buffers and tried smaller parts, a zstd write having compressed on the CPU instead unless CPPTIFF_GPU_STRICT=1;
     the message, "GPU: Not enough GPU memory for this read (...", says what is needed, what is free and what gives
-    memory back; a call that borrowed GPU memory from PyTorch or CuPy has been run once more, its turn waited for, and
+    memory back, and, with lending off, what PyTorch or CuPy holds idle there if that is as much
+    as the call lacked;
+    a call that borrowed GPU memory from PyTorch or CuPy has been run once more, its turn waited for, and
     its message ends with what their allocators refused and lent), nvCOMP failing to run, its GPU work not
     finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
     timed out still running on that GPU, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
@@ -3431,11 +3436,51 @@ def _check_library_stream(module, device, what):
     return None
 
 
-def _raise_gpu_error(e):
-    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run
+# (what a call lacked, in the library's "Not enough GPU memory" error; a setup's error names no size)
+_MORE_NEEDED = re.compile(r'\((\d+) MiB more needed')
+
+
+def _lend_idle_shown(m, device):
+    # What allocator m holds idle on device: of PyTorch's cache what empty_cache() could give back (not the free rests of
+    # blocks in use), of CuPy's pool all it counts free, those rests among it, as it cannot tell them apart (a call can be
+    # lent such a rest where it is big enough). None: it cannot say
+    if m not in sys.modules or not _lend_standard_allocator(m):
+        return None
+    return _lend_cached_known(m, device)
+
+
+def _lend_advice(err, mem):
+    # With lending off, what the error err of a GPU read or write on memory mem gets added where borrowing could have served
+    # the call: it lacked GPU memory, by a size the error names and not for nvCOMP's start or a setup (which no borrowed
+    # block serves), and the allocator it would have borrowed from (its memory's library's; for other memory PyTorch's or
+    # CuPy's) holds idle as much on that GPU. Asked on this error's path only: the allocators' own figures, nothing
+    # imported. '' while timed-out work may still run anywhere in the process, and when in doubt: the library's error is
+    # raised whatever happens here. (The words are cpp-zarr's too)
+    try:
+        more = _MORE_NEEDED.search(err)
+        if (not more or not _NO_MEMORY.match(err) or _START_SHORT in err or _work_may_run(err) or
+                not pybind11_gpu_nothing_set_aside() or _sibling_lost(None)):
+            return ''
+        own, device = type(mem).__module__.split('.')[0], _lend_device(mem)
+        if device is None:
+            return ''
+        idle, m = max((_lend_idle_shown(m, device) or 0, m) for m in ((own,) if own in ('torch', 'cupy') else ('torch', 'cupy')))
+        if idle < max(1, int(more.group(1))) << 20:
+            return ''
+        whose = 'PyTorch' if m == 'torch' else "CuPy's pool"
+        return (f"; {whose} holds {idle >> 20} MiB idle on this GPU: with CPPTIFF_GPU_LEND=1, set before the process's first GPU "
+                "read or write, the library can borrow it. Do that only if the program allocates no GPU memory while reads or "
+                "writes run: its own allocations can fail beside them")
+    except Exception:
+        return ''
+
+
+def _raise_gpu_error(e, mem=None):
+    # e (a RuntimeError from the library) raised again as a GpuError when its message says the GPU path could not run (mem:
+    # the GPU memory of a call made with lending off, see _lend_advice)
     message = str(e)
     if message.startswith(_GPU_ERROR_PREFIX):
-        raise GpuError(message) from None
+        raise GpuError(message if mem is None else message + _lend_advice(message, mem)) from None
 
 
 def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stream):
@@ -3556,7 +3601,7 @@ def _write_gpu(file_name, data, compression, tile, rgb, num_threads, order, stre
                 failed = (outcome[0], outcome[1], outcome[2])
             else:
                 if isinstance(e, RuntimeError):
-                    _raise_gpu_error(e)
+                    _raise_gpu_error(e, data if off else None)
                 raise
         else:
             if lend == 1:

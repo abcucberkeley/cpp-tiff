@@ -63,8 +63,8 @@
 //      write is right and uses that staging
 //   L22 a zstd write of zeros, lent a block that has room for its part as it is beside the five, once one like it has been
 //      written: it pins ahead what its strips take, not the part, so that a write that stages 40 MiB next pins them anew
-//   L23 a zstd write lent a block, its slots empty, whose stream waits behind a kernel of 3 s, with a limit of 0.5 s: what it
-//      pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
+//   L23 a zstd write lent a block, its slots empty, while a kernel of 3 s on another stream fills the GPU, with a limit of
+//      0.5 s: what it pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -126,6 +126,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -816,8 +817,9 @@ int main(int argc, char** argv){
         (void)mod;
     }
 
-    // (X1 and X4 look at what a call short of memory does without CPPTIFF_GPU_STRICT, which makes such calls fail:
-    // unset for them, as gpuMemTest does for its own, when the suite runs with it)
+    // (X1, X4, L10, L12, L14 and L15 look at what a call short of memory does without CPPTIFF_GPU_STRICT, which makes such
+    // calls fail: unset for them, as gpuMemTest does for its own, when the suite runs with it (L15 sets it itself, once it
+    // has measured the write on the host))
     struct NoStrict {
         std::string was;
         bool had;
@@ -1861,6 +1863,7 @@ int main(int argc, char** argv){
             ran++;
             uint8_t r = 1;
             std::string e;
+            std::unique_ptr<NoStrict> ns(q.ends ? new NoStrict : nullptr);
             std::atomic<int> done{0};
             if(!q.write) blank(out1, bytes);
             setenv("CPPTIFF_GPU_TEST_FAIL", q.hooks, 1);
@@ -2081,6 +2084,7 @@ int main(int argc, char** argv){
     // halved, its buffers then its own, and never smaller; it leaves 8 MiB of the device free beside them; and where
     // that does not fit it compresses on the host at once
     if(zstdOnGpu){
+        NoStrict ns;
         auto partsOf = [&](){
             const size_t at = line.text.find(" parts");
             size_t b = at;
@@ -2176,6 +2180,7 @@ int main(int argc, char** argv){
     // layout, whose strips are gathered on the GPU on either route: there the host route goes on with the gather buffer
     // that became the write's own, rather than make a second one in its slots
     if(zstdOnGpu) for(const bool flip : {false, true}){
+        NoStrict loose;
         const WK k14{"zstd", flip};
         static const char* ptx14 = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
             " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
@@ -2228,6 +2233,7 @@ int main(int argc, char** argv){
     // either: no write that made fewer of them than at ease leaves more than 12 MiB of the device, where each takes up
     // to 8 (with the spare asked beside them up to 17 stayed free, the strips copied back one by one)
     if(zstdOnGpu){
+        NoStrict ns;
         setenv("CPPTIFF_GPU_WRITE_PART_MB", "16", 1);
         gpuReleaseTiffBuffers();
         std::vector<CUdeviceptr> fill = fillTo(64*MiB);
@@ -2577,8 +2583,9 @@ int main(int argc, char** argv){
               std::to_string(q2 - q1) + " queries by its end, " + std::to_string(q3 - q2) + " more by the next write's, which plans by " + mib(kept) + (asLast ? " as last asked" : "") +
               (files ? "" : "; A WRITE FAILED OR A FILE IS WRONG: " + err + e18) + (during ? "" : "; the held write ended too soon"));
 
-        // L23: a write lent a block on a stream behind the same kernel, its slots empty, with a limit of 0.5 s: it fails at the limit
-        // while the kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right
+        // L23: a write lent a block, its slots empty, with a limit of 0.5 s, while the same kernel fills the GPU from another stream (the
+        // limit counts from the end of the caller's own earlier work, so not behind it on the write's stream): it fails at the limit while the
+        // kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right
         if(zstdOnGpu){
             unsetenv("CPPTIFF_GPU_WRITE_PART_MB");
             const CUdeviceptr b23 = block(need18);
@@ -2587,16 +2594,18 @@ int main(int argc, char** argv){
             const uint8_t n23 = write(wks[0], &s);
             gpuReleaseTiffBuffers();
             setenv("CPPTIFF_GPU_TIMEOUT", "0.5", 1);
-            ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st18, args, nullptr), "cuLaunchKernel");
+            CUstream hog = nullptr;
+            ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+            ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
             std::string e23;
             GpuTiffScratch h = scratchOf(b23, need18, false);
             const auto t0 = std::chrono::steady_clock::now();
             const uint8_t r23 = gpuWriteTiff(p18.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, (void*)st18, 8, e23, &h);
             const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            const bool runs = A->cuStreamQuery(st18) != 0;
+            const bool runs = A->cuStreamQuery(hog) != 0;
             // (its staging: the pinned memory the write left in its slots, as the next one's line says it)
             setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
-            ck(A->cuStreamSynchronize(st18), "cuStreamSynchronize");
+            ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
             uint8_t r24 = 1;
             uint64_t rose = 0;
             for(int i = 0; i < 100 && r24; i++){

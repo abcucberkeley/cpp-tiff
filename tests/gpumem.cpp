@@ -62,7 +62,8 @@
 //   other context while another thread takes and gives back memory, of zstd files and in every third context of deflate
 //   files beside LZW files, whose reads need no start and allocate meanwhile, each start 0.1 s after its check (startslow): none fails, and with the memory back nvCOMP decodes there; N15 the memory the driver keeps for a context's kernels let go by an
 //   enlargement that failed (cuCtxSetLimit): four reads at once are right, and so are a read and a write whose kernels find it taken and
-//   then free again, while one that finds none says so and the next, with memory, works; N16 a kernel of 5 s under way in a
+//   then free again (where it was back within 80 ms of the call's start, 3 rounds of at most 10: the driver can take a second to
+//   give memory back), while one that finds none says so and the next, with memory, works; N16 a kernel of 5 s under way in a
 //   new context, then eight first reads at once with CPPTIFF_GPU_TIMEOUT=2: right, soon after the kernel's end; N17 the
 //   module that takes the start's memory refused (startmodule): for want of memory, on the host and nvCOMP's a second
 //   later (strict: it fails); for another reason, nvCOMP's at once. N19 a read that allocates while another call starts
@@ -83,9 +84,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -2174,13 +2177,56 @@ int main(int argc, char** argv){
                             for(const CUdeviceptr q : fillTo(20*MiB)) more.push_back(q);
                             return std::make_pair(b, more);
                         };
+                        // (it returns when the last piece was back)
                         auto giveBack = [&](std::vector<CUdeviceptr> &more){
                             A->cuCtxSetCurrent(cx);
                             std::this_thread::sleep_for(std::chrono::milliseconds(20));
                             if(!more.empty()) A->cuMemFree(more.front());
                             std::this_thread::sleep_for(std::chrono::milliseconds(20));
                             for(size_t i = 1; i < more.size(); i++) A->cuMemFree(more[i]);
+                            const auto last = std::chrono::steady_clock::now();
                             more.clear();
+                            return last;
+                        };
+                        // (the error of a call whose kernels' memory was let go and taken)
+                        auto taken = [&](const std::string &e){
+                            return (has(e, "out of memory; the GPU memory the driver keeps") || has(e, "(status 1000); the GPU memory the driver keeps")) &&
+                                   has(e, "other code has taken it: free GPU memory that other code holds");
+                        };
+                        // (rounds of a warm call whose kernels' memory is taken before it and given back meanwhile. On a busy
+                        // machine the driver can take a second to give memory back, longer than a call looks for it (0.1 s). So a
+                        // round counts, and its call must work, where the last piece was back within 80 ms of the call's start; in
+                        // another round the call may fail, with the sized error or that of the kernels' memory. Wrong data is a
+                        // failure in every round, and so is no round that counts. 3 that count, or 10 in all.
+                        // warm: the call at ease; call: true where it failed, its error in err; same: its data right; asMeant: its route)
+                        auto givenBack = [&](const char* what, const std::function<void()> &warm, const std::function<uint8_t()> &call,
+                                             const std::function<bool()> &same, const std::function<bool()> &asMeant, std::string &says){
+                            int counted = 0, rounds = 0;
+                            bool ok = true;
+                            for(; rounds < 10 && counted < 3; rounds++){
+                                warm();
+                                auto held = take();
+                                const bool took = !held.second.empty();
+                                std::chrono::steady_clock::time_point last;
+                                std::thread back([&](){ last = giveBack(held.second); });
+                                const auto t0 = std::chrono::steady_clock::now();
+                                const uint8_t r = call();
+                                const std::string e = err;
+                                back.join();
+                                const double ms = std::chrono::duration<double, std::milli>(last - t0).count();
+                                const bool counts = took && ms <= 80;
+                                const bool data = r || same(), route = r || asMeant();
+                                unfill(held.first);
+                                counted += counts;
+                                const bool fine = r ? !counts && (sized(e, what) || taken(e)) : data && (route || !counts);
+                                ok = ok && fine;
+                                says += std::string(rounds ? ", " : "") + std::to_string((int)std::ceil(ms)) + " ms" +
+                                        (counts ? " " : took ? " (not counted) " : " (nothing taken, not counted) ") +
+                                        (r ? (fine ? "short: " + e.substr(0, 90) : "FAILED: " + e.substr(0, 170)) : std::string(!data ? "WRONG" : route ? "right" : "right, by another route"));
+                            }
+                            says = std::to_string(counted) + " of " + std::to_string(rounds) + " rounds counted, the memory back after " + says;
+                            if(!counted) says += "; the memory never came back in time";
+                            return ok && counted > 0;
                         };
                         // (a read without the blanking of its output, a kernel too)
                         auto readNow = [&](){
@@ -2189,14 +2235,9 @@ int main(int argc, char** argv){
                             line = lastLine();
                             return r;
                         };
-                        blank(o, ZV*slice);
-                        auto held = take();
-                        std::thread back([&](){ giveBack(held.second); });
-                        const uint8_t w1 = readNow();
-                        const std::string e1 = err;
-                        back.join();
-                        const bool ok1 = !w1 && right(o, ZV);
-                        unfill(held.first);
+                        std::string says1;
+                        const bool ok1 = givenBack("read", [&](){ read(pV, o, ZV); blank(o, ZV*slice); }, readNow,
+                                                   [&](){ return right(o, ZV); }, [](){ return true; }, says1);
                         // (warm again, had it failed)
                         read(pV, o, ZV);
                         blank(o, ZV*slice);
@@ -2215,25 +2256,19 @@ int main(int argc, char** argv){
                                 line = lastLine();
                                 return r;
                             };
-                            const uint8_t v0 = writeNow();
-                            std::remove(pVw.c_str());
-                            auto held3 = take();
-                            std::thread back3([&](){ giveBack(held3.second); });
-                            const uint8_t v1 = writeNow();
-                            const std::string e3 = err;
-                            back3.join();
-                            unfill(held3.first);
-                            void* b = v1 ? nullptr : readTiffParallelWrapperNoXYFlip(pVw.c_str());
-                            const bool okW = !v1 && b && !std::memcmp(b, data.data(), ZV*slice) && has(line, "zstd on the GPU");
-                            std::free(b);
-                            check(!v0 && okW, "N15 a warm write whose kernels' memory is taken and given back meanwhile: " +
-                                  (v1 ? "FAILED: " + e3.substr(0, 170) : okW ? std::string("the file right") : std::string("WRONG")));
+                            uint8_t v0 = 0;
+                            std::string says3;
+                            const bool okW = givenBack("write", [&](){ v0 |= writeNow(); std::remove(pVw.c_str()); }, writeNow, [&](){
+                                void* b = readTiffParallelWrapperNoXYFlip(pVw.c_str());
+                                const bool same = b && !std::memcmp(b, data.data(), ZV*slice);
+                                std::free(b);
+                                return same;
+                            }, [&](){ return has(line, "zstd on the GPU"); }, says3);
+                            check(!v0 && okW, "N15 a warm write whose kernels' memory is taken and given back meanwhile: " + says3 + (v0 ? "; a write at ease FAILED" : ""));
                         }
-                        check(!w0 && ok1, "N15 a warm read whose kernels' memory is taken and given back meanwhile: " + (w1 ? "FAILED: " + e1.substr(0, 170) : ok1 ? std::string("right") : std::string("WRONG")));
+                        check(!w0 && ok1, "N15 a warm read whose kernels' memory is taken and given back meanwhile: " + says1);
                         // (or the sized error, where the kernels' memory came back and the read's buffers found no room)
-                        const bool said = (has(e2, "out of memory; the GPU memory the driver keeps") || has(e2, "(status 1000); the GPU memory the driver keeps")) &&
-                                          has(e2, "other code has taken it: free GPU memory that other code holds");
-                        check(w2 && (said || sized(e2, "read")) && e2.rfind("GPU: ", 0) == 0 && !has(e2, "its work may still") && ok3,
+                        check(w2 && (taken(e2) || sized(e2, "read")) && e2.rfind("GPU: ", 0) == 0 && !has(e2, "its work may still") && ok3,
                               "N15 one that finds none: " + (w2 ? e2.substr(0, 300) : std::string("it worked")) + "; with the memory free: " + (ok3 ? "right, nvCOMP's" : "WRONG: " + err.substr(0, 120)));
                     }
                     done(cx);

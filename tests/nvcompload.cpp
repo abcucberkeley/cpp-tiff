@@ -116,6 +116,8 @@ int main(int argc, char** argv){
             for(size_t at = 0; (at = all.find("nvCOMP is not available", at)) != std::string::npos; at++) c++;
             return c;
         };
+        // (the reads that nvCOMP does not decode are decoded on the host: not strict, also where the suite runs with it)
+        if(!(runs && mode == "device")) unsetenv("CPPTIFF_GPU_STRICT");
         std::string e1, e2, e3;
         const int r1 = gpuReadTiff({GpuTiffRead{lzw, {}, (void*)(uintptr_t)d}}, false, nullptr, 4, e1);
         const int n1 = notes();

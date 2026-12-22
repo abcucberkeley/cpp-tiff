@@ -22,7 +22,7 @@
 #       again. Work set aside holds up its own GPU (CUDA context) only. With GPU memory lent to the calls (the default:
 #       CuPy's pool lends to reads into CuPy arrays), GPU 1's calls borrow from CuPy's pool on GPU 1 while GPU 0's do not,
 #       and the library keeps no large buffer there; with CPPTIFF_GPU_LEND=0, gpu_release_buffers() frees GPU 1's buffers.
-# (vii) lending (skipped with CPPTIFF_GPU_LEND=0): a read lent a block of CuPy's pool that times out keeps that block,
+# (vii) lending (skipped without CPPTIFF_GPU_LEND=1): a read lent a block of CuPy's pool that times out keeps that block,
 #       with its out, once each, while its work may run; CuPy's pool then gives another block for that size and
 #       stream; no call on that GPU is lent anything while that work runs; the first call there after it ended gives the
 #       block back to the pool (its used memory down by the block); then calls are lent again.
@@ -45,7 +45,7 @@ import cupy
 import cpptiff
 from cpptiff import cpptiffwrappers as wr
 
-LENDING = os.environ.get('CPPTIFF_GPU_LEND') != '0'
+LENDING = os.environ.get('CPPTIFF_GPU_LEND') == '1'
 # (the blocks lent: (device, bytes, pointer or 0) of each take)
 taken = []
 _take = wr._Lend.take
@@ -397,7 +397,7 @@ else:
 
 # (vii) lending: a lent read that times out keeps its block and its out; no lending on that GPU until a call works there
 if not LENDING:
-    print('note  (vii) skipped: CPPTIFF_GPU_LEND=0', flush=True)
+    print('note  (vii) skipped: CPPTIFF_GPU_LEND is not 1', flush=True)
 else:
     with S:
         o1 = cupy.empty(big.shape, big.dtype)
