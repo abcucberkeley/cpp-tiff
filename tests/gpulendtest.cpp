@@ -63,8 +63,8 @@
 //      write is right and uses that staging
 //   L22 a zstd write of zeros, lent a block that has room for its part as it is beside the five, once one like it has been
 //      written: it pins ahead what its strips take, not the part, so that a write that stages 40 MiB next pins them anew
-//   L23 a zstd write lent a block, its slots empty, while a kernel of 3 s on another stream fills the GPU, with a limit of
-//      0.5 s: what it pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
+//   L23 a zstd write lent a block, its slots empty, whose stream waits behind a kernel of 3 s, with a limit of 0.5 s: what it
+//      pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -89,6 +89,20 @@
 //      compressed on the host, startShort said
 //   X2i a read and a write with nothingCached that went to the CPU for want of nvCOMP's start and then fail (test hooks
 //      part:0 and writepart:0): startShort said all the same; a read that fails at ease does not say it
+//   X8 what a lent read asks for, by its strips and CPUs (GpuTiffScratch's point 12), each in a new context: a, 40 MiB
+//      free, keep false and true: 256 zstd strips on 3 CPUs right on the host in one call, in the block, twice, nothing
+//      asked; on 2 CPUs the give-back words; b, with CPPTIFF_GPU_STRICT=1 also on 3; c, room for the start and 8 MiB: on
+//      3 CPUs on the host, on 2 nvCOMP's, and then on 3 too; d, the device free: nvCOMP's; e, 256 strips of 512 KiB: on 5
+//      CPUs on the host, on 4 the words; f, a read once nvCOMP has started does not ask which CPUs it may run on; g, 8
+//      threads on 3 CPUs and on 2; h, zstd and deflate in one call: asked where either is worth it; i, less free than its
+//      parts need: in the block, no part cut, and no wait for a read under way beside it; j, kinds of read in one context, nvCOMP started by the give-back asked of one worth
+//      it: those that are not stay on the CPU, of either codec, until other memory comes free; k, asked for nothing given: those
+//      not worth it ask for no free memory in the short second, one worth it once; l, memory given back with nobody asked;
+//      m, deflate strips of 2 MiB: what they need, not their bytes, has to come free; n, memory given back while the
+//      free memory's figure is forgotten: what was free before it still counts
+//   X9 lent reads that ask for nothing with room for nvCOMP's start but not for their buffers beside it: a, the third asks for
+//      no free memory, one passed no scratch then and one 1.1 s later do; b, a strict one fails; c, one of a single slice
+//      starts nvCOMP; d, after two beside a read under way the next asks too
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
 //      0's strips copied back one by one): the file reads right each time
@@ -122,6 +136,8 @@
 #include "parallelwritetiff.h"
 #if defined(__linux__)
 #include <cerrno>
+#include <pthread.h>
+#include <sched.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -156,6 +172,29 @@ void countKey(uint64_t key){
     }
 }
 }  // namespace
+// (which CPUs this process may run on, as omp_get_num_procs asks each time: OpenMP's calls resolve to this one, the
+// executable's; counted, and answered with cpusGiven CPUs where that is not 0)
+std::atomic<unsigned> cpuAsks{0}, cpusGiven{0};
+// (a thread with holdHere set is held in it, holdState 1, until holdState is 2 or for 20 s)
+std::atomic<int> holdState{0};
+thread_local bool holdHere = false;
+extern "C" int pthread_getaffinity_np(pthread_t t, size_t n, cpu_set_t* s) noexcept {
+    cpuAsks++;
+    if(holdHere){
+        holdHere = false;
+        holdState = 1;
+        for(int i = 0; i < 20000 && holdState != 2; i++) usleep(1000);
+        holdState = 2;
+    }
+    if(const unsigned give = cpusGiven){
+        CPU_ZERO_S(n, s);
+        for(unsigned i = 0; i < give; i++) CPU_SET_S(i, n, s);
+        return 0;
+    }
+    typedef int (*Real)(pthread_t, size_t, cpu_set_t*);
+    static const Real real = (Real)dlsym(RTLD_NEXT, "pthread_getaffinity_np");
+    return real ? real(t, n, s) : ENOSYS;
+}
 // (the driver library's calls of ioctl resolve to this one, the executable's; every call is forwarded unchanged)
 extern "C" int ioctl(int fd, unsigned long request, ...) noexcept {
     va_list ap;
@@ -316,6 +355,8 @@ int main(int argc, char** argv){
         std::printf("GPU lending tests skipped: %s of %s free (another process is using the GPU; 4 GiB needed)\n", mib(free0).c_str(), mib(totalMem).c_str());
         return 0;
     }
+    // (no context of the library's yet, and devices there are not: nothing happens)
+    for(const int d : {0, -1, 99}) gpuTiffGaveBack(d);
     std::printf("GPU lending tests: %d multiprocessors, %s of %s free\n", sms, mib(free0).c_str(), mib(totalMem).c_str());
     setenv("CPPTIFF_GPU_PART_MAX_MB", "8", 1);
     setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
@@ -783,9 +824,16 @@ int main(int argc, char** argv){
         NoStrict(): had(std::getenv("CPPTIFF_GPU_STRICT") != nullptr){ if(had){ was = std::getenv("CPPTIFF_GPU_STRICT"); unsetenv("CPPTIFF_GPU_STRICT"); } }
         ~NoStrict(){ if(had) setenv("CPPTIFF_GPU_STRICT", was.c_str(), 1); }
     };
+    // (the reads of X1, X1c and X2 are too small to be worth asking their caller for (GpuTiffScratch's point 12): taken as worth
+    // it there, as what such a call is asked, and does then, is what they look at. X8 looks at the rule itself)
+    struct AllWorth {
+        AllWorth(){ setenv("CPPTIFF_GPU_TEST_FAIL", "startworth:0", 1); }
+        ~AllWorth(){ unsetenv("CPPTIFF_GPU_TEST_FAIL"); }
+    };
     // X1: a new context's first zstd read, lent what it needs, with 40 MiB free
     if(nvRead){
         NoStrict ns;
+        AllWorth aw;
         typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
         typedef CUresult (*CtxDestroy)(CUcontext);
         void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
@@ -905,6 +953,7 @@ int main(int argc, char** argv){
     // X1c: a short second started by a call that lends nothing, between another call's give-back words and its call again
     if(nvRead){
         NoStrict ns;
+        AllWorth aw;
         typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
         typedef CUresult (*CtxDestroy)(CUcontext);
         void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
@@ -952,6 +1001,7 @@ int main(int argc, char** argv){
     // context (nvCOMP not started there, nothing asked yet) with 40 MiB free (X2c's write: 3 MiB, as X1w)
     if(nvRead){
         NoStrict ns;
+        AllWorth aw;
         typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
         typedef CUresult (*CtxDestroy)(CUcontext);
         void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
@@ -1228,6 +1278,478 @@ int main(int argc, char** argv){
               mib(s.needed) + ", at ease " + mib(atEase) + (r ? ": " + err : ""));
         gpuReleaseTiffBuffers();
     }
+
+    // X8 (GpuTiffScratch's point 12): what a lent read asks its caller for, by its strips and CPUs, each case in a new
+    // context (nvCOMP not started there, nothing asked yet), without the hook the cases above take. The CPUs this process
+    // may run on: 64 here, as this executable answers OpenMP (cpusGiven), so that a read's CPUs are its threads
+    if(nvRead){
+        NoStrict ns;
+        struct Cpus { Cpus(){ cpusGiven = 64; } ~Cpus(){ cpusGiven = 0; } } cpus;
+        typedef CUresult (*CtxCreate)(CUcontext*, unsigned, CUdevice);
+        typedef CUresult (*CtxDestroy)(CUcontext);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const CtxCreate create = drv ? (CtxCreate)dlsym(drv, "cuCtxCreate_v2") : nullptr;
+        const CtxDestroy destroy = drv ? (CtxDestroy)dlsym(drv, "cuCtxDestroy_v2") : nullptr;
+        const char* words = "gives that back to the device and calls once more";
+        typedef std::vector<std::string> Files;
+        // (the files of one call, of size bytes each and side by side in out, each the first of data's)
+        auto readOn = [&](const Files &fs, CUdeviceptr out, uint64_t size, int n, GpuTiffScratch* s){
+            std::vector<GpuTiffRead> rs;
+            for(size_t i = 0; i < fs.size(); i++) rs.push_back(GpuTiffRead{fs[i], {}, (void*)(uintptr_t)(out + i*size)});
+            blank(out, fs.size()*size);
+            err.clear();
+            const uint8_t r = gpuReadTiff(rs, false, nullptr, n, err, s);
+            line = lastLine();
+            return r;
+        };
+        // (what a call did: right on the host in one call, right and nvCOMP's, asked for the give-back, or its error)
+        auto did = [&](const Files &fs, CUdeviceptr out, uint64_t size, int n, GpuTiffScratch* s){
+            if(readOn(fs, out, size, n, s)) return has(err, words) ? std::string("asked") : "\"" + err.substr(0, 160) + "\"";
+            for(size_t i = 0; i < fs.size(); i++) if(!right(out + i*size, data.data(), size)) return std::string("WRONG");
+            return std::string(line.nvMB > 0 ? "nvCOMP" : "host");
+        };
+        // (body(o, b, need) in a new context: o the output, b a block of need bytes, what the call needs on the GPU route; the
+        // device filled to free bytes free meanwhile, 0: not filled)
+        auto inCtx = [&](const Files &fs, uint64_t size, uint64_t free, auto body){
+            GpuTiffScratch s0 = scratchOf(0, 0, false);
+            readOn(fs, out1, size, 8, &s0);
+            CUcontext nc = nullptr;
+            if(!create || !destroy || create(&nc, 0, dev)){ note("X8 case not run: no cuCtxCreate"); return; }
+            const CUdeviceptr o = alloc(fs.size()*size), b = alloc(s0.needed);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill;
+            if(free) fill = fillTo(free);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            body(o, b, s0.needed);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(nc), "cuCtxSetCurrent");
+            A->cuMemFree(o);
+            A->cuMemFree(b);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            destroy(nc);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        };
+        int sms = 1;
+        A->cuDeviceGetAttribute(&sms, 16 /* multiprocessors */, dev);
+        const uint64_t start = 16*MiB + (uint64_t)sms*MiB/2, size8 = 8*slice;
+        // (z8: 256 zstd strips of 64 KiB, worth it on 2 CPUs, 128 a CPU, and not on 3)
+        const Files z8 = {pS[0]};
+        for(const bool keep : {false, true}) inCtx(z8, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            auto lent = [&]{ return scratchOf(keep ? 0 : b, need, keep); };
+            GpuTiffScratch s = lent();
+            const std::string first = did(z8, o, size8, 3, &s);
+            const uint64_t needed = s.needed;
+            const bool said = s.startShort, less = needed > 0 && needed < need, used = keep || s.used > 0;
+            // (again in the short second it began, once for what a second read still makes (its slots' pinned buffers) and once
+            // counted, then one whose caller says its allocators cache nothing: neither asks the driver for the start)
+            s = lent();
+            did(z8, o, size8, 3, &s);
+            unsigned long long q = line.queries;
+            s = lent();
+            const std::string second = did(z8, o, size8, 3, &s);
+            const bool said2 = s.startShort;
+            const unsigned long long q2 = line.queries - q;
+            q = line.queries;
+            s = lent();
+            s.nothingCached = true;
+            did(z8, o, size8, 3, &s);
+            const unsigned long long qn = line.queries - q;
+            // (then the read worth it, which must still be asked)
+            s = lent();
+            const std::string worth = did(z8, o, size8, 2, &s);
+            check(first == "host" && said && less && used && second == "host" && said2 && q2 == 0 && qn == 0 && worth == "asked",
+                  std::string("X8a 256 zstd strips lent memory, keep ") + (keep ? "true" : "false") + ", 40 MiB free: on 3 CPUs " + first + (said ? "" : ", startShort NOT said") +
+                  ", needed " + mib(needed) + (less ? "" : " (NOT less than the GPU route's " + mib(need) + ")") + (used ? "" : ", the block NOT used") + ", again " +
+                  second + (said2 ? "" : ", startShort NOT said") + " (" + std::to_string(q2) + " free-memory queries, " + std::to_string(qn) +
+                  " with nothingCached); on 2 CPUs " + worth);
+        });
+        inCtx(z8, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const std::string first = did(z8, o, size8, 3, &s);
+            unsetenv("CPPTIFF_GPU_STRICT");
+            check(first == "asked", "X8b the same on 3 CPUs with CPPTIFF_GPU_STRICT=1: " + first);
+        });
+        // X8c: room on the device for the start and 8 MiB, the block holding the part: a read not worth it does not start
+        // nvCOMP beside its caller's memory; one worth it does, and those not worth it still go to the CPU then
+        inCtx(z8, size8, start + 8*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            std::string how[3];
+            const int on[3] = {3, 2, 3};
+            for(int i = 0; i < 3; i++){
+                GpuTiffScratch s = scratchOf(b, need, false);
+                how[i] = did(z8, o, size8, on[i], &s);
+            }
+            check(how[0] == "host" && how[1] == "nvCOMP" && how[2] == "host", "X8c with room for the start and 8 MiB on the device: on 3 CPUs " +
+                  how[0] + ", on 2 " + how[1] + ", then on 3 again (nvCOMP started) " + how[2]);
+        });
+        // (and where its caller says that the block was the device's free memory: nvCOMP's, as with no scratch before it was taken)
+        inCtx(z8, size8, start + 8*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            GpuTiffScratch s = scratchOf(b, need, false);
+            s.fromDevice = true;
+            const std::string first = did(z8, o, size8, 3, &s);
+            check(first == "nvCOMP" && !s.startShort, "X8c the same with a block made of the device's free memory, on 3 CPUs: " + first);
+        });
+        // X8d: the device's memory free: nvCOMP's start as ever
+        inCtx(z8, size8, 0, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const unsigned a0 = cpuAsks;
+            const std::string first = did(z8, o, size8, 3, &s);
+            check(first == "nvCOMP" && !s.startShort, "X8d with the device's memory free, on 3 CPUs: " + first);
+            // (deflate never used in this context: a warm zstd read looks at neither the rule nor its CPUs)
+            const unsigned a1 = cpuAsks;
+            s = scratchOf(b, need, false);
+            did(z8, o, size8, 3, &s);
+            const unsigned a2 = cpuAsks;
+            check(a1 > a0 && a2 == a1, "X8f the CPUs it may run on asked by the read before nvCOMP's start " + std::to_string(a1 - a0) +
+                  " times, by one after it " + std::to_string(a2 - a1));
+        });
+        // X8e: by the CPUs alone (pZ's 256 strips of 512 KiB, 1024 blocks: 4 CPUs at most)
+        inCtx({pZ}, bytes, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const std::string five = did({pZ}, o, bytes, 5, &s);
+            s = scratchOf(b, need, false);
+            const std::string four = did({pZ}, o, bytes, 4, &s);
+            check(five == "host" && four == "asked", "X8e 256 zstd strips of 512 KiB, 40 MiB free: on 5 CPUs " + five + ", on 4 " + four);
+        });
+        // X8i: less free on the device than the read's parts need: its block holds them, so none is cut
+        inCtx(z8, size8, 10*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const std::string first = did(z8, o, size8, 3, &s);
+            const bool cut = has(line.text, "(down to");
+            check(first == "host" && !cut && s.used > 0 && line.own == 0, "X8i 256 zstd strips lent memory, 10 MiB free, on 3 CPUs: " + first +
+                  (cut ? ", its parts CUT" : ", no part cut") + ", used " + mib(s.used) + ", made its own " + std::to_string(line.own) + " MiB");
+        });
+        // (that beside another read under way: only the start is short, so it does not wait for that one's end)
+        inCtx(z8, size8, 10*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            std::string rerr;
+            holdState = 0;
+            std::thread other([&]{
+                A->cuCtxSetCurrent(here);
+                GpuTiffScratch so = scratchOf(0, 0, true);
+                holdHere = true;
+                gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)o}}, false, nullptr, 3, rerr, &so);
+                holdHere = false;
+            });
+            for(int i = 0; i < 5000 && holdState != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool held = holdState == 1;
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string how = did(z8, o, size8, 3, &s);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const bool beside = holdState == 1;
+            holdState = 2;
+            other.join();
+            check(held && beside && how == "host", "X8i the same beside a read under way: " + how + " in " + std::to_string(sec) + " s, " +
+                  (held ? "" : "NOT held, ") + (beside ? "before that one's end" : "NOT before that one's end"));
+        });
+        // X8n: memory given back while the figure of the free memory is forgotten, as after a read that ends beside another one: what
+        // was free before, 8 MiB less than the start takes, still counts, so that once other memory comes free, 40 MiB more than a
+        // part takes, a read not worth the start uses nvCOMP
+        inCtx(z8, size8, 0, [&](CUdeviceptr o, CUdeviceptr b, uint64_t two){
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            const CUdeviceptr cache = alloc(512*MiB), more = alloc(two/2 + 40*MiB);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(start - 8*MiB);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            std::string rerr, said;
+            auto rd = [&]{
+                GpuTiffScratch s = scratchOf(b, two, false);
+                said += " " + did(z8, o, size8, 3, &s);
+            };
+            holdState = 0;
+            std::thread other([&]{
+                A->cuCtxSetCurrent(here);
+                GpuTiffScratch so = scratchOf(0, 0, true);
+                holdHere = true;
+                gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)o}}, false, nullptr, 3, rerr, &so);
+                holdHere = false;
+            });
+            for(int i = 0; i < 5000 && holdState != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool held = holdState == 1;
+            rd();
+            A->cuMemFree(cache);
+            gpuTiffGaveBack(0);
+            const bool beside = holdState == 1;
+            holdState = 2;
+            other.join();
+            rd();
+            A->cuMemFree(more);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            rd();
+            check(held && beside && said == " host host nvCOMP", "X8n 256 zstd strips lent memory on 3 CPUs beside a read under way, 512 MiB given back before that one's end, "
+                  "again after it, and with " + mib(two/2 + 40*MiB) + " of other memory freed:" + said + (held && beside ? "" : " (NOT held)") +
+                  (rerr.empty() ? "" : "; the read under way: " + rerr.substr(0, 160)));
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+        });
+        // X8g: more threads than CPUs: the CPUs count
+        inCtx(z8, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            std::string how[2];
+            for(const int n : {3, 2}){
+                cpusGiven = n;
+                GpuTiffScratch s = scratchOf(b, need, false);
+                how[n - 2] = did(z8, o, size8, 8, &s);
+            }
+            cpusGiven = 64;
+            check(how[1] == "host" && how[0] == "asked", "X8g 8 threads on 3 CPUs: " + how[1] + ", on 2 " + how[0]);
+        });
+        // X9: room on the device for the start, not for a read's buffers beside it, its caller caching nothing: the CPU, and for a
+        // second the lent reads as big go there without a look at the free memory (the second read may still make what the first
+        // left it to); one passed no scratch looks each time, as does one after that second; a strict read looks, and fails; a
+        // smaller one looks, fits, and starts nvCOMP
+        GpuTiffScratch s9 = scratchOf(0, 0, true);
+        s9.nothingCached = true;
+        inCtx(z8, size8, start + 20*MiB, [&](CUdeviceptr o, CUdeviceptr, uint64_t){
+            std::string how[5];
+            unsigned long long asked[5];
+            for(int i = 0; i < 5; i++){
+                if(i == 4) std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                const unsigned long long was = line.queries;
+                how[i] = did(z8, o, size8, 8, i == 3 ? nullptr : &s9);
+                asked[i] = line.queries - was;
+            }
+            bool host = true;
+            std::string said;
+            for(int i = 0; i < 5; i++){
+                host = host && how[i] == "host";
+                said += (i ? ", " : "") + how[i] + " " + std::to_string(asked[i]);
+            }
+            check(host && asked[0] > 0 && asked[2] == 0 && asked[3] > 0 && asked[4] > asked[1],
+                  "X9a three lent reads with nothingCached, room for the start and 20 MiB, then one passed no scratch, then a lent one 1.1 s later, each with its free-memory queries: " + said);
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            const std::string loud = did(z8, o, size8, 8, &s9);
+            unsetenv("CPPTIFF_GPU_STRICT");
+            check(has(loud, "would be decoded on the host"), "X9b the same within that second with CPPTIFF_GPU_STRICT=1: " + loud);
+            did(z8, o, size8, 8, &s9);
+            const uint8_t r = gpuReadTiff({GpuTiffRead{pS[0], {0, 1}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &s9);
+            line = lastLine();
+            check(!r && right(o, data.data(), slice) && line.nvMB > 0, "X9c then one slice of it: " + (r ? err.substr(0, 200) : std::string(line.nvMB > 0 ? "nvCOMP" : "NOT nvCOMP")));
+        });
+        // X9d: two of them beside a lent read under way (held where it asks which CPUs it may run on), whose buffers could be what
+        // is short: the CPU, the second not begun, so the next one looks for the free memory too
+        inCtx(z8, size8, start + 20*MiB, [&](CUdeviceptr o, CUdeviceptr, uint64_t){
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            std::string rerr;
+            uint8_t rr = 1;
+            holdState = 0;
+            std::thread other([&]{
+                A->cuCtxSetCurrent(here);
+                GpuTiffScratch so = scratchOf(0, 0, false);
+                holdHere = true;
+                rr = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)o}}, false, nullptr, 8, rerr, &so);
+                holdHere = false;
+            });
+            for(int i = 0; i < 5000 && holdState != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const bool held = holdState == 1;
+            const std::string first = did(z8, o, size8, 8, &s9), second = did(z8, o, size8, 8, &s9);
+            const bool beside = holdState == 1;
+            holdState = 2;
+            other.join();
+            line = lastLine();
+            const unsigned long long was = line.queries;
+            const std::string third = did(z8, o, size8, 8, &s9);
+            const unsigned long long asked = line.queries - was;
+            check(held && beside && !rr && first == "host" && second == "host" && third == "host" && asked > 0,
+                  std::string("X9d two lent reads beside one under way") + (held && beside ? "" : " (NOT held)") + ": " + first + ", " + second + ", then one: " + third +
+                  ", asking for the free memory " + std::to_string(asked) + " times" + (rr ? "; the read under way: " + rerr : ""));
+        });
+        // X8h: a call of the zstd file and one of 256 deflate strips of 64 KiB, which are worth it on 4 CPUs (64 a CPU): asked
+        // where either codec's are
+        const std::string pD = dir + "/gl_deflate.tif";
+        bool made = true;
+        if(TIFF* t = TIFFOpen(pD.c_str(), "w")){
+            std::vector<uint8_t> one(64*1024);
+            for(uint64_t z = 0; made && z < 8; z++){
+                made = TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X) && TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y) && TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16) &&
+                       TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1) && TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)(one.size()/(2*X))) &&
+                       TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE) && TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+                       TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+                for(uint64_t k = 0; made && k < slice/one.size(); k++){
+                    std::memcpy(one.data(), (const uint8_t*)data.data() + z*slice + k*one.size(), one.size());
+                    made = TIFFWriteEncodedStrip(t, (uint32_t)k, one.data(), (tmsize_t)one.size()) >= 0;
+                }
+                made = made && TIFFWriteDirectory(t);
+            }
+            TIFFClose(t);
+        }
+        else made = false;
+        check(made, "X8h's deflate file written");
+        const Files both = {pS[0], pD};
+        // (deflate strips decompressed by nvCOMP here, seen with memory to spare)
+        const bool nvDeflate = !readOn({pD}, out1, size8, 8, nullptr) && line.nvMB > 0;
+        if(!nvDeflate) note("X8h not run: deflate strips do not use nvCOMP here");
+        else inCtx(both, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
+            GpuTiffScratch s = scratchOf(b, need, false);
+            const std::string five = did(both, o, size8, 5, &s);
+            s = scratchOf(b, need, false);
+            const std::string four = did(both, o, size8, 4, &s);
+            check(five == "host" && four == "asked", "X8h 256 zstd and 256 deflate strips in one call: on 5 CPUs " + five + ", on 4 " + four);
+        });
+        // X8j: kinds of read in one context, nvCOMP started by the give-back asked of the one worth it: the others stay on the CPU,
+        // as they would with nobody asked (but one passed no scratch), of deflate, not started there, too, the free memory asked once
+        // a second at most; until other memory comes free: never the 1 GiB given back, left free or 768 MiB of it taken again
+        // (v 1), other memory being looked for from the start's own answer on where it came first (v 2)
+        if(nvDeflate) for(int v = 0; v < 3; v++) inCtx(z8, size8, 0, [&](CUdeviceptr o, CUdeviceptr, uint64_t){
+            const CUdeviceptr cache = alloc(GiB), other = alloc(640*MiB);
+            CUdeviceptr again = 0;
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(24*MiB);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            std::string said, want;
+            unsigned long long asked = 0;
+            // (kind 0 no scratch, 1 lent, 2 lent with nothingCached; must: what it has to do)
+            auto rd = [&](const Files &fs, int n, int kind, const char* must){
+                GpuTiffScratch s = scratchOf(0, 0, true);
+                s.nothingCached = kind == 2;
+                const unsigned long long was = line.queries;
+                const std::string how = did(fs, o, size8, n, kind ? &s : nullptr);
+                asked = line.queries - was;
+                said += " " + how;
+                want += std::string(" ") + must;
+            };
+            const auto second = []{ std::this_thread::sleep_for(std::chrono::milliseconds(1100)); };
+            rd(z8, 3, 1, "host");
+            rd(z8, 2, 1, "asked");
+            A->cuMemFree(cache);
+            if(v == 2) gpuTiffGaveBack(0);
+            rd(z8, 2, 1, "nvCOMP");
+            rd(z8, 3, 1, "host");
+            rd(z8, 3, 2, "host");
+            rd(z8, 3, 0, "nvCOMP");
+            if(v == 1) again = alloc(768*MiB);
+            if(v < 2){
+                second();
+                rd({pD}, 5, 1, "host");
+                rd(z8, 3, 1, "host");
+                rd(z8, 3, 1, "host");
+            }
+            const unsigned long long inSecond = asked;
+            A->cuMemFree(other);
+            second();
+            rd(z8, 3, 1, "nvCOMP");
+            rd({pD}, 5, 1, "nvCOMP");
+            check(said == want && inSecond == 0, std::string("X8j 256 zstd strips lent memory on 3 CPUs, on 2 (its 1 GiB given back when asked), again, then on 3, that with nothingCached, "
+                  "with no scratch") + (v == 1 ? ", 768 MiB taken again" : "") + (v < 2 ? ", 1.1 s later deflate's on 5, zstd's on 3 twice" : "") +
+                  ", other code's 640 MiB freed and 1.1 s later zstd's on 3, deflate's on 5:" + said + (said == want ? "" : " (NOT" + want + ")") +
+                  "; free-memory queries within the second " + std::to_string(inSecond));
+            if(again) A->cuMemFree(again);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+        });
+        // X8k: asked, and nothing given back: in the short second a read not worth it asks for no free memory (the third: its slots'
+        // buffers made), one worth it once
+        inCtx(z8, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr, uint64_t){
+            std::string said;
+            unsigned long long asked[6];
+            const int on[6] = {2, 2, 3, 3, 3, 2};
+            for(int i = 0; i < 6; i++){
+                GpuTiffScratch s = scratchOf(0, 0, true);
+                const unsigned long long was = line.queries;
+                said += " " + did(z8, o, size8, on[i], &s);
+                asked[i] = line.queries - was;
+            }
+            check(said == " asked host host host host host" && asked[4] == 0 && asked[5] == 1, "X8k 256 zstd strips lent memory, 40 MiB free, on 2 CPUs twice, on 3 three times, on 2:" + said +
+                  "; free-memory queries of the last on 3 " + std::to_string(asked[4]) + ", of the last " + std::to_string(asked[5]));
+        });
+        // X8l: memory given back with nobody asked (gpuTiffGaveBack), after a read found 40 MiB free: a read not worth it stays on the
+        // CPU, twice given back too, one worth it starts nvCOMP; a codec started before it, or the memory free before it, changes
+        // nothing (v 1: started; 2: not started, room for the start and the read free all along; 3: 4 MiB less than the start and
+        // the read take). What nvCOMP's start and the library's buffers took is not charged to that other memory
+        for(int v = 0; v < 4; v++) inCtx(z8, size8, 0, [&](CUdeviceptr o, CUdeviceptr, uint64_t two){
+            // (what a read takes for one part: two of its three are laid out at a time)
+            const uint64_t need = two/2;
+            const CUdeviceptr cache[2] = {alloc(512*MiB), alloc(512*MiB)}, all = alloc(bytes), more[2] = {alloc(start + need - 52*MiB), alloc(40*MiB)};
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            std::vector<CUdeviceptr> fill;
+            std::string said;
+            // (a read on the CPU for the memory given back reports what that route needs, less than the GPU route)
+            bool less = true;
+            auto rd = [&](int n){
+                GpuTiffScratch s = scratchOf(0, 0, true);
+                const std::string how = did(z8, o, size8, n, &s);
+                said += " " + how;
+                less = less && s.needed > 0 && (how != "host" || s.needed < two);
+            };
+            auto fillUp = [&](uint64_t to){
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                fill = fillTo(to);
+                ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            };
+            if(v == 1) rd(3);
+            fillUp(v == 2 ? 512*MiB : v == 3 ? start + need - 4*MiB : 40*MiB);
+            // (uncompressed strips: one that needs nvCOMP would start it)
+            if(v > 1) readOn({pU}, all, bytes, 3, nullptr);
+            else rd(3);
+            for(int i = 0; i < 2; i++){
+                A->cuMemFree(cache[i]);
+                gpuTiffGaveBack(0);
+                rd(3);
+            }
+            rd(2);
+            rd(3);
+            // (other memory that comes free then: 12 MiB less than the start and the read take, and 28 more)
+            for(int i = 0; i < 2; i++){
+                A->cuMemFree(more[i]);
+                if(v) continue;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                rd(3);
+            }
+            const std::string want = v == 0 ? " host host host nvCOMP host host nvCOMP" : v == 1 ? " nvCOMP nvCOMP nvCOMP nvCOMP nvCOMP nvCOMP" :
+                                     v == 2 ? " nvCOMP nvCOMP nvCOMP nvCOMP" : " host host nvCOMP host";
+            check(said == want && less, std::string("X8l 256 zstd strips lent memory on 3 CPUs") + (v == 1 ? " with nvCOMP started by itself, then" : v == 2 ? " with room for the start and the read free, " :
+                  v == 3 ? " with 4 MiB less than the start and the read take free, " : " with 40 MiB free, ") +
+                  "512 MiB given back twice with nobody asked, then on 2 and on 3" +
+                  (v ? "" : ", then on 3 with other memory freed, 12 MiB less than the start and the read take, and 28 MiB more") + ":" + said + (said == want ? "" : " (NOT" + want + ")") +
+                  (less ? "" : "; needed NOT less on the CPU"));
+            A->cuMemFree(all);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+        });
+        // X8m: the room that ends it is the one a read that lends nothing needs there, whose slots hold the CPU route's staging and
+        // output, each a quarter bigger than the part, where nvCOMP starts: with 8 MiB more than the start and the lent
+        // read's part take, still on the CPU (parts of 64 MiB, of whose buffers that is more than 8 MiB)
+        inCtx({pZ}, bytes, 0, [&](CUdeviceptr o, CUdeviceptr, uint64_t two){
+            const uint64_t need = two/2;
+            const CUdeviceptr cache = alloc(768*MiB), more[2] = {alloc(start + need - 32*MiB), alloc(96*MiB)};
+            CUcontext here = nullptr;
+            ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill = fillTo(40*MiB);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            std::string said;
+            auto rd = [&]{
+                GpuTiffScratch s = scratchOf(0, 0, true);
+                said += " " + did({pZ}, o, bytes, 5, &s);
+            };
+            rd();
+            A->cuMemFree(cache);
+            gpuTiffGaveBack(0);
+            rd();
+            for(const CUdeviceptr m : more){
+                A->cuMemFree(m);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                rd();
+            }
+            check(said == " host host host nvCOMP", "X8m 256 zstd strips of 512 KiB lent memory on 5 CPUs, 40 MiB free, 768 MiB given back, then other memory freed, 8 MiB more than "
+                  "the start and the read's part take (" + mib(start) + " and " + mib(need) + "), then 96 MiB more:" + said);
+            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+            unfill(fill);
+            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+        });
+        std::remove(pD.c_str());
+    }
+    else note("X8 not run: zstd reads do not use nvCOMP here");
 
     // X5: a read of 262,144 one-row LZW strips, at its parts' default limit
     {
@@ -2055,9 +2577,8 @@ int main(int argc, char** argv){
               std::to_string(q2 - q1) + " queries by its end, " + std::to_string(q3 - q2) + " more by the next write's, which plans by " + mib(kept) + (asLast ? " as last asked" : "") +
               (files ? "" : "; A WRITE FAILED OR A FILE IS WRONG: " + err + e18) + (during ? "" : "; the held write ended too soon"));
 
-        // L23: a write lent a block, its slots empty, with a limit of 0.5 s, while the same kernel fills the GPU from another stream (the
-        // limit counts from the end of the caller's own earlier work, so not behind it on the write's stream): it fails at the limit while the
-        // kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right
+        // L23: a write lent a block on a stream behind the same kernel, its slots empty, with a limit of 0.5 s: it fails at the limit
+        // while the kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right
         if(zstdOnGpu){
             unsetenv("CPPTIFF_GPU_WRITE_PART_MB");
             const CUdeviceptr b23 = block(need18);
@@ -2066,18 +2587,16 @@ int main(int argc, char** argv){
             const uint8_t n23 = write(wks[0], &s);
             gpuReleaseTiffBuffers();
             setenv("CPPTIFF_GPU_TIMEOUT", "0.5", 1);
-            CUstream hog = nullptr;
-            ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
-            ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
+            ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st18, args, nullptr), "cuLaunchKernel");
             std::string e23;
             GpuTiffScratch h = scratchOf(b23, need18, false);
             const auto t0 = std::chrono::steady_clock::now();
             const uint8_t r23 = gpuWriteTiff(p18.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, (void*)st18, 8, e23, &h);
             const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            const bool runs = A->cuStreamQuery(hog) != 0;
+            const bool runs = A->cuStreamQuery(st18) != 0;
             // (its staging: the pinned memory the write left in its slots, as the next one's line says it)
             setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
-            ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+            ck(A->cuStreamSynchronize(st18), "cuStreamSynchronize");
             uint8_t r24 = 1;
             uint64_t rose = 0;
             for(int i = 0; i < 100 && r24; i++){
@@ -2113,6 +2632,7 @@ int main(int argc, char** argv){
                 close(fd[0]);
                 GpuTiffScratch s0 = scratchOf(0, 0, false), s = scratchOf(b, needR[0], false);
                 std::string e0, e1;
+                gpuTiffGaveBack(0);
                 const uint8_t r0 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 2, e0, nullptr);
                 const uint8_t r1 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 2, e1, &s);
                 (void)s0;

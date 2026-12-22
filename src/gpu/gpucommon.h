@@ -181,11 +181,18 @@ struct Ctx {
     // are big enough, since the query waits behind other processes' driver calls on any GPU of the machine. memM
     // orders the queries and their stores (a leaf lock, held only around the query: never with m or the contexts'
     // lock); a call that only reads the figure takes no lock.
+    // (memOwn: since that answer the library itself took or let go GPU memory in c, its buffers or nvCOMP's start: see
+    // nvOnGivenBack)
     std::atomic<uint64_t> freeKnown{0};
+    std::atomic<bool> memOwn{false};
     // What the last part of a zstd write that the GPU compressed here packed to, in 1024ths of its bytes and rounded up (0:
     // none yet), as the next part is taken to: see stageAhead
     std::atomic<uint64_t> packedShare{0};
     std::mutex memM;
+    // (the queries begun, and the last one's answer, stored under memM and kept when the figure is forgotten: see askFreeMemory,
+    // freeMemoryLast)
+    std::atomic<uint64_t> freeBegun{0};
+    std::atomic<uint64_t> freeAnswer{0};
     // nvCOMP's start in this context: its zstd and deflate decompressors and its zstd compressor (NvNotUsed: not used
     // here yet; NvStarted; NvCannotStart). At a context's first decompression or compression there the driver enlarges
     // the context's kernel memory: 2 MiB for any first use, and for zstd's decompressor 0.445 MiB a multiprocessor
@@ -231,9 +238,22 @@ struct Ctx {
     // fails); and the need and free memory last seen short, for the reason given
     std::atomic<int64_t> nvShortUntil{0};
     std::atomic<uint64_t> nvShortNeed{0}, nvShortFree{0};
+    // The same for reads whose strips decode to nvBesideBytes or more, after one of that size found the start's room here
+    // but not its buffers' beside it (nvBesideNow, nvBesideFor): its need in all, the start's part of it, the free memory
+    std::atomic<int64_t> nvBesideUntil{0};
+    std::atomic<uint64_t> nvBesideBytes{0}, nvBesideNeed{0}, nvBesideStart{0}, nvBesideFree{0};
     // Whether a caller that lends was asked to give its allocator's cache back to the device for nvCOMP's start here
     // (giveBackWords), once a context for each: zstd's decompressor, deflate's, the compressor (see shortSecondRule)
     std::atomic<bool> nvGiveBackAsked[3]{};
+    // GPU memory the caller's allocators gave back to the device (nvGaveBack), which a program that lends nothing would not have
+    // here: when the free memory is next looked at for it (steady-clock nanoseconds; 0: none given back, or enough free without
+    // it; 1 and 2: at once), never before nvGivenFrom, a second after a short start asked for it; what was free before it, the
+    // most of it that can be left (all ones: not looked yet), and whether it is what zstd's or deflate's decompressor starts on
+    // (not one that had started before). Also where one starts with room for the start alone, the read's buffers in lent memory:
+    // nothing given back then, 0 left
+    std::atomic<int64_t> nvGivenLook{0}, nvGivenFrom{0};
+    std::atomic<uint64_t> nvGivenHad{0}, nvGivenLeft{0};
+    std::atomic<bool> nvGivenFor[NCodecs]{};
     // When (steady-clock nanoseconds) a call here last asked its caller to give GPU memory back for its setup
     // (setupGiveBack): at most once a second
     std::atomic<int64_t> setupAskedAt{0};
@@ -251,15 +271,17 @@ inline std::atomic<int>& nvDecState(Ctx &c, int codec){ return codec == Zstd ? c
 // Not counted: in a context made by cuCtxCreate, while its device's primary one is not active, nvCOMP's start makes that
 // one too (308 MiB on a TITAN V, 422 on an A100); a start that fails there leaves the codec to the host (NvStartFailed)
 const uint64_t nvStartBase = (uint64_t)16 << 20, nvStartPerSm = (uint64_t)512 << 10, nvStartEager = (uint64_t)24 << 20;
-inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor){
+// (fresh: as in a context where nvCOMP has started nothing yet)
+inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor, const bool fresh = false){
+    const uint64_t zstds = fresh || c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0;
     if(c.eager){
         const bool first = c.nvZstd.load(std::memory_order_relaxed) != NvStarted && c.nvDeflate.load(std::memory_order_relaxed) != NvStarted &&
                            c.nvComp.load(std::memory_order_relaxed) != NvStarted;
-        if(!first) return nvStartBase;
-        return nvStartBase + nvStartEager + (c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+        if(!first && !fresh) return nvStartBase;
+        return nvStartBase + nvStartEager + zstds;
     }
     // (zstd's share once: not again when the start's memory was taken, see startRoom)
-    return nvStartBase + (zstdDecompressor && c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+    return nvStartBase + (zstdDecompressor ? zstds : 0);
 }
 // What reserveDevice is given as extra for a part in c that uses nvCOMP's zstd decompressor (zstd), its deflate
 // decompressor (deflate) or its zstd compressor (comp): nvStartNeed once for the part when any of those has not started
@@ -357,6 +379,15 @@ int startRoom(const Api* a, Ctx &c, CUstream s, bool zstdDecompressor, uint64_t 
 // they need together, S MiB of it for nvCOMP's first use there, ...); it is tried again once that much is free"). noteHostDecodeForMemory: said once a process on stderr when a read decodes its zstd or deflate strips (codecs)
 // on the CPU for that reason (nvcompNoted stays as it was: nvCOMP is there)
 void nvShortFor(Ctx &c, double seconds, uint64_t need, uint64_t freeB);
+// A read of bytes decoded by nvCOMP found freeB free in c, enough for nvCOMP's start (start) but not for its buffers too (need
+// in all), with all room made and no other call under way: for seconds from now, reads as big or bigger that are passed lent
+// memory (GpuTiffScratch) and ask their caller for nothing decode those strips on the CPU without looking (nvBesideFor);
+// whether that goes for a read of bytes now (nvBesideNow: one relaxed load where it does not run). Each such read freed its
+// buffers, asked for the free memory seven times and made them anew to find the same. What a caller gave back may have been
+// just enough for the start: a read passed none is at the short second above there. Smaller reads, which may fit, reads
+// passed no lent memory, and writes look for themselves
+void nvBesideFor(Ctx &c, double seconds, uint64_t bytes, uint64_t need, uint64_t start, uint64_t freeB);
+bool nvBesideNow(const Ctx &c, uint64_t bytes);
 // The words a call that lends gets, appended to noMemoryText's, when nvCOMP's start (kinds: "zstd decompressor", ...,
 // joined by " and ") is short of GPU memory in its context and a caller's cache could hold it (said once a context and
 // kind): "; nvCOMP's <kinds> has not started on this GPU, and its start takes memory from the GPU itself: a caller whose
@@ -367,6 +398,19 @@ std::string giveBackWords(const std::string &kinds);
 // and the give-back not yet asked in c for one of the kinds (0 zstd's decompressor, 1 deflate's, 2 the compressor) of
 // want: those kinds marked asked, and their names; empty when the call is not to ask
 std::string giveBackKinds(Ctx &c, bool lending, const bool want[3]);
+// The caller's allocators gave GPU memory back to the device (or are asked to now), in c or in every context of device: a lent
+// read that is not worth nvCOMP's start (startWorth) decodes on the CPU from here on where a program that lends nothing would
+// still be short of it, whichever codecs have started on that memory
+// (lent: nothing given back, but nvCOMP about to start in c where only lent buffers leave room for it)
+void nvGaveBack(Ctx &c, bool lent = false);
+void nvGaveBackOn(int device);
+// The second of these, for a lent read about to start nvCOMP in c, its room just made sure of: said where less was free than need,
+// the start and what the read lent
+void nvStartsLent(Ctx &c, uint64_t need);
+// Whether that holds in c for a read of codecs: until need bytes, the start's and the read's own, are free beside what can be left
+// of the memory given back. That is all of it but what the least free memory seen since shows to be taken again, by whomever: so
+// never too little, while what a program that lends nothing would have free may be more. Looked at once a second at most
+bool nvOnGivenBack(const Api* a, Ctx &c, const bool* codecs, uint64_t need);
 // What a call does about nvCOMP's start of codec k (0 zstd's decompressor, 1 deflate's, 2 the compressor), not started
 // in c, while the short second (nvShortNow) is on there: ShortGoThrough, a call that lends whose caller has not been
 // asked for the give-back for k in c, with no set-aside work in any context: as outside the short second (it gets the
@@ -422,14 +466,19 @@ void setAlignments(const Api* a, Ctx &c);
 // again from the answer, as 1.9.1 planned every call), and as it ends when it allocated GPU or pinned memory (after its
 // frees and its locks, so that the figure kept is the one the next call would have asked for); a call that only frees some
 // as it ends adds what that gave back to the figure, and asks only where there is none or the driver does not tell the
-// buffers' sizes. A call that ends while a slot of its context is set aside forgets the figure instead (forgetFreeMemory).
-// A call whose parts fit asks nothing.
+// buffers' sizes. A call that ends while a slot of its context is set aside, and a read that ends while other calls are
+// under way there, forgets the figure instead (forgetFreeMemory): the last of them to end asks, or a call that starts
+// meanwhile. A call whose parts fit asks nothing.
 // freeMemoryKnown: the figure kept (0: none). askFreeMemory: asks the driver (c current), under c.memM, counts the
-// query (freeMemoryAsked) and keeps and returns the free memory; 0, keeping nothing, when the driver lacks the function
+// query (freeMemoryAsked) and keeps and returns the free memory (a call that waited there while a query ran that began after
+// it asked takes that answer); 0, keeping nothing, when the driver lacks the function
 // or the query fails (not known); 1, keeping nothing, when it reports none free.
-// forgetFreeMemory: no figure. freeMemoryAsked: the process's count of
+// forgetFreeMemory: no figure. freeMemoryLast: the figure, or where it is forgotten the driver's last answer (0: none yet), for
+// what was free before memory was given back or nvCOMP started, which the driver no longer tells: too low by what calls let go
+// since that answer, too high by the buffers they made and kept. freeMemoryAsked: the process's count of
 // askFreeMemory's queries (CPPTIFF_GPU_PROFILE prints it).
 uint64_t freeMemoryKnown(const Ctx &c);
+uint64_t freeMemoryLast(const Ctx &c);
 uint64_t askFreeMemory(const Api* a, Ctx &c);
 void forgetFreeMemory(Ctx &c);
 uint64_t freeMemoryAsked();
@@ -438,6 +487,19 @@ uint64_t freeMemoryAsked();
 // multiprocessors x the mean decoded size of the units the GPU decodes (codecBytes over codecUnits) if that is more, at
 // most 1 GiB, and no more than an eighth of freeMem (64 MiB at least; freeMem 0: not limited by it)
 uint64_t readPartLimit(uint64_t codecBytes, uint64_t codecUnits, int sms, uint64_t freeMem);
+// Whether nvCOMP's start is worth asking a lending caller for GPU memory, for a read of strips strips or tiles of codec
+// (Zstd or Deflate) that decode to bytes bytes, on cpus CPUs: whether the GPU decodes them clearly faster than those CPUs
+// do. It takes about as long for one stream as for hundreds side by side, so a read must bring enough of them
+// for each CPU (startStreams); and it decodes only so fast, so that above some number of CPUs no read is big enough, the
+// sooner the bigger its streams (startCpus). A stream: a strip, or 128 KiB of a bigger zstd strip, whose blocks nvCOMP
+// decodes side by side too. The figures are a TITAN V's, with strips of 8 KiB to 2 MiB, reads of 8 MiB to 1 GiB and 1 to 8
+// CPUs: there the GPU took at most 0.8 times as long as the CPUs wherever this says yes, but 0.91 to 0.97 times for zstd
+// strips of 2 MiB that only just bring enough streams. More CPUs were not measured without other work beside: never. Between
+// two sizes measured, the fewer CPUs well before the bigger one
+constexpr uint64_t startStreams[NCodecs] = {128, 64};
+struct StartCpus { int codec; uint64_t belowKiB; int cpus; };   // (strips of codec below so many KiB: at most cpus CPUs)
+constexpr StartCpus startCpus[] = {{Zstd, 64, 8}, {Zstd, ~0ull, 4}, {Deflate, 256, 8}, {Deflate, 768, 4}, {Deflate, 3072, 1}};
+bool startWorth(int codec, uint64_t strips, uint64_t bytes, int cpus);
 // The most a GPU write's part holds (CPPTIFF_GPU_WRITE_PART_MB not set): 256 MiB, for zstd on the GPU (onGpu) 6 x the
 // multiprocessors x the biggest strip if that is more, at most 2 GiB, and no more than a 24th of freeMem (16 MiB at
 // least; freeMem 0: not limited by it)
@@ -691,7 +753,8 @@ size_t grownBytes(size_t need, bool exact);
 
 // A call's count of the GPU's free memory, for the checks before its buffers are made: what it last asked of the
 // driver, less what it has allocated since (known false: not asked in this call, or changed by frees since)
-struct FreeCount { bool known = false; uint64_t bytes = 0; };
+// looksAgain: the call looks at the room for nvCOMP's start once more, right before the start (startRoom, reads)
+struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; };
 
 // A GPU buffer a part needs: p of *have bytes, need of them asked (0: not needed), made of make bytes when it must
 // grow and memory is at ease (a call short of memory makes it of need bytes, 16 at least)
@@ -983,7 +1046,8 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
 // parts grew stay, as 1.8.2 kept every one. keepUpTo (soloPinnedKeep's): the buffers up to this many bytes, and never
 // more than keptPinnedCap(), stay too. Then, after both locks are let go: when the call allocated (changed) or this
 // freed anything, the free memory is asked again and kept (askFreeMemory), or forgotten while a slot of c is set
-// aside (its work may still run); where the call allocated nothing, what the frees gave back is added to the figure kept,
+// aside (its work may still run), or as a read ends (read) while another call is under way in c; a read that only freed
+// asks nothing where none is kept. Where the call allocated nothing, what the frees gave back is added to the figure kept,
 // the driver not asked, if it says the buffers' sizes; a context found reset asks nothing. Calls that wait for the others' end for want
 // of GPU memory (RoomTurn) do not count as under way here. idle (a call that failed for want of GPU memory): when the
 // frees are made now, the GPU buffers of c's idle slots, reads' and writes', are freed with them.
@@ -995,7 +1059,7 @@ void setupWithRoom(const Api* a, Ctx &c, Setup setup, Drop dropOwn, RoomTurn &tu
 // goes on only once they are made; where the context's lock was held it looks once more, counted still; and a call that
 // has left the counts already and comes here again frees only when no call at all is under way.
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned = false,
-                uint64_t keepUpTo = 0, bool changed = false, bool idle = false, CallInFlight* ending = nullptr);
+                uint64_t keepUpTo = 0, bool changed = false, bool idle = false, CallInFlight* ending = nullptr, bool read = false);
 
 // The pinned buffer a read keeps for a part of one unit (strip or tile), staging staging bytes, as it ends alone (the
 // keepUpTo of freeOrKeep): where that unit is decoded on the host and alone stages more than the read's parts may

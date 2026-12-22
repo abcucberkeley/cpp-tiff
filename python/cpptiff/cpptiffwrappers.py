@@ -13,7 +13,7 @@ from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image
 from .cpptiff import pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
 from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode
-from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside
+from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back
 
 
 def _threads(num_threads):
@@ -1104,14 +1104,16 @@ class _TorchBlock:
 
 def _lend_refusal(e):
     # Whether exception e, raised as an allocator was asked for a block, is its own refusal, and the call goes on without one:
-    # one of a class of PyTorch's or CuPy's (their out-of-memory errors), or a built-in error that they raise or that a
-    # function changed in a later version of theirs would. Anything else came from a signal handler and is the caller's: an
-    # alarm's TimeoutError, or a class of the program's own, whatever it derives from. (A handler that raises a plain
-    # RuntimeError, or another of these built-in errors, still passes for a refusal: nothing tells the two apart)
-    module = (type(e).__module__ or '').split('.')[0]
-    return (module in ('torch', 'cupy', 'cupy_backends') or
-            module == 'builtins' and isinstance(e, (RuntimeError, MemoryError, TypeError, AttributeError, ValueError, ImportError,
-                                                    AssertionError, LookupError)))
+    # one of a class of PyTorch's or CuPy's, any MemoryError or class named OutOfMemoryError, or a built-in error or warning,
+    # as those that a function changed in a later version of theirs would raise (a FutureWarning with Python's -W error).
+    # Not Exception itself, nor an OSError: that, a class of the program's own, whatever else it derives from, and what is
+    # no Exception come from a signal handler and are the caller's (an alarm's TimeoutError). (A handler that raises a
+    # RuntimeError, or another built-in error, still passes for a refusal: nothing tells the two apart)
+    t = type(e)
+    module = (t.__module__ or '').split('.')[0]
+    return isinstance(e, Exception) and (
+        module in ('torch', 'cupy', 'cupy_backends') or isinstance(e, MemoryError) or t.__name__ == 'OutOfMemoryError' or
+        module == 'builtins' and t is not Exception and not isinstance(e, OSError))
 
 
 def _lend_alloc(m, n, device, stream, grant=None):
@@ -1310,6 +1312,8 @@ def _lend_forked():
     _lend_lost.clear()
     del _lend_kept[:]
     _lend_idle.clear()
+    _lend_made_new.clear()
+    _lend_looked.clear()
     _lend_cupy_locks.clear()
     _lend_cupy_asking.clear()
     _lend_cupy_requested.clear()
@@ -1499,6 +1503,28 @@ def _lend_cached(m, device):
         return 0
 
 
+# (allocator, device, bytes) of the blocks that the allocator made of the device's free memory rather than of what
+# it cached (GpuTiffScratch::fromDevice, the 8 of _Lend.sent), by what it holds in all before and after (_lend_holds), and
+# when each was looked at: for a size of which _lend_idle counts no block, and once a second for one of which it does (the
+# wrapper's own, given back before, its size's answer known; the caller's own empty_cache() leaves it counted)
+_lend_made_new, _lend_looked = set(), {}
+
+
+def _lend_holds(m, device):
+    # What allocator m holds of device's memory, lent out or cached, as its library counts it (no driver call), and what it
+    # has given back to the device so far (CuPy does not say: 0); 0s when it cannot say
+    try:
+        if m == 'torch':
+            r = sys.modules['torch'].cuda.memory_stats_as_nested_dict(device)['reserved_bytes']['all']
+            return r['current'], r['freed']
+        with sys.modules['cupy'].cuda.Device(device):
+            return sys.modules['cupy'].cuda.get_allocator().__self__.total_bytes(), 0
+    except Exception as e:
+        if not _lend_refusal(e):
+            raise
+        return 0, 0
+
+
 # device: (the bit, when, the allocators asked) of the wrapper's last answer to "does no allocator a call borrows from
 # cache free GPU memory there": see _lend_nothing_cached
 _LEND_NOTHING_CACHED = 4
@@ -1649,9 +1675,12 @@ def _lend_nothing_refresh(device, chain):
     # A call on device that did its codec work on the CPU for want of GPU memory for nvCOMP's start (the library's
     # startShort, item 3 of its outcome): the allocators asked again at once whether they cache nothing there, so that an
     # answer kept from before the caller's own code filled a cache (kept for up to a second) does not keep the next call
-    # from being asked for the give-back
-    _lend_nothing.pop(device, None)
-    _lend_nothing_cached(device, chain)
+    # from being asked for the give-back. Only where that answer is "nothing": a read that is not worth asking for goes to
+    # the CPU whatever they cache, every time (GpuTiffScratch's point 12), and PyTorch's statistics take 0.11 to 0.14 ms
+    e = _lend_nothing.get(device)
+    if e is None or e[0]:
+        _lend_nothing.pop(device, None)
+        _lend_nothing_cached(device, chain)
 
 
 def _lend_learnt(lend, got):
@@ -2121,10 +2150,11 @@ class _Lend:
         # it borrows from cache nothing on its GPU (_lend_nothing_cached). No bit for a call that holds a block: the
         # allocators' answer leaves that block out (and PyTorch's the rest of its segment), though given back it may be
         # what nvCOMP's start needs
+        fresh = 8 if self.held is not None and (self.by, self.device, self.bytes) in _lend_made_new else 0
         if self.off and self.mode >= 0:
-            return _LEND_NOTHING_CACHED | (0 if self.held is not None else 1)
+            return _LEND_NOTHING_CACHED | (fresh if self.held is not None else 1)
         if self.mode < 0 or self.device is None or not self.chain or self.held is not None:
-            return self.mode
+            return self.mode | fresh
         return self.mode | _lend_nothing_cached(self.device, self.chain)
 
     def unfly(self):
@@ -2337,6 +2367,8 @@ class _Lend:
             # (given after all: handed back at once)
             _lend_free(m, held)
             del held
+        # (small reads go on as with nothing given back: see gpuTiffGaveBack)
+        pybind11_gpu_gave_back(self.device)
 
     def take_any(self, sizes):
         # The first block of sizes the allocator gives, on the call's stream; False when it gives none
@@ -2406,12 +2438,27 @@ class _Lend:
         try:
             if under is not None:
                 under.append(mine)
+            size = (m, self.device, n)
+            counted = _lend_idle.get(size)
+            look = not known and (not counted or mine[1] - _lend_looked.get(size, 0.0) >= 1.0)
+            had = _lend_holds(m, self.device) if look else None
             self.by, self.grant = m, []
             self.held, self.ptr = _lend_alloc(m, n, self.device, self.stream, self.grant)
             self.bytes, self.gave = n, False
             if under is not None and _lend_outgrown.get(self.device, n + 1) <= n:
                 # (the bigger block that a kind of writes has outgrown its own for: had)
                 _lend_outgrown.pop(self.device, None)
+            if look:
+                holds, _lend_looked[size] = _lend_holds(m, self.device), mine[1]
+                grew = holds[0] - had[0]
+                if grew >= n:
+                    _lend_made_new.add(size)
+                elif grew or not counted:
+                    _lend_made_new.discard(size)
+                if holds[1] != had[1] or (m == 'cupy' and 0 != grew < n):
+                    # (made only once it had given its cache back to the device by itself, as before a refusal)
+                    _lend_idle_clear(m, self.device)
+                    pybind11_gpu_gave_back(self.device)
             if not known:
                 _lend_idle_pop(m, self.device, n)
             self.asked.append((n, True))
@@ -2419,10 +2466,14 @@ class _Lend:
             if lenders is None or lenders[0] != m:
                 _lend_lenders[self.device] = (m,) + tuple(x for x in (lenders or ()) if x != m)
             return True
-        except Exception as e:
+        except BaseException as e:
             if self.held is not None or self.grant or not _lend_refusal(e):
                 # (not a refusal: the block is here, or no allocator raises this: it came from a signal handler, as an
                 # alarm's TimeoutError does)
+                if known and self.held is None and not self.grant:
+                    # (the block counted on is still the allocator's: back in the count, else on a full GPU the calls after
+                    # this one would find no block there to ask for)
+                    _lend_idle.setdefault((m, self.device, n), []).append(0.0)
                 raise
             self.ptr, self.bytes, self.held = 0, 0, None
             self.asked.append((n, False))
@@ -2437,6 +2488,7 @@ class _Lend:
                 d[n] = (now, self.room)
                 self.refusals += 1
                 _lend_idle_clear(m, self.device)
+                pybind11_gpu_gave_back(self.device)
             return False
         finally:
             pybind11_gpu_restore_capture_mode(mode)

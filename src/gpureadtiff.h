@@ -111,6 +111,14 @@ int gpuTiffSetAsideOn(int device);
 // 1 when no work is set aside and no context is marked "cannot tell" anywhere in the process (then gpuTiffSetAsideOn says 0
 // for every device), else 0: two atomic loads, no lock, no driver call, changing nothing
 int gpuTiffNothingSetAside();
+// For a caller that lends GPU memory (GpuTiffScratch) from an allocator that caches it: tells cpp-tiff that this allocator has
+// just given memory it cached on CUDA device device (an ordinal) back to the device, because a call here asked for it
+// (GpuTiffScratch's point 9) or by itself, as many do to make a block that their cache has no room for, or before they refuse it. Call it after each such time: small reads then
+// go on as if that memory were still taken, on the CPU, which is faster for them (point 12). Without it nothing goes wrong; nvCOMP
+// may start in that memory and the GPU decode small reads more slowly. Not for memory the program frees for its own ends. It
+// makes no driver call, does nothing for a device cpp-tiff has not used yet, where the driver is not loaded, and in a child made by
+// fork() after its parent loaded it, and takes the lock every call takes at its start
+void gpuTiffGaveBack(int device);
 
 // Where to load nvCOMP from (a libnvcomp file), before a GPU read or write first loads it
 void gpuReadTiffSetNvcompLibrary(const std::string &path);
@@ -164,11 +172,13 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // ("cpp-tiff: a GPU read decoded its zstd strips on the CPU, since GPU memory is too short for nvCOMP's start on this
 // GPU (...)") and in CPPTIFF_GPU_PROFILE's line; nvCOMP is not called, and, where the start alone has no room, for a
 // second the calls in that context do the same without asking the driver (a call passed lent memory asks it once, unless its
-// caller says nothingCached, and plans nvCOMP where its start now has room), then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
+// caller says nothingCached or it is a read not worth the start, GpuTiffScratch's point 12, and plans nvCOMP where its start
+// now has room), then try the start again. With CPPTIFF_GPU_STRICT=1 such a read fails instead
 // ("... its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP's start on this
 // GPU ... (CPPTIFF_GPU_STRICT)"). A call lent GPU memory (GpuTiffScratch, keep false) where the device has the start's
 // room but not the call's buffers beside it fails with the sized error instead, as its caller can lend it more (not one
-// whose caller says nothingCached: it goes to the CPU). Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
+// whose caller says nothingCached, nor one that the CPUs decode about as fast, GpuTiffScratch's point 12: those go to the
+// CPU). Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
 // GPU work already under way in its context, as the driver then does every GPU memory allocation there. While a start is
 // made, the library's other calls in that context take no GPU memory (they wait up to CPPTIFF_GPU_TIMEOUT, by default 30
 // s, and then go on), and, with less than 1 GiB free beyond it, the memory zstd's start needs is first taken by loading a
@@ -336,9 +346,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    caller is expected to give the GPU memory its allocator caches back to the device and call again; a call made
 //    again without that decodes those strips on the CPU (a write compresses them there), as every other call does.
 //    Where the device has the start's room but not the buffers of a call with keep false beside it, the sized error
-//    comes without those words: lending the call more is the answer. A call with a GpuTiffScratch (keep or not) whose
-//    slot setup (its streams and events, made at a slot's first use) finds no GPU memory, while no context has set-aside
-//    work or is marked "cannot tell", gets the
+//    comes without those words: lending the call more is the answer. A read's caller is asked for either only where the
+//    read is worth it: point 12. A call with a GpuTiffScratch (keep or not) whose slot setup (its streams and events, made
+//    at a slot's first use) finds no GPU memory, while no context has set-aside work or is marked "cannot tell", gets the
 //    setup's error with "; its setup takes memory from the GPU itself: a caller whose allocator caches GPU memory gives
 //    that back to the device and calls once more (asked at most once a second for this GPU)" after it, at most once a
 //    second for each context.
@@ -356,6 +366,20 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    CPPTIFF_GPU_STRICT=1 made the call fail instead. A caller that
 //    said nothingCached can then look at its allocators again: one whose cache has filled since it said so should be
 //    asked for the give-back by its next call.
+// 12. A read asks its caller for memory for nvCOMP's start (point 9: the give-back, and the sized error where the start has
+//    room but not the read's buffers beside it) only where the GPU then decodes its strips enough faster than its CPUs do:
+//    where it brings at least 128 streams of zstd or 64 of deflate for each CPU its threads can run on (a stream: a strip
+//    or tile, or 128 KiB of a bigger zstd one), on no more CPUs than its strips' size allows: with zstd 8 below 64 KiB,
+//    else 4; with deflate 8 below 256 KiB, 4 below 768 KiB, 1 below 3 MiB, else none. Any
+//    other read, any caller's and keep or not, goes as in point 10: in one call, with nothing asked, its strips decoded on
+//    the CPU into the block it was lent, unless the device by itself has the room that a read with no scratch needs for the
+//    start. Not with CPPTIFF_GPU_STRICT=1, where every read asks. Once nvCOMP has started there, the GPU decodes every read,
+//    but where it started on memory given back (asked for as above, or said with gpuTiffGaveBack), or with room there for the
+//    start alone, the read's buffers in the block (point 9): a read with a GpuTiffScratch that is not worth it still goes to the CPU then, startShort not set, as it would without that memory. That ends once the
+//    start and the read's buffers, as much as they can take, fit in the free memory beside all that was given back, less what
+//    has been taken of it since, looked at once a second at most. What is taken counts as taken of it whoever takes it, and a
+//    program that afterwards empties its allocator's cache itself has nothing more come free by it: such reads then stay on the
+//    CPU, where a program that lends nothing may have room for them on the GPU, until as much other memory comes free.
 struct GpuTiffScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
@@ -365,6 +389,9 @@ struct GpuTiffScratch {
     // (the caller's word that no allocator it borrows from caches free GPU memory on this GPU now, so that a give-back
     // would free nothing: see point 10)
     bool nothingCached = false;
+    // (the caller's word that its allocator made the block of memory the device had free, not of memory it cached: a program
+    // that lends nothing would have it free. Only for a read not worth nvCOMP's start, point 12)
+    bool fromDevice = false;
     // (set by the call: it sent its zstd or deflate work to the CPU, a read's strips decoded or a write's compressed on
     // the host, because nvCOMP's start found too little GPU memory: see point 11)
     bool startShort = false;

@@ -1302,7 +1302,7 @@ int main(){
         // (and the mark of a write slot whose staging had held parts as they are goes with its buffers)
         if(c8){ c8->writeSlots.emplace_back(new WriteSlot()); c8->writeSlots.back()->rawStaging = c8->writeSlots.back()->seatStaging = true; }
         releaseBuffers(&d);
-        check(had && freeMemoryKnown(*c8) == 0, "releaseBuffers forgets the free memory a context kept");
+        check(had && freeMemoryKnown(*c8) == 0 && c8->memOwn.load(), "releaseBuffers forgets the free memory a context kept, and notes that it let go of its own");
         check(c8 && !c8->writeSlots.empty() && !c8->writeSlots.back()->rawStaging, "releaseBuffers clears a write slot's mark of staging that held parts as they are");
         check(c8 && !c8->writeSlots.empty() && !c8->writeSlots.back()->seatStaging, "releaseBuffers clears a write slot's mark of the pair a write with no block sat in");
     }
@@ -2008,6 +2008,273 @@ int main(){
               "the parts' limits: a read with 1 GiB free 128 MiB, a write with 3 GiB free 128 MiB, a zstd write of 512 KiB strips on 108 "
               "multiprocessors 324 MiB, a read with 100 MiB free 64 MiB");
     }
+    // Whether nvCOMP's start is worth asking a lending caller for (startWorth): each line of its table on both sides, typed
+    // out here: the streams a CPU needs (one fewer: not), the CPUs a strip's size allows (one more: not, however big the
+    // read), the sizes where that changes, a zstd strip's 128 KiB blocks, and no strips
+    {
+        const uint64_t K = 1024, many = 1 << 20;
+        struct Case { int codec; uint64_t strips, strip; int cpus; bool want; };
+        std::vector<Case> cs;
+        for(const int n : {1, 3, 4}){
+            // (enough streams a CPU, and one stream fewer)
+            cs.push_back({Zstd, 128*(uint64_t)n, 128*K, n, true});
+            cs.push_back({Zstd, 128*(uint64_t)n - 1, 128*K, n, false});
+            cs.push_back({Zstd, 128*(uint64_t)n, 8*K, n, true});
+            cs.push_back({Zstd, 128*(uint64_t)n - 1, 8*K, n, false});
+            cs.push_back({Zstd, 8*(uint64_t)n, 2048*K, n, true});
+            cs.push_back({Zstd, 8*(uint64_t)n - 1, 2048*K, n, false});
+            cs.push_back({Deflate, 64*(uint64_t)n, 8*K, n, true});
+            cs.push_back({Deflate, 64*(uint64_t)n - 1, 8*K, n, false});
+        }
+        // (the CPUs by strip size: codec, a size below which so many CPUs are allowed)
+        struct Line { int codec; uint64_t below; int cpus, after; };
+        for(const Line &l : {Line{Zstd, 64*K, 8, 4}, Line{Deflate, 256*K, 8, 4}, Line{Deflate, 768*K, 4, 1}, Line{Deflate, 3072*K, 1, 0}}){
+            cs.push_back({l.codec, many, l.below - 1, l.cpus, true});
+            cs.push_back({l.codec, many, l.below - 1, l.cpus + 1, false});
+            if(l.after) cs.push_back({l.codec, many, l.below, l.after, true});
+            cs.push_back({l.codec, many, l.below, l.after + 1, false});
+        }
+        cs.push_back({Zstd, many, 8*K, 8, true});
+        cs.push_back({Zstd, many, 8*K, 9, false});
+        cs.push_back({Deflate, many, 8*K, 8, true});
+        cs.push_back({Deflate, many, 8*K, 9, false});
+        cs.push_back({Zstd, many, 64*K*K, 4, true});
+        cs.push_back({Zstd, many, 64*K*K, 5, false});
+        cs.push_back({Zstd, 0, 0, 1, false});
+        cs.push_back({Deflate, 0, 0, 1, false});
+        // (a count of CPUs that cannot be had: taken as one)
+        cs.push_back({Zstd, 128, 8*K, 0, true});
+        cs.push_back({Zstd, 127, 8*K, 0, false});
+        // (a deflate strip counts once however big it is)
+        cs.push_back({Deflate, 63, 2048*K, 1, false});
+        cs.push_back({Deflate, 64, 2048*K, 1, true});
+        std::string wrong;
+        for(const Case &q : cs)
+            if(startWorth(q.codec, q.strips, q.strips*q.strip, q.cpus) != q.want)
+                wrong += " " + std::to_string(q.strips) + (q.codec == Zstd ? " zstd" : " deflate") + " strips of " + std::to_string(q.strip) + " bytes on " +
+                         std::to_string(q.cpus) + " CPUs (" + (q.want ? "worth it" : "not") + ")";
+        check(wrong.empty(), "startWorth: " + std::to_string(cs.size()) + " cases on both sides of each line of the table" + (wrong.empty() ? "" : "; WRONG:" + wrong));
+    }
+    // Memory given back to the device by the caller's allocators (nvGaveBack, nvOnGivenBack), a start and a read that need 72 MiB:
+    // while what was free before and what has come free since do not hold them, asked once a second at most
+    {
+        static uint64_t freeMiB = 0;
+        static int asked = 0;
+        Api t{};
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { asked++; *f = (size_t)freeMiB << 20; *tot = (size_t)16 << 30; return freeMiB == 9999 ? 1 : 0; };
+        const uint64_t need = (uint64_t)72 << 20;
+        bool codecs[NCodecs] = {};
+        codecs[Deflate] = true;
+        std::string wrong;
+        // (the free memory now in MiB; due: a second after the last look; on: what to say, asking ask times)
+        auto look = [&](Ctx &c, const char* what, uint64_t mib, bool due, bool on, int ask){
+            if(due) c.nvGivenLook.store(1);
+            freeMiB = mib;
+            asked = 0;
+            const bool got = nvOnGivenBack(&t, c, codecs, need);
+            if(got != on || asked != ask) wrong += std::string("; ") + what + ": " + (got ? "on" : "off") + ", asked " + std::to_string(asked);
+        };
+        // (a context whose free memory was mib before its caller's allocator gave some back, zstd started before)
+        auto given = [&](Ctx &c, uint64_t mib){
+            c.nvZstd.store(NvStarted);
+            freeMiB = mib;
+            askFreeMemory(&t, c);
+            nvGaveBack(c);
+        };
+        {
+            Ctx c;
+            look(c, "nothing given back", 20, false, false, 0);
+            given(c, 20);
+            if(c.nvGivenFor[Zstd].load() || !c.nvGivenFor[Deflate].load()) wrong += "; which codecs start on it";
+            look(c, "2000 MiB given back", 2000, false, true, 1);
+            look(c, "within the second", 4000, false, true, 0);
+            look(c, "the start took 100", 1900, true, true, 1);
+            look(c, "the allocator took the rest again", 40, true, true, 1);
+            look(c, "71 more than the least", 111, true, true, 1);
+            look(c, "72 more", 112, true, false, 1);
+            look(c, "after it ended", 20, false, false, 0);
+        }
+        {
+            Ctx c;
+            given(c, 20);
+            look(c, "300 MiB free", 300, false, true, 1);
+            nvGaveBack(c);
+            look(c, "given back again", 600, false, true, 1);
+            look(c, "a query that fails", 9999, true, true, 1);
+            look(c, "51 more", 651, true, true, 1);
+            look(c, "52 more", 652, true, false, 1);
+        }
+        {
+            Ctx c;
+            given(c, 72);
+            nvGaveBack(c);
+            look(c, "enough free before", 2000, false, false, 1);
+            given(c, 71);
+            look(c, "1 MiB less", 2000, false, true, 1);
+            look(c, "1000 taken, of what was given back", 1000, true, true, 1);
+        }
+        // (zstd not started before either: each codec's own, a read of the other leaves it)
+        {
+            Ctx c;
+            freeMiB = 100;
+            askFreeMemory(&t, c);
+            nvGaveBack(c);
+            look(c, "a deflate read, enough free before", 1100, false, false, 1);
+            if(!c.nvGivenFor[Zstd].load() || c.nvGivenFor[Deflate].load()) wrong += "; ended for the codec of the read alone";
+            codecs[Zstd] = true;
+            look(c, "a zstd read once other code took 80", 20, false, true, 1);
+            look(c, "72 more", 92, true, false, 1);
+            if(c.nvGivenLook.load()) wrong += "; ended for both";
+        }
+        // (a start that only lent buffers leave room for: all that is free counts; one already marked stays as it was)
+        {
+            Ctx c;
+            freeMiB = 60;
+            askFreeMemory(&t, c);
+            nvGaveBack(c, true);
+            look(c, "started beside lent buffers", 40, false, true, 1);
+            nvGaveBack(c);
+            look(c, "then 2000 given back", 2040, false, true, 1);
+            nvGaveBack(c, true);
+            look(c, "marked again", 2071, true, true, 1);
+            look(c, "72 in all beside it", 2072, true, false, 1);
+        }
+        {
+            Ctx c;
+            freeMiB = 60;
+            askFreeMemory(&t, c);
+            nvGaveBack(c, true);
+            freeMiB = 20;
+            c.memOwn.store(true);
+            askFreeMemory(&t, c);
+            look(c, "started beside lent buffers, 40 taken by the start, then 51 freed by others", 71, true, true, 1);
+            look(c, "72 in all then", 72, true, false, 1);
+        }
+        // (the figure forgotten, as when a read ends beside others, before the memory is given back: what was free before it is
+        // still the driver's last answer, 20 here, and 52 more than what was given back end it)
+        {
+            Ctx c;
+            c.nvZstd.store(NvStarted);
+            freeMiB = 20;
+            askFreeMemory(&t, c);
+            forgetFreeMemory(c);
+            nvGaveBack(c);
+            look(c, "forgotten, then 2000 given back", 2020, false, true, 1);
+            look(c, "forgotten, 51 more", 2071, true, true, 1);
+            forgetFreeMemory(c);
+            nvGaveBack(c);
+            look(c, "forgotten, 500 more given back", 2571, false, true, 1);
+            look(c, "forgotten, 1 more", 2572, true, false, 1);
+        }
+        // (and before a start beside lent buffers)
+        {
+            Ctx c;
+            freeMiB = 60;
+            askFreeMemory(&t, c);
+            forgetFreeMemory(c);
+            nvGaveBack(c, true);
+            freeMiB = 20;
+            c.memOwn.store(true);
+            askFreeMemory(&t, c);
+            look(c, "forgotten, started beside lent buffers, 40 taken by the start, then 51 freed by others", 71, true, true, 1);
+            look(c, "forgotten, 72 in all then", 72, true, false, 1);
+        }
+        // (a lent read about to start nvCOMP says so only where the start and what it lent did not fit, forgotten or not)
+        for(const bool forgotten : {false, true}) for(const uint64_t mib : {2000, 72, 71, 0}){
+            Ctx c;
+            freeMiB = mib;
+            askFreeMemory(&t, c);
+            if(forgotten) forgetFreeMemory(c);
+            nvStartsLent(c, need);
+            if((c.nvGivenLook.load() != 0) != (mib < 72))
+                wrong += "; a lent start with " + std::to_string(mib) + " MiB free" + (forgotten ? ", forgotten" : "") + (mib < 72 ? ": not said" : ": said");
+        }
+        // (given back at a call's words, its start found short: not looked at for a second, whatever is free)
+        {
+            Ctx c;
+            const bool want[3] = {true, false, false};
+            freeMiB = 100;
+            askFreeMemory(&t, c);
+            if(giveBackKinds(c, true, want).empty()) wrong += "; the words not said";
+            c.nvGivenLook.store(2);
+            look(c, "in the second after the words", 2100, false, true, 0);
+            c.nvGivenFrom.store(1);
+            look(c, "after it, 100 free before them", 2100, false, false, 1);
+        }
+        // (idle buffers of the library's that a call short of memory frees come out of it too)
+        {
+            Ctx c;
+            given(c, 20);
+            look(c, "all but 10 taken again", 10, false, true, 1);
+            Api u = t;
+            u.cuMemFree = +[](CUdeviceptr) -> CUresult { freeMiB += 100; return 0; };
+            u.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult { *q = 0xD000; return 0; };
+            CUdeviceptr p = 0x9000;
+            size_t have = 1;
+            const Want w{&p, &have, 2, 2};
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            std::vector<uint64_t> dev, host;
+            reserveDevice(&u, c, &w, 1, true, exact, fc, dev, host, freedIdle);
+            if(!freedIdle || freeMiB != 110) wrong += "; the idle buffer not freed";
+            look(c, "100 of the library's freed by a call short of memory", 110, true, true, 1);
+            look(c, "52 of others' freed", 162, true, false, 1);
+        }
+        // (so do buffers a call makes between two answers, and lets go again)
+        {
+            Ctx c;
+            given(c, 20);
+            look(c, "1000 given back", 1020, false, true, 1);
+            Api u = t;
+            u.cuMemFree = +[](CUdeviceptr) -> CUresult { freeMiB += 30; return 0; };
+            u.cuMemAlloc = +[](CUdeviceptr* q, size_t) -> CUresult { *q = 0xD000; freeMiB -= 30; return 0; };
+            CUdeviceptr p = 0;
+            size_t have = 0;
+            const Want w{&p, &have, 2, 2};
+            bool exact = false, freedIdle = false;
+            FreeCount fc;
+            std::vector<uint64_t> dev, host;
+            reserveDevice(&u, c, &w, 1, false, exact, fc, dev, host, freedIdle);
+            askFreeMemory(&u, c);
+            look(c, "30 for a buffer, 51 of others' freed", 1041, true, true, 1);
+            freeMiB = 1041;
+            dev.push_back(p);
+            freeOrKeep(&u, c, dev, host, false, 0, true);
+            look(c, "the buffer let go", 1071, true, true, 1);
+            look(c, "1 more of others'", 1072, true, false, 1);
+        }
+        // (what a call of the library's took, its buffers or a start, comes out of what was given back; what others took or freed
+        // since the last look does not)
+        {
+            Ctx c;
+            std::vector<uint64_t> dev, host;
+            auto ends = [&](uint64_t mib){
+                freeMiB = mib;
+                c.memOwn.store(true);
+                freeOrKeep(&t, c, dev, host, false, 0, true);
+            };
+            given(c, 20);
+            ends(25);
+            look(c, "the call that asked ended before 2000 were given back", 2000, false, true, 1);
+            given(c, 20);
+            c.nvGivenLeft.store(~(uint64_t)0);
+            c.nvGivenHad.store((uint64_t)20 << 20);
+            c.nvGivenLook.store(2);
+            ends(1980);
+            look(c, "a start that took 40 of 2000 given back, and 51 more free later", 2031, false, true, 1);
+            freeMiB = 2030;
+            askFreeMemory(&t, c);
+            ends(2000);
+            look(c, "30 for a call's buffers, others having taken 1", 2000, true, true, 1);
+            look(c, "1 more", 2001, true, true, 1);
+            ends(2101);
+            look(c, "100 let go by a call", 2101, true, true, 1);
+            look(c, "1 more after them", 2102, true, false, 1);
+        }
+        nvGaveBackOn(0);
+        nvGaveBackOn(-1);
+        check(wrong.empty(), "V7 memory given back by the caller's allocators" + wrong);
+    }
     // The free memory a context keeps (askFreeMemory, a stand-in cuMemGetInfo): none in a new context; asked, kept and
     // counted; read without a query; a driver error and a table without the function give 0 (not known), a free figure of
     // 0 gives 1 (nothing free): each keeps nothing and is counted; forgotten
@@ -2042,6 +2309,73 @@ int main(){
         askFreeMemory(&t, c);
         forgetFreeMemory(c);
         check(freeMemoryKnown(c) == 0 && freeMemoryAsked() == q0 + 5, "forgetFreeMemory forgets the figure, asking nothing");
+        const uint64_t kept = freeMemoryLast(c);
+        c.freeKnown.store((uint64_t)4 << 30);
+        const uint64_t known = freeMemoryLast(c);
+        askFreeMemory(&none, c);
+        Ctx fresh;
+        check(kept == (uint64_t)3 << 30 && known == (uint64_t)4 << 30 && freeMemoryLast(c) == 0 && freeMemoryLast(fresh) == 0,
+              "freeMemoryLast is the last answer then, the figure while there is one, and 0 after a query that fails or before the first");
+    }
+    // askFreeMemory from several threads at once: one takes another's answer only from a query that began after it asked.
+    // Query n answers n GiB, and the first one runs until three more threads have asked: its answer is older than their
+    // question, so that none of them may have it; one of them asks, and the others, still waiting then, take that answer
+    // (tried up to 5 times, as a thread can be held up between its note and its question; the answers right in every one)
+    {
+        static std::atomic<int> calls{0};
+        static std::atomic<bool> hold{false};
+        Api t{};
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult {
+            const int n = ++calls;
+            for(int i = 0; n == 1 && hold.load() && i < 10000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            *f = (size_t)n << 30;
+            *tot = (size_t)16 << 30;
+            return 0;
+        };
+        bool never = true, shared = false;
+        std::string seen;
+        for(int go = 0; go < 5 && never && !shared; go++){
+            Ctx c;
+            calls = 0;
+            hold = true;
+            const uint64_t q0 = freeMemoryAsked();
+            uint64_t got[4] = {0, 0, 0, 0};
+            std::atomic<int> asking{0};
+            std::vector<std::thread> v;
+            v.emplace_back([&]{ got[0] = askFreeMemory(&t, c); });
+            for(int i = 0; calls.load() < 1 && i < 10000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            for(int k = 1; k < 4; k++) v.emplace_back([&, k]{ asking++; got[k] = askFreeMemory(&t, c); });
+            for(int i = 0; asking.load() < 3 && i < 10000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            hold = false;
+            for(auto &x : v) x.join();
+            seen = std::to_string(calls.load()) + " queries, answers";
+            for(const uint64_t g : got) seen += " " + std::to_string(g >> 30);
+            never = got[0] == (uint64_t)1 << 30 && freeMemoryAsked() == q0 + (uint64_t)calls.load();
+            for(int k = 1; k < 4; k++) never = never && got[k] >= (uint64_t)2 << 30;
+            shared = calls.load() == 2;
+        }
+        check(never, "askFreeMemory never gives a call the answer of a query that began before it asked (" + seen + ")");
+        check(shared, "three calls that wait behind a query share the next one (" + seen + ")");
+        // (an answer of nothing free, or none, is not shared: each of them asks, as each did)
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult {
+            const int n = ++calls;
+            for(int i = 0; n == 1 && hold.load() && i < 10000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            *f = 0;
+            *tot = (size_t)16 << 30;
+            return 0;
+        };
+        Ctx c;
+        calls = 0;
+        hold = true;
+        std::atomic<int> asking{0};
+        std::vector<std::thread> v;
+        for(int k = 0; k < 3; k++) v.emplace_back([&]{ asking++; askFreeMemory(&t, c); });
+        for(int i = 0; asking.load() < 3 && i < 10000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        hold = false;
+        for(auto &x : v) x.join();
+        check(calls.load() == 3, "an answer of nothing free is shared with no call (" + std::to_string(calls.load()) + " queries by 3 calls)");
     }
     // Short of GPU memory (a stand-in device: allocations beyond its capacity fail with CUDA_ERROR_OUT_OF_MEMORY, frees
     // give their bytes back, cuMemGetInfo answers what is left and counts; the order of allocations (a), frees (f),
@@ -2138,6 +2472,27 @@ int main(){
                   "M2e a count higher than the device has: the failed allocation throws NoGpuMemory(its bytes, 0), the buffer made before it kept, the count "
                   "forgotten (" + log + ")");
             // (a driver without cuMemGetInfo: the allocations decide)
+            // (nvCOMP's start, 64 MiB beyond a buffer of 8: the driver is asked, also where the call's own count holds both,
+            // but for a call that looks again before the start and whose count holds them 8 times over; spare: always)
+            {
+                std::string how;
+                const struct { bool looks, known; uint64_t bytes, spare; const char* want; } cs[] = {
+                    {true, true, 1024*mb, 0, "a"}, {false, true, 1024*mb, 0, "qa"}, {true, true, 8*74*mb - 1, 0, "qa"}, {true, true, 8*74*mb, 0, "a"},
+                    {true, false, 0, 0, "qa"}, {true, true, 1024*mb, 1, "qa"}};
+                bool all = true;
+                for(const auto &x : cs){
+                    Slot b;
+                    FreeCount fb;
+                    fb.known = x.known; fb.bytes = x.bytes; fb.looksAgain = x.looks;
+                    bool ex = false;
+                    device((uint64_t)1 << 30, 0);
+                    Want wb = {&b.comp, &b.compBytes, 8*mb, grownBytes(8*mb, false)};
+                    reserveDevice(&t, c, &wb, 1, false, ex, fb, dev, host, freedIdle, 64*mb, x.spare);
+                    all = all && log == x.want;
+                    how += " " + log;
+                }
+                check(all, "M2g the reserve of nvCOMP's start asks the driver unless the call looks again and its count holds all 8 times over (" + how.substr(1) + ")");
+            }
             Api u = t;
             u.cuMemGetInfo = nullptr;
             Slot g;
@@ -2152,6 +2507,51 @@ int main(){
             threw = false;
             try{ reserveDevice(&u, c, &wg2, 1, false, exg, fg, dev, host, freedIdle); } catch(const NoGpuMemory &x){ threw = x.freeB == 0; }
             check(grewG && g.compBytes == 10*mb && threw && !fg.known, "M2f a driver without cuMemGetInfo: the allocations decide");
+        }
+        // M2h reads that allocated and end while others are under way ask nothing and leave no figure; the last one asks. A last
+        // one that only freed leaves none where there is none, and puts right the one that is kept. Writes ask, each of them
+        {
+            Ctx c;
+            std::vector<uint64_t> dev, host;
+            device((uint64_t)1 << 30, 0);
+            askFreeMemory(&t, c);
+            log.clear();
+            CallInFlight e[5];
+            for(int i = 0; i < 3; i++) e[i].enter(c);
+            std::string how;
+            bool all = true;
+            for(int i = 0; i < 3; i++){
+                freeOrKeep(&t, c, dev, host, false, 0, true, false, &e[i], true);
+                all = all && log == (i < 2 ? "" : "q") && (freeMemoryKnown(c) != 0) == (i == 2);
+                how += (i ? ", " : "") + (log.empty() ? std::string("none") : log);
+            }
+            check(all, "M2h of three reads that allocated the last to end asks for the free memory, once (" + how + ")");
+            for(int i = 3; i < 5; i++) e[i].enter(c);
+            log.clear();
+            freeOrKeep(&t, c, dev, host, false, 0, true, false, &e[3], true);
+            dev = {(uint64_t)give(mb)};
+            log.clear();
+            freeOrKeep(&t, c, dev, host, false, 0, false, false, &e[4], true);
+            const bool none = log == "f" && !freeMemoryKnown(c);
+            askFreeMemory(&t, c);
+            dev = {(uint64_t)give(mb)};
+            log.clear();
+            freeOrKeep(&t, c, dev, host, false, 0, false, false, nullptr, true);
+            check(none && log == "fq" && freeMemoryKnown(c) == (uint64_t)1 << 30,
+                  "M2h a last read that only freed: no question while no figure is kept, one where one is (" + log + ")");
+            CallInFlight w[2];
+            for(auto &x : w) x.enter(c);
+            std::string asked;
+            for(auto &x : w){
+                log.clear();
+                freeOrKeep(&t, c, dev, host, false, 0, true, false, &x);
+                asked += log;
+            }
+            forgetFreeMemory(c);
+            dev = {(uint64_t)give(mb)};
+            log.clear();
+            freeOrKeep(&t, c, dev, host, false, 0, false);
+            check(asked == "qq" && log == "fq", "M2h writes that allocated each ask as they end, also beside another, and one that only freed where no figure is kept (" + asked + ", " + log + ")");
         }
         // M3 reserveDevice tight and makeRoom: the buffers that are too small and the idle slots' GPU buffers freed before the
         // query and the allocations, pinned buffers and busy, set-aside and dead slots untouched
@@ -2786,6 +3186,18 @@ int main(){
             check(!before && during && !after && why == "GPU memory is too short for nvCOMP's start on this GPU (40 MiB free of the 56 MiB its first use "
                   "there needs once, which nvCOMP takes from the GPU itself, not from memory that PyTorch or CuPy caches); it is tried again once that "
                   "much is free", "V6 the short second: not before, set for 0.2 s, over after it; the reason: \"" + why.substr(0, 90) + "...\"");
+            // (the same second for a read's buffers beside the start: for reads as big or bigger alone, not for smaller ones, nor
+            // for writes, which look at nvShortNow)
+            Ctx beside;
+            const bool none = nvBesideNow(beside, 32*mb);
+            nvBesideFor(beside, 0.2, 32*mb, 136*mb, 56*mb, 100*mb);
+            const bool same = nvBesideNow(beside, 32*mb), bigger = nvBesideNow(beside, 64*mb), smaller = nvBesideNow(beside, 32*mb - 1), plain = nvShortNow(beside);
+            const std::string said = nvStartShortWhy(beside.nvBesideNeed.load(), beside.nvBesideStart.load(), beside.nvBesideFree.load());
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const bool over = !nvBesideNow(beside, 32*mb);
+            nvBesideFor(beside, 0.2, 0, 136*mb, 56*mb, 100*mb);
+            check(!none && same && bigger && !smaller && !plain && over && said == both && !nvBesideNow(beside, 0),
+                  "V6 the short second beside a read's buffers: for reads of its size and bigger, not for smaller ones nor for writes, over after it");
             // (a need that is the start's alone, with more free than it, as the short second reports it: the start-alone form)
             const std::string alone = nvStartShortWhy(56*mb, 56*mb, 100*mb);
             check(alone.find("(100 MiB free of the 56 MiB its first use there needs once") != std::string::npos,

@@ -439,7 +439,8 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
 // stream (a CUDA stream handle, 0 for the default stream); each request's memory checked against its
 // file as out= is for read_tiff. The GIL is released while the files are read. book: see GpuBook. lend: -1 no
 // GpuTiffScratch, 0 or 1 one with keep false or true, of scratchBytes bytes at scratchPtr (0: none), and 4 more (4 or 5)
-// where the caller's allocators cache nothing on that GPU (GpuTiffScratch::nothingCached); its needed and used go to the
+// where the caller's allocators cache nothing on that GPU (GpuTiffScratch::nothingCached), 8 more where they made the block of
+// the device's free memory (fromDevice); its needed and used go to the
 // outcome's items 1 and 2, and its startShort to item 3 (an outcome of four items).
 void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint64_t, std::string, std::vector<uint64_t>>> &requests,
                             const std::string &order, const int64_t numThreads, const uint64_t stream, const pybind11::tuple &book,
@@ -496,6 +497,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     scratch.bytes = scratchPtr ? scratchBytes : 0;
     scratch.keep = lend >= 0 && (lend & 1);
     scratch.nothingCached = lend >= 0 && (lend & 4);
+    scratch.fromDevice = lend >= 0 && (lend & 8);
     b.started();
     {
         pybind11::gil_scoped_release release;
@@ -608,6 +610,8 @@ PYBIND11_MODULE(cpptiff, m) {
 	}, pybind11::arg("device"), "Whether timed-out GPU work may still run on that device: 1, 0, or -1 (cannot tell)");
 	m.def("pybind11_gpu_nothing_set_aside", &gpuTiffNothingSetAside,
 	      "1 when no timed-out GPU work is set aside or marked anywhere in the process (two atomic loads), else 0");
+	m.def("pybind11_gpu_gave_back", &gpuTiffGaveBack, pybind11::arg("device"), pybind11::call_guard<pybind11::gil_scoped_release>(),
+	      "An allocator gave GPU memory it cached on that device back to it: see gpuTiffGaveBack");
 	m.def("pybind11_gpu_release_buffers", [](){
 	          pybind11::gil_scoped_release release;
 	          gpuReleaseTiffBuffers();

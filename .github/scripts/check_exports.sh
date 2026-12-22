@@ -62,7 +62,7 @@ done
 # expandTilde is not built on Windows.
 own_api='DummyHandler callThreads folderExists folderExistsPath getDataType getImageSize getImageSizeZ getSampleFormat
          getSamplesPerPixel getTiffInfo gpuReadTiff gpuReadTiffAvailable gpuReadTiffSetNvcompLibrary gpuReleaseTiffBuffers
-         gpuTiffNothingSetAside gpuTiffNvcompVersion gpuTiffSetAsideOn gpuTiffRelaxCaptureMode gpuTiffRestoreCaptureMode gpuWriteTiff gpuWriteTiffAvailable
+         gpuTiffGaveBack gpuTiffNothingSetAside gpuTiffNvcompVersion gpuTiffSetAsideOn gpuTiffRelaxCaptureMode gpuTiffRestoreCaptureMode gpuWriteTiff gpuWriteTiffAvailable
          imageJImGetZ isImageJIm lzwDecode lzwEncode mkdirPath mkdirRecursive readTiffParallel readTiffParallel2D
          readTiffParallel2DBak readTiffParallelBak readTiffParallelImageJ readTiffParallelInfo readTiffParallelWrapper
          readTiffParallelWrapperHelper readTiffParallelWrapperNoXYFlip readTiffParallelWrapperSet setCallThreads

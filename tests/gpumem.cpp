@@ -104,6 +104,13 @@
 using namespace ctcuda;
 
 namespace {
+// (a lending read taken as worth asking its caller for, GpuTiffScratch's point 12, as the reads here are too small to be:
+// what it is asked, and does then, is what they look at; the hooks set already left as they are)
+struct AllWorth {
+    const bool mine = !std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    AllWorth(){ if(mine) setenv("CPPTIFF_GPU_TEST_FAIL", "startworth:0", 1); }
+    ~AllWorth(){ if(mine) unsetenv("CPPTIFF_GPU_TEST_FAIL"); }
+};
 const Api* A = nullptr;
 int failures = 0, total = 0;
 void ck(CUresult r, const char* what){
@@ -1229,6 +1236,7 @@ int main(int argc, char** argv){
                 GpuTiffScratch sc;
                 err.clear();
                 blank(o, bytes);
+                const AllWorth aw;
                 const uint8_t r1 = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
                 line = lastLine();
                 const std::string e1 = err;
@@ -1249,6 +1257,7 @@ int main(int argc, char** argv){
                     GpuTiffScratch sc;
                     err.clear();
                     blank(o, ZV*slice);
+                    const AllWorth aw;
                     const uint8_t r = gpuReadTiff({GpuTiffRead{pf, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
                     line = lastLine();
                     return r;
@@ -1420,6 +1429,7 @@ int main(int argc, char** argv){
                     sc.keep = true;
                     err.clear();
                     blank(o, ZV*slice);
+                    const AllWorth aw;
                     const uint8_t r = gpuReadTiff({GpuTiffRead{pV, {}, (void*)(uintptr_t)o}}, false, nullptr, 8, err, &sc);
                     line = lastLine();
                     return r;

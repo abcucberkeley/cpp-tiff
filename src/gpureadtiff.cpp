@@ -419,13 +419,13 @@ bool nvcompFor(const Api* a, ReadState &rs, bool strict, std::mutex &m, Ctx &c, 
         // (a decompressor not started here while its start was found short of GPU memory in the last second: decoded on
         // the host, the driver not asked again, see nvShortFor)
         // (but a call that lends, see shortSecondRule: one not yet asked for the give-back goes through, and is asked once;
-        // any other, the free memory asked once for the call, by the first planning thread that needs it, with the call's
-        // context pushed (ShortLook): nvCOMP's start planned where it holds the start, as the call made again after a
-        // give-back finds)
+        // any other, the free memory asked once for the call (ShortLook), with the call's context pushed: nvCOMP's start
+        // planned where it holds the start, as the call made again after a give-back finds. Only by a call worth it, so once
+        // its strips are known (readBody); with CPPTIFF_GPU_STRICT here, by the first planning thread that needs it)
         int rule = ShortHost;
         if(a->decompressAsync[codec] && !cannotStart && nvDecState(c, codec).load() == NvNotUsed && nvShortNow(c) &&
            (rule = shortSecondRule(c, rs.lending, codec == Zstd ? 0 : 1)) != ShortGoThrough &&
-           !(rule == ShortAsk && shortLookFits(a, c, rs.shortLook, codec == Zstd ? 0 : 1))){
+           !(rule == ShortAsk && (!strict || shortLookFits(a, c, rs.shortLook, codec == Zstd ? 0 : 1)))){
             const uint64_t shortNeed = c.nvShortNeed.load(std::memory_order_relaxed);
             why = nvStartShortWhy(shortNeed, shortNeed, c.nvShortFree.load(std::memory_order_relaxed));
             std::lock_guard<std::mutex> g(m);
@@ -748,6 +748,11 @@ CPPTIFF_API int gpuTiffSetAsideOn(const int device){
 
 CPPTIFF_API int gpuTiffNothingSetAside(){ return nothingSetAside() ? 1 : 0; }
 
+CPPTIFF_API void gpuTiffGaveBack(const int device){
+    // (nothing where the driver is not loaded, nor in a child made by fork() after its parent loaded it, as above)
+    if(apiLoadedHere()) nvGaveBackOn(device);
+}
+
 
 CPPTIFF_API bool gpuTiffNvcompVersion(std::string &version, std::string &why){
     return gpuTiffNvcompVersion(version, why, true);
@@ -898,6 +903,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     int one = 0;
     uint64_t tightCap = 0;
     FreeCount fc;
+    fc.looksAgain = true;
     double tAll = 0, tGate = 0;   // (tGate: the time it waited at its entry for a call short of GPU memory)
     bool done = false;
     // (whether strips of the read go to the host as nvCOMP's start is short of GPU memory, set as that is decided:
@@ -1017,12 +1023,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         // (each read's last unit, after which its handles are closed)
         std::vector<size_t> lastUnit(rs.size(), 0);
-        bool anyNvcomp = false;
+        bool needs[NCodecs] = {false, false};   // (nvCOMP's zstd, its deflate)
         for(size_t i = 0; i < units.size(); i++){
             lastUnit[units[i].read] = i;
-            anyNvcomp = anyNvcomp || units[i].how == GpuZstd || units[i].how == GpuDeflate;
+            needs[Zstd] = needs[Zstd] || units[i].how == GpuZstd;
+            needs[Deflate] = needs[Deflate] || units[i].how == GpuDeflate;
         }
-        if(anyNvcomp) setAlignments(a, c);
+        if(needs[Zstd] || needs[Deflate]) setAlignments(a, c);
 
         tPlan = secondsSince(t0);
         for(const Planned &q : units){
@@ -1030,6 +1037,75 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             else if(q.how == Host) bHost += q.decoded;
             else if(q.how == GpuLzw){ bLzw += q.stored; bLzwOut += q.decoded; }
             else{ bGpu += q.stored; bGpuOut += q.decoded; }
+        }
+        // Every unit from first on whose codec has not started in c (zstd's or deflate's decompressor), or is one of codecs,
+        // decoded on the host, libtiff undoing its predictor and byte order; whether there was one
+        auto hostUnits = [&](const size_t first, const bool* codecs = nullptr) -> bool {
+            const bool zstd = codecs ? codecs[Zstd] : c.nvZstd.load() != NvStarted, deflate = codecs ? codecs[Deflate] : c.nvDeflate.load() != NvStarted;
+            bool changed = false;
+            for(size_t i = first; i < units.size(); i++){
+                Planned &q = units[i];
+                if((q.how == GpuZstd && zstd) || (q.how == GpuDeflate && deflate)){
+                    // (the profile line's counts follow)
+                    bGpu -= q.stored;
+                    bGpuOut -= q.decoded;
+                    bHost += q.decoded;
+                    q.how = Host;
+                    changed = true;
+                    q.u.swap = 0;
+                    q.u.predictor = PREDICTOR_NONE;
+                }
+            }
+            return changed;
+        };
+        // Whether the read, where nvCOMP's start finds too little GPU memory, asks its caller for more or to give its
+        // allocator's cache back (asks): one passed lent memory, not said to cache nothing (GpuTiffScratch's point 10), whose
+        // strips the GPU decodes enough faster than its CPUs to be worth that (startWorth, point 12). One that is not worth it
+        // (notWorth) goes to the CPU there as a read with no scratch does, its strips decoded into the block it holds. Decided
+        // once, here, and only while a codec it needs has not started in c, or started on GPU memory that the caller's
+        // allocators gave back (given): there one passed lent memory and not worth it goes to the CPU too, as in a program
+        // that lends nothing (nvOnGivenBack). Later reads do none of this. Not with CPPTIFF_GPU_STRICT, where the CPU is no
+        // answer
+        bool asks = scratch != nullptr && !scratch->nothingCached, notWorth = false;
+        const bool given = scratch && c.nvGivenLook.load(std::memory_order_relaxed);
+        bool unused[NCodecs], onGiven = false;
+        for(const int k : {Zstd, Deflate}) unused[k] = needs[k] && (nvDecState(c, k).load() == NvNotUsed || (given && c.nvGivenFor[k].load()));
+        if((asks || given) && !strict && (unused[Zstd] || unused[Deflate])){
+            uint64_t strips[NCodecs] = {0, 0}, bytes[NCodecs] = {0, 0};
+            for(const Planned &q : units){
+                if(q.how != GpuZstd && q.how != GpuDeflate) continue;
+                const int k = q.how == GpuZstd ? Zstd : Deflate;
+                strips[k] += unused[k];
+                bytes[k] += unused[k] ? q.decoded : 0;
+            }
+            // (the CPUs its threads can run on: the CPU route has no more. For tests, CPPTIFF_GPU_TEST_FAIL=startworth:0:
+            // every read worth it)
+            const int cpus = std::min(threads, omp_get_num_procs());
+            const bool worth = startWorth(Zstd, strips[Zstd], bytes[Zstd], cpus) ||
+                               startWorth(Deflate, strips[Deflate], bytes[Deflate], cpus) || testHook("startworth", 0);
+            notWorth = asks && !worth;
+            onGiven = given && !worth;
+            asks = asks && worth;
+            // (in the short second it goes to the CPU at once, as nvcompFor sends a read with no scratch there; so does one
+            // worth it that nvcompFor let through, its caller asked before, where the free memory does not hold the start)
+            bool cpuNow = notWorth && nvShortNow(c);
+            for(const int k : {Zstd, Deflate})
+                cpuNow = cpuNow || (asks && nvShortNow(c) && needs[k] && nvDecState(c, k).load() == NvNotUsed &&
+                                    shortSecondRule(c, true, k) == ShortAsk && !shortLookFits(a, c, &shortLook, k));
+            if(cpuNow && hostUnits(0)){
+                const uint64_t need = c.nvShortNeed.load(std::memory_order_relaxed);
+                noteHostDecodeForMemory(nvStartShortWhy(need, need, c.nvShortFree.load(std::memory_order_relaxed)),
+                                        strips[Zstd] && strips[Deflate] ? "zstd and deflate" : strips[Zstd] ? "zstd" : "deflate");
+                startShortAny = true;
+            }
+        }
+        // (a read passed lent memory that asks its caller for nothing, in the second after a read no bigger found room in c for
+        // the start but not for its buffers beside it: to the CPU at once, see nvBesideFor)
+        if(scratch && !asks && !strict && nvBesideNow(c, bGpuOut) && hostUnits(0)){
+            noteHostDecodeForMemory(nvStartShortWhy(c.nvBesideNeed.load(std::memory_order_relaxed), c.nvBesideStart.load(std::memory_order_relaxed),
+                                                    c.nvBesideFree.load(std::memory_order_relaxed)),
+                                    unused[Zstd] && unused[Deflate] ? "zstd and deflate" : unused[Zstd] ? "zstd" : "deflate");
+            startShortAny = true;
         }
         // Parts of at most partMax bytes of staging and of decoded bytes (a unit bigger than that is a part of its
         // own), two of them at a time: the host fills one while the GPU works on the other. nvCOMP decompresses a
@@ -1229,7 +1305,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         mine[k].b[i] = 0;
                         made = true;
                     }
-                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny, ending); }
+                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny, ending, true); }
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
@@ -1312,6 +1388,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(most) planNeed = std::max(planNeed, most + 8192);
             return sized && most ? most + 8192 : 0;
         };
+        // (a read for which what counts is memory given back (given, above): what its first part takes, as planned, tells whether
+        // one that lends nothing would have the room; if not, its parts are planned again for the CPU)
+        if(onGiven && !parts.empty()){
+            planLent();
+            // (kept: that one's staging and output are its CPU route's, each of the decoded size and a quarter, and it holds them
+            // where the start has to find its room)
+            const Part &p = parts[0];
+            const uint64_t kept = 2*grownBytes(p.decoded, false) - std::min<uint64_t>(p.staging, p.decoded) - p.decoded;
+            if(nvOnGivenBack(a, c, unused, nvStartNeed(c, unused[Zstd], true) + p.lentNeed + kept)){
+                hostUnits(0, unused);
+                plan(freeUsed);
+                planNeed = 0;
+            }
+        }
         // (whether every part fits the buffers of the slot it goes to, before any part's work is queued: if one does not,
         // the read asks the free memory now, and plans its parts again from it. With a scratch, a read whose lent block
         // holds its plan and whose slots' pinned buffers hold its staging fits too: it asks nothing and allocates nothing)
@@ -1444,7 +1534,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t extra = nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0);
             if(const CUdeviceptr at = lent.take((uint64_t)k + 1, p.lentNeed)){
                 placeLent(v, at, need, 4);
-                if(extra) reserveDevice(a, c, sl.stream, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
+                // (a read not worth it: the part's own size free too, as one with no scratch needs, so that its caller's
+                // memory is not what makes room for the start; not where the block was the device's free memory)
+                const uint64_t beside = scratch->fromDevice ? 0 : p.lentNeed;
+                if(extra) reserveDevice(a, c, sl.stream, nullptr, 0, tight, exact, fc, laterDev, laterHost, freedIdle, extra, notWorth ? beside : 0);
+                // (and one worth it that starts nvCOMP so: those not worth it stay on the CPU after it, see nvOnGivenBack)
+                if(extra) nvStartsLent(c, extra + beside);
                 return;
             }
             // (keep, or a context marked "cannot tell": the slot's own, grown and kept, as with no scratch. In a marked
@@ -1494,21 +1589,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // opened again where the part is planned anew, at the host route and at the call's turn, as the write's)
         size_t againPart = ~(size_t)0, againEnd = 0;
         auto toHostDecode = [&](size_t pi){
-            const bool zstd = c.nvZstd.load() != NvStarted, deflate = c.nvDeflate.load() != NvStarted;
-            bool changed = false;
-            for(size_t i = parts[pi].begin; i < units.size(); i++){
-                Planned &q = units[i];
-                if((q.how == GpuZstd && zstd) || (q.how == GpuDeflate && deflate)){
-                    // (the profile line's counts follow)
-                    bGpu -= q.stored;
-                    bGpuOut -= q.decoded;
-                    bHost += q.decoded;
-                    q.how = Host;
-                    changed = true;
-                    q.u.swap = 0;
-                    q.u.predictor = PREDICTOR_NONE;
-                }
-            }
+            const bool changed = hostUnits(parts[pi].begin);
             stagingLimit = soloStagingMax = std::min<uint64_t>(partMax, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
             cutFrom(pi, ~(uint64_t)0);
             againPart = ~(size_t)0;
@@ -1594,7 +1675,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!freeB) freeB = askFreeMemory(a, c);
             // (only nvCOMP's start short of room, the part's buffers fitting: smaller parts do not help, the other calls'
             // end may)
-            const bool startOnly = e.extra && need - std::min(need, e.extra) <= freeB;
+            // (a part that fits the block, of a read not worth it: need counts its size on the device all the same, see
+            // partBuffers)
+            const bool startOnly = e.extra && (need - std::min(need, e.extra) <= freeB ||
+                                               (notWorth && parts[pi].lentNeed && parts[pi].lentNeed <= lent.room()));
             // (a smaller part: what the free memory holds of it, at most half)
             const uint64_t all = std::max(parts[pi].staging, parts[pi].decoded);
             uint64_t cap = all/2;
@@ -1645,8 +1729,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // calls in c do so without asking: see nvShortFor)
             if(e.extra && !hostStart){
                 const uint64_t nowFree = askFreeMemory(a, c);
-                // (a caller whose allocators cache nothing is neither answered as one that lends nor asked: point 10)
-                const bool lending = scratch && !scratch->keep && !scratch->nothingCached;
+                // (a caller whose allocators cache nothing is neither answered as one that lends nor asked: point 10; nor is
+                // that of a read not worth it: point 12)
+                const bool lending = asks && !scratch->keep;
                 if(!(lending && nowFree >= e.extra)){
                     // (b) a caller that lends, asked once a codec and context to give its cache back (giveBackKinds): the
                     // sized error with the give-back words; the short second not started, so that the call made once
@@ -1657,7 +1742,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         want[1] = want[1] || (units[i].how == GpuDeflate && c.nvDeflate.load() == NvNotUsed);
                     }
                     // (every call passed lent memory, keep or not: a small call's caller can give its cache back too)
-                    const std::string kinds = giveBackKinds(c, scratch != nullptr && !scratch->nothingCached, want);
+                    const std::string kinds = giveBackKinds(c, asks, want);
                     if(!kinds.empty()){
                         noMemory = true;
                         throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, false, reads.size() > 1, false, e.extra, false,
@@ -1676,6 +1761,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     // part tried again, where it no longer needs the start's room)
                     if(!z && !d) return;
                     if(nowFree < e.extra) nvShortFor(c, 1.0, e.extra, nowFree);
+                    // (not beside other calls, whose buffers may be what is short: there each read looks, as they may end first)
+                    else if(!othersUnderWay(c)) nvBesideFor(c, 1.0, bGpuOut, need, e.extra, nowFree);
                     const std::string why = nvStartShortWhy(need, e.extra, nowFree);
                     if(strict){
                         noMemory = true;

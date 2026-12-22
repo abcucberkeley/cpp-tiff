@@ -279,16 +279,39 @@ std::atomic<uint64_t> freeQueries{0};
 
 uint64_t freeMemoryKnown(const Ctx &c){ return c.freeKnown.load(); }
 
+uint64_t freeMemoryLast(const Ctx &c){
+    const uint64_t f = c.freeKnown.load();
+    return f ? f : c.freeAnswer.load(std::memory_order_relaxed);
+}
+
 uint64_t askFreeMemory(const Api* a, Ctx &c){
     uint64_t v = 0;
+    // (the queries begun before this call asked: one that began later answers this call too. Of calls that ask at once, as
+    // a process's first ones do, the first and one more go to the driver, where each made its own behind the others')
+    const uint64_t begun = c.freeBegun.load();
     {
         std::lock_guard<std::mutex> g(c.memM);
+        const uint64_t last = c.freeAnswer.load(std::memory_order_relaxed);
+        if(c.freeBegun.load() != begun && last > 1) return last;
+        c.freeBegun++;
         freeQueries++;
         size_t f = 0, t = 0;
         // (nothing free is an answer too, 1 byte: taken for no answer, a call lent all its buffers started nvCOMP there with
         // no room, which loses that codec for the process. Not kept: the next call asks again)
         if(a->cuMemGetInfo && !a->cuMemGetInfo(&f, &t)) v = std::max<uint64_t>(f, 1);
+        // (the answer first: a figure forgotten right after is this one)
+        c.freeAnswer.store(v, std::memory_order_relaxed);
         c.freeKnown.store(f ? v : 0);
+        // (beside memory given back, see nvOnGivenBack: what is free changed by others' doing, or by what the library took or let
+        // go (memOwn), which comes out of what was given back. That is first told apart where it is known to be back (2): the words
+        // that ask for it (1) come before it is)
+        const bool ours = c.memOwn.exchange(false);
+        const uint64_t left = c.nvGivenLeft.load();
+        const int64_t look = c.nvGivenLook.load();
+        if(v && look && (left != ~(uint64_t)0 || (ours && look == 2))){
+            if(ours) c.nvGivenLeft.store(v - std::min(v, c.nvGivenHad.load()));
+            else c.nvGivenHad.store(v - std::min(v, left));
+        }
     }
     // (for tests, CPPTIFF_GPU_TEST_FAIL=freeslow:0: each answer 50 ms old as the call acts on it, so that other calls
     // take or give back memory in between)
@@ -306,6 +329,14 @@ uint64_t readPartLimit(uint64_t codecBytes, uint64_t codecUnits, int sms, uint64
     partMax = std::min<uint64_t>(partMax, (uint64_t)1 << 30);
     if(freeMem) partMax = std::min<uint64_t>(partMax, std::max<uint64_t>(freeMem/8, (uint64_t)64 << 20));
     return partMax;
+}
+
+bool startWorth(const int codec, const uint64_t strips, const uint64_t bytes, const int cpus){
+    if(!strips) return false;
+    const uint64_t streams = codec == Zstd ? std::max(strips, bytes >> 17) : strips, kib = bytes/strips >> 10;
+    if(streams < startStreams[codec]*(uint64_t)std::max(cpus, 1)) return false;
+    for(const StartCpus &q : startCpus) if(q.codec == codec && kib < q.belowKiB) return cpus <= q.cpus;
+    return false;
 }
 
 uint64_t writePartLimit(bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem){
@@ -757,6 +788,7 @@ void releaseBuffers(const Api* a){
         // work of this one.)
         if(x->cannotTell.load() || (x->lostCount.load() > 0 && lostWorkPendingLocked(a, *x))) continue;
         freeIdle(a, *x);
+        x->memOwn.store(true);
         // (the next call in this context asks the free memory first)
         forgetFreeMemory(*x);
     }
@@ -964,6 +996,7 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     if(given) *given = givenBack(a, dev, host);
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
+    if(!dev.empty()) c.memOwn.store(true);
     dev.clear();
     host.clear();
     // (a call that ends leaves the counts only now, its frees made and the context's lock still held: a call that waits
@@ -975,7 +1008,7 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
 }  // namespace
 
 void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned, uint64_t keepUpTo,
-                bool changed, bool idle, CallInFlight* ending){
+                bool changed, bool idle, CallInFlight* ending, bool read){
     bool freed = false, stale = false, now = false, contended = false;
     uint64_t given = 0;
     freeOrKeepLocked(a, c, dev, host, trimPinned, keepUpTo, freed, stale, idle, now, ending, !ending, &contended, changed ? nullptr : &given);
@@ -995,9 +1028,12 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     // what they gave back where another call's query was answered before them and kept only after, until a call next asks,
     // and by what another process gave back since the last query, as where that is given back between two calls: parts that
     // a call's buffers hold may then be smaller than they could be)
+    // (nor by a read while other calls are under way: the last of them to end asks, or the next call to start, where it is
+    // not known. Eight first reads each asked as they ended, one behind another. A read that only freed has nothing to put
+    // right then. A write asks as it ends: the writes of the next burst would all wait for it as they start)
     if(stale || (!changed && !freed)) return;
-    if(setAsideIn(c)) forgetFreeMemory(c);
-    else if(changed || !addFreeMemory(c, given)) askFreeMemory(a, c);
+    if(setAsideIn(c) || (read && c.callsInFlight.load() - c.callsWaiting.load() > (ending ? 0 : 1))) forgetFreeMemory(c);
+    else if(changed || (!(read && !freeMemoryKnown(c)) && !addFreeMemory(c, given))) askFreeMemory(a, c);
 }
 
 bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
@@ -1037,6 +1073,7 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
     if(p) later.push_back((uint64_t)p);
     p = q;
     have = n;
+    if(room) room->memOwn.store(true);
     return true;
 }
 
@@ -1087,9 +1124,10 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
         more += sizeOf(w[i]);
     }
     // (extra: what must stay free beyond the buffers, nvCOMP's start at a context's first use of it; the driver is
-    // asked then whatever the call's own count says)
+    // asked then whatever the call's own count says, unless that holds all of it 8 times over and the call looks once more
+    // right before the start, see FreeCount: a process's first reads asked here one after another, under this lock)
     // (spare: what must stay free beside them for the other calls, see lentWriteSpare; asked as with extra)
-    if(!fc.known || more > fc.bytes || extra || spare){
+    if(!fc.known || more > fc.bytes || spare || (extra && !(fc.looksAgain && more + extra <= fc.bytes/8))){
         const uint64_t f = askFreeMemory(a, c);
         fc.known = f != 0;
         fc.bytes = f;
@@ -1119,6 +1157,7 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
         if(*w[i].p) dev.push_back((uint64_t)*w[i].p);
         *w[i].p = q;
         *w[i].have = bytes;
+        c.memOwn.store(true);
         fc.bytes -= std::min<uint64_t>(fc.bytes, bytes);
     }
     return grows;
@@ -1273,6 +1312,7 @@ int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompresso
         if(!r){
             c.startModule = m;
             // (whether it took that memory: half of it at least gone from what was free)
+            c.memOwn.store(true);
             const uint64_t now = askFreeMemory(a, c);
             c.startMemory.store(freeB && now && freeB >= now + nvStartPerSm*(uint64_t)std::max(c.sms, 1)/2 ? StartTaken : StartOther);
             return StartReady;
@@ -1726,6 +1766,22 @@ bool nvShortNow(const Ctx &c){
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < until;
 }
 
+void nvBesideFor(Ctx &c, const double seconds, const uint64_t bytes, const uint64_t need, const uint64_t start, const uint64_t freeB){
+    c.nvBesideBytes.store(bytes, std::memory_order_relaxed);
+    c.nvBesideNeed.store(need, std::memory_order_relaxed);
+    c.nvBesideStart.store(start, std::memory_order_relaxed);
+    c.nvBesideFree.store(freeB, std::memory_order_relaxed);
+    const int64_t until = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() +
+                          (int64_t)(seconds*1e9);
+    c.nvBesideUntil.store(until, std::memory_order_relaxed);
+}
+
+bool nvBesideNow(const Ctx &c, const uint64_t bytes){
+    const int64_t until = c.nvBesideUntil.load(std::memory_order_relaxed);
+    if(!until || !bytes || bytes < c.nvBesideBytes.load(std::memory_order_relaxed)) return false;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < until;
+}
+
 std::string giveBackWords(const std::string &kinds){
     return "; nvCOMP's "+kinds+" has not started on this GPU, and its start takes memory from the GPU itself: a caller whose "
            "allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
@@ -1754,6 +1810,10 @@ int shortSecondRule(const Ctx &c, const bool lending, const int k){
     return ShortAsk;
 }
 
+static int64_t steadyNow(){
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
     if(!lending || !(want[0] || want[1] || want[2]) || markedAnywhere() || setAsideAnywhere()) return "";
     static const char* const names[3] = {"zstd decompressor", "deflate decompressor", "zstd compressor"};
@@ -1764,7 +1824,58 @@ std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
         if(!c.nvGiveBackAsked[k].exchange(true)) ask = true;
         kinds += std::string(kinds.empty() ? "" : " and ")+names[k];
     }
+    if(ask){
+        // (looked at a second from now: where a read with no scratch found the start short, those after it do not look till then,
+        // see nvShortFor)
+        nvGaveBack(c);
+        c.nvGivenFrom.store(steadyNow() + 1000000000);
+    }
     return ask ? kinds : "";
+}
+
+void nvGaveBack(Ctx &c, const bool lent){
+    for(const int k : {Zstd, Deflate}) if(nvDecState(c, k).load() != NvStarted) c.nvGivenFor[k].store(true);
+    if(lent){
+        // (0 left, also of what the start and the read's buffers let go: they come out of what was free here)
+        if(!c.nvGivenLook.load()) c.nvGivenHad.store(freeMemoryLast(c));
+        int64_t none = 0;
+        c.nvGivenLook.compare_exchange_strong(none, 1);
+        return;
+    }
+    // (what was free without it: given back again, less what can be left of the last; not looked since, as before that)
+    const uint64_t f = freeMemoryLast(c), left = c.nvGivenLeft.load();
+    if(left != ~(uint64_t)0) c.nvGivenHad.store(f - std::min(f, left));
+    c.nvGivenLeft.store(~(uint64_t)0);
+    c.nvGivenLook.store(1);
+}
+
+void nvStartsLent(Ctx &c, const uint64_t need){
+    if(freeMemoryLast(c) < need) nvGaveBack(c, true);
+}
+
+void nvGaveBackOn(const int device){
+    std::lock_guard<std::mutex> g(ctxMutex);
+    for(auto &x : ctxs) if(!x->stale && x->device == device){
+        nvGaveBack(*x);
+        x->nvGivenLook.store(2);
+    }
+}
+
+bool nvOnGivenBack(const Api* a, Ctx &c, const bool* codecs, const uint64_t need){
+    const int64_t now = steadyNow();
+    int64_t look = c.nvGivenLook.load();
+    if(!look || now < look || now < c.nvGivenFrom.load() || !c.nvGivenLook.compare_exchange_strong(look, now + 1000000000)) return look != 0;
+    const uint64_t f = askFreeMemory(a, c), was = c.nvGivenLeft.load();
+    if(!f) return true;
+    const uint64_t left = std::min(f, was == ~(uint64_t)0 ? f - std::min(f, c.nvGivenHad.load()) : was);
+    c.nvGivenLeft.store(left);
+    if(f - left < need) return true;
+    for(const int k : {Zstd, Deflate}) if(codecs[k]) c.nvGivenFor[k].store(false);
+    // (a read of the other codec looks at once)
+    const bool other = c.nvGivenFor[Zstd].load() || c.nvGivenFor[Deflate].load();
+    if(!other) c.nvGivenLeft.store(0);
+    c.nvGivenLook.store(other);
+    return false;
 }
 
 std::string nvStartShortWhy(const uint64_t need, const uint64_t start, const uint64_t freeB){
