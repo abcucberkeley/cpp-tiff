@@ -64,7 +64,7 @@ std::string nvcompPathSet;
 std::atomic<bool> tried{false};
 std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
 Api loaded;
-const Api* result = nullptr;
+std::atomic<const Api*> result{nullptr};
 std::string failure;
 // nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why)
 std::atomic<int> nvState{0};
@@ -328,7 +328,7 @@ bool driverOfThisProcess(){
 
 const Api* apiLoadedHere(){
 #if defined(_WIN32)
-    return apiIfLoaded();
+    return result.load();
 #else
     // (loadedBy is stored after loaded and result, and read here by an atomic load: one that finds this process's pid
     // finds the table complete; its driver functions are never changed after, nvCOMP's fields are, but not read here)
@@ -338,7 +338,7 @@ const Api* apiLoadedHere(){
 
 const Api* apiIfLoaded(){
     std::lock_guard<std::mutex> g(loadMutex);
-    return result && sameProcess() ? result : nullptr;
+    return result && sameProcess() ? result.load() : nullptr;
 }
 
 CaptureRelaxed::CaptureRelaxed(const Api* api) : a(api) {

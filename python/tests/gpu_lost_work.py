@@ -587,7 +587,7 @@ lent_c = list(taken)
 mine = (o_c, t_c, g_c)
 def kept_n():
     return [sum(1 for k in wr._kept_after_lost_work if k is x) for x in mine]
-check(all(in_c) and all('may still' in m_ for _, m_ in lost) and all(n_ >= 1 for n_ in kept_n()) and 0 in wr._lend_lost
+check(all(in_c) and all('may still' in m_ for _, m_ in lost) and all(n_ >= 1 for n_ in kept_n()) and bool(wr._lend_lost_on(0))
       and wr._gpu_lost_work(0),
       f"(viii) a read into CuPy memory, a read into a PyTorch tensor and a write of CuPy data, each made in a cuCtxCreate context "
       f"(theirs: {in_c}), behind that context's kernel time out ({', '.join(f'{t_:.1f} s' for t_, _ in lost)}: "
@@ -603,11 +603,11 @@ q = set_aside_on(0)
 torch.cuda.synchronize()
 right = np.array_equal(cupy.asnumpy(o_p), big) and bool(torch.equal(t_p.cpu(), torch.from_numpy(f_big)))
 check(q == 1, f"(viii) the library's query while that work runs: {q}")
-check(all(m_ == '' for _, m_ in beside) and right and running and not asked and 0 in wr._lend_lost and wr._gpu_lost_work(0)
+check(all(m_ == '' for _, m_ in beside) and right and running and not asked and wr._lend_lost_on(0) and wr._gpu_lost_work(0)
       and all(n_ >= 1 for n_ in kept_n()),
       f"(viii) while that work runs ({'yes' if running else 'NO'}), reads in the primary context into a CuPy array and a PyTorch "
       f"tensor work ({[m_[:40] for _, m_ in beside]}, the data {'right' if right else 'WRONG'}) and ask nothing of the "
-      f"allocators ({asked}): lending stays paused ({0 in wr._lend_lost}), _gpu_lost_work {wr._gpu_lost_work(0)}, the lost calls' "
+      f"allocators ({asked}): lending stays paused ({bool(wr._lend_lost_on(0))}), _gpu_lost_work {wr._gpu_lost_work(0)}, the lost calls' "
       f"outs and data still kept ({kept_n()})")
 check('cppzarr' not in sys.modules and not wr._sibling_lost(0), "(viii) cpp-zarr not loaded: its lost-work answer plays no part")
 # (a child made by fork() while that work runs: it has nothing set aside and cannot use the parent's CUDA, so the counts
@@ -636,8 +636,8 @@ while set_aside_on(0) == 1 and time.perf_counter() - t < 10:
 taken.clear()
 dt, m = attempt(lambda: cpptiff.read_tiff(pb, out=o_p))
 lent_after = [t_ for t_ in taken if t_[2]]
-check(m == '' and 0 not in wr._lend_lost and not wr._gpu_lost_work(0) and kept_n() == [0, 0, 0] and (bool(lent_after) or not LENDING),
-      f"(viii) once that work ended, the next read ({m[:60] or 'worked'}) ends the pause ({0 not in wr._lend_lost}), is lent at "
+check(m == '' and not wr._lend_lost_on(0) and not wr._gpu_lost_work(0) and kept_n() == [0, 0, 0] and (bool(lent_after) or not LENDING),
+      f"(viii) once that work ended, the next read ({m[:60] or 'worked'}) ends the pause ({not wr._lend_lost_on(0)}), is lent at "
       f"its admit ({lent_after[-1:] if LENDING else 'CPPTIFF_GPU_LEND=0'}) and lets the outs and data go (still kept {kept_n()})")
 del o_c, t_c, g_c, mine
 torch.cuda.synchronize()

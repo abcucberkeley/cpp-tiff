@@ -145,8 +145,9 @@ const Api* apiIfLoaded();
 // after its parent loaded it (getpid against the loader's, no lock: as api() and apiIfLoaded() tell a child from its
 // parent); on Windows, which has no fork(), always true
 bool driverOfThisProcess();
-// apiIfLoaded() without its lock (on Linux and macOS; on Windows, apiIfLoaded()): for gpuTiffSetAsideOn, which must not
-// wait behind another thread's first load of nvCOMP, made under that lock
+// apiIfLoaded() without its lock: for gpuTiffSetAsideOn and the two that Python calls with its GIL held
+// (gpuTiffRelaxCaptureMode, gpuTiffRestoreCaptureMode), which must not wait behind another thread's first load of nvCOMP,
+// made under that lock
 const Api* apiLoadedHere();
 
 // Whether nvCOMP (version 5 or 6) is loaded into a, loading it the first time it is asked for, when a GPU read

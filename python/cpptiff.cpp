@@ -1,3 +1,4 @@
+#include <atomic>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
@@ -552,7 +553,11 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
 
 pybind11::tuple pybind11_gpu_available(){
     std::string why;
-    const bool ok = gpuReadTiffAvailable(why);
+    bool ok;
+    {
+        pybind11::gil_scoped_release release;
+        ok = gpuReadTiffAvailable(why);
+    }
     return pybind11::make_tuple(ok, why);
 }
 
@@ -593,7 +598,10 @@ PYBIND11_MODULE(cpptiff, m) {
 	      pybind11::arg("fortran"), pybind11::arg("tile"), pybind11::arg("numThreads"), pybind11::arg("stream"), pybind11::arg("book"),
 	      pybind11::arg("lend") = -1, pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, "Write GPU memory as a TIFF file");
 
-	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, "Where to load nvCOMP from, before the first GPU read");
+	// (the GIL released: another thread's read may be loading nvCOMP meanwhile, for seconds from slow storage, and the
+	// library's lock is held for all of it)
+	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, pybind11::call_guard<pybind11::gil_scoped_release>(),
+	      "Where to load nvCOMP from, before the first GPU read");
 	m.def("pybind11_gpu_set_aside_on", [](int device){
 		pybind11::gil_scoped_release release;
 		return gpuTiffSetAsideOn(device);
@@ -605,7 +613,19 @@ PYBIND11_MODULE(cpptiff, m) {
 	          gpuReleaseTiffBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
-	m.def("pybind11_gpu_relax_capture_mode", &gpuTiffRelaxCaptureMode,
+	// (the first call may load the driver, which can take long, and whose start forks where the device files are missing:
+	// the GIL released for it. Once a call has returned, none loads it any more, nor waits for the library's lock behind a
+	// load, and the GIL is kept: every lent call makes this one, and getting the GIL back can take milliseconds. Restore
+	// loads nothing and takes no lock. A Python thread started during a load can still stop all of Python until the load
+	// ends, whoever holds the GIL here: glibc starts no thread while another one is inside dlopen)
+	m.def("pybind11_gpu_relax_capture_mode", [](){
+		static std::atomic<bool> called{false};
+		if(called.load()) return gpuTiffRelaxCaptureMode();
+		pybind11::gil_scoped_release release;
+		const int mode = gpuTiffRelaxCaptureMode();
+		called = true;
+		return mode;
+	},
 	      "Set the calling thread's CUDA stream capture mode to relaxed; returns the mode it had, or -1 when nothing was changed");
 
 	m.def("pybind11_gpu_restore_capture_mode", &gpuTiffRestoreCaptureMode, pybind11::arg("mode"),

@@ -788,15 +788,18 @@ CPPTIFF_API void gpuReleaseTiffBuffers(){
     }
 }
 
+// (these two take no lock once the driver is loaded: Python calls them with its GIL held, and api()'s lock is held for as
+// long as another thread's read loads nvCOMP)
 CPPTIFF_API int gpuTiffRelaxCaptureMode(){
-    const Api* a = api(nullptr);
+    const Api* a = apiLoadedHere();
+    if(!a) a = api(nullptr);
     if(!a || !a->cuThreadExchangeStreamCaptureMode) return -1;
     int mode = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
     return a->cuThreadExchangeStreamCaptureMode(&mode) ? -1 : mode;
 }
 
 CPPTIFF_API void gpuTiffRestoreCaptureMode(const int mode){
-    const Api* a = mode >= 0 ? apiIfLoaded() : nullptr;
+    const Api* a = mode >= 0 ? apiLoadedHere() : nullptr;
     if(!a || !a->cuThreadExchangeStreamCaptureMode) return;
     int m = mode;
     a->cuThreadExchangeStreamCaptureMode(&m);
