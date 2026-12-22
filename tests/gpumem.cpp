@@ -78,6 +78,11 @@
 //   N20 a new context's first zstd read beside three threads that read LZW files back to back, memory short: a part that
 //   waited for its turn, and finds the start's room taken once it has its buffers, goes to the host, where it needs others
 //   and may wait once more: none fails.
+//   N23 reads at ease whose strips are read before their GPU buffers are made (MakeTurn): eight threads' first reads, at once and
+//   up to 2.5 ms apart, 48 times, each its own file's data; and one read that finds no room for those buffers once its strips
+//   are read (stripsroom), tried again with its parts as they were, and cut anew: its data, the file read again. Of
+//   uncompressed files, whose pixels show a strip of another file or place (such LZW strips fail their check, and the read is
+//   made on the CPU, right).
 // host (CPPTIFF_NVCOMP=0 CPPTIFF_GPU_LZW=0 CPPTIFF_GPU_KEEP_MB=64, set by CTest): every strip decoded on the host;
 // E1, R1 to R4, P1, I1, B1, W1 to W3 and W6.
 // Every call's data is compared; a call short of memory may be slow, never wrong. CPPTIFF_GPU_TIMEOUT is 20 here.
@@ -2424,6 +2429,60 @@ int main(int argc, char** argv){
                     }
                     check(!failed && !wrong && !othersFailed, "N20 a new context's first zstd read beside three threads' LZW reads, 230 to 290 MiB free: " + std::to_string(failed) + " of 16 failed, " +
                           std::to_string(wrong) + " wrong; of the others' " + std::to_string(others) + " reads " + std::to_string(othersFailed) + " failed" + (e.empty() ? std::string() : ": " + e.substr(0, 170)));
+                }
+                // N23
+                {
+                    const uint64_t ZN = 2;
+                    std::vector<std::string> pNs;
+                    bool made = true;
+                    for(uint64_t i = 0; i < 8; i++){
+                        pNs.push_back(dir + "/gm_none" + std::to_string(i) + ".tif");
+                        made = made && !writeTiffParallelHelper(pNs.back().c_str(), data.data() + i*ZN*X*Y, 16, "w", X, Y, ZN, 0, false, "none", 1, 0, 1);
+                    }
+                    CUcontext cx = nullptr;
+                    CUdeviceptr o = 0, src = 0;
+                    fresh(cx, o, src);
+                    const std::vector<CUdeviceptr> os = outputs(8);
+                    int failed = 0, wrong = 0;
+                    std::string e;
+                    for(int round = 0; round < 48; round++){
+                        gpuReleaseTiffBuffers();
+                        for(const CUdeviceptr p : os) blank(p, ZN*slice);
+                        std::vector<std::string> es(8);
+                        std::vector<uint8_t> rs(8, 0);
+                        std::atomic<int> ready{0};
+                        std::vector<std::thread> th;
+                        for(int i = 0; i < 8; i++) th.emplace_back([&, i](){
+                            A->cuCtxSetCurrent(cx);
+                            ready++;
+                            while(ready.load() < 8) std::this_thread::yield();
+                            if(round % 6) std::this_thread::sleep_for(std::chrono::microseconds(500*(round % 6)*i));
+                            rs[i] = gpuReadTiff({GpuTiffRead{pNs[(i + round) % 8], {}, (void*)(uintptr_t)os[i]}}, false, nullptr, 2, es[i]);
+                        });
+                        for(auto &t : th) t.join();
+                        for(int i = 0; i < 8; i++){
+                            if(rs[i]){ failed++; if(e.empty()) e = es[i]; }
+                            else wrong += !right(os[i], ZN, (uint64_t)((i + round) % 8)*ZN);
+                        }
+                    }
+                    lastLine();
+                    check(made && !failed && !wrong, "N23 eight threads' first reads at ease, 48 times: " + std::to_string(failed) + " of 384 failed, " + std::to_string(wrong) +
+                          " wrong" + (e.empty() ? std::string() : ": " + e.substr(0, 170)));
+                    for(const char* const hook : {"stripsroom:0", "stripsroom:1"}){
+                        gpuReleaseTiffBuffers();
+                        blank(os[0], ZS*slice);
+                        std::string why;
+                        setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+                        const uint8_t r1 = gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)os[0]}}, false, nullptr, 2, why);
+                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        const std::string said = lastLine();
+                        const bool data = !r1 && right(os[0], ZS);
+                        check(data && has(said, "short of GPU memory") && has(said, " in 1 parts") == (hook == std::string("stripsroom:0")),
+                              std::string("N23 no room for the GPU buffers once the strips are read (") + hook + "): " +
+                              (r1 ? why.substr(0, 170) : data ? std::string("right") : std::string("WRONG DATA")) + "; " + said.substr(0, 220));
+                    }
+                    for(const std::string &p : pNs) std::remove(p.c_str());
+                    done(cx);
                 }
                 strictAs(strictRun.c_str());
                 for(const std::string &p : pDs) std::remove(p.c_str());

@@ -1499,6 +1499,29 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             memChanged |= reserveDevice(a, c, sl.stream, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle,
                                         nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0));
         };
+        // (part p's buffers, which must grow in sl, made in turn or taken from a read that has ended, see MakeTurn: only with
+        // memory at ease, nothing lent, no call short of memory in the context and nvCOMP started, or not needed. Otherwise
+        // the buffers are made with no turn, as without this. Returns whether the read, at ease, still has to make them: its
+        // strips are then read once its pinned buffer is made, and its GPU buffers are made after them, so that the turn is
+        // the next read's sooner and other reads' buffers are made while this one reads its strips)
+        auto takeTurn = [&](MakeTurn &making, Part &p, Slot &sl){
+            if(scratch || tight || exact || waited || turn.held || turn.wanting || !fc.known) return false;
+            const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), tempOf(p, sl)};
+            const size_t have[4] = {sl.compBytes, sl.decBytes, sl.workBytes, sl.tempBytes};
+            uint64_t grown = 0, all = 0;
+            for(int i = 0; i < 4; i++){
+                const uint64_t b = need[i] ? grownBytes(need[i], false) : 0;
+                all += b;
+                if(need[i] > have[i]) grown += b;
+            }
+            if(!grown || !atEase(c, fc, grown)) return false;
+            if(roomWantedNow(c) || c.callsWaiting.load() > 0 || setAsideIn(c)) return false;
+            if(nvStartExtra(c, p.nGpu[Zstd] > 0, p.nGpu[Deflate] > 0)) return false;
+            const bool taken = making.take(c, sl, (size_t)p.staging, need, pinnedSizeFor((size_t)p.staging), all);
+            // (after so long a wait the driver is asked again before the first buffer, see reserveDevice)
+            if(making.late) fc.known = false;
+            return !taken;
+        };
         // (the buffers of the read itself let go, into laterDev: of slot k's parts, for freeOrKeep or makeRoom to free)
         auto dropMine = [&](int k){
             for(int i = 0; i < 4; i++) if(mine[k].p[i]){
@@ -1796,8 +1819,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // smaller parts or after room was made, with nothing of it done or queued)
             // (the entry gate, raised by a turn, let down only once a reservation has made the part's buffers: a call that
             // starts meanwhile waits until then, cpp-zarr's 52f6ff5)
-            try{ partBuffers(parts[pi], sl, k); turn.madeRoom(); }
-            catch(const NoGpuMemory &e){ lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k, true); continue; }
+            // (the turn given back before again, which may wait for other calls)
+            MakeTurn making;
+            const bool stripsFirst = takeTurn(making, parts[pi], sl);
+            if(!stripsFirst){
+                try{ partBuffers(parts[pi], sl, k); turn.madeRoom(); }
+                catch(const NoGpuMemory &e){ making.leave(); lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k, true); continue; }
+            }
             // (after the reservation: again plans the parts from pi on anew)
             Part &p = parts[pi];
             bool decodes = false;
@@ -1808,6 +1836,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 memChanged |= growPinnedLater(a, sl.host, sl.hostBytes, p.staging, laterHost, 0, c.cannotTell.load());
                 sl.hostGrown = decodes;
             }
+            making.leave();
             uint8_t* host = sl.host;
 
             // The stored bytes read, and the units the GPU does not decode decoded, by the host's threads, a thread a
@@ -1874,6 +1903,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (the reads whose units are all read: their handles closed)
             for(size_t i = p.begin; i < p.end; i++) if(lastUnit[units[i].read] == i) hs.close(units[i].read);
             tFill += secondsSince(tf);
+            // (the GPU buffers of a part whose strips came first, see takeTurn. A part that finds no room for them after all is
+            // tried again as one short of memory: with no turn, and its strips read again, as its parts may be cut anew.
+            // From the read of the strips to their copy to the GPU sl keeps its pinned buffer: its buffers change places in
+            // takeTurn alone, before, and a slot in use gives none. For tests, CPPTIFF_GPU_TEST_FAIL=stripsroom:0: no room
+            // for them, once; stripsroom:1: nor for the part whole after that, so that it is cut)
+            if(stripsFirst){
+                try{
+                    if(testHook("stripsroom", 0)) throw NoGpuMemory(1, 0);
+                    if(testHook("stripsroom", 1)) throw NoGpuMemory((uint64_t)1 << 60, 0);
+                    partBuffers(p, sl, k);
+                    turn.madeRoom();
+                }
+                catch(const NoGpuMemory &e){ lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k, true); continue; }
+            }
 
             // The tables: the units (by element size), the predictor's list, nvCOMP's arrays (the part's GPU buffers are
             // there: see reservePart)

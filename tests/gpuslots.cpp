@@ -13,7 +13,9 @@
 // as it ends alone (CPPTIFF_GPU_KEEP_MB=64), and the buffer it keeps for a strip or tile that alone stages more than its
 // parts may (soloPinnedKeep). And beside CUDA graph captures: checkCallerStream's answers to a stream being captured or
 // the legacy default stream beside a capture, CaptureRelaxed's exchange of the thread's mode, and the text of a wait
-// that failed before the call had queued work of its own.
+// that failed before the call had queued work of its own. And the turn to make a read's buffers (MakeTurn): who gets it, that a
+// read that waits takes the buffers of one that has ended, of what size, that no wait is without an end, and that neither a
+// child made by fork() nor the process itself waits in exit() for a read that waits.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -31,6 +33,8 @@
 #include <vector>
 #include "gpu/gpucommon.h"
 #if !defined(_WIN32)
+#include <csignal>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -80,7 +84,61 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 static CUresult query(CUstream s){ return (CUresult)((uintptr_t)s - 0x1000); }
 static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000 + r); }
 
-int main(){
+#if !defined(_WIN32)
+// (T9, T10: a context as a GPU call sets one up, in the contexts' list, with a driver that only that needs)
+static Ctx* listed(){
+    static Api d{};
+    d.cuCtxGetDevice = [](CUdevice* v) -> CUresult { *v = 0; return 0; };
+    d.cuDeviceGetAttribute = [](int* v, int, CUdevice) -> CUresult { *v = 8; return 0; };
+    d.cuMemAlloc = [](CUdeviceptr* p, size_t) -> CUresult { *p = 0x7000; return 0; };
+    d.cuPointerGetAttribute = [](void* v, int, CUdeviceptr) -> CUresult { *(unsigned long long*)v = 5; return 0; };
+    d.cuModuleLoadDataEx = [](CUmodule* m, const void*, unsigned int, int*, void**) -> CUresult { *m = (CUmodule)(uintptr_t)0x7100; return 0; };
+    d.cuModuleGetFunction = [](CUfunction* f, CUmodule, const char*) -> CUresult { *f = (CUfunction)(uintptr_t)0x7200; return 0; };
+    try{ return &context(&d, (CUcontext)(uintptr_t)0x9900); }
+    catch(const std::exception &e){ std::printf("(no context: %s)\n", e.what()); return nullptr; }
+}
+// (T10's process: eight threads that take and give back slots and the turn in a listed context, as reads do, for as long as the
+// process runs, which ends through exit(7) after ms)
+static int exitBesideReads(const int ms){
+    Ctx* const c = listed();
+    if(!c) return 8;
+    static std::atomic<int> turns{0};
+    for(int i = 0; i < 8; i++) std::thread([c]{
+        static const size_t need[4] = {4000, 8000, 100, 0};
+        for(;;){
+            Slot &mine = takeSlot(*c);
+            {
+                MakeTurn t;
+                t.take(*c, mine, 4000, need, 5000, 15000);
+                std::this_thread::sleep_for(std::chrono::microseconds(300));
+            }
+            turns++;
+            giveSlot(*c, mine);
+        }
+    }).detach();
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    std::exit(turns ? 7 : 8);
+}
+// (how a child ended, -1 where it had not after limit seconds and was killed; s: the seconds it took)
+static int endOf(const pid_t pid, const double limit, double &s){
+    const auto t0 = std::chrono::steady_clock::now();
+    for(int st = 0;; std::this_thread::sleep_for(std::chrono::milliseconds(2))){
+        s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const pid_t w = waitpid(pid, &st, WNOHANG);
+        if(w == pid) return st;
+        if(w < 0 || s > limit){
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            return -1;
+        }
+    }
+}
+#endif
+
+int main(int argc, char** argv){
+#if !defined(_WIN32)
+    if(argc > 2 && std::string(argv[1]) == "exit-beside-reads") return exitBesideReads(std::atoi(argv[2]));
+#endif
     // (the cap the frees at a call's end trim pinned buffers by, read once, before any thread: half of it 32 MiB)
 #ifdef _WIN32
     _putenv_s("CPPTIFF_GPU_KEEP_MB", "64");   // (Windows has no setenv)
@@ -4282,6 +4340,257 @@ int main(){
             }
         }
         else check(false, "Q1 the contexts set up (" + std::to_string(P != nullptr) + std::to_string(N != nullptr) + " devices " + std::to_string(P ? P->device : -9) + " " + std::to_string(N ? N->device : -9) + ")");
+    }
+    // The turn to make a read's buffers (MakeTurn): T1 to T12
+    {
+        const size_t need[4] = {4000, 8000, 100, 0};
+        const uint64_t pinned = 5000, device = 15000;
+        // (a slot with buffers of n times what the part needs, by made-up addresses at + 1 to at + 5)
+        auto slotOf = [](Ctx &c, const uint64_t at, const size_t n, const bool busy) -> Slot& {
+            c.slots.emplace_back(new Slot());
+            Slot &s = *c.slots.back();
+            s.busy = busy;
+            s.stream = (CUstream)(uintptr_t)(at*16);
+            if(!n) return s;
+            s.host = (uint8_t*)(uintptr_t)(at + 1); s.hostBytes = 4000*n;
+            s.comp = at + 2; s.compBytes = 4000*n;
+            s.dec = at + 3; s.decBytes = 8000*n;
+            s.work = at + 4; s.workBytes = 100*n;
+            s.temp = at + 5; s.tempBytes = 16;
+            return s;
+        };
+        // (whether slot s has exactly the buffers slotOf made at at)
+        auto has = [](const Slot &s, const uint64_t at, const size_t n){
+            return s.host == (uint8_t*)(uintptr_t)(at + 1) && s.hostBytes == 4000*n && s.comp == at + 2 && s.compBytes == 4000*n &&
+                   s.dec == at + 3 && s.decBytes == 8000*n && s.work == at + 4 && s.workBytes == 100*n && s.temp == at + 5 && s.tempBytes == 16;
+        };
+        const auto now = []{ return std::chrono::steady_clock::now(); };
+        const auto since = [&](std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(now() - t0).count(); };
+        const auto waiting = [&](Ctx &c, const int n){
+            for(int i = 0; i < 2000; i++){
+                { std::lock_guard<std::mutex> g(c.m); if(c.makeWaits == n) return true; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        {
+            Ctx c;
+            Slot &mine = slotOf(c, 0x1000, 0, true);
+            bool held = false, back = false;
+            try{
+                MakeTurn t;
+                const bool got = t.take(c, mine, 4000, need, pinned, device);
+                held = !got && t.ctx == &c && c.making == pinned + device && !t.late;
+                throw 1;
+            }
+            catch(int){ back = c.making == 0 && c.makeWaits == 0; }
+            check(held && back, "T1 a turn nobody has is taken at once, and given back by a read that throws");
+        }
+        {
+            Ctx c;
+            Slot &mine = slotOf(c, 0x1000, 0, true), &other = slotOf(c, 0x2000, 1, true);
+            MakeTurn first;
+            Slot &ahead = slotOf(c, 0x3000, 0, true);
+            first.take(c, ahead, 4000, need, pinned, device);
+            bool got = false, turnless = false;
+            std::thread th([&]{ MakeTurn t; got = t.take(c, mine, 4000, need, pinned, device); turnless = !t.ctx; });
+            const bool waited = waiting(c, 1);
+            const auto t0 = now();
+            giveSlot(c, other);
+            th.join();
+            const double s = since(t0);
+            check(waited && s < makeTurnSeconds/2 && got && turnless && c.making && has(mine, 0x2000, 1) && !other.host && !other.dec && !other.hostBytes &&
+                  mine.stream == (CUstream)(uintptr_t)0x10000 && other.stream == (CUstream)(uintptr_t)0x20000,
+                  "T2 a read that waits has the buffers of a read that ends, the streams staying, while the turn is another's still");
+        }
+        {
+            Ctx c;
+            std::unique_ptr<MakeTurn> first(new MakeTurn());
+            first->take(c, slotOf(c, 0x1000, 0, true), 4000, need, pinned, device);
+            std::vector<Slot*> own;
+            for(int i = 0; i < 8; i++) own.push_back(&slotOf(c, 0x2000 + 0x1000*i, 0, true));
+            std::atomic<int> had{0}, inside{0}, most{0};
+            std::vector<std::thread> th;
+            for(int i = 0; i < 8; i++) th.emplace_back([&, i]{
+                try{
+                    MakeTurn t;
+                    if(!t.take(c, *own[i], 4000, need, pinned, device) && t.ctx) had++;
+                    most = std::max(most.load(), ++inside);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    inside--;
+                    if(i % 2) throw 1;
+                }
+                catch(int){}
+            });
+            const bool waited = waiting(c, 8);
+            const auto t0 = now();
+            first.reset();
+            for(auto &t : th) t.join();
+            const double s = since(t0);
+            check(waited && had == 8 && most == 1 && s < 1 && !c.making && !c.makeWaits,
+                  "T3 eight reads that wait have the turn one after another, half of them throwing (" + std::to_string(had.load()) + " had it, " +
+                  std::to_string(most.load()) + " at a time)");
+        }
+        {
+            Ctx c;
+            Slot &mine = slotOf(c, 0x1000, 0, true);
+            slotOf(c, 0x2000, 3, false);
+            MakeTurn t;
+            const bool big = t.take(c, mine, 4000, need, pinned, device);
+            Slot &small = slotOf(c, 0x3000, 1, false);
+            small.decBytes = 7999;
+            const bool little = t.take(c, mine, 4000, need, pinned, device);
+            slotOf(c, 0x4000, 2, false);
+            slotOf(c, 0x5000, 1, false);
+            const bool fits = t.take(c, mine, 4000, need, pinned, device);
+            check(!big && !little && fits && !t.ctx && !c.making && has(mine, 0x5000, 1),
+                  "T4 an idle set more than twice as big, or a byte too small, is left alone, and the smallest that will do is taken");
+        }
+        {
+            Ctx c;
+            MakeTurn large;
+            large.take(c, slotOf(c, 0x1000, 0, true), 100000, need, 125000, 400000);
+            MakeTurn t;
+            const auto t0 = now();
+            const bool got = t.take(c, slotOf(c, 0x2000, 0, true), 4000, need, pinned, device);
+            const double s = since(t0);
+            t.leave();
+            check(!got && !t.ctx && !t.late && s < 0.5 && c.making == 525000,
+                  "T5 a read behind one that makes more than twice as much goes on at once, the turn staying the other's");
+        }
+        {
+            Ctx c;
+            MakeTurn stuck;
+            stuck.take(c, slotOf(c, 0x1000, 0, true), 4000, need, pinned, device);
+            MakeTurn t;
+            const auto t0 = now();
+            const bool got = t.take(c, slotOf(c, 0x2000, 0, true), 4000, need, pinned, device);
+            const double s = since(t0);
+            check(!got && !t.ctx && t.late && s >= makeTurnSeconds*0.99 && s < makeTurnSeconds + 2 && c.making && !c.makeWaits,
+                  "T6 a read behind one that never gives the turn back goes on without it after " + std::to_string(s) + " s, and knows it");
+        }
+        {
+            bool none = true;
+            for(int i = 0; i < 5; i++){
+                Ctx c;
+                Slot &mine = slotOf(c, 0x1000, 0, true), &o = slotOf(c, 0x2000, 1, false);
+                if(i == 0) o.busy = true;
+                if(i == 1) o.lost = true;
+                if(i == 2) o.dead = true;
+                if(i == 3) c.stale = true;
+                if(i == 4) c.cannotTell.store(true);
+                MakeTurn t;
+                none = none && !t.take(c, mine, 4000, need, pinned, device) && t.ctx && has(o, 0x2000, 1) && !mine.host;
+            }
+            check(none, "T7 no buffers from a slot in use, set aside or dead, nor in a context found reset or marked");
+        }
+        {
+            Ctx c;
+            FreeCount fc{true, 64000, true};
+            const bool alone = atEase(c, fc, 8000) && !atEase(c, fc, 8001);
+            c.callsInFlight = 8;
+            const bool eight = atEase(c, fc, 1000) && !atEase(c, fc, 1001);
+            fc.known = false;
+            check(alone && eight && !atEase(c, fc, 1), "T8 at ease: 8 times the bytes free for each call under way, by a figure asked in the call");
+        }
+        {
+            // (a read that waits looks again by itself 0.1 s after it last did, so one that nobody wakes goes on late, not never)
+            std::vector<double> bySlot, byTurn;
+            for(int i = 0; i < 22; i++){
+                Ctx c;
+                Slot &mine = slotOf(c, 0x1000, 0, true), &other = slotOf(c, 0x2000, 1, true);
+                MakeTurn first;
+                first.take(c, slotOf(c, 0x3000, 0, true), 4000, need, pinned, device);
+                std::chrono::steady_clock::time_point woken;
+                std::thread th([&]{ MakeTurn t; t.take(c, mine, 4000, need, pinned, device); woken = now(); });
+                const bool waited = waiting(c, 1);
+                const auto t0 = now();
+                if(i % 2) first.leave();
+                else giveSlot(c, other);
+                th.join();
+                (i % 2 ? byTurn : bySlot).push_back(waited ? std::chrono::duration<double>(woken - t0).count() : 9);
+            }
+            std::sort(bySlot.begin(), bySlot.end());
+            std::sort(byTurn.begin(), byTurn.end());
+            check(bySlot[5] < 0.03 && byTurn[5] < 0.03, "T11 a read that waits is woken as a slot is given back (after " + std::to_string(1000*bySlot[5]) +
+                  " ms, the median of 11) and as the turn is (" + std::to_string(1000*byTurn[5]) + " ms)");
+        }
+        {
+            // (every size of an idle set by itself: a set that holds the part to the byte is taken; one a byte short in one of its
+            // buffers is not, as the part would be written past that buffer's end; nor one whose pinned memory, or whose GPU
+            // buffers together, are a byte more than twice what the read would make)
+            const size_t all[4] = {4000, 8000, 100, 50};
+            const char* const names[8] = {"fits", "pinned", "copy", "output", "statuses", "temporary", "pinned twice", "GPU twice"};
+            std::string bad;
+            for(int i = 0; i < 8; i++){
+                Ctx c;
+                Slot &mine = slotOf(c, 0x1000, 0, true), &idle = slotOf(c, 0x2000, 1, false);
+                idle.tempBytes = 50;
+                size_t* const sizes[5] = {&idle.hostBytes, &idle.compBytes, &idle.decBytes, &idle.workBytes, &idle.tempBytes};
+                if(i >= 1 && i <= 5) (*sizes[i - 1])--;
+                if(i == 6) idle.hostBytes = 2*pinned + 1;
+                if(i == 7) idle.tempBytes = 2*device + 1 - 4000 - 8000 - 100;
+                MakeTurn t;
+                const bool got = t.take(c, mine, 4000, all, pinned, device);
+                const bool moved = mine.host && mine.comp && mine.dec && mine.work && mine.temp, kept = !mine.host && !mine.comp && !mine.dec && !mine.work && !mine.temp;
+                if(i ? got || !kept || t.ctx != &c : !got || !moved || t.ctx) bad += std::string(bad.empty() ? "" : ", ") + names[i];
+            }
+            check(bad.empty(), "T12 an idle set that holds the part to the byte is taken, one a byte short in any one of its five buffers, or a byte over twice the "
+                  "pinned or the GPU bytes, is left alone" + (bad.empty() ? std::string() : " (wrong: " + bad + ")"));
+        }
+#if !defined(_WIN32)
+        {
+            // (what each child inherits counts a read that waits, which the child does not have)
+            Ctx* const c = listed();
+            MakeTurn holds;
+            std::atomic<bool> ended{false};
+            std::thread th;
+            if(c){
+                holds.take(*c, takeSlot(*c), 4000, need, pinned, device);
+                Slot &mine = takeSlot(*c);
+                th = std::thread([c, &mine, &need, &ended]{ while(!ended){ MakeTurn t; t.take(*c, mine, 4000, need, 5000, 15000); } });
+            }
+            int good = 0;
+            double longest = 0;
+            for(int i = 0; i < 6 && c; i++){
+                std::fflush(stdout);
+                if(!waiting(*c, 1)) break;
+                const pid_t pid = fork();
+                if(!pid) std::exit(7);
+                double s = 0;
+                const int st = pid > 0 ? endOf(pid, 5, s) : -1;
+                good += st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7;
+                longest = std::max(longest, s);
+            }
+            ended = true;
+            holds.leave();
+            if(th.joinable()) th.join();
+            check(good == 6, "T9 a child made by fork() while a read waits for its turn ends through exit() (" + std::to_string(good) + " of 6, " +
+                  std::to_string(longest) + " s at most)");
+        }
+        {
+            int good = 0;
+            double longest = 0;
+            std::string how;
+            for(int i = 0; i < 40; i++){
+                std::fflush(stdout);
+                const std::string ms = std::to_string(3 + i % 20);
+                const pid_t pid = fork();
+                if(!pid){
+                    execl(argv[0], argv[0], "exit-beside-reads", ms.c_str(), (char*)nullptr);
+                    _exit(9);
+                }
+                double s = 0;
+                const int st = pid > 0 ? endOf(pid, 5, s) : -1;
+                const bool ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7 && s < makeTurnSeconds/2;
+                good += ok;
+                if(!ok) how += " " + std::to_string(st);
+                longest = std::max(longest, s);
+            }
+            check(good == 40, "T10 a process ends through exit() beside eight threads' reads, unharmed and with no wait for them (" + std::to_string(good) + " of 40, " +
+                  std::to_string(longest) + " s at most" + (how.empty() ? std::string() : "; status" + how) + ")");
+        }
+#endif
     }
     std::printf("%d of %d slot checks passed\n", total - failures, total);
     return failures ? 1 : 0;

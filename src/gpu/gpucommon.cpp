@@ -35,8 +35,12 @@ namespace {
 // (the contexts' list, taken by every GPU read and write in context(), by the frees at a call's end (and let go there
 // when the context's lock is not free) and by releaseBuffers; a context's own lock (Ctx::m) is taken under it, never it
 // under one)
+// (never destroyed, its contexts and their Ctx::makeCv with it. As the process ends through exit(), reads in other threads
+// may still run: destroying a condition variable waits for those that wait on it, and they went on into slots already
+// freed, a crash in most such exits; with only the condition variable kept, still in some. And in a child made by fork()
+// while a read waited for its turn to make buffers (MakeTurn), exit() never returned: the child has no such read)
 std::mutex ctxMutex;
-std::vector<std::unique_ptr<Ctx>> ctxs;
+std::vector<std::unique_ptr<Ctx>> &ctxs = *new std::vector<std::unique_ptr<Ctx>>;
 // (the GPU reads and writes under way in the process: see CallInFlight; releaseBuffers' test. Each context counts its
 // own, and those of them that wait for room: Ctx::callsInFlight, Ctx::callsWaiting)
 std::atomic<int> callsInFlight{0};
@@ -357,6 +361,65 @@ Slot& takeSlot(Ctx &c){
 void giveSlot(Ctx &c, Slot &s){
     std::lock_guard<std::mutex> g(c.m);
     s.busy = false;
+    if(c.makeWaits) c.makeCv.notify_all();
+}
+
+bool MakeTurn::take(Ctx &c, Slot &sl, const size_t staging, const size_t need[4], const uint64_t pinned, const uint64_t device){
+    leave();
+    // (the smallest idle set that will do. The buffers alone change places: each slot keeps its stream, its event and its
+    // check's results. An idle slot's GPU work has ended, see giveSlot's callers, so another stream may use them at once)
+    auto takeIdle = [&]{
+        if(c.stale || c.cannotTell.load()) return false;
+        Slot* best = nullptr;
+        for(auto &q : c.slots){
+            Slot &o = *q;
+            if(o.busy || o.lost || o.dead) continue;
+            if(o.hostBytes < staging || o.compBytes < need[0] || o.decBytes < need[1] || o.workBytes < need[2] || o.tempBytes < need[3]) continue;
+            if(o.hostBytes > 2*pinned || (uint64_t)o.compBytes + o.decBytes + o.workBytes + o.tempBytes > 2*device) continue;
+            if(!best || o.hostBytes < best->hostBytes) best = &o;
+        }
+        if(!best) return false;
+        std::swap(best->host, sl.host);
+        std::swap(best->hostBytes, sl.hostBytes);
+        std::swap(best->hostGrown, sl.hostGrown);
+        std::swap(best->comp, sl.comp);
+        std::swap(best->compBytes, sl.compBytes);
+        std::swap(best->dec, sl.dec);
+        std::swap(best->decBytes, sl.decBytes);
+        std::swap(best->work, sl.work);
+        std::swap(best->workBytes, sl.workBytes);
+        std::swap(best->temp, sl.temp);
+        std::swap(best->tempBytes, sl.tempBytes);
+        return true;
+    };
+    const uint64_t mine = std::max<uint64_t>(pinned + device, 1);
+    bool got = false;
+    late = false;
+    const auto from = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> g(c.m);
+    c.makeWaits++;
+    while(!(got = takeIdle()) && c.making && c.making <= 2*mine){
+        const double left = makeTurnSeconds - std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        late = left <= 0;
+        if(late) break;
+        // (by the system's clock, 0.1 s at a time: a wait by the steady one can bring in a function of glibc newer than the
+        // ones the wheels promise, as a timed mutex's can, see RoomLock)
+        c.makeCv.wait_until(g, std::chrono::system_clock::now() + std::chrono::microseconds((int64_t)(1e6*std::min(left, 0.1)) + 1));
+    }
+    c.makeWaits--;
+    if(!got && !c.making){
+        c.making = mine;
+        ctx = &c;
+    }
+    return got;
+}
+
+void MakeTurn::leave(){
+    if(!ctx) return;
+    std::lock_guard<std::mutex> g(ctx->m);
+    ctx->making = 0;
+    if(ctx->makeWaits) ctx->makeCv.notify_all();
+    ctx = nullptr;
 }
 
 WriteSlot& takeWriteSlot(Ctx &c, const int pick, WriteSlot* const first, const uint64_t stage0, const uint64_t stage1, const bool seats){
@@ -1077,6 +1140,10 @@ bool growDeviceLater(const Api* a, CUdeviceptr &p, size_t &have, const size_t ne
     return true;
 }
 
+bool atEase(const Ctx &c, const FreeCount &fc, const uint64_t bytes){
+    return fc.known && bytes <= fc.bytes/8/(uint64_t)std::max(1, c.callsInFlight.load());
+}
+
 bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const size_t n, const bool tight, bool &exact, FreeCount &fc,
                    std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool &freedIdle, const uint64_t extra, const uint64_t spare){
     bool grows = false;
@@ -1124,10 +1191,10 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
         more += sizeOf(w[i]);
     }
     // (extra: what must stay free beyond the buffers, nvCOMP's start at a context's first use of it; the driver is
-    // asked then whatever the call's own count says, unless that holds all of it 8 times over and the call looks once more
-    // right before the start, see FreeCount: a process's first reads asked here one after another, under this lock)
+    // asked then whatever the call's own count says, unless memory is at ease and the call looks once more right before the
+    // start, see FreeCount: a process's first reads asked here one after another, under this lock)
     // (spare: what must stay free beside them for the other calls, see lentWriteSpare; asked as with extra)
-    if(!fc.known || more > fc.bytes || spare || (extra && !(fc.looksAgain && more + extra <= fc.bytes/8))){
+    if(!fc.known || more > fc.bytes || spare || (extra && !(fc.looksAgain && atEase(c, fc, more + extra)))){
         const uint64_t f = askFreeMemory(a, c);
         fc.known = f != 0;
         fc.bytes = f;

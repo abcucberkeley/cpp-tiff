@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -155,6 +156,11 @@ struct Ctx {
     bool alignsSet = false;
     // (its slots, taken, given back and set aside under it; held by the frees at a call's end, see freeOrKeep)
     std::mutex m;
+    // (the turn to make a read's buffers, under m, see MakeTurn: the bytes the read that has it makes (0: nobody has it), the
+    // reads that wait for it, and what wakes them: the turn, or a slot, given back)
+    uint64_t making = 0;
+    int makeWaits = 0;
+    std::condition_variable makeCv;
     // (its slots set aside, changed under m: what holds this context's calls and frees back while that work may still
     // run, and no other context's (see context, freesNow, releaseBuffers). A context with none is not asked, nor its
     // lock taken, by the check every call in it makes first, which another call's frees under m would otherwise hold up)
@@ -559,6 +565,33 @@ extern const char* const lostWorkText;
 // changed, but for the place and the pairing noted here for every write.
 Slot& takeSlot(Ctx &c);
 void giveSlot(Ctx &c, Slot &s);
+
+// The turn to make a part's buffers, for reads at ease that start at once. The driver makes one buffer at a time whoever asks,
+// so they wait for each other there anyway; here a read that waits takes the buffers of a read that has ended meanwhile,
+// where they hold its part, instead of making its own: of 8 cold reads at once the last ones need none. (With 1.9.1, 8 such
+// reads made 5 to 7 sets of buffers in most bursts, by how they happened to run, with nothing there to make them; without this
+// turn they make 8 in nearly every burst, and the last one ended up to 1.17 times as late.)
+// The turn is held while a read makes its pinned buffer, and its GPU buffers where it makes them first, and at no other time:
+// not while it reads its file (a read at ease does so next, and then makes its GPU buffers with no turn), nor while it waits
+// for the GPU, for memory or for another call; and it is given back however the read ends. The wait is for the turn, never for a
+// read to end. It ends after makeTurnSeconds, or at once behind a read that makes more than twice as much, and the read then
+// makes its buffers without the turn. A read that waits holds its two slots, of which there are as many as are asked for, and
+// no lock. One turn a context, so none between GPUs; writes take none.
+constexpr double makeTurnSeconds = 2;
+struct MakeTurn {
+    Ctx* ctx = nullptr;     // (whose turn it holds)
+    bool late = false;      // (the last wait ended by its limit: what was free before it says nothing now)
+    MakeTurn() = default;
+    ~MakeTurn(){ leave(); }
+    MakeTurn(const MakeTurn&) = delete;
+    MakeTurn& operator=(const MakeTurn&) = delete;
+    // Waits for the turn, or for an idle slot whose buffers hold the part and are no more than twice what the caller would
+    // make: true when sl, the caller's slot, has those in place of its own, and the turn is not taken. staging: the pinned
+    // bytes the part needs; need: the bytes of the staging's copy, the output, the statuses and nvCOMP's temporary memory;
+    // pinned, device: what the caller would make for them
+    bool take(Ctx &c, Slot &sl, size_t staging, const size_t need[4], uint64_t pinned, uint64_t device);
+    void leave();
+};
 // stage0, stage1 (a write lent memory, pick 1 or -1; the same to both its takes): what the write would stage of its
 // parts as they are, the largest of its even parts, in its first slot's pinned memory, and of its odd parts, in its
 // second's. Given by a write with no block, which the host compresses unless it finds room for GPU buffers of its
@@ -759,6 +792,10 @@ size_t grownBytes(size_t need, bool exact);
 // driver, less what it has allocated since (known false: not asked in this call, or changed by frees since)
 // looksAgain: the call looks at the room for nvCOMP's start once more, right before the start (startRoom, reads)
 struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; };
+// Whether that count holds bytes 8 times over for each call under way in c: memory at ease, where a call relies on its count
+// and asks the driver nothing more (reserveDevice), and a read makes its buffers in turn (MakeTurn). (The calls counted: of 16
+// first reads at once, each found 8 times its own buffers and nvCOMP's start free, which all of them together did not have)
+bool atEase(const Ctx &c, const FreeCount &fc, uint64_t bytes);
 
 // A GPU buffer a part needs: p of *have bytes, need of them asked (0: not needed), made of make bytes when it must
 // grow and memory is at ease (a call short of memory makes it of need bytes, 16 at least)
