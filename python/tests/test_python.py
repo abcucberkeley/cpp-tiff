@@ -2550,8 +2550,10 @@ def test_gpu_nvcomp_start(tmp, have_torch):
     decoded on the CPU, the note once; a second read within the second asks the driver nothing more and gives nothing back
     (num_ooms unchanged); after the tensors are freed and 1.1 s: right, nvCOMP's (P9). Two GPUs (else skipped): a read on
     GPU 1 short of the start's room while a read's work on GPU 0 is set aside behind a spinning kernel: the CPU route at
-    once, nothing given back, num_ooms of GPU 1 unchanged (P9c). A kind found small on LZW reads at ease, then the
-    cache filled: the first zstd read of that kind, a small call (the library's slots), is given back too, and nvCOMP's (Y2).
+    once, nothing given back, num_ooms of GPU 1 unchanged (P9c); with CPPTIFF_GPU_STRICT=1 the error, or, where it lends,
+    GPU 1's cache given back all the same and nvCOMP's: in every case it ends while the kernel on GPU 0 still spins. A kind
+    found small on LZW reads at ease, then the cache filled: the first zstd read of that kind, a small call (the library's
+    slots), is given back too, and nvCOMP's (Y2).
     Two GPUs (else skipped): a kind found small on GPU 0, where PyTorch then caches nothing, and PyTorch's cache on GPU 1
     filled: the first zstd read of that kind on GPU 1 is given back there, and nvCOMP's. PyTorch's cache filled, a read of too
     few strips for its 3 threads to be worth it: on the CPU in one call, the cache untouched; then on 2: given back.
@@ -2698,7 +2700,13 @@ def bind_f(*a, **k):
     bound_f.append(time.monotonic())
     return _bind_f(*a, **k)
 wr.pybind11_read_tiff_gpu = bind_f
+def spins():
+    with cupy.cuda.Device(0):
+        return not s0.done
+res['spins'] = [spins()] if mode == 'twogpu' else []
 res['first'] = read('first')
+if mode == 'twogpu':
+    res['spins'].append(spins())
 wr.pybind11_read_tiff_gpu = _bind_f
 res['first calls'] = len(bound_f)
 res['reserved'].append(torch.cuda.memory_reserved(dev))
@@ -2902,12 +2910,26 @@ os._exit(0)
             check(r['third'][0] == 'right' and nv(last('third')),
                   f"{label}: with the tensors freed and 1.1 s later: {r['third'][0][:200]}, {'nvCOMP' if nv(last('third')) else 'NOT nvCOMP'}'s")
         else:
-            # (with CPPTIFF_GPU_STRICT=1 the read fails instead, naming nvCOMP's start or, short of its buffers too, its sizes)
-            ended = (('its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP' in first[0] or
-                      'Not enough GPU memory for this read' in first[0]) if strict else first[0] == 'right' and host in last('first'))
-            check('may still' in r.get('set aside', '') and ended and first[1] == 0 and r['gave back'] == [],
-                  f"{label}, GPU 1 while GPU 0 has set-aside work ({r.get('set aside', '')[:60]}): {first[0][:160]}, num_ooms of GPU 1 "
-                  f"+{first[1]}, given back {r['gave back']}, {'on the host' if host in last('first') else 'NOT on the host'}")
+            # (in every case the read ends while GPU 0's kernel spins: it waits neither for that work nor for its end)
+            aside = f"{label}, GPU 1 while GPU 0 has set-aside work ({r.get('set aside', '')[:60]})"
+            check('may still' in r.get('set aside', '') and r['spins'] == [True, True],
+                  f"{aside}: GPU 0's kernel {'spins' if r['spins'][0] else 'HAS ENDED'} before the first read and "
+                  f"{'spins' if r['spins'][1] else 'HAS ENDED'} after it")
+            if strict and not lend0:
+                # (CPPTIFF_GPU_STRICT=1 where the call lends: it would fail for want of the start, so it has GPU 1's cache given
+                # back, whatever GPU 0 does, once, and runs once more, decoded by nvCOMP; the next read borrows, refused nothing)
+                check(first[0] == 'right' and nv(last('first')) and host not in last('first') and first[1] == 1 and r['gave back'] == [] and
+                      r['reserved'][1] < r['reserved'][0] and second[0] == 'right' and nv(last('second')) and second[1] == 0,
+                      f"{aside}, strict: {first[0][:160]}, {'nvCOMP' if nv(last('first')) else 'NOT nvCOMP'}'s, num_ooms of GPU 1 +{first[1]}, reserved "
+                      f"{r['reserved'][0] >> 20} MiB before and {r['reserved'][1] >> 20} after; the next {second[0][:120]}, "
+                      f"{'nvCOMP' if nv(last('second')) else 'NOT nvCOMP'}'s, num_ooms +{second[1]}")
+            else:
+                # (with CPPTIFF_GPU_STRICT=1 the read fails instead, naming nvCOMP's start or, short of its buffers too, its sizes)
+                ended = (('its zstd or deflate strips would be decoded on the host, since GPU memory is too short for nvCOMP' in first[0] or
+                          'Not enough GPU memory for this read' in first[0]) if strict else first[0] == 'right' and host in last('first'))
+                check(ended and first[1] == 0 and r['gave back'] == [],
+                      f"{aside}: {first[0][:160]}, num_ooms of GPU 1 +{first[1]}, given back {r['gave back']}, "
+                      f"{'on the host' if host in last('first') else 'NOT on the host'}")
     print(f"{label}  done")
 
 

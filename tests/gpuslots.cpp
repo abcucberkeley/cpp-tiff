@@ -4538,7 +4538,7 @@ int main(int argc, char** argv){
         }
         {
             // (every size of an idle set by itself: a set that holds the part to the byte is taken; one a byte short in one of its
-            // buffers is not, as the part would be written past that buffer's end; nor one whose pinned memory, or whose GPU
+            // buffers is not, as the read would then have to grow it, which it waited to be spared; nor one whose pinned memory, or whose GPU
             // buffers together, are a byte more than twice what the read would make)
             const size_t all[4] = {4000, 8000, 100, 50};
             const char* const names[8] = {"fits", "pinned", "copy", "output", "statuses", "temporary", "pinned twice", "GPU twice"};
@@ -4547,13 +4547,15 @@ int main(int argc, char** argv){
                 Ctx c;
                 Slot &mine = slotOf(c, 0x1000, 0, true), &idle = slotOf(c, 0x2000, 1, false);
                 idle.tempBytes = 50;
+                idle.hostGrown = true;
                 size_t* const sizes[5] = {&idle.hostBytes, &idle.compBytes, &idle.decBytes, &idle.workBytes, &idle.tempBytes};
                 if(i >= 1 && i <= 5) (*sizes[i - 1])--;
                 if(i == 6) idle.hostBytes = 2*pinned + 1;
                 if(i == 7) idle.tempBytes = 2*device + 1 - 4000 - 8000 - 100;
                 MakeTurn t;
                 const bool got = t.take(c, mine, 4000, all, pinned, device);
-                const bool moved = mine.host && mine.comp && mine.dec && mine.work && mine.temp, kept = !mine.host && !mine.comp && !mine.dec && !mine.work && !mine.temp;
+                // (and with the pinned buffer goes whether a read that decodes on the host grew it, which freeOrKeep goes by)
+                const bool moved = mine.host && mine.comp && mine.dec && mine.work && mine.temp && mine.hostGrown && !idle.hostGrown, kept = !mine.host && !mine.comp && !mine.dec && !mine.work && !mine.temp;
                 if(i ? got || !kept || t.ctx != &c : !got || !moved || t.ctx) bad += std::string(bad.empty() ? "" : ", ") + names[i];
             }
             check(bad.empty(), "T12 an idle set that holds the part to the byte is taken, one a byte short in any one of its five buffers, or a byte over twice the "

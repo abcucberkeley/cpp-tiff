@@ -2255,13 +2255,25 @@ int main(int argc, char** argv){
     // on the GPU with less than 8 MiB of the device left beside its buffers, as the same write with no scratch would
     // (with the spare a write lent memory leaves under it, its first run failed there, where the wrapper's run once more
     // of a call with no block then failed too). Its packed strips' buffers need no spare
-    // either: no write that made fewer of them than at ease leaves more than 12 MiB of the device, where each takes up
-    // to 8 (with the spare asked beside them up to 17 stayed free, the strips copied back one by one)
+    // either: no write that made fewer of them than at ease leaves more than 8.6 MiB of the device besides what the driver
+    // keeps, where each takes up to 8 (with the spare asked beside them up to 17 stayed free in all, the strips copied back
+    // one by one). The driver keeps some of what it says is free, 1.6 MiB in one process and 3.6 in the next, and refuses a
+    // buffer that needs it, so what it keeps here is measured first (7.0 MiB at most were left besides it, in either)
     if(zstdOnGpu){
         NoStrict ns;
         setenv("CPPTIFF_GPU_WRITE_PART_MB", "16", 1);
         gpuReleaseTiffBuffers();
-        std::vector<CUdeviceptr> fill = fillTo(64*MiB);
+        std::vector<CUdeviceptr> fill = fillTo(20*MiB);
+        double kept15 = (double)freeNow()/MiB;
+        for(uint64_t n = (uint64_t)(kept15/2)*2; n; n -= 2){
+            CUdeviceptr p = 0;
+            if(A->cuMemAlloc(&p, n*MiB)) continue;
+            A->cuMemFree(p);
+            kept15 -= (double)n;
+            break;
+        }
+        unfill(fill);
+        fill = fillTo(64*MiB);
         GpuTiffScratch s = scratchOf(0, 0, false);
         const uint8_t r0 = write(wks[0], &s);
         const bool host0 = has(line.text, "zstd on the host");
@@ -2289,7 +2301,7 @@ int main(int argc, char** argv){
                 const bool ok = (gpu && back && !host) || strictFail;
                 gpus += gpu; fails += strictFail; tight += left;
                 madeMost = std::max(madeMost, made);
-                wide += gpu && made < madeMost - 1 && (double)fA/MiB - made > 12;
+                wide += gpu && made < madeMost - 1 && (double)fA/MiB - made - std::min(kept15, 6.0) > 8.6;
                 const std::string one = mib(fA) + " free: " + (r ? "failed: " + err.substr(0, 100) : std::string(gpu ? "GPU" : host ? "host" : "?") +
                                         ", buffers " + std::to_string((long long)made) + " MiB" + (back ? "" : ", THE FILE WRONG"));
                 if(!ok){ bad++; if(first.empty()) first = one; }
@@ -2301,7 +2313,7 @@ int main(int argc, char** argv){
         check(!r0 && host0 && n15 == 18 && !bad && gpus >= 1 && tight >= 1 && !wide,
               "L15 with CPPTIFF_GPU_STRICT=1 a zstd write with no block that needs " + std::to_string((long long)need) + " MiB, at " + std::to_string(n15) +
               " levels of free memory: " + std::to_string(gpus) + " on the GPU (" + std::to_string(tight) + " of them with less than 8 MiB left beside its "
-              "buffers, " + std::to_string(wide) + " with more than 12 left and strips not packed for want of it), " + std::to_string(fails) + " failed with the STRICT error, " + std::to_string(bad) + " otherwise" +
+              "buffers, " + std::to_string(wide) + " with more than 8.6 left besides the " + std::to_string(kept15).substr(0, 4) + " the driver keeps and strips not packed for want of it), " + std::to_string(fails) + " failed with the STRICT error, " + std::to_string(bad) + " otherwise" +
               (first.empty() ? "" : " (the first: " + first + ")") + "; " + said + (r0 ? ": " + err : ""));
     }
     else note("L15 skipped: zstd strips are not compressed on the GPU here");
@@ -2510,7 +2522,9 @@ int main(int argc, char** argv){
 
     // L21: a zstd write lent a block that fails once its part's compression is queued and its packed strips' staging made
     // (CPPTIFF_GPU_TEST_FAIL=writepart:0; its slots empty before), and one that times out there too: the next write waits for
-    // that work's end, allocates nothing the failed one had made, and its file is right
+    // that work's end, allocates nothing the failed one had made, and its file is right. The one that is to time out runs
+    // while a kernel fills the GPU from another stream (3 s), so that its work cannot end before it looks: work seen done at
+    // the first look is no timeout, whatever the limit, and with the CPUs busy it was done by then every time
     if(zstdOnGpu){
         setenv("CPPTIFF_GPU_WRITE_PART_MB", "256", 1);
         gpuReleaseTiffBuffers();
@@ -2519,29 +2533,50 @@ int main(int argc, char** argv){
         const uint64_t need21 = s.needed;
         const CUdeviceptr b21 = block(need21);
         std::string bad;
+        static const char* ptx21 = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
+            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
+            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        CUmodule mod = nullptr;
+        CUfunction spin = nullptr;
+        CUstream hog = nullptr;
+        ck(A->cuModuleLoadDataEx(&mod, ptx21, 0, nullptr, nullptr), "cuModuleLoadDataEx");
+        ck(A->cuModuleGetFunction(&spin, mod, "spin"), "cuModuleGetFunction");
+        ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
+        unsigned long long ns = 3000000000ull;
+        void* args[] = {&ns};
         for(const bool late : {false, true}){
             gpuReleaseTiffBuffers();
             setenv("CPPTIFF_GPU_TEST_FAIL", "writepart:0", 1);
-            if(late) setenv("CPPTIFF_GPU_TIMEOUT", "0.000001", 1);
+            if(late){
+                setenv("CPPTIFF_GPU_TIMEOUT", "0.000001", 1);
+                ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
+            }
             s = scratchOf(b21, need21, false);
             const uint8_t r = write(wks[0], &s);
             const std::string e = err;
+            const bool runs = A->cuStreamQuery(hog) != 0;
             unsetenv("CPPTIFF_GPU_TEST_FAIL");
             setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
             uint8_t r2 = 1;
             uint64_t rose = 0;
+            // (counted from here: a write refused while that work runs allocates nothing either)
+            const Counts c0 = snap();
             const auto t0 = std::chrono::steady_clock::now();
             while(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30){
-                const Counts c0 = snap();
                 s = scratchOf(b21, need21, false);
                 r2 = write(wks[0], &s);
                 rose = risen(snap(), c0, allocKeys);
                 if(!r2 || !has(err, "the GPU is still running the work of an earlier call that timed out")) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            const bool ok = r && has(e, "CPPTIFF_GPU_TEST_FAIL") && has(e, "its work may still read the data") == late && !r2 && rose == 0 && readsBack(pW, false);
-            if(!ok) bad += std::string(late ? "; timed out" : "; failed") + ": \"" + e.substr(0, 200) + "\", then " + (r2 ? err.substr(0, 200) : std::to_string(rose) + " allocation control calls");
+            const bool said = has(e, "its work may still read the data"), back = !r2 && readsBack(pW, false);
+            if(!(r && has(e, "CPPTIFF_GPU_TEST_FAIL") && said == late && runs == late && !r2 && rose == 0 && back))
+                bad += std::string(late ? "; timed out" : "; failed") + ": \"" + e.substr(0, 200) + "\"" + (said == late ? "" : late ? " (NOT TIMED OUT)" : " (TIMED OUT)") +
+                       (runs == late ? "" : late ? " (the kernel had ended)" : " (THE KERNEL RUNS)") + ", then " +
+                       (r2 ? err.substr(0, 200) : std::to_string(rose) + " allocation control calls" + (back ? "" : ", THE FILE WRONG"));
         }
+        ck(A->cuStreamSynchronize(hog), "cuStreamSynchronize");
+        (void)mod;
         A->cuMemFree(b21);
         gpuReleaseTiffBuffers();
         setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);

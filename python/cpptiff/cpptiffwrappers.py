@@ -2349,7 +2349,9 @@ class _Lend:
         # Each allocator the call borrows from, asked once for as much as the device holds in all, which it must refuse:
         # it gives what it caches on that GPU back to the device first, where nvCOMP's start finds it (a refusal frees
         # only that GPU's cache, and waits for no other GPU's work). Asked once for each start of nvCOMP and GPU in a
-        # process, and never while work may still run on a GPU of the process (the library's own check, which asks)
+        # process, and never while work may still run on a GPU of the process (the library's own check, which asks). With
+        # CPPTIFF_GPU_STRICT (_lend_strict_back) once a call, held back by this library's lost work on its own GPU only, and
+        # by cpp-zarr's on any (line_up)
         self.gave = True
         for m in self.chain:
             if self.capturing(m):

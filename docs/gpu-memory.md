@@ -281,9 +281,9 @@ For a second after a refusal the allocator is not asked for as much again, unles
 nvCOMP's start needs memory that is free on the GPU itself; borrowed memory does not help. If a borrowing call finds it short, its allocators give what they cache on that GPU back, and the call runs once more. This happens once in a process for each codec and GPU. The same is done at most once a second for a call whose setup finds no GPU memory.
 
 - CuPy's pool frees its unused blocks. PyTorch's allocator is asked for the GPU's whole memory, which it refuses after emptying its cache on that GPU. That is one more out-of-memory event.
-- For PyTorch it took 0.04 s on a TITAN V, and about 28 ms per GiB cached on an A100 (0.67 s with 24 GiB). It waits for the GPU work under way on that GPU.
+- For PyTorch it took about 30 ms per GiB cached (2.2 s with 79 GiB on an A100, 0.35 s with 11 GiB on a TITAN V). It waits for the GPU work under way on that GPU.
 - It is not done while the work of a timed-out call may still run on any GPU of the process, cpp-zarr's calls included, nor when the allocators cache nothing there. The codec's work then runs on the CPU.
-- With `CPPTIFF_GPU_STRICT=1` every call that would fail for want of the start's memory does it, if its allocators cache anything.
+- With `CPPTIFF_GPU_STRICT=1` every call that would fail for want of the start's memory does it, if its allocators cache anything. It does so also while the work of a timed-out cpp-tiff call may still run on another GPU.
 
 A read asks for this only if the GPU would be clearly faster than the CPU threads the call can use. It needs at least 128 zstd strips or 64 deflate strips for each CPU; a zstd strip counts once for each 128 KiB it decompresses to. And it must not have more CPUs than this:
 

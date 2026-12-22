@@ -207,8 +207,9 @@ By default GPU reads and writes borrow nothing: they use the library's own buffe
 
 Set it only for a program that allocates no GPU memory while reads or writes run and leaves some free on the device beside what it caches (60 MiB were enough in our test, 24 were not), or for a process that only loads data. What can go wrong otherwise, and what it costs:
 
-- **Your own code can run out of memory.** A training step beside reading threads can fail with an out-of-memory error although it had the room without them.
+- **Your own code can run out of memory.** A training step beside reading threads can fail with an out-of-memory error although it had the room without them. In our test, with 220 MiB free on the GPU, a program that asked for its whole PyTorch cache back at each step while four threads kept reading was refused every time (2,518 of 2,518 steps); without borrowing it never was (0 of 4,416), but the reads ran at a fifth of the speed.
 - **Emptying the cache gets expensive.** On an A100, a program that emptied PyTorch's or CuPy's cache after every burst of calls took 1.02 to 1.30 times as long in most cases as without borrowing, and 4.3 times for eight 4 MiB zstd writes at once.
+- **Small zstd writes take a little longer.** On A100s, zstd writes of one 64 x 64 or 512 x 512 slice took 1.02 to 1.12 times as long as with 1.9.1, 0.05 to 0.13 ms more a call.
 - **A call can pass its time limit** (`CPPTIFF_GPU_TIMEOUT`) by the time it takes to pin host memory, up to about 0.2 s in our tests with 256 MiB writes.
 - **A zstd write can take longer once for each buffer it makes** where its data pack to far less than the last zstd write's did, such as constant data right after ordinary images: with borrowing it then pins more host memory than it needs. In our test on an A100, with writes from C++, 256 MiB took 70 ms instead of 25 ms, and 32 MiB 11 ms instead of 9 ms.
 - **C++ calls and the MATLAB functions** do not borrow from these allocators by themselves. Leave borrowing off in a process that mixes them with Python calls.
@@ -227,6 +228,7 @@ With no variable set, GPU reads and writes use the library's own buffers and kee
 - **Without room for nvCOMP to start,** zstd and deflate are done on the CPU, with a line on stderr, where the call failed or went to the CPU without saying so. `CPPTIFF_GPU_STRICT=1`, which made calls fail only where nvCOMP was missing, now makes these fail too.
 - **After a timeout,** calls on the process's other GPUs go on, where all GPU calls failed.
 - **A call on a stream that is being captured** into a CUDA graph raises GpuError, where it ran and made the capture invalid.
+- **Memory whose `__cuda_array_interface__` names stream 0,** as out or as the data to write, raises GpuError, where it raised ValueError.
 - **A big-endian CuPy view as out** raises ValueError, where it was filled with bytes in the wrong order.
 
 #### GPU settings

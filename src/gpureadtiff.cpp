@@ -1491,7 +1491,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             return p.staging <= sl.compBytes && std::max<uint64_t>(p.decoded, 16) <= sl.decBytes && workOf(p) <= sl.workBytes &&
                    tempOf(p, sl) <= sl.tempBytes;
         };
-        // (part p's GPU buffers, all of them, before its host work and before any of its GPU work is queued: the conditions
+        // (part p's GPU buffers, all of them, before any of its GPU work is queued, see partBuffers: the conditions
         // of partFits, so that a warm read's parts grow none and ask nothing)
         auto reservePart = [&](Part &p, Slot &sl){
             const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), tempOf(p, sl)};
