@@ -83,6 +83,15 @@ void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 static CUresult query(CUstream s){ return (CUresult)((uintptr_t)s - 0x1000); }
 static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000 + r); }
+// An environment variable set, or unset with value nullptr (Windows has no setenv)
+static void setEnv(const char* name, const char* value){
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if(value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
 
 #if !defined(_WIN32)
 // (T9, T10: a context as a GPU call sets one up, in the contexts' list, with a driver that only that needs)
@@ -98,7 +107,7 @@ static Ctx* listed(){
     catch(const std::exception &e){ std::printf("(no context: %s)\n", e.what()); return nullptr; }
 }
 // (T10's process: eight threads that take and give back slots and the turn in a listed context, as reads do, for as long as the
-// process runs, which ends through exit(7) after ms)
+// process runs, which ends through exit(7) ms after the first turn, or exit(8) where 4 s bring none)
 static int exitBesideReads(const int ms){
     Ctx* const c = listed();
     if(!c) return 8;
@@ -116,6 +125,8 @@ static int exitBesideReads(const int ms){
             giveSlot(*c, mine);
         }
     }).detach();
+    // (a busy machine may start the threads only after the shortest ms, 3: one of 40 children did so on a Mac)
+    for(int i = 0; i < 2000 && !turns; i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     std::exit(turns ? 7 : 8);
 }
@@ -2980,7 +2991,7 @@ int main(int argc, char** argv){
                 device((uint64_t)1 << 30, 0);
                 const char* const was = std::getenv("CPPTIFF_GPU_TIMEOUT");
                 const std::string kept = was ? was : "";
-                setenv("CPPTIFF_GPU_TIMEOUT", "0.4", 1);
+                setEnv("CPPTIFF_GPU_TIMEOUT", "0.4");
                 RoomLock first(c);
                 const bool had = first.holds();
                 double waited = 0;
@@ -3020,7 +3031,7 @@ int main(int argc, char** argv){
                 });
                 w.join();
                 // (a call that waited longer than the limit for its turn: 1 s for the lock still, once)
-                setenv("CPPTIFF_GPU_TIMEOUT", "3", 1);
+                setEnv("CPPTIFF_GPU_TIMEOUT", "3");
                 double after[2] = {0, 0};
                 std::thread u([&](){
                     WaitScope call;
@@ -3042,8 +3053,7 @@ int main(int argc, char** argv){
                 first.release();
                 d.join();
                 still = first.holds();
-                if(was) setenv("CPPTIFF_GPU_TIMEOUT", kept.c_str(), 1);
-                else unsetenv("CPPTIFF_GPU_TIMEOUT");
+                setEnv("CPPTIFF_GPU_TIMEOUT", was ? kept.c_str() : nullptr);
                 check(one, "K3 one limit for all of a call's waits: " + std::to_string((int)(both[0]*1000)) + " ms for the lock, then " + std::to_string((int)(both[1]*1000)) +
                       ", and " + std::to_string((int)(turnS*1000)) + " of 600 for its turn");
                 check(had && made && waited >= 0.35 && waited < 5 && got && !still && RoomLock(c).holds(),
