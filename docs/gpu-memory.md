@@ -54,18 +54,21 @@ A read that decompresses strips on the CPU also limits the pinned memory of a pa
 
 The driver answers a query for free memory, and makes every allocation and free of GPU and pinned memory, one process at a time for the whole machine. Beside a process that allocates and frees tens of GB on any of the machine's GPUs, a call that does one of these can wait for seconds.
 
-So a call asks for the free memory only when it has to allocate:
+So a call asks for the free memory only when it has to allocate, or when more free memory could help it:
 
 - a process's first call on a GPU;
 - a call whose kept buffers are too small for its parts, as for a bigger file or more files at once;
 - the first call after `gpu_release_buffers()` or after a reset of the GPU's context;
-- a call that runs short of GPU memory.
+- a call that runs short of GPU memory;
+- a call that works in more parts than it would with the whole GPU free, going by the free memory found earlier.
 
 A call that allocated asks again as it ends. Of reads that overlap, only the last to end does, or the next call that starts. A last read that allocated and freed nothing asks nothing; the next call that needs to allocate asks then. Calls that ask at the same moment share an answer.
 
 A call that allocated nothing, but frees buffers that other calls left, adds their size to the free memory it knows and asks nothing.
 
-A call whose buffers are big enough uses the free memory found earlier. If other code has taken or given back GPU memory since, its parts may be a little bigger or smaller than a new answer would make them. That is put right when a buffer next grows.
+Any other call uses the free memory found earlier. If other code has taken GPU memory since, this does no harm, as the call allocates nothing. If other code has given memory back, the first call that this can help asks, and then works in bigger parts.
+
+While most of the GPU is in use, by other code or by cpp-tiff's own kept buffers, calls that work in more parts for it ask every time, as all of 1.9.1's calls did, and so can wait. On a GPU of 12 GB this is common for writes of 256 MB and more.
 
 Measured on a machine with four 12 GB GPUs and NVIDIA's driver 580, beside a process that freed 11 GB on another GPU and allocated it again: 64 MB reads and writes that asked on every call, as 1.9.1's did, waited once for 0.18 to 0.35 s. Calls that found their buffers big enough did not wait.
 

@@ -1118,9 +1118,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // waits behind other processes' driver calls on any GPU of the machine, at times for seconds: a read whose
         // parts fit the buffers its slots hold asks nothing; one that has no figure, or whose parts do not fit, asks
         // before it allocates anything and plans its parts again from the answer (askAgain below), as 1.9.1 planned
-        // every read, and asks once more as it ends (freeOrKeep).
-        // A read short of GPU memory: each part's GPU buffers are made together before its host work (reservePart), and
-        // a part that finds no room for them, with nothing of it done or queued, is tried again (again, below): the
+        // every read, and asks once more as it ends (freeOrKeep). So does one that the figure cuts into more parts than it
+        // need have, whether they fit or not (couldBeFewer).
+        // A read short of GPU memory: each part's GPU buffers are made together (reservePart), before its host work or, at
+        // ease, once its strips are read (takeTurn). A part with no room for them, none of its GPU work queued, is tried again (again): the
         // read's GPU work so far ends, it goes on with one part in flight, frees the library's idle GPU buffers when no
         // other GPU read or write is under way (makeRoom), and cuts its parts down to what the free memory holds (not
         // below 8 MiB or a quarter of its limit, nor one unit); if its smallest part still has no room it waits for the
@@ -1209,6 +1210,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             noteFree(f);
             if(readPartLimit(codecBytes, codecUnits, c.sms, f) != partMax) plan(f);
         };
+        // (and one that the figure kept cuts into more parts than it need have asks now: see couldBeFewer)
+        uint64_t staged = 0, decoded = 0;
+        for(const Part &p : parts){ staged += p.staging; decoded += p.decoded; }
+        if(couldBeFewer(parts.size(), std::max(staged, decoded), partMax, readPartLimit(codecBytes, codecUnits, c.sms, c.memTotal.load()))) askAgain();
         uint64_t totalBytes = 0;
         for(const auto &q : rs) totalBytes += q.bytes;
         const double timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
@@ -1531,8 +1536,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 mine[k].b[i] = 0;
             }
         };
-        // Part p's GPU buffers in slot k (bufs[k]), all of them before its host work and before any of its GPU work is
-        // queued: with a scratch, laid out in the lent block when they fit it beside the other slot's part; else, with no
+        // Part p's GPU buffers in slot k (bufs[k]), all of them before any of its GPU work is queued (and before its host
+        // work, but for takeTurn): with a scratch, laid out in the lent block when they fit it beside the other slot's part; else, with no
         // scratch or keep, the slot's own (reservePart: grown and kept); else the slot's own when they hold the part
         // already; else buffers of the read's own (mine, made as reservePart makes the slot's: a quarter more at ease, of
         // the bytes asked when short; freed at its end). Where no buffer is made, a context's first use of nvCOMP's
@@ -1815,8 +1820,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const int k = tight ? one : (int)(pi % 2);
             checkSlot(k);
             Slot &sl = *slots[k];
-            // (every GPU buffer of the part made before its host work: a part that finds no room is tried again, in
-            // smaller parts or after room was made, with nothing of it done or queued)
+            // (every GPU buffer of the part made before its host work, or after its strips are read (stripsFirst): a part that
+            // finds no room is tried again, in smaller parts or after room was made, with none of its GPU work queued)
             // (the entry gate, raised by a turn, let down only once a reservation has made the part's buffers: a call that
             // starts meanwhile waits until then, cpp-zarr's 52f6ff5)
             // (the turn given back before again, which may wait for other calls)

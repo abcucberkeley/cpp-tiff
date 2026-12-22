@@ -6,6 +6,8 @@
 //   E1 a read of the zstd stack and a zstd write of its data at ease: what each keeps (needR, needW);
 //   R1, R2 the read with 0.6 and 0.3 of needR free: right data, the profile line says it was short (with nvCOMP);
 //   P1 right after R1, all the memory back: the first read asks, the second asks nothing and is at ease;
+//   P2 a zstd write, an LZW read or a zstd read alone with 1 GiB free, as the first call or after two small ones, then the
+//   memory back and three more: the first asks at once, and all have the parts of a call at ease;
 //   R3 the least free memory the read works with (by halving), and a read with 1.5 times that;
 //   R4 next to nothing free: the sized error ("Not enough GPU memory for this read (...), for its smallest part:
 //   cpp-tiff freed its own kept GPU buffers first; ..."), with no GPU work left running and no buffer kept (or the
@@ -444,6 +446,48 @@ int main(int argc, char** argv){
             check(ok1 && ok2 && (!wasShort || howOf(l1) == "asked") && (asksNothing || hostMode) && !short_(),
                   "P1 after R1: the first read at ease (" + howOf(l1) + "), the second asks nothing (" + howOf(line) + ", queries " + std::to_string(queriesOf(l1)) +
                   " then " + std::to_string(queriesOf(line)) + ") and is at ease" + (r ? ": " + err : ""));
+        }
+        gpuReleaseTiffBuffers();
+    }
+    // P2: one kind of call alone, as a program makes that only writes or only reads: a zstd write, an LZW read, a zstd read. One while
+    // the test holds all but 1 GiB, as the first call after a release or after two small ones at ease, then the memory back and
+    // three more: the first asks at once, and all have the parts of those at ease, though small parts would fit the buffers kept.
+    // (Host mode's calls ask each time, see P1)
+    if(!hostMode){
+        auto limitOf = [&](){ const size_t p = line.find("parts of at most "); return p == std::string::npos ? 0ull : std::strtoull(line.c_str() + p + 17, nullptr, 10); };
+        const struct { const char* what; bool write; const std::string &big, &small; } kinds[3] = {
+            {"zstd write", true, pW, pW}, {"LZW read", false, pL, pS[4]}, {"zstd read", false, pZ, pS[0]}};
+        for(const auto &k : kinds){
+            // (z slices; whether it worked and its data are right. Of the small LZW file the data start at slice 4*ZS)
+            auto call = [&](uint64_t z){
+                if(!k.write) return !read(z == Z ? k.big : k.small, out1, z) && right(out1, z, z == Z || k.small == pS[0] ? 0 : 4*ZS);
+                err.clear();
+                const uint8_t r = gpuWriteTiff(pW.c_str(), (const void*)(uintptr_t)dW, X, Y, z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
+                line = lastLine();
+                return !r && (z < Z || readsBack(pW));
+            };
+            gpuReleaseTiffBuffers();
+            // (at ease: the smallest of three in a row, as the first one's buffers leave the next less free memory)
+            bool ok = true;
+            unsigned long long ease = ~0ull;
+            for(int i = 0; i < 3; i++){ ok = call(Z) && ok; ease = std::min(ease, limitOf()); }
+            for(const bool between : {false, true}){
+                gpuReleaseTiffBuffers();
+                if(between) ok = call(ZS) && call(ZS) && ok;
+                std::vector<CUdeviceptr> blocks = fillTo(GiB);
+                ok = call(Z) && ok;
+                const unsigned long long low = limitOf();
+                unfill(blocks);
+                std::string said;
+                bool good = true;
+                for(int i = 0; i < 3; i++){
+                    ok = call(Z) && ok;
+                    good = good && limitOf() >= ease/4*3 && !short_() && (i || howOf(line) == "asked");
+                    said += (i ? ", " : "") + mib(limitOf()) + " (" + howOf(line) + ")";
+                }
+                check(ok && good && low < ease, std::string("P2 a ") + k.what + " short of memory, " + (between ? "after two small ones at ease" : "the first after a release") + ", in parts of " +
+                      mib(low) + "; the memory back, three more in parts of " + said + ", at ease " + mib(ease) + (ok ? "" : ": A CALL FAILED OR ITS DATA ARE WRONG: " + err));
+            }
         }
         gpuReleaseTiffBuffers();
     }

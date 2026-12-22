@@ -47,8 +47,9 @@
 // in parts of at most this many MB of stored and decoded bytes, so that reading the next part overlaps the GPU's work on the one before and a
 // read's own buffers stay small next to its output; by default about 4 compressed strips for each of the
 // GPU's multiprocessors, 256 MB to 1 GB and at most an eighth of its free memory, the free memory found when the
-// library's buffers in that context last changed: a call asks the driver for it only when it has to allocate, as the
-// query waits behind other processes' driver calls on any GPU of the machine (see gpuReleaseTiffBuffers);
+// library's buffers in that context last changed: a call asks the driver for it only when it has to allocate, or when that
+// figure cuts it into more parts than the whole GPU's memory would, as the query waits behind other processes' driver
+// calls on any GPU of the machine (see gpuReleaseTiffBuffers);
 // CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries; a read short of GPU memory
 // cuts its parts below it, see gpuReleaseTiffBuffers); CPPTIFF_GPU_LZW=0 (LZW
 // strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
@@ -133,13 +134,14 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // keeps its buffers too, until it is reset or destroyed; a call that starts while it frees waits for it.
 // After a context is reset (MATLAB's reset(gpuDevice), cudaDeviceReset) or destroyed, the next call sees that its
 // buffers went with it and makes new ones: nothing is to be freed then.
-// A call asks the driver for the GPU's free memory (which sizes its parts) only when it allocates: a process's first
-// call on a GPU, one whose kept buffers are too small for its parts, the first after this or after a reset, and again as
-// such a call ends; a call whose buffers fit asks nothing. The driver answers that query, and every allocation and free,
+// A call asks the driver for the GPU's free memory (which sizes its parts) when it allocates: a process's first call on a
+// GPU, one whose kept buffers are too small for its parts, the first after this or after a reset, and again as such a
+// call ends. A call whose buffers fit asks nothing, except one that the free memory last found cuts into more parts than
+// the whole GPU's memory would: more may be free since. The driver answers that query, and every allocation and free,
 // one process at a time for the whole machine: beside a process that frees and allocates much GPU memory such calls can
 // wait for seconds, so do not call this in a loop (README.md).
 // GPU memory: a read or write short of GPU memory (its next part has no room for its GPU buffers, which a call makes
-// together before that part's host work and before any of its GPU work is queued) lets its GPU work so far end, goes on
+// together before any of that part's GPU work is queued) lets its GPU work so far end, goes on
 // with one part in flight (a read), frees the library's own kept GPU buffers that no call is using (when no other GPU
 // read or write is under way on that GPU, in its CUDA context, and no slot of it is set aside: those frees wait for the GPU
 // work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its

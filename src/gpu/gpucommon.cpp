@@ -305,6 +305,7 @@ uint64_t askFreeMemory(const Api* a, Ctx &c){
         if(a->cuMemGetInfo && !a->cuMemGetInfo(&f, &t)) v = std::max<uint64_t>(f, 1);
         // (the answer first: a figure forgotten right after is this one)
         c.freeAnswer.store(v, std::memory_order_relaxed);
+        if(v) c.memTotal.store(t, std::memory_order_relaxed);
         c.freeKnown.store(f ? v : 0);
         // (beside memory given back, see nvOnGivenBack: what is free changed by others' doing, or by what the library took or let
         // go (memOwn), which comes out of what was given back. That is first told apart where it is known to be back (2): the words
@@ -326,6 +327,10 @@ uint64_t askFreeMemory(const Api* a, Ctx &c){
 void forgetFreeMemory(Ctx &c){ c.freeKnown.store(0); }
 
 uint64_t freeMemoryAsked(){ return freeQueries.load(); }
+
+bool couldBeFewer(const size_t parts, const uint64_t bytes, const uint64_t limit, const uint64_t best){
+    return limit < best && (bytes + best - 1)/best < parts;
+}
 
 uint64_t readPartLimit(uint64_t codecBytes, uint64_t codecUnits, int sms, uint64_t freeMem){
     uint64_t partMax = (uint64_t)256 << 20;

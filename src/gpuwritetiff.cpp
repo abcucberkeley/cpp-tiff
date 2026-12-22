@@ -565,8 +565,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // nvCOMP's output and its temporary memory, about twice the part, and two parts' output packed): under a fifth
         // of it (writePartLimit). CPPTIFF_GPU_WRITE_PART_MB sets the size instead. The free memory is the one the
         // library knows, as for reads (gpureadtiff.cpp): a write whose parts fit the buffers its slots hold asks the
-        // driver nothing; one that has no figure, or whose parts do not fit, asks before it allocates anything and plans
-        // its parts again from the answer, and asks once more as it ends. A write short of GPU memory makes room, cuts its
+        // driver nothing; one that has no figure, or whose parts do not fit, or are more than need be (couldBeFewer), asks
+        // before it allocates anything and plans its parts again from the answer, and one that allocates asks once more as
+        // it ends. A write short of GPU memory makes room, cuts its
         // parts and, for zstd on the GPU, goes to the host's compressor (see the reservation below, before its writer
         // starts): one that fails for it has not touched the file. CPPTIFF_GPU_STRICT=1 makes a zstd write fail where it
         // would compress on the host for want of GPU memory.
@@ -614,12 +615,14 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         auto askAgain = [&](){
             if(limitSet || askedNow) return false;
             askedNow = true;
-            const uint64_t f = askFreeMemory(a, c);
-            noteFree(f);
-            if(writePartLimit(how == OnGpu, c.sms, maxStrip, f) == partMax) return false;
-            plan(f);
+            freeMem = askFreeMemory(a, c);
+            noteFree(freeMem);
+            if(writePartLimit(how == OnGpu, c.sms, maxStrip, freeMem) == partMax) return false;
+            plan(freeMem);
             return true;
         };
+        // (and one that the figure kept cuts into more parts than it need have asks now: see couldBeFewer)
+        if(couldBeFewer(parts.size(), totalBytes, partMax, writePartLimit(how == OnGpu, c.sms, maxStrip, c.memTotal.load()))) askAgain();
         timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
         // (a write lent memory takes the free slots that suit its route, which goes with its block: one that got no block

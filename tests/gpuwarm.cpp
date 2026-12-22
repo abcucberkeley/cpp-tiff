@@ -10,15 +10,16 @@
 // <n> bytes, asked | as last asked | not asked); <n> free-memory queries so far"), with the limit its parts took. The
 // expected limit is 1.9.1's formula of a query the test makes just before the call: min(pre, max(free/8, 64 MiB)) for a
 // read, min(pre, max(free/24, 16 MiB)) for a write. On a GPU of at most 16 GiB a ballast allocation leaves about 1 GiB
-// free for the reads RD3 to RD5 and 3 GiB for the writes WR1, WR2, so that the free term binds.
+// free for the reads RD3 to RD5 and 3 GiB for the writes WR1, WR2, so that the free term binds. There a warm call that the
+// free memory cuts into more parts than it would need on an empty GPU asks once, as 1.9.1 did: more may be free since.
 // Steps (files of 512 x 512 16-bit slices, a strip of 512 KiB each: A 512 slices, B 768, A also in LZW, zstd and
 // deflate, the last written with libtiff):
 //   RD1 the first read (asks); RD2 5 more (none ask, the limit that of the test's query after RD1); RD3 with the
 //   ballast allocated (asks nothing: the limit of the figure kept, not of the free memory now); RD4 a read of B, whose
-//   second slot must grow (asks, 1.9.1's plan); RD5 3 reads of B and 2 of A (none ask); RD6 after the ballast's free
+//   second slot must grow (asks, 1.9.1's plan); RD5 3 reads of B and 2 of A (with the ballast each asks once, else none); RD6 after the ballast's free
 //   and gpuReleaseTiffBuffers (asks); RD7 2 reads at once on two threads, 5 rounds, then 2 alone (the second asks
 //   nothing); RD8 with two GPUs, reads alternating between them (none ask, also after the other GPU's read grew).
-//   The LZW, zstd and deflate files: RD1, RD2, RD6. WR1 to WR3 the writes of A's data (none, lzw, zstd), as RD1, RD2, RD6; WR4 a
+//   The LZW, zstd and deflate files: RD1, RD2, RD6. WR1 to WR3 the writes of A's data (none, lzw, zstd), as RD1, RD2 (as RD5), RD6; WR4 a
 //   zstd write whose packed strips find no GPU memory (CPPTIFF_GPU_TEST_FAIL=packalloc:<part>). CN: no allocation key
 //   rose in the warm steps by as many as their calls.
 // keep0 (CPPTIFF_GPU_KEEP_MB=0, CPPTIFF_NVCOMP=0): a read decoded on the host pins its staging anew each call, and
@@ -421,6 +422,16 @@ int main(int argc, char** argv){
     auto some = [&](const Call &c){
         return c.line.found && (!driverCounts || c.driverFree >= 1) && (!c.libKnown || c.libQueries >= 1);
     };
+    // (a warm call whose limit is want: no query, or one where want, below best, the limit of the whole GPU's memory, cuts its n
+    // strips of per bytes into more parts than best would, see couldBeFewer; either when the test's queries are not steady)
+    auto once = [&](const Call &c){
+        return c.line.found && (!driverCounts || c.driverFree >= 1) && c.libKnown && c.libQueries == 1 && c.line.how == "asked";
+    };
+    auto cut = [&](uint64_t n, uint64_t per, uint64_t want, uint64_t best){
+        const uint64_t each = std::max<uint64_t>(1, want/per);
+        return want < best && (n*per + best - 1)/best < (n + each - 1)/each;
+    };
+    auto asNeeded = [&](const Call &c, bool isCut){ return limits ? (isCut ? once(c) : none(c)) : none(c) || once(c); };
     // (whether the line's limit is the formula's of free memory f: checked only when the test's queries are steady)
     auto limitIs = [&](const Call &c, uint64_t want){ return !limits || c.line.limit == want; };
     auto readPre = [&](const Call &c){ return pre(true, c.line.nvMB > 0 || c.line.lzwMB > 0, sms, stripBytes); };
@@ -509,8 +520,10 @@ int main(int argc, char** argv){
                     c = readCall(b ? pB : p, b ? outB : outA);
                     ok = !c.r && right(ctx, b ? outB : outA, b ? ZB : ZA);
                     want = readFormula(readPre(c), f2);
+                    const bool isCut = cut(b ? ZB : ZA, stripBytes + 64, want, readFormula(readPre(c), totalMem));
                     census(c);
-                    check(ok && none(c) && limitIs(c, want), std::string("RD5 warm read of ") + (b ? "B" : "A") + ": no query (" + counts(c) + "; " +
+                    check(ok && asNeeded(c, isCut) && limitIs(c, want), std::string("RD5 warm read of ") + (b ? "B: " : "A: ") +
+                          (isCut ? "one query, as the free memory cuts it into more parts (" : "no query (") + counts(c) + "; " +
                           lim(c, want) + ")" + (c.r ? ": " + c.err : ok ? "" : ": DIFFERENT data"));
                 }
                 dropBallast();
@@ -607,8 +620,10 @@ int main(int argc, char** argv){
                 c = writeCall(comp);
                 ok = !c.r && readsBack();
                 want = writeFormula(wpre(c), f1);
+                const bool isCut = cut(ZA, slice, want, writeFormula(wpre(c), totalMem));
                 census(c);
-                check(ok && none(c) && limitIs(c, want), std::string("WR2 ") + comp + " warm write " + std::to_string(i + 1) + ": no query (" + counts(c) + "; " +
+                check(ok && asNeeded(c, isCut) && limitIs(c, want), std::string("WR2 ") + comp + " warm write " + std::to_string(i + 1) + ": " +
+                      (isCut ? "one query, as the free memory cuts it into more parts (" : "no query (") + counts(c) + "; " +
                       lim(c, want) + ")" + (c.r ? ": " + c.err : ok ? "" : ": the file reads back DIFFERENT"));
             }
             dropBallast();

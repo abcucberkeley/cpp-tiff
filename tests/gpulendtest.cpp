@@ -2493,7 +2493,8 @@ int main(int argc, char** argv){
         };
         const char* const inParts = "zstd on the GPU, 8 parts:";
         one("in its block", need20, inParts, [&](uint64_t, unsigned long long){ return line.own == 0 && has(line.text, " bytes, asked)"); });
-        one("once more", need20, inParts, [&](uint64_t rose, unsigned long long asked){ return line.own == 0 && rose == 0 && asked == 0; });
+        // (one query: in 8 parts, where the whole GPU's memory would allow one, it asks whether more is free since)
+        one("once more", need20, inParts, [&](uint64_t rose, unsigned long long asked){ return line.own == 0 && rose == 0 && asked == 1; });
         one("with no room for its packed strips", need20 - 64*1024, inParts, [&](uint64_t rose, unsigned long long asked){ return line.own == 0 && rose == 0 && asked >= 1; });
         one("in a block of 1 MiB", MiB, "zstd on the host", [&](uint64_t, unsigned long long){
             return has(line.text, "short of GPU memory: zstd strips compressed on the host") && has(line.text, "parts of at most 16777216 bytes"); });

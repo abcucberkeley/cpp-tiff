@@ -199,6 +199,8 @@ struct Ctx {
     // freeMemoryLast)
     std::atomic<uint64_t> freeBegun{0};
     std::atomic<uint64_t> freeAnswer{0};
+    // (the GPU's whole memory, as the driver said it with that answer, 0 before the first: see couldBeFewer)
+    std::atomic<uint64_t> memTotal{0};
     // nvCOMP's start in this context: its zstd and deflate decompressors and its zstd compressor (NvNotUsed: not used
     // here yet; NvStarted; NvCannotStart). At a context's first decompression or compression there the driver enlarges
     // the context's kernel memory: 2 MiB for any first use, and for zstd's decompressor 0.445 MiB a multiprocessor
@@ -478,7 +480,7 @@ void setAlignments(const Api* a, Ctx &c);
 // as it ends adds what that gave back to the figure, and asks only where there is none or the driver does not tell the
 // buffers' sizes. A call that ends while a slot of its context is set aside, and a read that ends while other calls are
 // under way there, forgets the figure instead (forgetFreeMemory): the last of them to end asks, or a call that starts
-// meanwhile. A call whose parts fit asks nothing.
+// meanwhile. A call whose parts fit asks nothing, except where the figure cuts it into more parts than it need have (couldBeFewer).
 // freeMemoryKnown: the figure kept (0: none). askFreeMemory: asks the driver (c current), under c.memM, counts the
 // query (freeMemoryAsked) and keeps and returns the free memory (a call that waited there while a query ran that began after
 // it asked takes that answer); 0, keeping nothing, when the driver lacks the function
@@ -492,6 +494,15 @@ uint64_t freeMemoryLast(const Ctx &c);
 uint64_t askFreeMemory(const Api* a, Ctx &c);
 void forgetFreeMemory(Ctx &c);
 uint64_t freeMemoryAsked();
+// Whether a call planned by the figure kept, its bytes in parts parts of at most limit bytes, could have fewer with more memory
+// free: with the limit the GPU's whole memory gives (best, for Ctx::memTotal). It then asks before it uses that plan, as 1.9.1's
+// calls all did: the figure may be from a moment when other code held the memory, and small parts always fit the buffers kept,
+// so that no call would ask again however much is free since. Not only once the figure has some age: memory is often given
+// back right after a call that ran short of it. A call the free memory does not limit asks nothing for this: none below 256 MiB
+// with 6 GiB free (a write) or 2 GiB (a read), nor a bigger one with the limit it has on an empty GPU. A GPU of 12 GB is short of
+// that in ordinary use too: with a tenth of it taken and the buffers of 1 GiB calls kept, writes of 256 MiB and more in strips of
+// 2 MiB and more ask each time. No margin spares them (such as asking only below half of best): it leaves smaller parts for good
+bool couldBeFewer(size_t parts, uint64_t bytes, uint64_t limit, uint64_t best);
 
 // The most a GPU read's part stages or decodes (CPPTIFF_GPU_PART_MAX_MB not set): 256 MiB, or 4 x the GPU's
 // multiprocessors x the mean decoded size of the units the GPU decodes (codecBytes over codecUnits) if that is more, at

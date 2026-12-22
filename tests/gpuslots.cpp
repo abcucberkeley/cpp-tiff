@@ -2375,6 +2375,27 @@ int main(int argc, char** argv){
         check(kept == (uint64_t)3 << 30 && known == (uint64_t)4 << 30 && freeMemoryLast(c) == 0 && freeMemoryLast(fresh) == 0,
               "freeMemoryLast is the last answer then, the figure while there is one, and 0 after a query that fails or before the first");
     }
+    // When a call planned by the figure kept asks before it uses its plan (couldBeFewer): 1 GiB free of 16 as last asked, a zstd
+    // write of 512 MiB in strips of 2 MiB on 84 multiprocessors, so parts of 42 MiB where the whole GPU's memory gives 682
+    {
+        Api t{};
+        t.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = (size_t)1 << 30; *tot = (size_t)16 << 30; return 0; };
+        Ctx c;
+        const uint64_t mb = 1 << 20;
+        const bool none = c.memTotal.load() == 0;
+        askFreeMemory(&t, c);
+        const uint64_t low = writePartLimit(true, 84, 2*mb, freeMemoryKnown(c)), best = writePartLimit(true, 84, 2*mb, c.memTotal.load());
+        check(none && c.memTotal.load() == (uint64_t)16 << 30 && low < 43*mb && best > 682*mb,
+              "askFreeMemory keeps the GPU's whole memory, which tells a call the biggest parts it could have");
+        check(couldBeFewer(13, 512*mb, low, best), "a call the figure kept cuts into more parts than it need have asks");
+        check(couldBeFewer(2, 512*mb, 300*mb, 512*mb) && !couldBeFewer(2, 512*mb + 1, 300*mb, 512*mb) && !couldBeFewer(1, 40*mb, low, best),
+              "a call that would have as many parts with all of the GPU's memory free asks nothing");
+        check(!couldBeFewer(13, 512*mb, best, best) && !couldBeFewer(13, 512*mb, best, low), "nor does one whose parts the free memory does not limit");
+        Api failing{};
+        failing.cuMemGetInfo = +[](size_t* f, size_t* tot) -> CUresult { *f = *tot = 0; return 1; };
+        askFreeMemory(&failing, c);
+        check(c.memTotal.load() == (uint64_t)16 << 30, "a query that fails leaves the GPU's whole memory known");
+    }
     // askFreeMemory from several threads at once: one takes another's answer only from a query that began after it asked.
     // Query n answers n GiB, and the first one runs until three more threads have asked: its answer is older than their
     // question, so that none of them may have it; one of them asks, and the others, still waiting then, take that answer
