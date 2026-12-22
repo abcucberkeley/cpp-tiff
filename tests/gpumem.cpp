@@ -760,9 +760,26 @@ int main(int argc, char** argv){
                   (bad ? ": " + firstBad.substr(0, 160) : "") + "): " + (r ? err.substr(0, 200) : mainOk ? "it gives the data" : "DIFFERENT data") + " in " + secs(dt));
             gpuReleaseTiffBuffers();
         }
+        // (a host function in stream st's order that returns once its flag is set, or after 30 s, noting that it gave up, so
+        // that a read that waits for the held call fails its check instead of hanging: the stream's work after it waits)
+        typedef CUresult (*LaunchHostFunc)(CUstream, void (*)(void*), void*);
+        void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        const LaunchHostFunc launchHost = drv ? (LaunchHostFunc)dlsym(drv, "cuLaunchHostFunc") : nullptr;
+        struct Gate { std::atomic<bool> open{false}, gaveUp{false}; };
+        auto holdOn = [&](CUstream st, Gate &gt){
+            ck(launchHost(st, [](void* p){
+                Gate* g = static_cast<Gate*>(p);
+                const auto t0 = std::chrono::steady_clock::now();
+                while(!g->open.load()){
+                    if(std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)){ g->gaveUp = true; return; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }, &gt), "cuLaunchHostFunc");
+        };
         // (rounds of the main read of Z on this GPU with a zstd write's buffers kept and next to nothing free, beside
         // threads reading the small file back to back, no gaps: one on the second GPU when dev1, and n0 on this one; each
-        // thread's calls, failures and longest call per round, and the main read's)
+        // thread's calls, failures and longest call per round, and the main read's. held, a stream of the second GPU: its
+        // thread's read is held on it until the main read has ended, which must be before the held one gives up)
         struct Beside { int calls = 0, bad = 0; double longest = 0, seconds = 0; std::vector<double> roundLongest; std::string firstBad; };
         struct Rounds { int good = 0; double mainLongest = 0; std::vector<double> mainTimes; std::string firstErr; Beside dev1; std::vector<Beside> dev0; };
         auto median = [](std::vector<double> v){ if(v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size()/2]; };
@@ -772,7 +789,7 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
             return f;
         };
-        auto besideRounds = [&](int n, bool dev1, int n0){
+        auto besideRounds = [&](int n, bool dev1, int n0, CUstream held = nullptr){
             Rounds R;
             R.dev0.resize(n0);
             for(int round = 0; round < n; round++){
@@ -796,16 +813,19 @@ int main(int argc, char** argv){
                 // zstd write on the host does, that much with the write's buffers: the read must free them all the same)
                 std::vector<CUdeviceptr> blocks = keptW >= hi + hi/2 ? fillAll() : fillTo(hi + hi/2 - keptW);
                 std::atomic<bool> stop{false};
+                Gate gate;
                 std::vector<Beside> got(where.size());
                 std::vector<std::thread> ths;
                 for(size_t i = 0; i < where.size(); i++)
                     ths.emplace_back([&, i](){
                         ck(A->cuCtxSetCurrent(where[i].first), "cuCtxSetCurrent");
+                        const CUstream on = dev1 && i == 0 ? held : nullptr;
+                        if(on) holdOn(on, gate);
                         const auto ts = std::chrono::steady_clock::now();
                         while(!stop.load()){
                             std::string e;
                             const auto t0 = std::chrono::steady_clock::now();
-                            if(gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)where[i].second}}, false, nullptr, 2, e)){ if(!got[i].bad++) got[i].firstBad = e; }
+                            if(gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)where[i].second}}, false, (void*)on, 2, e)){ if(!got[i].bad++) got[i].firstBad = e; }
                             got[i].longest = std::max(got[i].longest, since(t0));
                             got[i].calls++;
                         }
@@ -816,12 +836,14 @@ int main(int argc, char** argv){
                 r = readZ();
                 const double dt = since(t0);
                 stop = true;
+                gate.open = true;
                 for(auto &t : ths) t.join();
                 lastLine();
                 unfill(blocks);
-                const bool ok = !w && !r && right(out1, Z);
+                const bool ok = !w && !r && right(out1, Z) && !gate.gaveUp;
                 if(ok) R.good++;
-                else if(R.firstErr.empty()) R.firstErr = "round " + std::to_string(round) + ": " + (w ? "the keeper: " + err : r ? err : "DIFFERENT data");
+                else if(R.firstErr.empty()) R.firstErr = "round " + std::to_string(round) + ": " + (w ? "the keeper: " + err : r ? err : gate.gaveUp ?
+                                                         "it waited for the held call" : "DIFFERENT data");
                 R.mainLongest = std::max(R.mainLongest, dt);
                 R.mainTimes.push_back(dt);
                 for(size_t i = 0; i < where.size(); i++){
@@ -841,7 +863,10 @@ int main(int argc, char** argv){
         // C4: two GPUs: a thread reads the small file on the second back to back, no gaps; this GPU has a zstd write's
         // buffers kept and next to nothing else free, and the main thread reads Z here, 10 rounds. Calls on another GPU neither
         // hold back this GPU's frees nor are waited for: the rounds' median no longer than twice the same read's alone (the
-        // median of 3), and the longest round within twice that and 0.1 s; the second
+        // median of 3); and 3 more rounds with the second GPU's read held on its stream until the main read has ended, which
+        // it must do first: a read that waits for another GPU's calls waits for that one, 30 s, whatever else the machine
+        // does (a limit on the longest round failed beside other programs, whose use of the driver can hold any call up,
+        // alone or not, by a second or two); the second
         // GPU's reads right; after gpuReleaseTiffBuffers both GPUs' free memory back at its start (within 2 MiB)
         if(!ctx1) note("one GPU: C4 not run");
         else{
@@ -857,15 +882,26 @@ int main(int argc, char** argv){
             const Rounds alone = besideRounds(3, false, 0);
             const double aloneMid = median(alone.mainTimes);
             const Rounds R = besideRounds(10, true, 0);
+            Rounds H;
+            if(!launchHost) note("C4's held rounds not run: the driver has no cuLaunchHostFunc");
+            else{
+                CUstream s1b = nullptr;
+                ck(A->cuCtxSetCurrent(ctx1), "cuCtxSetCurrent");
+                ck(A->cuStreamCreate(&s1b, 1), "cuStreamCreate");
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                H = besideRounds(3, true, 0, s1b);
+            }
+            const bool heldOk = !launchHost || (H.good == 3 && H.mainLongest < 10 && H.dev1.calls == 3 && !H.dev1.bad);
             gpuReleaseTiffBuffers();
             const uint64_t e0 = freeNow(), e1 = freeOn(ctx1);
             auto near = [](uint64_t a, uint64_t b){ return (a > b ? a - b : b - a) <= 2*MiB; };
-            check(alone.good == 3 && R.good == 10 && median(R.mainTimes) <= 2*aloneMid && R.mainLongest <= 2*aloneMid + 0.1 && !R.dev1.bad && near(s0, e0) && near(s1, e1),
+            check(alone.good == 3 && R.good == 10 && median(R.mainTimes) <= 2*aloneMid && heldOk && !R.dev1.bad && near(s0, e0) && near(s1, e1),
                   "C4 a read with next to nothing free and a write's buffers kept, beside a thread reading back to back on the second GPU: it gives the "
                   "data in " + std::to_string(R.good) + " of 10 rounds, the median " + secs(median(R.mainTimes)) + ", the longest " + secs(R.mainLongest) +
                   " (alone, the median of 3: " + secs(aloneMid) +
                   "); the second GPU's " + std::to_string(R.dev1.calls) + " reads, " + std::to_string(R.dev1.bad) + " failed, the longest " +
-                  secs(R.dev1.longest) + "; free after the release: this GPU " + mib(e0) + " (" + mib(s0) + " before), the second " + mib(e1) + " (" +
+                  secs(R.dev1.longest) + "; beside a read held there: the data in " + std::to_string(H.good) + " of 3 rounds, each before the held read's end, the "
+                  "longest " + secs(H.mainLongest) + (H.firstErr.empty() ? "" : " (" + H.firstErr.substr(0, 200) + ")") + "; free after the release: this GPU " + mib(e0) + " (" + mib(s0) + " before), the second " + mib(e1) + " (" +
                   mib(s1) + ")" + (R.firstErr.empty() ? "" : "; " + R.firstErr.substr(0, 200)) + (R.dev1.firstBad.empty() ? "" : "; " + R.dev1.firstBad.substr(0, 200)));
         }
         // C7: a read whose slots hold an earlier read's buffers, first short of memory while another call is under way
@@ -875,9 +911,6 @@ int main(int argc, char** argv){
         // releases (cuLaunchHostFunc), at 6 times after the read began, so that its end falls between the read's
         // shortfalls in some of them. (CPPTIFF_GPU_PART_MAX_MB=448)
         {
-            typedef CUresult (*LaunchHostFunc)(CUstream, void (*)(void*), void*);
-            void* drv = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
-            const LaunchHostFunc launchHost = drv ? (LaunchHostFunc)dlsym(drv, "cuLaunchHostFunc") : nullptr;
             // (H: one LZW strip of zeros that decodes to 512 MiB, which the GPU decodes whole: a part of its own, which no cut
             // makes smaller)
             const std::string pH = dir + "/gm_onestrip.tif";
@@ -902,19 +935,7 @@ int main(int argc, char** argv){
                 // as the held calls' slot streams do, and the scene would then not form; cpp-zarr's gate test lost its
                 // scene so in 2 of 144 runs)
                 ck(A->cuStreamCreate(&s3, 1), "cuStreamCreate");
-                // (a host function in s2's order that returns once its flag is set, or after 30 s, noting that it gave up, so
-                // that a read that waits for the held call fails the timing instead of hanging: the stream's work after it waits)
-                struct Gate { std::atomic<bool> open{false}, gaveUp{false}; };
-                auto hold = [&](Gate &gt){
-                    ck(launchHost(s2, [](void* p){
-                        Gate* g = static_cast<Gate*>(p);
-                        const auto t0 = std::chrono::steady_clock::now();
-                        while(!g->open.load()){
-                            if(std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)){ g->gaveUp = true; return; }
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        }
-                    }, &gt), "cuLaunchHostFunc");
-                };
+                auto hold = [&](Gate &gt){ holdOn(s2, gt); };
                 int goodC7 = 0;
                 std::string seenC7;
                 const double at[] = {0.02, 0.05, 0.1, 0.15, 0.25, 0.4};

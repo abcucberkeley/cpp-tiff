@@ -6,7 +6,8 @@
 //   L1 a read and a write with no block and keep false: the values, the device's free memory after as before (within
 //      2 MiB: the buffers they made are freed at their end); needed reported, used 0
 //   L2 5 warm reads and 5 warm writes (zstd, LZW in MATLAB's layout, none) with a block of what they needed: the values,
-//      used > 0 and needed <= bytes, the free memory as before, no allocation key of the driver risen
+//      used > 0 and needed <= bytes, the free memory as before (within 1 MiB: see steady), no allocation key of the driver
+//      risen
 //   L3 a block a third of needed: the values, needed > bytes, the free memory as before
 //   L9 a block of one part, not two, the device full: the values, nothing made of its own, no part cut (each part's
 //      place given back once its work has ended, so the block is empty for the part after)
@@ -98,14 +99,15 @@
 //      parts need: in the block, no part cut, and no wait for a read under way beside it; j, kinds of read in one context, nvCOMP started by the give-back asked of one worth
 //      it: those that are not stay on the CPU, of either codec, until other memory comes free; k, asked for nothing given: those
 //      not worth it ask for no free memory in the short second, one worth it once; l, memory given back with nobody asked;
-//      m, deflate strips of 2 MiB: what they need, not their bytes, has to come free; n, memory given back while the
-//      free memory's figure is forgotten: what was free before it still counts
+//      m, the room that ends that: what a read that lends nothing needs there, more than the start and the lent read's
+//      part; n, memory given back while the free memory's figure is forgotten: what was free before it still counts
 //   X9 lent reads that ask for nothing with room for nvCOMP's start but not for their buffers beside it: a, the third asks for
 //      no free memory, one passed no scratch then and one 1.1 s later do; b, a strict one fails; c, one of a single slice
 //      starts nvCOMP; d, after two beside a read under way the next asks too
 //   X2 a zstd write lent what it needed: no allocation; lent 1 MiB less (the five fit, its packed strips not beside
 //      them): a buffer of its own, the free memory after as before; that with CPPTIFF_GPU_TEST_FAIL=packalloc:0 (part
-//      0's strips copied back one by one): the file reads right each time
+//      0's strips copied back one by one): the file reads right each time. Where the host compresses, whose write needs
+//      its tables only, a few KiB: lent 4 KiB, which cannot hold them
 //   X3 an LZW read decoded on the host (CPPTIFF_GPU_LZW=0) lent: the values, and warm calls allocate nothing, pinned
 //      memory included
 //   X4 a zstd write with next to nothing free and no block, which compresses on the host: its needed is at least what
@@ -521,6 +523,9 @@ int main(int argc, char** argv){
         return same;
     };
     auto near = [](uint64_t a, uint64_t b){ return (a > b ? a - b : b - a) <= 2*MiB; };
+    // (the free memory unchanged, for calls that must take and leave none: a buffer of the library's moves the figure by
+    // 2 MiB or more, or not at all, and other programs of the machine can move it by 64 KiB steps)
+    auto steady = [](uint64_t a, uint64_t b){ return (a > b ? a - b : b - a) < MiB; };
     const char* rk[3] = {"zstd", "lzw", "none"};
     const std::string rp[3] = {pZ, pL, pU};
 
@@ -573,7 +578,7 @@ int main(int argc, char** argv){
             needed = std::max(needed, s.needed);
         }
         const uint64_t rose = risen(snap(), c0, allocKeys), f1 = freeNow();
-        check(good == 5 && used > 0 && needed <= needR[i] && f0 == f1 && rose == 0,
+        check(good == 5 && used > 0 && needed <= needR[i] && steady(f0, f1) && rose == 0,
               std::string("L2 5 warm ") + rk[i] + " reads lent " + mib(needR[i]) + ": right in " + std::to_string(good) + "; used " + mib(used) +
               ", needed " + mib(needed) + "; free " + mib(f0) + " before, " + mib(f1) + " after; " + std::to_string(rose) + " allocation control calls" +
               (err.empty() ? "" : ": " + err));
@@ -594,7 +599,7 @@ int main(int argc, char** argv){
             needed = std::max(needed, s.needed);
         }
         const uint64_t rose = risen(snap(), c0, allocKeys), f1 = freeNow();
-        check(good == 5 && used > 0 && needed <= needW[i] && f0 == f1 && rose == 0,
+        check(good == 5 && used > 0 && needed <= needW[i] && steady(f0, f1) && rose == 0,
               std::string("L2 5 warm ") + wks[i].comp + (wks[i].flip ? " (MATLAB's layout)" : "") + " writes lent " + mib(needW[i]) + ": right in " +
               std::to_string(good) + "; used " + mib(used) + ", needed " + mib(needed) + "; free " + mib(f0) + " before, " + mib(f1) + " after; " +
               std::to_string(rose) + " allocation control calls" + (err.empty() ? "" : ": " + err));
@@ -711,7 +716,7 @@ int main(int argc, char** argv){
             lastLine();
             std::vector<uint8_t> ab(bytes, 0xab);
             const bool untouched = right(out1, ab.data(), bytes);
-            const bool readOk = r && untouched && has(err, word) && err.rfind("GPU read: the GPU memory lent to this read", 0) == 0 && freeNow() == f0;
+            const bool readOk = r && untouched && has(err, word) && err.rfind("GPU read: the GPU memory lent to this read", 0) == 0 && steady(freeNow(), f0);
             std::remove(pW.c_str());
             std::string werr;
             s.base = const_cast<void*>(base);
@@ -1210,7 +1215,7 @@ int main(int argc, char** argv){
     }
     else note("X2a-X2f not run: zstd reads do not use nvCOMP here");
 
-    // X2: a zstd write lent what it needed; lent 1 MiB less; that with packalloc:0
+    // X2: a zstd write lent what it needed; lent less than that; that with packalloc:0
     {
         const bool gpuZstd = zstdOnGpu;
         const CUdeviceptr b = block(needW[0]);
@@ -1222,19 +1227,25 @@ int main(int argc, char** argv){
         const uint64_t rose1 = risen(snap(), c0, allocKeys);
         const bool ok1 = !r1 && readsBack(pW, false) && line.own == 0 && s.needed <= needW[0];
         const uint64_t f0 = freeNow();
-        s = scratchOf(b, needW[0] - MiB, false);
+        // (less: 1 MiB less where the GPU compresses: the five fit, the packed strips get a buffer of the write's own. Where
+        // the host compresses, the write needs its two tables only, of 4 KiB each at the least, and 1 MiB less than those
+        // is no size: 4 KiB, which cannot hold them; they are then the write's own or its slots', whichever it finds)
+        const CUdeviceptr lessAt = gpuZstd ? b : (b + 4095) & ~(CUdeviceptr)4095;
+        const uint64_t less = gpuZstd ? needW[0] - MiB : 4096;
+        s = scratchOf(lessAt, less, false);
         const uint8_t r2 = write(wks[0], &s);
         const uint64_t f1 = freeNow();
-        const bool ok2 = !r2 && readsBack(pW, false) && near(f0, f1) && line.own > 0;
-        const double own2 = line.own;
+        const bool ok2 = !r2 && readsBack(pW, false) && near(f0, f1) && (gpuZstd ? line.own > 0 : s.used == 0 && s.needed > less && line.own + line.slots > 0);
+        const double own2 = line.own, slots2 = line.slots;
         setenv("CPPTIFF_GPU_TEST_FAIL", "packalloc:0", 1);
-        s = scratchOf(b, needW[0] - MiB, false);
+        s = scratchOf(lessAt, less, false);
         const uint8_t r3 = write(wks[0], &s);
         unsetenv("CPPTIFF_GPU_TEST_FAIL");
         const bool ok3 = !r3 && readsBack(pW, false) && near(f0, freeNow());
         check(gpuZstd ? (ok1 && rose1 == 0 && ok2 && ok3) : (ok1 && ok2 && ok3),
-              "X2 a zstd write lent what it needed (" + mib(needW[0]) + "): right, " + std::to_string(rose1) + " allocation control calls; lent 1 MiB "
-              "less: right, its own " + std::to_string(own2) + " MiB, free " + mib(f0) + " before, " + mib(f1) + " after; with packalloc:0: " +
+              "X2 a zstd write lent what it needed (" + std::to_string(needW[0] >> 10) + " KiB): " + (ok1 ? "right, " : "WRONG, ") + std::to_string(rose1) +
+              " allocation control calls; lent " + std::to_string(less >> 10) + " KiB: " + (ok2 ? "right" : "WRONG") + ", its own " + std::to_string(own2) +
+              " MiB, its slots hold " + std::to_string(slots2) + " MiB, free " + mib(f0) + " before, " + mib(f1) + " after; with packalloc:0: " +
               (ok3 ? "right" : "WRONG") + (err.empty() ? "" : ": " + err));
         A->cuMemFree(b);
     }
@@ -1720,36 +1731,49 @@ int main(int argc, char** argv){
             ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
         });
         // X8m: the room that ends it is the one a read that lends nothing needs there, whose slots hold the CPU route's staging and
-        // output, each a quarter bigger than the part, where nvCOMP starts: with 8 MiB more than the start and the lent
-        // read's part take, still on the CPU (parts of 64 MiB, of whose buffers that is more than 8 MiB)
-        inCtx({pZ}, bytes, 0, [&](CUdeviceptr o, CUdeviceptr, uint64_t two){
-            const uint64_t need = two/2;
-            const CUdeviceptr cache = alloc(768*MiB), more[2] = {alloc(start + need - 32*MiB), alloc(96*MiB)};
+        // output, each a quarter bigger than the part, where nvCOMP starts (kept: those two less the lent read's own staging and
+        // output): with half of kept more than the start and the lent read's part take, still on the CPU, with one and a half times
+        // kept nvCOMP's. Parts of 64 MiB, whose kept is 32 to 96 MiB; the free memory measured, and the device filled again to each
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "64", 1);
+        inCtx({pZ}, bytes, 0, [&](CUdeviceptr o, CUdeviceptr b, uint64_t two){
+            const uint64_t need = two/2, part = 64*MiB;
+            struct stat zs{};
+            stat(pZ.c_str(), &zs);
+            const uint64_t kept = 5*part/2 - part - std::min((uint64_t)zs.st_size/2, part);
+            const CUdeviceptr cache = alloc(768*MiB);
             CUcontext here = nullptr;
             ck(A->cuCtxGetCurrent(&here), "cuCtxGetCurrent");
-            ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-            std::vector<CUdeviceptr> fill = fillTo(40*MiB);
-            ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            std::vector<CUdeviceptr> fill;
+            auto fillUp = [&](uint64_t to){
+                ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                unfill(fill);
+                fill = fillTo(to);
+                ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
+            };
             std::string said;
             auto rd = [&]{
-                GpuTiffScratch s = scratchOf(0, 0, true);
+                GpuTiffScratch s = scratchOf(b, two, false);
                 said += " " + did({pZ}, o, bytes, 5, &s);
             };
+            fillUp(start - 16*MiB);
             rd();
+            const uint64_t had = freeNow();
             A->cuMemFree(cache);
             gpuTiffGaveBack(0);
             rd();
-            for(const CUdeviceptr m : more){
-                A->cuMemFree(m);
+            const uint64_t gave = freeNow() - had;
+            for(const uint64_t more : {kept/2, 3*kept/2}){
+                fillUp(gave + start + need + more);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                 rd();
             }
-            check(said == " host host host nvCOMP", "X8m 256 zstd strips of 512 KiB lent memory on 5 CPUs, 40 MiB free, 768 MiB given back, then other memory freed, 8 MiB more than "
-                  "the start and the read's part take (" + mib(start) + " and " + mib(need) + "), then 96 MiB more:" + said);
+            check(said == " host host host nvCOMP", "X8m 256 zstd strips of 512 KiB lent memory on 5 CPUs, " + mib(had) + " free, " + mib(gave) + " given back, then beside that " +
+                  mib(kept/2) + " more than the start and the read's part take (" + mib(start) + " and " + mib(need) + "), then " + mib(3*kept/2) + " more:" + said);
             ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
             unfill(fill);
             ck(A->cuCtxSetCurrent(here), "cuCtxSetCurrent");
         });
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "8", 1);
         std::remove(pD.c_str());
     }
     else note("X8 not run: zstd reads do not use nvCOMP here");
