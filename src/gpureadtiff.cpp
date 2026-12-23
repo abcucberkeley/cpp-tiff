@@ -1444,13 +1444,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 }
             };
             waitPart();
-            // (what the check of its streams found, copied back only now that the part's GPU work is seen done, never
-            // queued behind it: a copy to the host that cannot start yet holds up other streams' copies, as the driver puts
-            // a context's copies to the host through four queues, each first in, first out whatever the streams (see
-            // gpuwritetiff.cpp's queueSizes). Queued behind the part's decompression, as it was, it held one of them for
-            // as long as the part decompressed, and stood before the part's own placing. It is 8 bytes on a stream whose
-            // work is done: looked for at once, before the wait that sleeps between its looks and bounds it by the read's
-            // time limit. A part with no stream to check, decoded on the host or not compressed, copies nothing)
+            // (what the check of its streams found is here with the part's work: its copy was queued with it, see below. Only a bad
+            // stream's status is copied now, on a stream whose work is done)
             const uint32_t* const found = reinterpret_cast<const uint32_t*>(sl.small);
             bool noReport = false;
             auto copyFound = [&](const uint32_t at, const CUdeviceptr from, const size_t n){
@@ -1461,10 +1456,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 waitPart();
             };
             if(checkOf[k]){
-                // (for tests, CPPTIFF_GPU_TEST_FAIL=copyidle:0: the read fails if the copy would be queued behind work not done)
-                if(testHook("copyidle", 0) && a->cuStreamQuery(sl.stream) != 0)
-                    throw GpuFail("a copy to the host would be queued behind GPU work that is not done (a bug)");
-                copyFound(0, checkOf[k], 8);
                 // (a stream found bad: whether its data are damaged or nvCOMP wrote nothing about it, see clearNvReports)
                 if(found[0] && found[1] != 0xFFFFFFFFu){
                     copyFound(2, statusOf[k] + 4*(uint64_t)found[1], 4);
@@ -2134,7 +2125,17 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     void* args[] = {&st, &got, &want, &n, &badp, &firstp};
                     launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
                 }
-                // (what the check found is copied back once the part's work is seen done: see checkSlot)
+                // (what the check found, copied to the host here, behind the decompression and before the placing. Keep it here:
+                // queued only once the part's work was seen done, as writes queue their copies (gpuwritetiff.cpp's queueSizes),
+                // it slowed a program's own GPU work beside the reads. Training steps beside 4 threads reading 32 MiB zstd files
+                // on a TITAN V ran at 0.965 times their speed beside 1.9.1's reads and the reads at 0.974, in 6 of 6 rounds,
+                // against 1.001 and 1.000 with the copy here; beside 8 threads reading 128 MiB LZW files the steps ran at 0.969
+                // against 0.994. Behind the placing, or with no copy at all (a kernel storing the 8 bytes in host memory), one
+                // of the two codecs still lost 3 to 4 %. Why is not known. The price: a program's own small copies to the host can
+                // wait for a read's decompression, as in 1.9.1 (beside 4 readers of 32 MiB zstd files 2.5 % of its .item() calls
+                // took over 5 ms, up to 40; with the late copy none took over 0.3). No test sees either: measure both before
+                // moving it. A part with no stream to check copies nothing)
+                if(nCodecStreams) ck(a, a->cuMemcpyDtoHAsync(sl.small, checkAt, 8, ss), "cuMemcpyDtoHAsync");
                 checkOf[k] = nCodecStreams ? checkAt : 0;
                 statusOf[k] = statusAt;
                 CUdeviceptr unitsDev = pb.p[0] + p.unitsAt, dec = pb.p[1], hostDev = pb.p[0];
