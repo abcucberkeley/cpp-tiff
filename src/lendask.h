@@ -62,8 +62,10 @@ struct CallerEvents {
 };
 
 // Whether a read waited for the storage of its files, as its threads saw it, and what opening them took. A read that did teaches nothing: its
-// time is the storage's. The sign is that a thread gave up its CPU while it read (threadSleeps). (Not the time of its reads: one of a file that
-// is not in memory and hardly waits takes twice as long all the same)
+// time is the storage's. The signs: a thread gave up its CPU while it read, or blocks were read in for it from storage (threadWaits). (Not the
+// time of its reads: one of a file that is not in memory and hardly waits takes twice as long all the same.) In a memory folder only the
+// second counts: tmpfs locks each page while it is read, so that threads that read one page at once, as of a directory or where two strips
+// meet, wait some us for each other: with 16 threads in every read
 struct StorageSeen {
     bool on = false;                                 // (the time that opening takes is seen)
     // (and the waits, which takes system calls for each file and part: only in the 32 reads of the process after one that was short of memory, from
@@ -79,27 +81,34 @@ struct StorageSeen {
         while(n > 0 && !l.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)){}
         counts = n > 0 || testHook("waits", 0);
     }
-    std::atomic<bool> slept{false};
+    std::atomic<bool> slept{false}, readIn{false};
+    bool inMemory = false;                           // (all its files lie in memory folders: looked at only where a thread slept)
     std::atomic<int64_t> openNs{0};
-    static long sleeps(){ return testHook("sleepcount", 0) ? 0 : threadSleeps(); }
+    static ThreadWaits now(){
+        ThreadWaits w = threadWaits();
+        if(testHook("sleepcount", 0)) w.sleeps = 0;
+        return w;
+    }
+    bool waited() const { return readIn || (slept && !inMemory); }
     // A thread's share of the work, from here to end() or its own end: before a loop's barrier, where threads sleep. Files opened in it count apart
     struct Share {
         StorageSeen* const of;
         OpenMeter meter;
-        long before = 0;
+        ThreadWaits before;
         bool open, begun = false;
         // (later: from begin() on)
         explicit Share(StorageSeen &s, const bool later = false) : of(s.on ? &s : nullptr), meter(s.on, s.counts), open(s.on) { if(!later) begin(); }
         void begin(){
             if(!open || begun) return;
             begun = true;
-            if(of->counts) meter.from = before = sleeps();
+            if(of->counts) meter.from = (before = now()).sleeps;
         }
         void end(){
             if(!open || !begun) return;
             open = false;
-            const long after = of->counts ? sleeps() : 0;
-            if(before < 0 || after < 0 || after - before > meter.sleeps) of->slept.store(true, std::memory_order_relaxed);
+            const ThreadWaits after = of->counts ? now() : before;
+            if(of->counts && (before.sleeps < 0 || after.sleeps < 0 || after.sleeps - before.sleeps > meter.sleeps)) of->slept.store(true, std::memory_order_relaxed);
+            if(after.blocks > before.blocks || testHook("readin", 0)) of->readIn.store(true, std::memory_order_relaxed);
             of->openNs.fetch_add((int64_t)(1e9*meter.seconds), std::memory_order_relaxed);
         }
         ~Share(){ end(); }
@@ -110,10 +119,10 @@ struct StorageSeen {
         static std::atomic<int> known{0};
         if(!known.load()){
 #ifdef __linux__
-            const long from = sleeps();
+            const long from = now().sleeps;
             const struct timespec t = {0, 100000};
             nanosleep(&t, nullptr);
-            const long to = sleeps();
+            const long to = now().sleeps;
             known.store(from >= 0 && to > from ? 1 : 2);
 #else
             known.store(2);
@@ -238,7 +247,7 @@ struct Lending {
         if(!asked) return "not asked";
         if(!asTold || workMs < 0) return "another way than told";
         if(!storage.counts) return "the process's first read that asks";
-        if(storage.slept) return "it waited for its storage";
+        if(storage.waited()) return "it waited for its storage";
         if(!StorageSeen::counted()) return "waits are not counted here";
         const double open = 1e-6*(double)storage.openNs.load()/std::max(1, threads);
         const double waited = workMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? cost() : 0) + (went == cpptiff_forecast::Borrow ? who->backMs : 0);

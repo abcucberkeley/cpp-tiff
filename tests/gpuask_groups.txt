@@ -29,7 +29,7 @@ sameoffers 2
 serve 16
 shortlast 10
 slowlook 6
-storage 7
+storage 9
 strict 14
 taken 9
 threads 4

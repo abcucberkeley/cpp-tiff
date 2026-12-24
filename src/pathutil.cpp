@@ -4,14 +4,24 @@
 #include <chrono>
 #ifdef __linux__
 #include <sys/resource.h>
+#include <sys/vfs.h>
 #endif
 
-long threadSleeps(){
+ThreadWaits threadWaits(){
+    ThreadWaits w;
 #ifdef __linux__
     struct rusage u;
-    return getrusage(RUSAGE_THREAD, &u) ? -1 : u.ru_nvcsw;
+    if(!getrusage(RUSAGE_THREAD, &u)){ w.sleeps = u.ru_nvcsw; w.blocks = u.ru_inblock; }
+#endif
+    return w;
+}
+bool inMemoryFolder(const char* path){
+#ifdef __linux__
+    struct statfs s;
+    return !statfs(path, &s) && ((uint32_t)s.f_type == 0x01021994u || (uint32_t)s.f_type == 0x858458f6u);
 #else
-    return -1;
+    (void)path;
+    return false;
 #endif
 }
 static thread_local OpenMeter* openMeter = nullptr;
@@ -21,14 +31,14 @@ namespace {
 // (one file opened, in the thread's meter where it has one)
 struct Opening {
     OpenMeter* const m = openMeter;
-    const long before = m && m->slow ? threadSleeps() : m ? m->from : 0;
+    const long before = m && m->slow ? threadWaits().sleeps : m ? m->from : 0;
     const std::chrono::steady_clock::time_point from = m ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     ~Opening(){
         if(!m) return;
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
         m->seconds += took;
         if(!m->counts || took <= 50e-6) return;
-        m->sleeps += threadSleeps() - before;
+        m->sleeps += threadWaits().sleeps - before;
         m->slow = true;
     }
 };

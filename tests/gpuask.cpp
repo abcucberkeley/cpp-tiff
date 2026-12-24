@@ -653,10 +653,25 @@ static void storage(){
     for(int k = 0; k < 20; k++){ d = read(&l, no); taught += d.has("| taught |"); }
     check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads teach: "+d.line);
     const std::string before = d.state();
-    for(int k = 0; k < 3; k++){ d = read(&l, "borrow:2,sayslend:0,slowread:5"); check(d.ok && d.has("waited for its storage") && d.state() == before, "storage: a read that waits: "+d.line+before); }
+    for(int k = 0; k < 3; k++){ d = read(&l, "borrow:2,sayslend:0,memory:0,slowread:5"); check(d.ok && d.has("waited for its storage") && d.state() == before, "storage: a read that waits: "+d.line+before); }
     taught = 0;
     for(int k = 0; k < 20; k++){ d = read(&l, no); taught += d.has("| taught |"); }
     check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads after it teach");
+    // (a thread that slept once, for some us: no sign in a memory folder, one elsewhere; blocks read in: a sign everywhere)
+    int inMemory = 0, elsewhere = 0, readIn = 0;
+    for(int k = 0; k < 10; k++){
+        inMemory += read(&l, "borrow:2,sayslend:0,memory:1,nap:5").has("| taught |");
+        elsewhere += read(&l, "borrow:2,sayslend:0,memory:0,nap:5").has("| taught |");
+        readIn += read(&l, "borrow:2,sayslend:0,memory:1,readin:0").has("| taught |");
+    }
+    check(inMemory == 10 && !elsewhere && !readIn, "storage: of 10 reads each in which a thread sleeps once "+std::to_string(inMemory)+" teach from a memory folder and "+std::to_string(elsewhere)+" from elsewhere, and "+std::to_string(readIn)+" with blocks read in");
+    const std::string there = "/dev/shm/gpuask_"+std::to_string(getpid())+".tif";
+    bool copied = false;
+    { std::ifstream from(path, std::ios::binary); std::ofstream to(there, std::ios::binary); to << from.rdbuf(); to.close(); copied = from && to; }
+    inMemory = 0;
+    if(copied) for(int k = 0; k < 10; k++) inMemory += read(&l, "borrow:2,sayslend:0,nap:5", nullptr, shortFree, 2, there.c_str()).has("| taught |");
+    unlink(there.c_str());
+    check(!copied || inMemory == 10, "storage: "+(copied ? std::to_string(inMemory)+" of 10 such reads teach from /dev/shm" : std::string("/dev/shm not tested, the file cannot be copied there")));
 }
 static void uncounted(){
     warm();
@@ -1623,7 +1638,7 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"slowlook", slowLook, 6}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"storage", storage, 7}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"slowlook", slowLook, 6}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};

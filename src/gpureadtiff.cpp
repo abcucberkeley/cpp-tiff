@@ -3769,7 +3769,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const bool trees = stripsFirst ? lent.has() : !fromPinned && bufs[k].from == 1;
             const bool noTree = trees && testHook("trees", 0);
             // (for tests, CPPTIFF_GPU_TEST_FAIL=slowread:<ms>: every eighth of the reads sleeps so long, as one that waits for its storage)
-            const uint64_t slow = testHookNumber("slowread", 0);
+            // (nap:<us>: the call's first read sleeps so long, as one that waits for another thread's of the same page)
+            const uint64_t slow = testHookNumber("slowread", 0), nap = p.begin ? 0 : testHookNumber("nap", 0);
             // (each thread's share ends before the loop's barrier: see StorageSeen)
             #pragma omp parallel num_threads(threads)
             {
@@ -3780,6 +3781,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 const Planned &last = units[tasks[(size_t)ti].second - 1];
                 if(rs[q.read].cpu || readBad[q.read]) continue;
                 if(slow && ti % 8 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow));
+                if(nap && !ti) std::this_thread::sleep_for(std::chrono::microseconds(nap));
                 const int t = omp_get_thread_num();
                 TIFF* tif = hs.get(t, q.read);
                 bool ok = tif != nullptr;
@@ -4244,6 +4246,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             lending.busyMs = lending.empty ? 0 : lending.events.busyMs();
             lending.workMs = 1e3*secondsSince(caller.start);
             lending.asTold = (borrows || pinnedRoute == lending.answer.zeroOnCpu) && !hostStart && std::none_of(rs.begin(), rs.end(), [](const ReadState &q){ return q.cpu; });
+            // (for tests, CPPTIFF_GPU_TEST_FAIL=memory:0: no file lies in a memory folder; memory:1: all do)
+            if(lending.asTold && lending.storage.slept)
+                lending.storage.inMemory = !testHook("memory", 0) && (testHook("memory", 1) || std::all_of(rs.begin(), rs.end(), [](const ReadState &q){ return inMemoryFolder(q.r->fileName.c_str()); }));
         }
 
         // The reads the GPU path did not take, read on the CPU and copied (after the GPU's work, which may have
