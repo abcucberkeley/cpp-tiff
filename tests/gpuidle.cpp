@@ -9,11 +9,11 @@
 //      the read with no scratch after it is right
 //   L1 the least block worth lending a short read: a quarter more than it has, or what holds its smallest part; for zstd strips that are
 //      only copied into the output or have one sample a pixel, which the CPU decodes otherwise, more: with 2 threads one whose parts bring each CPU as many
-//      streams as partWorth asks (partStreams); no block, and the read is right, where no part is worth it (CPPTIFF_GPU_TEST_FAIL=
+//      streams as partWorth asks (borrowCpuStreams); no block, and the read is right, where no part is worth it (CPPTIFF_GPU_TEST_FAIL=
 //      shortread:1). With as much memory free as such a block, and nothing lent, the read goes by the GPU, with less by the CPU
 //   L2 a read of few strips: no block is worth lending one whose strips are too few for the CPUs all together, and a bit more
 //      only one that holds all that the read needs
-//   L3 deflate strips: no block is worth lending (partBorrows)
+//   L3 deflate strips: no block is worth lending (borrowStreams)
 //   A3 a read that needs under 16 MiB is not said to be short
 //   A4 nor is one of uncompressed strips, which needs no GPU memory: right, with nothing made or kept
 //   F1 fillBlock with 2 MiB free and blocks of 24 MiB up to what the read needs: right, no device memory made, the block's use
@@ -44,6 +44,8 @@ static void check(const bool ok, const std::string &what){
 }
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
+    // (LZW reads ask for a block as zstd's do: what is tried here with one is the same for both. P3 in gpuparts.cpp: that they never do otherwise)
+    setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
     void* lib = dlopen("libcuda.so.1", RTLD_NOW);
     auto fn = [&](const char* n){ return lib ? dlsym(lib, n) : nullptr; };
     const auto setFree = (void(*)(uint64_t))fn("fake_free");
@@ -186,14 +188,14 @@ int main(int argc, char** argv){
             const uint64_t quarter = s.used + s.used/4;
             uint64_t none[2] = {0, 0};
             for(const int hook : {0, 1}){
-                setenv("CPPTIFF_GPU_TEST_FAIL", hook ? "shortread:1" : "shortread:0", 1);
+                setenv("CPPTIFF_GPU_TEST_FAIL", hook ? "shortread:1,lzwborrows:0" : "shortread:0,lzwborrows:0", 1);
                 GpuTiffScratch t;
                 t.askShort = true;
                 const bool done = read(path, all, &t);
                 none[hook] = done && !t.isShort ? 1 : t.least;
                 gpuReleaseTiffBuffers();
             }
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
             const bool byCpu = codec[0] == 'z';
             check(none[0] >= quarter && none[1] == (flip && !byCpu ? none[0] : 1) && (byCpu ? s.least >= none[0] && s.least < s.needed : s.least == none[0]) && (f < 60 || none[0] == quarter),
                   "L1 " + name + ", " + std::to_string(f) + " MiB free: a block is worth lending from " + mb(s.least) + " MiB (a quarter more than it has: " + mb(quarter) +
@@ -222,7 +224,8 @@ int main(int argc, char** argv){
             }
             if(byCpu && f <= 6) for(const bool more : {false, true}){
                 // (the edge lies at most a 32nd of the read's need below the least)
-                const uint64_t own = more ? s.least/4*5 : std::min(s.least/5*4, s.least - s.needed/26);
+                // (its own memory has to bring partStreams for each CPU, the block borrowCpuStreams)
+                const uint64_t edge = (uint64_t)((double)s.least*ctcuda::partStreams[ctcuda::Zstd]/ctcuda::borrowCpuStreams), own = more ? edge/4*5 : std::min(edge/5*4, edge - s.needed/26);
                 gpuReleaseTiffBuffers();
                 setFree(own);
                 made();
@@ -235,7 +238,7 @@ int main(int argc, char** argv){
             if(byCpu && f <= 6){
                 // (streams of 128 KiB)
                 const long cpus = std::min(2, omp_get_num_procs()), streams = (long)(all >> 17);
-                const double per = ctcuda::partStreams[ctcuda::Zstd]*cpus;   // (what a part has to bring)
+                const double per = ctcuda::borrowCpuStreams*(double)cpus;   // (what a part has to bring)
                 long np[2];
                 for(const int less : {0, 1}){
                     Ptr block = 0;
@@ -259,7 +262,7 @@ int main(int argc, char** argv){
             }
             if(byCpu && f == 60) for(const double part : {0.8, 1.25}){
                 // L2 (the first slices, of 8 streams each)
-                const uint64_t some = (uint64_t)std::min(160.0, part*ctcuda::partStreams[ctcuda::Zstd]*std::min(2, omp_get_num_procs())/8);
+                const uint64_t some = (uint64_t)std::min(160.0, part*ctcuda::borrowCpuStreams*std::min(2, omp_get_num_procs())/8);
                 setFree(6*MiB);
                 GpuTiffScratch t;
                 t.askShort = true;
@@ -358,7 +361,7 @@ int main(int argc, char** argv){
         GpuTiffScratch t;
         t.askShort = true;
         const bool done = read(&t);
-        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
         check(wrote && ease_ && (hook[0] ? !done && t.isShort : done && !t.isShort), std::string("L3 deflate") + (flip ? ", MATLAB layout" : "") + (hook[0] ? ", every part taken as worth it" : "") + ", 16 MiB free: " +
               (t.isShort ? "a block worth lending from " + mb(t.least) + " MiB" : done ? "read, no block worth lending" : "WRONG: " + e.substr(0, 160)));
         gpuReleaseTiffBuffers();

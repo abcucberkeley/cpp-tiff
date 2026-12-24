@@ -3,8 +3,9 @@
 // start's memory with it. A program that lets its reads borrow idle memory where they are short (points 13 and 14 of
 // GpuTiffScratch, as the Python wrapper does with CPPTIFF_GPU_LEND not set) must find as much free after each of its calls as with
 // reads that borrow nothing, whatever it did before: else a request of its own is refused that would have been served. Usage:
-// gpuHeldTest <folder> [fine | refused | <first program> <programs>] (fine: H5 at every half MiB of free memory; refused: H7 alone); needs the environment that
-// CMakeLists.txt gives its test.
+// gpuHeldTest <folder> [fine | refused | <first program> <programs> [<MiB>]] (fine: H5 at every half MiB of free memory; refused: H7 alone; MiB: so many pinned
+// for each page of 2 MiB that the driver takes for them, in every program, 1024 as GPUs do or 0 for no such page, where each program has its own number else);
+// needs the environment that CMakeLists.txt gives its test.
 //   H1 programs seen refused, and others whose calls would part the two if a cause mended came back
 //   H2 a read short of GPU memory takes some for good only where it starts nvCOMP, as one does whose strips the GPU decodes clearly
 //      sooner than its CPUs: a new process with little free, with few CPUs and with more
@@ -13,7 +14,7 @@
 //      after every call the driver reports as much GPU memory free borrowing as not, counted in its pages of 2 MiB, those it takes for
 //      pinned memory among them (fake_tables), as much pinned memory is held, to the byte, and the values are right (but for the calls after a
 //      borrowing read whose work was left running: see endsShort; and for the call itself where a read was told it is short, borrowed
-//      nothing and was left running: see onlyReplaced and onlyItsPart). What parted the two so far comes often: memory for just the parts that a file needs, a read at ease before a short one, zstd after others
+//      nothing and was left running: see onlyReplaced and onlyItsPart, and until they hold the same again after the latter). What parted the two so far comes often: memory for just the parts that a file needs, a read at ease before a short one, zstd after others
 //   H5 first reads of a process at many amounts of free memory, with idle memory and without: as much held and pinned as by one that does
 //      not ask
 //   H6 the pinned buffers of strips bigger than a part stay for the next read, up to CPPTIFF_GPU_KEEP_MB
@@ -80,7 +81,7 @@ struct File { std::string path, name; uint64_t z; };
 struct Step { char kind; int a, b; uint64_t cap, idle; bool strict = false; int threads = 2; bool later = false; int last = 0; int refuseFrom = 0, refuse = 0; bool still = false; };
 // (the GPU's buffers there are, each with its number, which no other one gets, and its bytes)
 typedef std::vector<std::pair<unsigned long long, uint64_t>> Gpu;
-struct Seen { uint64_t held; bool ok, borrowed, isShort, started, lost; std::string error; uint64_t tables = 0, pinned = 0; size_t free = 0; std::vector<uint64_t> buffers{}, replaced{}; uint64_t freed = 0, mappedMost = 0; Gpu before{}, told{}, after{}; };
+struct Seen { uint64_t held; bool ok, borrowed, isShort, started, lost; std::string error; uint64_t tables = 0, pinned = 0; size_t free = 0; std::vector<uint64_t> buffers{}, replaced{}; uint64_t freed = 0, mappedMost = 0; Gpu before{}, told{}, after{}; long asked = 0; };
 // (what is in x and not in y, both sorted, each size as often as it is there)
 static std::vector<uint64_t> without(const std::vector<uint64_t> &x, const std::vector<uint64_t> &y){
     std::vector<uint64_t> d;
@@ -89,6 +90,11 @@ static std::vector<uint64_t> without(const std::vector<uint64_t> &x, const std::
 }
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
+    // (LZW reads ask for a block as zstd's do, but in every third of the programs of H3, where they borrow nothing, as without the hook: what a block
+    // must leave behind is the same for both)
+    bool lzwBorrows = true;
+    auto lzwAsZstd = [&](const bool on){ lzwBorrows = on; setenv("CPPTIFF_GPU_TEST_FAIL", on ? "lzwborrows:0" : "", 1); };
+    lzwAsZstd(true);
     void* lib = dlopen("libcuda.so.1", RTLD_NOW);
     const char* const nv = std::getenv("CPPTIFF_NVCOMP_LIBRARY");
     void* const nvcomp = nv ? dlopen(nv, RTLD_NOW) : nullptr;
@@ -106,6 +112,7 @@ int main(int argc, char** argv){
     const auto start = (void(*)(size_t))fn("fake_start");
     const auto refuse = (void(*)(long, long))fn("fake_pinnedrefuse");
     const auto started = (int(*)())fn("fake_started");
+    const auto queries = (long(*)())fn("fake_queries");
     const auto take = (int(*)(Ptr*, size_t))fn("cuMemAlloc_v2");
     const auto info = (int(*)(size_t*, size_t*))fn("cuMemGetInfo_v2");
     const auto retain = (int(*)(void**, int))fn("cuDevicePrimaryCtxRetain");
@@ -173,6 +180,7 @@ int main(int argc, char** argv){
         setFree(q.cap > h ? q.cap - h : 0);
         setenv("CPPTIFF_GPU_STRICT", q.strict ? "1" : "0", 1);
         refuse(q.refuseFrom, q.refuse);
+        queries();
         if(q.kind == 'f') gpuReleaseTiffBuffers();
         else if(q.kind == 'w')
             r.ok = !gpuWriteTiff((dir+"/w.tif").c_str(), (void*)(uintptr_t)out, X, Y, files[q.a].z, 16, 1, 1, q.b ? "lzw" : "none", "w", false, 0, nullptr, 2, r.error);
@@ -183,7 +191,7 @@ int main(int argc, char** argv){
             if(q.b >= 0) reads.push_back(GpuTiffRead{files[q.b].path, {}, (void*)(uintptr_t)(out + most*MiB)});
             if(values) for(const int i : {q.a, q.b}) if(i >= 0) std::memset((void*)(uintptr_t)(out + (i == q.a ? 0 : most*MiB)), 1, files[i].z*MiB);
             if(values && q.a == q.b) std::memset((void*)(uintptr_t)(out + most*MiB), 1, files[q.b].z*MiB);
-            if(q.last == 1) setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:3", 1);
+            if(q.last == 1) setenv("CPPTIFF_GPU_TEST_FAIL", lzwBorrows ? "shortread:3,lzwborrows:0" : "shortread:3", 1);
             auto read = [&](GpuTiffScratch* s){ return gpuReadTiff(reads, false, nullptr, q.threads, r.error, s) == 0; };
             GpuTiffScratch asks, fills;
             asks.askShort = true;
@@ -202,7 +210,7 @@ int main(int argc, char** argv){
                 // (no room for its smallest part in the block either: once more with none, as the wrapper does)
                 if(!r.ok && r.borrowed && r.error.find("Not enough GPU memory") != std::string::npos) r.ok = read(nullptr);
             }
-            if(q.last == 1) unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            if(q.last == 1) setenv("CPPTIFF_GPU_TEST_FAIL", lzwBorrows ? "lzwborrows:0" : "", 1);
             if(values && r.ok && (std::memcmp((void*)(uintptr_t)out, v.data(), files[q.a].z*MiB) ||
                                   (q.b >= 0 && std::memcmp((void*)(uintptr_t)(out + most*MiB), v.data(), files[q.b].z*MiB)))){ r.ok = false; r.error = "wrong values"; }
             if(q.kind == 'h'){
@@ -214,6 +222,7 @@ int main(int argc, char** argv){
         if(going) hang(0);
         going = q.still;
         refuse(0, 0);
+        r.asked = queries();
         r.held = held();
         r.after = onGpu();
         r.tables = inTables();
@@ -271,8 +280,11 @@ int main(int argc, char** argv){
     // Where the other still had a replaced pinned buffer to free, it can have stopped before that: a free waits for what the library has on a
     // slot's stream beside its parts, for as long as a read waits for the GPU, see CallSlots in gpucommon.h. It has then made no GPU buffer in the
     // call, and the borrowing program, whose told read freed the pinned one, those of the part it waited for: they are its set aside slot's until
-    // the first call after that work has ended. For the timed-out call alone the borrowing program may then hold more of the GPU's memory: by just
-    // the buffers its second read made, at most one slot's four, all else the same; and in at most one program of 200
+    // the first call after that work has ended. After the timed-out call the borrowing program may then hold more of the GPU's memory: by just
+    // the buffers its second read made, at most one slot's four, all else the same; and in at most one program of 200. The next call finds that much
+    // less free than the other's does, frees them in its course, for which it asks again how much is free (up to three times more), and may make and keep
+    // others than the other's: so what the two hold is compared again from the first call on after which it is the same, which the short read (of the
+    // GPU's memory) and the release that end each such program must bring. Their values, and whether each call comes right, are compared in all
     auto newOnes = [](const Gpu &x, const Gpu &was){ Gpu d; std::set_difference(x.begin(), x.end(), was.begin(), was.end(), std::back_inserter(d)); return d; };
     auto sizes = [](const Gpu &x){ std::vector<uint64_t> b; for(const auto &n : x) b.push_back(n.second); std::sort(b.begin(), b.end()); return b; };
     auto onlyItsPart = [&](const Seen &a, const Seen &b){
@@ -285,7 +297,7 @@ int main(int argc, char** argv){
                a.tables == b.tables && b.held > a.held && b.held - a.held == a.free - b.free;
     };
     // (such reads, those after which less pinned memory was held, and the most that was; those with their part's buffers, and the most those were)
-    struct Twice { uint64_t reads, less, most, parts, partMost; } twice{};
+    struct Twice { uint64_t reads, less, most, parts, partMost, after = 0; long asked = 0; } twice{};
     int program = 0, count = 0;
     uint64_t pageStep = 1024*MiB;
     auto differ = [&](std::vector<Step> p, const bool always) -> std::string {
@@ -307,13 +319,13 @@ int main(int argc, char** argv){
             }
         }
         std::string found;
-        bool lost = false, apart = false, apartOld = false;
+        bool lost = false, apart = false, apartOld = false, itsPart = false;
         uint64_t asideHere = 0;
         std::string how;
         std::vector<Seen> third(p.size(), Seen{0, true, false, false, false, false, ""});
         auto off = [](const uint64_t x, const uint64_t y){ return std::max(x, y) - std::min(x, y); };
         // (what the library cannot give back after call i, of the GPU's memory and pinned, and whether that call is a read which found too little
-        // memory, by its own word: one part at a time, or by the CPU)
+        // memory, by its own word: one or two parts at a time, or by the CPU)
         struct Stays { uint64_t first, second; bool isShort; };
         auto stays = [&](const size_t i, const bool borrows){
             begin();
@@ -332,7 +344,7 @@ int main(int argc, char** argv){
             std::string t;
             if(FILE* q = std::fopen(log.c_str(), "r")){ char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, q))) t.append(b, n); std::fclose(q); }
             const Seen s = call({'f', 0, -1, p[i].cap, 0}, false);
-            return Stays{s.held, s.pinned, p[i].kind == 'r' && (t.find("short of GPU memory: one part at a time") != std::string::npos || t.find("short of GPU memory: strips decoded on the host") != std::string::npos)};
+            return Stays{s.held, s.pinned, p[i].kind == 'r' && (t.find("short of GPU memory: one part at a time") != std::string::npos || t.find("short of GPU memory: two parts at a time") != std::string::npos || t.find("short of GPU memory: strips decoded on the host") != std::string::npos)};
         };
         for(size_t i = 0; i < p.size(); i++){
             const Seen &a = seen[0][i], &b = seen[1][i];
@@ -405,7 +417,18 @@ int main(int argc, char** argv){
                 continue;
             }
             twice.reads += b.isShort && !b.borrowed && b.lost;
+            if(itsPart){
+                itsPart = !same;
+                twice.after += !same;
+                twice.asked = std::max(twice.asked, b.asked - a.asked);
+                if(a.ok != b.ok && found.empty()) found = "after a read left running with the buffers of its part, call "+std::to_string(i)+", "+text(p[i])+": "+(b.ok ? "right, where the other failed: "+a.error.substr(0, 200) : "failed: "+b.error.substr(0, 200));
+                if(b.asked > a.asked + 3 && found.empty()) found = "after a read left running with the buffers of its part, call "+std::to_string(i)+", "+text(p[i])+": "+std::to_string(b.asked)+" questions for the free memory, "+std::to_string(a.asked)+" by the other";
+                if(p[i].last == 1 && !sameGpu && found.empty()) found = "after a read left running with the buffers of its part, then one short of memory, call "+std::to_string(i)+": "+std::to_string(b.held/MiB)+" and "+std::to_string(a.held/MiB)+" MiB held";
+                if(p[i].last == 2 && !same && found.empty()) found = "after a read left running with the buffers of its part, a release and a short read, call "+std::to_string(i)+": "+std::to_string(b.held/MiB)+" and "+std::to_string(a.held/MiB)+" MiB held, "+std::to_string(b.pinned)+" and "+std::to_string(a.pinned)+" bytes pinned";
+                continue;
+            }
             if(!sameGpu && onlyItsPart(a, b)){
+                itsPart = true;
                 twice.parts++;
                 twice.partMost = std::max(twice.partMost, b.held - a.held);
                 if(count == 1) aside.shown += "\n       call "+std::to_string(i)+", "+text(p[i])+", told it is short, borrowed nothing, left running with the buffers of its part, "+std::to_string((b.held - a.held)/MiB)+" MiB, where the other stopped before it made any; "+std::to_string(b.freed)+" bytes pinned freed by the told read";
@@ -424,7 +447,9 @@ int main(int argc, char** argv){
             if(same || (b.lost && b.borrowed)) continue;
             if(b.held > a.held) worst = std::max(worst, b.held - a.held);
             if(!found.empty()) continue;
-            found = "after call "+std::to_string(i)+" "+std::to_string(b.held/MiB)+" MiB held borrowing, "+std::to_string(a.held/MiB)+" not, "+std::to_string(b.pinned >> 10)+" KiB pinned, "+std::to_string(a.pinned >> 10)+" not:";
+            found = "after call "+std::to_string(i)+" "+std::to_string(b.held/MiB)+" MiB held borrowing, "+std::to_string(a.held/MiB)+" not, "+std::to_string(b.pinned >> 10)+" KiB pinned, "+std::to_string(a.pinned >> 10)+" not"+
+                    (a.tables == b.tables ? std::string() : ", "+std::to_string(b.tables/MiB)+" and "+std::to_string(a.tables/MiB)+" MiB of it the driver's pages, one of 2 MiB for each "+std::to_string(pageStep/MiB)+" MiB of the most pinned at once so far, "+
+                     std::to_string(b.mappedMost >> 10)+" and "+std::to_string(a.mappedMost >> 10)+" KiB")+":";
             for(size_t j = i > 5 ? i - 5 : 0; j <= i; j++)
                 found += " "+text(p[j])+(seen[1][j].borrowed ? " BORROWED" : "")+" -> "+std::to_string(seen[1][j].held/MiB)+"/"+std::to_string(seen[0][j].held/MiB)+";";
         }
@@ -469,7 +494,7 @@ int main(int argc, char** argv){
                  {{'r', lzw, -1, 1500*MiB, 0}, {'h', lzw200, -1, 100*MiB, 500*MiB}, {'w', file("none 20"), 0, 1500*MiB, 0}, {'r', lzw, -1, 40*MiB, 500*MiB}, {'r', lzw, -1, 143*MiB, 0}, {'r', none, -1, 300*MiB, 0}}, 1},
             // (the write finds nothing free where the read did not borrow. The LZW read after it is short: nothing may differ from there on)
             Case{"such a read, then a write that finds other amounts free, a short read, one at ease and a write",
-                 {{'h', lzw200, -1, 100*MiB, 500*MiB}, {'w', small, 0, 60*MiB, 0}, {'r', lzw200, -1, 143*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}, {'w', small, 0, 1500*MiB, 0}}, 1, 1}}){
+                 {{'h', lzw130, -1, 100*MiB, 500*MiB}, {'w', small, 0, 20*MiB, 0}, {'r', lzw200, -1, 143*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}, {'w', small, 0, 1500*MiB, 0}}, 1, 1}}){
             borrowed = 0;
             aside = Aside{};
             const std::string d = differ(q.p, !q.apart);
@@ -497,21 +522,50 @@ int main(int argc, char** argv){
             }
             check(d.empty(), "H8 a read left running, then a call refused while its work goes on, then others: "+(d.empty() ? std::to_string(seen[1][1].freed >> 10)+" KiB less pinned after the first two, by just what the told read freed, and as much after those that follow" : "WRONG"+d));
         }
-        // (H9 one that is left running with its part's buffers, where the other stopped before it made any: what onlyItsPart allows is gone after the next call)
+        // (H9 one that is left running with its part's buffers, where the other stopped before it made any: what onlyItsPart allows is gone after the next
+        // call. That takes a read that finds no room for a buffer before its first GPU work, as one that sends one part at a time does, with
+        // CPPTIFF_GPU_STRICT=1 for one. Of these files and amounts free some do that, of zstd too: at the others the two hold the same, or what
+        // onlyReplaced allows, and the same after each later call; where it came, as much of the GPU's memory after the short read that comes last
+        // but two, and the same in all after the release and the read behind it)
         {
-            const std::vector<Step> p{{'r', file("lzw 40"), -1, 300*MiB, 0}, {'h', lzw, -1, 72*MiB, 0, false, 2, true}, {'r', lzw, -1, 100*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}};
-            std::vector<Seen> seen[2];
-            for(const bool borrows : {false, true}){
-                begin();
-                for(const Step &q : p) seen[borrows].push_back(call(q, borrows));
+            std::string d, at;
+            int came = 0, zstdToo = 0, replaced = 0, tried = 0;
+            uint64_t more = 0;
+            long asked = 0;
+            for(const char* name : {"lzw 72", "zstd 72", "zstd 200"}) for(const bool strict : {false, true}) for(uint64_t cap = 20; cap <= 200; cap += 12){
+                std::vector<Step> p{{'r', file(name[0] == 'z' ? "zstd 40" : "lzw 40"), -1, name[0] == 'z' ? 600*MiB : 300*MiB, 0}, {'h', file(name), -1, cap*MiB, 0, strict, 2, true}, {'r', lzw, -1, 100*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}};
+                for(const int last : {1, 0, 2}){
+                    p.push_back(Step{last ? 'r' : 'f', last ? file("lzw 72") : 0, -1, 0, 0});
+                    p.back().last = last;
+                }
+                std::vector<Seen> seen[2];
+                values = strict && cap%84 == 20;   // (three amounts of each file: the values take most of the time)
+                for(const bool borrows : {false, true}){
+                    begin();
+                    for(Step q : p){
+                        if(q.last) q.cap = held() + 3*MiB;
+                        seen[borrows].push_back(call(q, borrows));
+                    }
+                }
+                tried++;
+                bool itsPart = false;
+                for(size_t i = 0; i < p.size(); i++){
+                    const Seen &a = seen[0][i], &b = seen[1][i];
+                    const bool same = a.ok == b.ok && a.held == b.held && a.tables == b.tables && a.free == b.free && a.buffers == b.buffers;
+                    if(i == 1 && !same && onlyItsPart(a, b)){
+                        itsPart = true;
+                        zstdToo += name[0] == 'z';
+                        if(!came++) at = std::string(name) + (strict ? " strict" : "") + " with " + std::to_string(cap) + " MiB free: " + std::to_string((b.held - a.held)/MiB) + " MiB more held after it, by just those buffers";
+                    }
+                    else if(i == 1 && !same && onlyReplaced(a, b)) replaced++;
+                    else if(itsPart && !p[i].last ? !a.ok || !b.ok || b.asked > a.asked + 3 : itsPart && p[i].last == 1 ? a.held != b.held : !same || (i != 1 && !a.ok)) d += " " + std::string(name) + (strict ? " strict" : "") + " with " + std::to_string(cap) + " MiB free, call "+std::to_string(i)+", "+text(p[i])+": "+std::to_string(b.held/MiB)+" and "+std::to_string(a.held/MiB)+" MiB held, "+std::to_string(b.pinned)+" and "+std::to_string(a.pinned)+" bytes pinned, "+std::to_string(b.asked)+" and "+std::to_string(a.asked)+" questions"+(b.ok ? "" : ", "+b.error.substr(0, 120))+(a.ok ? "" : ", the other: "+a.error.substr(0, 120))+";";
+                    if(itsPart && i > 1 && b.held > a.held) more = std::max(more, b.held - a.held);
+                    if(itsPart && i > 1) asked = std::max(asked, b.asked - a.asked);
+                }
+                values = false;
             }
-            std::string d;
-            for(size_t i = 0; i < p.size(); i++){
-                const Seen &a = seen[0][i], &b = seen[1][i];
-                if(i == 1 ? !onlyItsPart(a, b) : !a.ok || !b.ok || a.held != b.held || a.tables != b.tables || a.free != b.free || a.buffers != b.buffers)
-                    d += " call "+std::to_string(i)+", "+text(p[i])+": "+std::to_string(b.held/MiB)+" and "+std::to_string(a.held/MiB)+" MiB held, "+std::to_string(b.pinned)+" and "+std::to_string(a.pinned)+" bytes pinned;";
-            }
-            check(d.empty(), "H9 a read left running with its part's buffers, where the other stopped before it made any, then others: "+(d.empty() ? std::to_string((seen[1][1].held - seen[0][1].held)/MiB)+" MiB more held after it, by just those buffers, and as much after those that follow" : "WRONG"+d));
+            check(d.empty() && came && zstdToo, "H9 a read left running with its part's buffers, where the other stopped before it made any, then others: " + std::to_string(came) + " of " + std::to_string(tried) + " so, " + std::to_string(zstdToo) + " of them zstd, " + (came ? at + ", " : std::string()) +
+                  std::to_string(replaced) + " with less pinned, by what the told read freed; as much after each of the calls that follow, or, with up to " + std::to_string(more/MiB) + " MiB more after those between and up to " + std::to_string(asked) + " questions more for what is free, after the short one, and a release and another, at their end" + (d.empty() ? "" : ". WRONG" + d.substr(0, 1200)));
         }
         // (with 160 MiB and two threads: room for the start and a part beside it, but too few strips in it for two CPUs; the tiles:
         // strips that kernels have to place, from GPU buffers although the CPU decodes them. brings: the streams of the part with
@@ -603,6 +657,7 @@ int main(int argc, char** argv){
         std::mt19937 g(n), waits(n + 1000000), edge(n + 2000000);
         auto pick = [&](const uint64_t k){ return (uint64_t)(g()%k); };
         values = n%10 == 0;
+        lzwAsZstd(n%3 != 0);
         startBytes = (pick(4) ? 40 : 0)*MiB;
         const bool ends = pick(2);
         // (the files of a strip a slice in the programs from 500000 on)
@@ -626,6 +681,7 @@ int main(int argc, char** argv){
             p.push_back(q);
         }
         pageStep = (uint64_t[]){8, 32, 128, 1024}[edge()%4]*MiB;
+        if(argc > 4) pageStep = std::strtoull(argv[4], nullptr, 10)*MiB;
         tables(pageStep);
         program = n;
         const std::string d = differ(p, false);
@@ -641,7 +697,7 @@ int main(int argc, char** argv){
           "; "+std::to_string(count - aside.programs)+" programs with no borrowing read left running, held to no other rule; in the others "+std::to_string(aside.calls)+" calls after it ("+std::to_string(steps ? aside.calls*1000/steps : 0)+" in 1000 of all)"+(few ? "" : ", TOO MANY PROGRAMS, or too many reads left running with their part's buffers")+", "+std::to_string(aside.both)+" of them reads short in both, compared to the byte, "+std::to_string(aside.pages)+" of these with other pages of the driver's for pinned memory, by at most "+std::to_string(aside.pagesMost/MiB)+" MiB; GPU memory: "+std::to_string(aside.even)+" the same as the other to the byte, "+std::to_string(aside.calls-aside.even)+" held against a program that never borrows, at most "+std::to_string(aside.off/MiB)+
           " MiB apart; pinned memory: "+std::to_string(aside.pinnedEven)+" the same, "+std::to_string(aside.calls-aside.pinnedEven)+" held against it, at most "+std::to_string(aside.pinnedOff/MiB)+" MiB apart; "+std::to_string(aside.stays/MiB)+" and "+std::to_string(aside.pinnedStays/MiB)+" in what stays taken; "+
           std::to_string(aside.parted)+" with other memory held than the other, by at most "+std::to_string(aside.held/MiB)+" MiB, "+std::to_string(aside.pinned/MiB)+" pinned; the rule before: "+std::to_string(aside.old)+" calls set aside, "+
-          std::to_string(aside.oldParted)+" called different; "+std::to_string(twice.reads)+" reads told they are short, borrowed nothing and were left running, after "+std::to_string(twice.less)+" of them less pinned memory than the other, by just what the told read freed, at most "+std::to_string(twice.most >> 10)+" KiB, and after "+std::to_string(twice.parts)+" the buffers of its part, at most "+std::to_string(twice.partMost/MiB)+" MiB, where the other stopped before it made any"+(aside.flagged.empty() ? "" : "; called different by the rule before:"+aside.flagged)+aside.shown);
+          std::to_string(aside.oldParted)+" called different; "+std::to_string(twice.reads)+" reads told they are short, borrowed nothing and were left running, after "+std::to_string(twice.less)+" of them less pinned memory than the other, by just what the told read freed, at most "+std::to_string(twice.most >> 10)+" KiB, and after "+std::to_string(twice.parts)+" the buffers of its part, at most "+std::to_string(twice.partMost/MiB)+" MiB, where the other stopped before it made any, with "+std::to_string(twice.after)+" calls until both held the same again, at most "+std::to_string(twice.asked)+" questions more in one"+(aside.flagged.empty() ? "" : "; called different by the rule before:"+aside.flagged)+aside.shown);
     // (each program begins with the context reset: nothing of the one before may be freed then, whose addresses may be others' by now)
     const long stray = strays();
     check(!stray, "H4 no memory freed that was not allocated, or went with a reset ("+std::to_string(stray)+")");

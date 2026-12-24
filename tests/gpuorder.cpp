@@ -184,7 +184,7 @@ int main(int argc, char** argv){
     unsetenv("CPPTIFF_GPU_PART_MAX_MB");
     for(const uint64_t mb : {20, 60}) each(mb, 0);
     said("O3 a read short of memory: in small parts, or decoded by the CPU and copied");
-    setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0", 1);
+    setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0,lzwborrows:0", 1);
     for(const uint64_t mb : {20, 60}) each(mb, 0);
     said("O4 one whose small parts the GPU decodes");
     for(const uint64_t mb : {6, 20, 60}) each(mb, 1);

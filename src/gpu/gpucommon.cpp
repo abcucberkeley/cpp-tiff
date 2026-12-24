@@ -351,9 +351,13 @@ bool startWorth(const int codec, const uint64_t strips, const uint64_t bytes, co
     return false;
 }
 
-bool partWorth(const int kind, const double strips, const double bytes, const int cpus){
-    if(strips <= 0) return false;
-    return (kind == Zstd ? std::max(strips, bytes/131072) : strips) >= partStreams[kind]*std::max(cpus, 1);
+double partHolds(const int kind, const double strips, const double bytes){ return kind == Zstd ? std::max(strips, bytes/131072) : strips; }
+
+double borrowsBelow(const int kind){ return borrowStreams[kind == NCodecs && testHook("lzwborrows", 0) ? (int)Zstd : kind]; }
+
+bool partWorth(const int kind, const double strips, const double bytes, const int cpus, const bool lent){
+    if(lent && borrowsBelow(kind) <= 0) return false;
+    return strips > 0 && partHolds(kind, strips, bytes) >= (lent && kind == Zstd ? borrowCpuStreams : partStreams[kind])*std::max(cpus, 1);
 }
 
 uint64_t writePartLimit(bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem){

@@ -570,17 +570,44 @@ bool startWorth(int codec, uint64_t strips, uint64_t bytes, int cpus);
 // sooner than cpus CPUs do: where it brings partStreams streams (as startWorth's) for each of them. The parts are as small as the
 // memory left makes them, and a GPU takes about as long for a small part as for a big one, whose streams it decodes side by side:
 // 6 to 9 ms for zstd strips of 128 KiB and more on an RTX 6000, 11 to 13 on an A100, 19 on a TITAN V, where a CPU decodes 560 to
-// 870 MiB/s. Such a read goes to the CPUs otherwise, in parts that need no GPU memory (toPinned in gpureadtiff.cpp). The same number
-// says whether a block is worth borrowing, by the parts it holds. A part counts as half of what the block holds, or of what the read's
+// 870 MiB/s. Such a read goes to the CPUs otherwise, in parts that need no GPU memory (toPinned in gpureadtiff.cpp). borrowCpuStreams
+// says the same of the parts in a block to borrow. A part counts as half of what the block holds, or of what the read's
 // own memory does, so that both are counted alike. Counted so the GPU and 2 to 8 CPUs took as long for zstd at about 35 to 40 streams a
 // CPU on an RTX 6000, and at 60 to 80 on an A100 and a TITAN V. 60 and not 75: of 590 other cases on an RTX 6000, an A100 and a B200, the
-// worst then took 1.65 times as long as the best way, 1.78 times with 75. (These numbers are nowhere else: the tests take their cases from
-// them)
+// worst then took 1.65 times as long as the best way, 1.78 times with 75. Deflate's number is for the reads whose strips the kernels have to place,
+// such as tiles: the CPUs decode the others whatever the parts hold. One CPU took 0.81 to 0.86 times as long as the GPU with small parts there on
+// a TITAN V, 0.86 to 0.90 on an RTX 6000 and 0.92 to 0.94 on a B200. (These numbers are nowhere else: the tests take their cases from them)
 constexpr double partStreams[NCodecs + 1] = {60, 24, 0};   // (zstd, deflate, LZW: always)
-// Whether a read short of GPU memory gains by borrowing a block, where it goes in parts that bring as many streams: not one of
-// deflate, whose strips took the GPU as long in small parts as with all the memory the read can use (1.00 to 1.05 times on a TITAN V)
-constexpr bool partBorrows[NCodecs + 1] = {true, false, true};
-bool partWorth(int kind, double strips, double bytes, int cpus);
+// How a read short of GPU memory uses what is free itself, where the GPU decodes it, and when it borrows instead (see cutToRoom and twoParts in
+// gpureadtiff.cpp). It sends two parts at a time, as a read in a block does, so that one is read and copied while the other is decoded, but
+// only where each of the two holds this many zstd streams: the GPU takes about as long for a part with fewer, and one part at a time of twice
+// the size is then faster. (LZW: always. Its strips take as long each in small parts as in big ones)
+constexpr double ownStreams = 100;
+// The most that a part of a short read holds, its own or in a block, where all the GPU decodes is LZW: so that there are enough parts for one to be
+// read while another is decoded, and a block borrowed for them need hold no more than two
+constexpr uint64_t lzwPartMax = (uint64_t)64 << 20;
+// It borrows only where one of its own two parts would hold fewer streams than this, by the kind of its strips (zstd, deflate, LZW; 0: never): with
+// more, bigger parts gain too little. Zstd stacks of 256 MiB on an RTX 6000 Ada and two A100s: with up to 400 streams in such a part a read with a
+// borrowed block took at most 1.01 times as long as one without, with 484 up to 1.06 and with 640 up to 1.15. A read that does not borrow never says
+// that it is short: it goes on in the same call as with CPPTIFF_GPU_LEND=0. (Deflate: its strips took the GPU as long in small parts as with all the
+// memory the read can use, 1.00 to 1.05 times on a TITAN V. LZW: in tiles of 128 KiB a borrowed block took 1.18 times as long as small parts on an
+// A100 of 40 GB. For tests of a block with LZW strips, CPPTIFF_GPU_TEST_FAIL=lzwborrows:0, LZW as zstd)
+constexpr double borrowStreams[NCodecs + 1] = {410, 0, 0};
+double borrowsBelow(int kind);   // (borrowStreams, or what the hook makes of it)
+// And one that would go to the CPU otherwise borrows only where a part in the block brings this many zstd streams for each CPU: more than its own parts
+// have to (partStreams), since such a read still makes its pinned buffers for the CPU's way first. With 2 to 5 CPUs and 100 MiB free it took 0.87 to
+// 0.95 times as long as the CPU with 128 streams a CPU, 1.09 to 1.24 with 102 and 1.17 to 1.19 with 85 on a TITAN V, the slowest card for it
+constexpr double borrowCpuStreams = 110;
+// What two parts at a time leave of the free memory: the driver refuses the last of what it reports free, and takes a page of 2 MiB for the buffers
+// under 1 MiB where the process has no other so small. Buffers as such a read makes them were all granted with 7.31 MiB more reported free than
+// their pages on an A100, 5.56 on a TITAN V and 2.62 on a B200 (the most of several processes, some beside another one; with less, 5.31, 3.56 and
+// 0.62, one was refused). Parts that are as small as they may be leave half of it at least. Where the driver refuses a part's buffers all the
+// same, the read goes on with one part at a time: slower, but it does not fail
+constexpr uint64_t roomSpare = (uint64_t)8 << 20;
+// The streams (as startWorth's) of so many strips of a kind and decoded bytes; whether they are worth a part, see partStreams (lent: in a
+// block, see borrowStreams and borrowCpuStreams)
+double partHolds(int kind, double strips, double bytes);
+bool partWorth(int kind, double strips, double bytes, int cpus, bool lent = false);
 // Said once a process and GPU on stderr: a read that goes this way
 void noteReadFromPinned(const Ctx &c);
 // The most a GPU write's part holds (CPPTIFF_GPU_WRITE_PART_MB not set): 256 MiB, for zstd on the GPU (onGpu) 6 x the

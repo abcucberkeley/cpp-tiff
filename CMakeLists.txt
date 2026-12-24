@@ -471,9 +471,10 @@ if(BUILD_TESTS)
         set_tests_properties(gpuwarm gpuwarm_keep0 gpumem gpumem_host PROPERTIES RUN_SERIAL TRUE)
         # GPU reads short of GPU memory, without a GPU: tests/fakecuda.cpp stands in for the driver (device memory is host memory with a
         # limit, and the kernels of the reads run on the CPU) and tests/fakenvcomp6.cpp for nvCOMP, both found by the tests'
-        # environment: reads lent some memory (tests/gpuidle.cpp), reads as it runs out, down to none (tests/gpushort.cpp), what
-        # the library holds after calls that borrow and calls that do not (tests/gpuheld.cpp), and that the program's work
-        # queued before a call comes first (tests/gpuorder.cpp)
+        # environment: reads lent some memory (tests/gpuidle.cpp), reads as it runs out, down to none (tests/gpushort.cpp), the
+        # parts that such a read makes and when it borrows (tests/gpuparts.cpp), what the library holds after calls that
+        # borrow and calls that do not (tests/gpuheld.cpp), and that the program's work queued before a call comes first
+        # (tests/gpuorder.cpp)
         add_library(fakeCuda SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fakecuda.cpp)
         set_target_properties(fakeCuda PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON OUTPUT_NAME cuda SOVERSION 1
             LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fakecuda)
@@ -512,6 +513,15 @@ if(BUILD_TESTS)
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpuorder)
         add_test(NAME gpuorder COMMAND gpuOrderTest ${CMAKE_CURRENT_BINARY_DIR}/gpuorder)
         set_tests_properties(gpuorder PROPERTIES ENVIRONMENT
+            "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
+        add_executable(gpuPartsTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuparts.cpp)
+        set_target_properties(gpuPartsTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(gpuPartsTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+        target_link_libraries(gpuPartsTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+        add_dependencies(gpuPartsTest fakeCuda fakeNvcomp6)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpuparts)
+        add_test(NAME gpuparts COMMAND gpuPartsTest ${CMAKE_CURRENT_BINARY_DIR}/gpuparts)
+        set_tests_properties(gpuparts PROPERTIES ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
         add_executable(gpuHeldTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuheld.cpp)
         set_target_properties(gpuHeldTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

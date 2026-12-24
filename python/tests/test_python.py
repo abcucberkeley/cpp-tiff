@@ -2519,8 +2519,8 @@ block = idle()
 hold = torch.empty((free() // MiB - 24) // 2 * 2 * MiB, dtype=torch.uint8, device='cuda')
 del block
 res = {'free': free() >> 20}
-# (the GPU decodes the read's strips, however many CPUs there are)
-os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0'
+# (the GPU decodes the read's strips, however many CPUs there are, and borrows for LZW as for zstd: this needs no nvCOMP then)
+os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0,lzwborrows:0'
 for name, call in (('read', read), ('write', write)):
     # (once with nothing ahead: what a first call makes may wait for the GPU by itself)
     a.copy_(want)

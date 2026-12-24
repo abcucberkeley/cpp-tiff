@@ -399,7 +399,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    more, but for a read that goes to the CPU without a block: there parts of a small block, like those of little free memory, can take the GPU longer than the CPU, and least is what
 //    the GPU needs to be faster (partWorth), up to needed. It asks the driver nothing that a read with no scratch does not ask.
 //    Not said, and the read goes on, where needed is under 16 MiB, where no block would make it faster (too few strips for each
-//    CPU, or deflate, see partBorrows),
+//    CPU, see borrowCpuStreams, deflate, LZW, or parts that hold enough strips in the memory there is, see borrowStreams),
 //    where the GPU has nothing to do (uncompressed strips of whole rows for a row-major output: such a read short of memory goes
 //    from pinned memory into the output, with no GPU buffer), where nvCOMP has not started for such a file, with
 //    CPPTIFF_GPU_PART_MAX_MB set, and in a context where the work of a call that timed out was ever left running.
@@ -419,7 +419,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    up on the CPU too: 2 MiB that can be allocated were enough for a read on a TITAN V, an RTX 6000 and an A100.
 // 14. fillBlock (a read passed a block, with keep false): its parts are planned as for a device with plenty of memory, not for
 //    the free memory there is, and then cut to the largest that fit the block two in flight (not below 8 MiB, a quarter of
-//    their limit, or one strip or tile). So a block of any size up to needed is used whole. It ends as a read short of memory does
+//    their limit, or one strip or tile; no more than lzwPartMax where the GPU decodes only LZW). So a block of any size up to needed is used whole. It ends as a read short of memory does
 //    (point 13), and starts no part of nvCOMP, whose start takes memory for good: where the part it needs has not started its
 //    strips are decoded on the CPU, into the block (with CPPTIFF_GPU_STRICT=1 it fails with "Not enough GPU memory for this read
 //    (", nothing made or queued).

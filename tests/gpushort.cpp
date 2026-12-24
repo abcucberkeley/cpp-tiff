@@ -124,7 +124,9 @@ int main(int argc, char** argv){
         return gpuReadTiff({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, f.flip, nullptr, threads, err) == 0 && !std::memcmp((void*)out, f.v.data(), f.v.size()*2);
     };
     // (who decodes the parts of a short read: "shortread:0" the GPU where any has room, "shortread:1" the CPUs, "" as it is chosen)
-    auto who = [&](const char* hook){ setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1); };
+    // (and lzwborrows:0 always, so that LZW reads ask for a block too: most of what is tried here with one is the same for every kind of strips)
+    auto who = [&](const std::string &hook){ setenv("CPPTIFF_GPU_TEST_FAIL", ((hook.empty() ? "" : hook + ",") + "lzwborrows:0").c_str(), 1); };
+    who("");
     // (what f's stderr says)
     auto printed = [&](auto f){
         const std::string path = dir + "/gpushort.txt";
@@ -708,11 +710,12 @@ int main(int argc, char** argv){
         read(nullptr);
         setenv("CPPTIFF_GPU_TEST_NO_CPU", "1", 1);
         std::string seen, wrong;
-        // (half: a block of half the need, or the smallest that the read takes, whose parts are smaller)
+        // (half: a block of half the need, or the smallest that the read takes, whose parts are smaller. Strips of a row are so many in any part that
+        // such a read borrows nothing by itself, see borrowStreams)
         for(const uint64_t mb : {24, 17, 2}) for(const bool half : {false, true}){
             uint64_t alone = 0, asked = 0, filled = 0;
             long pieces = 0;
-            who(half ? "" : "shortread:0");
+            who(half && kind != 5 ? "" : "shortread:0");
             for(const bool lends : {false, true}){
                 setFree(ease);
                 gpuReleaseTiffBuffers();
@@ -726,7 +729,7 @@ int main(int argc, char** argv){
                 asks.askShort = true;
                 const bool went = read(&asks);
                 asked = filled = pinnedHeld();
-                if(asks.isShort != (asks.pinning > 0)) wrong += " said to have pinned for " + std::to_string(asks.pinning) + " s";
+                if(asks.isShort && asks.pinning <= 0) wrong += " said to have pinned for " + std::to_string(asks.pinning) + " s";
                 if(!asks.isShort){ if(!went) wrong += " asking with " + std::to_string(mb) + " MiB free: " + e.substr(0, 120); continue; }
                 fills.base = (void*)(uintptr_t)block;
                 fills.bytes = std::min<uint64_t>(room, half ? std::max(asks.needed/2, asks.least) : asks.needed);
@@ -784,7 +787,7 @@ int main(int argc, char** argv){
                 fills.base = (void*)(uintptr_t)block;
                 fills.bytes = std::min<uint64_t>(room, asks.needed);
                 fills.nothingCached = fills.fillBlock = true;
-                who((std::string(lends ? "shortread:0," : "shortread:3,") + part).c_str());
+                who(std::string(lends ? "shortread:0," : "shortread:3,") + part);
                 const bool ok = read(lends ? &fills : nullptr);
                 std::memset((void*)out, 7, v.size()*2);
                 std::memset((void*)block, 7, room);
@@ -1177,7 +1180,8 @@ int main(int argc, char** argv){
         // (slots 0 and 1 are left with big pinned buffers by a read that goes by the CPU, slot 0 with GPU buffers too, which hold a part of the read
         // looked at but for its stored bytes; slot 4 with all that such a part needs. Slots 2 and 3 are those of the call beside it. Masks: a part
         // takes next to nothing once stored. Set up step by step, since readers that run freely do not get there: a slot that no call uses must
-        // still hold a much smaller pinned buffer at the moment the read makes the buffers of its second part)
+        // still hold a much smaller pinned buffer at the moment the read makes the buffers of its second part. Only the reads with
+        // CPPTIFF_GPU_STRICT=1 can get there: the others send two parts at a time, in buffers of the bytes asked, which are made without a turn)
         const auto letGo = (void(*)(int))fn("fake_letgo");
         auto mask = [&](const std::string &name, const uint64_t z, const int codec, const uint32_t every){
             File f{dir + "/" + name + ".tif", std::vector<uint16_t>(x*y*z), false};

@@ -47,6 +47,9 @@ X void fake_allow(long n){ std::lock_guard<std::mutex> g(M); allowed = n; }
 // (requests for 1 MiB or more refused: of those from now on, count from the first-th on; count 0: none)
 static long memAsked = 0, memFirst = 0, memCount = 0;
 X void fake_refuse(long first, long count){ std::lock_guard<std::mutex> g(M); memAsked = 0; memFirst = first; memCount = count; }
+// (the last n bytes of what is reported free never given to a request for 1 MiB or more, as drivers do with some)
+static uint64_t kept = 0;
+X void fake_last(uint64_t n){ std::lock_guard<std::mutex> g(M); kept = n; }
 // (the i-th of the device's buffers there are: its number, which no other gets, and its bytes; 0 after the last)
 X unsigned long long fake_memid(int i, uint64_t* n){ std::lock_guard<std::mutex> g(M); for(auto &m : mem) if(!i--){ *n = m.second.n; return m.second.id; } return 0; }
 X uint64_t fake_used(){ std::lock_guard<std::mutex> g(M); return used(); }
@@ -161,7 +164,7 @@ X R cuMemAlloc_v2(P* p, size_t n){
     if(n >= pg/2){ const long k = memAsked++; if(k >= memFirst && k - memFirst < memCount){ refused++; return 2; } }
     if(n >= pg/2 && allowed >= 0 && !allowed--){ allowed = 0; refused++; return 2; }
     if(n >= pg/2) big += (n + pg - 1)/pg*pg; else small += n;
-    if(outside + used() > total){ small = s0; big = b0; refused++; return 2; }
+    if(outside + used() + (n >= pg/2 ? kept : 0) > total){ small = s0; big = b0; refused++; return 2; }
     allocs++;
     peak = used() > peak ? used() : peak;
     void* q = nullptr;
