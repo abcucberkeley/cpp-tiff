@@ -388,6 +388,43 @@ static bool writeLibtiff(const std::string& path, const uint8_t* data, uint64_t 
     return ok;
 }
 
+// ---- Deflate strips and tiles that hold more than the image takes ----------
+// uint8 slices of x*y in strips of rps rows (or square tiles), each a zlib stream of one stored block (by hand:
+// no compressor). A short last strip holds all rps rows, as some writers store it (its rest is 0xEE); on slice 1,
+// strip or tile 1 holds twice its bytes.
+static bool writeLongDeflate(const std::string& path, const uint8_t* data, uint32_t x, uint32_t y, uint32_t z, uint32_t rps, uint32_t tile){
+    TIFF* tif = TIFFOpen(path.c_str(), "wl");
+    if(!tif) return false;
+    bool ok = true;
+    for(uint32_t k = 0; k < z && ok; k++){
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, x);
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, y);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)8);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+        if(tile){ TIFFSetField(tif, TIFFTAG_TILEWIDTH, tile); TIFFSetField(tif, TIFFTAG_TILELENGTH, tile); }
+        else TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, rps);
+        const uint32_t w = tile ? tile : x, h = tile ? tile : rps, across = (x + w - 1)/w, n = across*((y + h - 1)/h);
+        for(uint32_t s = 0; s < n && ok; s++){
+            std::vector<uint8_t> raw((size_t)w*h*(k == 1 && s == 1 ? 2 : 1), 0xEE);
+            for(uint32_t r = 0; r < h && s/across*h + r < y; r++)
+                std::memcpy(&raw[(size_t)r*w], data + ((size_t)k*y + s/across*h + r)*x + s%across*w, std::min(w, x - s%across*w));
+            const uint32_t len = (uint32_t)raw.size();
+            uint32_t a = 1, b = 0;
+            for(uint8_t v : raw){ a = (a + v)%65521; b = (b + a)%65521; }
+            std::vector<uint8_t> f = {0x78, 0x01, 0x01, (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)~len, (uint8_t)(~len >> 8)};
+            f.insert(f.end(), raw.begin(), raw.end());
+            for(uint32_t v : {b >> 8, b, a >> 8, a}) f.push_back((uint8_t)v);
+            ok = (tile ? TIFFWriteRawTile(tif, s, f.data(), (tmsize_t)f.size()) : TIFFWriteRawStrip(tif, s, f.data(), (tmsize_t)f.size())) == (tmsize_t)f.size();
+        }
+        ok = ok && TIFFWriteDirectory(tif);
+    }
+    TIFFClose(tif);
+    return ok;
+}
+
 // ---- Stacks of directories unlike each other ------------------------------
 // One directory a slice, each as its MixedDir says (size, pixels, rows per
 // strip or tile size, codec, planar), its data chunky (y, x, c) in host order.
@@ -2445,6 +2482,29 @@ int main(int argc, char** argv){
             else { std::printf("FAIL  %-14s slices {%s}  (%s)\n", "slice-range", text.c_str(), r.good ? "read back wrong" : "did not fail"); failures++; }
         }
         std::remove(path.c_str());
+    }
+
+    // ---- Deflate strips and tiles that hold more than the image takes: its values, and nothing left over from
+    // another strip or from the memory the read got (libtiff left those there and called it a success)
+    for(const uint32_t tile : {0u, 16u}){
+        total++;
+        const uint32_t lx = 48, ly = 44, lz = 3;
+        const char* what = tile ? "tiles" : "strips";
+        const std::string lp = dir + "/long_deflate_" + what + ".tif";
+        step("long-deflate", what, "write + reads");
+        std::vector<uint8_t> ld((size_t)lx*ly*lz);
+        for(uint8_t& v : ld) v = (uint8_t)byteDist(rng);
+        const bool setup = writeLongDeflate(lp, ld.data(), lx, ly, lz, 16, tile);
+        const std::vector<uint8_t> lf = flipped(ld.data(), lx, ly, lz, 1, 1);
+        void* all = readTiffParallelWrapperNoXYFlip(lp.c_str(), {});
+        void* flip = readTiffParallelWrapper(lp.c_str(), {});
+        void* one = readTiffParallelWrapperNoXYFlip(lp.c_str(), {1});
+        const bool a = all && !std::memcmp(all, ld.data(), ld.size()), f = flip && !std::memcmp(flip, lf.data(), lf.size()),
+                   o = one && !std::memcmp(one, ld.data() + (size_t)lx*ly, (size_t)lx*ly);
+        if(setup && a && f && o) std::printf("PASS  %-14s %s that hold more than the image takes\n", "long-deflate", what);
+        else { std::printf("FAIL  %-14s %s that hold more than the image takes  (setup=%d full=%d flip=%d page=%d)\n", "long-deflate", what, (int)setup, (int)a, (int)f, (int)o); failures++; }
+        free(all); free(flip); free(one);
+        std::remove(lp.c_str());
     }
 
     // ---- Unreadable and damaged files: report failure, never crash.

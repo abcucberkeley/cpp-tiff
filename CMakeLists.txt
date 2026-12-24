@@ -155,6 +155,31 @@ FetchContent_Declare(tiff
 )
 FetchContent_MakeAvailable(tiff)
 set(LIBTIFF_DIR "${tiff_SOURCE_DIR}")
+# libtiff's own fix b7b8eac52 (its issue 930, "tif_zip: fall back to zlib on LIBDEFLATE_INSUFFICIENT_SPACE"), which no
+# release up to 4.7.2 has: libdeflate stops at the first piece of a strip's data that does not fit any more, without
+# writing it, and libtiff called that a success, with the rest of the caller's buffer as it was. zlib now decodes such
+# a strip: a damaged one, or a sound short last strip stored with all its rows. To be removed with the first libtiff that has it.
+# The change is made in a copy in the build folder, compiled in the file's place (under a name of its own, so that no object
+# of the other is taken for it): the sources may be a user's own (FETCHCONTENT_SOURCE_DIR_TIFF), and are only read.
+file(READ "${LIBTIFF_DIR}/libtiff/tif_zip.c" CPPTIFF_TIF_ZIP)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LIBTIFF_DIR}/libtiff/tif_zip.c")
+string(REPLACE "(size_t)occ, NULL);\n\n            tif->tif_rawcp += tif->tif_rawcc;\n"
+       "(size_t)occ, NULL);\n\n            if (res == LIBDEFLATE_INSUFFICIENT_SPACE)\n                break; /* cpp-tiff: zlib decodes it */\n            tif->tif_rawcp += tif->tif_rawcc;\n"
+       CPPTIFF_TIF_ZIP "${CPPTIFF_TIF_ZIP}")
+set(CPPTIFF_TIF_ZIP_C "${tiff_BINARY_DIR}/cpptiff/tif_zip.c")
+get_target_property(CPPTIFF_TIFF_SOURCES tiff SOURCES)
+list(TRANSFORM CPPTIFF_TIFF_SOURCES REPLACE "^(.*/)?tif_zip\\.c$" "${CPPTIFF_TIF_ZIP_C}")
+if(NOT CPPTIFF_TIF_ZIP MATCHES "cpp-tiff:" OR NOT CPPTIFF_TIF_ZIP_C IN_LIST CPPTIFF_TIFF_SOURCES)
+    message(FATAL_ERROR "libtiff's tif_zip.c is not the one this change was made for. If this libtiff has the fix b7b8eac52 (issue 930), remove the change")
+endif()
+set(CPPTIFF_TIF_ZIP_OLD "")
+if(EXISTS "${CPPTIFF_TIF_ZIP_C}")
+    file(READ "${CPPTIFF_TIF_ZIP_C}" CPPTIFF_TIF_ZIP_OLD)
+endif()
+if(NOT "${CPPTIFF_TIF_ZIP}" STREQUAL "${CPPTIFF_TIF_ZIP_OLD}") # (written again, it would be compiled again)
+    file(WRITE "${CPPTIFF_TIF_ZIP_C}" "${CPPTIFF_TIF_ZIP}")
+endif()
+set_property(TARGET tiff PROPERTY SOURCES ${CPPTIFF_TIFF_SOURCES})
 include_directories(${tiff_BINARY_DIR}/libtiff)
 set_property(TARGET tiff PROPERTY POSITION_INDEPENDENT_CODE ON)
 add_dependencies(tiff zlibstatic)

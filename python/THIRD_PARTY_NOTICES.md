@@ -27,6 +27,8 @@ Where things end up:
 Source: https://download.osgeo.org/libtiff/tiff-4.7.1.tar.gz
 
 Compiled statically into the library (all platforms), so it is in every wheel and every MATLAB folder.
+It carries one change from libtiff's own repository (https://gitlab.com/libtiff/libtiff), which no libtiff release has
+yet: commit b7b8eac52, "tif_zip: fall back to zlib on LIBDEFLATE_INSUFFICIENT_SPACE" (issue 930).
 
 ## zlib 1.3.1
 

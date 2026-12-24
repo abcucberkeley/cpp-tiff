@@ -142,6 +142,7 @@ tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=
 NVRTC: `pip install nvidia-cuda-nvrtc-cu12`; no GPU). Other NVRTC builds than the tracked file's (the CUDA 12.4
 toolkit's) change lines of it: regenerate it only with a change to `kernels.cu`. `python/LICENSE`, `python/THIRD_PARTY_NOTICES.md`, `python/licenses/` copy the root's.
 CMake downloads libtiff 4.7.1, zlib, libdeflate and zstd at configure time, pinned by hash; nothing is vendored.
+It adds a fix to libtiff's `tif_zip.c` (`CMakeLists.txt`): look at it when updating libtiff.
 
 ### Build
 
