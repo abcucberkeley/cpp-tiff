@@ -1,0 +1,468 @@
+// GPU reads short of GPU memory by the size that nvCOMP names, planned by what their zstd strips are counted to take (tempAsk and zstdNeedPerByte in
+// gpureadtiff.cpp), without a GPU: tests/fakecuda.cpp stands in for the driver and tests/fakenvcomp6.cpp for an nvCOMP whose need zstdwork.h counts.
+// Usage: gpuCountTest <folder>; needs the environment that CMakeLists.txt gives its test. Nothing here says how fast a read is. Every read is checked
+// for its values, and every call of nvCOMP for zstd strips for the memory it was given: at least what its own strips take, and 64 bytes
+//   C1 a stack of 64 and one of 128 MiB with room by the count and none by the named size: two parts under way, in buffers each made once, no more of
+//      the GPU's memory than told, nothing refused, one call of nvCOMP a part, none kept. Less memory: parts by the count, two and then one at a time, then the CPU, with
+//      nothing in between and no buffer refused where two go
+//   C2 the estimate a third of what it is: more calls a part, and not one call of the driver more
+//   C3 stacks whose dear strips the look does not see, or sees some of: right, five calls a part at most, two where it sees some
+//   C4 what is not planned by the count: another build of nvCOMP, a cold file, deflate beside zstd, parts of a size that was set, the read that starts nvCOMP,
+//      strips stored almost as they are, a frame whose need is not known. The driver is called as often as with the build that is not known
+//   C6 4 and 8 threads read at once
+//   C7 with CPPTIFF_GPU_STRICT=1 a read that works with so much free memory works with more, zstd, deflate and LZW; and two threads at once
+//   C8 a caller that asks to be told: not of a read that has room by the count; else told by the named size, as with the other build, and read in the block
+//   C9 small parts whose pinned buffer is refused: cut all the same
+//   C10 a batch of ten files
+//   C13 slices whose short last strip is stored with all the rows of the others, looked at and counted as such
+//   C12 what a read does that goes by the CPU with the build that is not known: the same, with as many calls of the driver; and one that goes by the GPU there does so
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <zstd.h>
+#include "gpureadtiff.h"
+#include "gpu/gpucommon.h"
+#include "tiffio.h"
+typedef unsigned long long Ptr;
+static int total = 0, failures = 0;
+static void check(const bool ok, const std::string &what){
+    total++;
+    failures += !ok;
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    std::fflush(stdout);
+}
+static const uint64_t MiB = 1 << 20, X = 1024, Y = 512, ease = 6144*MiB;    // (slices of 1 MiB)
+// (the strips' contents: stored in half of the bytes and dear to decode; cheap; as a camera's at zstd's level 1; stored as they are)
+enum Kind { Dense, Light, Camera, Noise };
+struct File { std::string path; std::vector<uint16_t> v; };
+template <class F> static File make(const std::string &path, const int codec, const uint64_t z, const uint64_t rows, F kindOf, const size_t flushed = 0, const bool all = false){
+    File f{path, std::vector<uint16_t>(X*Y*z)};
+    std::mt19937 r(7);
+    TIFF* const t = TIFFOpen(path.c_str(), "w");
+    bool ok = t != nullptr;
+    for(uint64_t s = 0; ok && s < z; s++){
+        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+        TIFFSetField(t, TIFFTAG_COMPRESSION, codec); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)rows);
+        for(uint64_t q = 0; q < Y/rows; q++){
+            const Kind kind = kindOf(s*(Y/rows) + q);
+            uint16_t* const p = f.v.data() + (s*Y + q*rows)*X;
+            for(uint64_t i = 0; i < rows*X; i++)
+                p[i] = (uint16_t)(kind == Dense ? 100 + (r() & 31) : kind == Light ? (i/7)%3000 + s : kind == Camera ? ((r() & 7) ? i%50 + s : r() & 255) : r());
+            if(codec == COMPRESSION_ZSTD) TIFFSetField(t, TIFFTAG_ZSTD_LEVEL, kind == Dense ? 3 : 1);
+            // (flushed: one strip, the first that a read looks at, or all, as frames in which zstd ends a block after every so many bytes: such blocks take more memory each)
+            if(flushed && (all || s*(Y/rows) + q == z*(Y/rows)/32)){
+                std::vector<char> b(rows*X*2*4);
+                ZSTD_CCtx* const c = ZSTD_createCCtx();
+                ZSTD_CCtx_setPledgedSrcSize(c, rows*X*2);
+                ZSTD_outBuffer o{b.data(), b.size(), 0};
+                for(size_t at = 0; at < rows*X*2; at += flushed){ ZSTD_inBuffer in{(const char*)p + at, flushed, 0}; ZSTD_compressStream2(c, &o, &in, at + flushed < rows*X*2 ? ZSTD_e_flush : ZSTD_e_end); }
+                ZSTD_freeCCtx(c);
+                ok = TIFFWriteRawStrip(t, (uint32_t)q, b.data(), (tmsize_t)o.pos) >= 0 && ok;
+            }
+            else ok = TIFFWriteEncodedStrip(t, (uint32_t)q, p, (tmsize_t)(rows*X*2)) >= 0 && ok;
+        }
+        ok = TIFFWriteDirectory(t) && ok;
+    }
+    if(t) TIFFClose(t);
+    if(!ok){ std::printf("FAIL no file\n"); std::exit(1); }
+    return f;
+}
+int main(int argc, char** argv){
+    const std::string dir = argc > 1 ? argv[1] : ".";
+    const int rounds = argc > 2 ? std::atoi(argv[2]) : 3;      // (C6's)
+    void* const lib = dlopen("libcuda.so.1", RTLD_NOW);
+    void* const nv = dlopen(std::getenv("CPPTIFF_NVCOMP_LIBRARY"), RTLD_NOW);
+    auto fn = [&](void* l, const char* n){ void* const p = l ? dlsym(l, n) : nullptr; if(!p){ std::printf("FAIL no stand-in's %s\n", n); std::exit(1); } return p; };
+    const auto setFree = (void(*)(uint64_t))fn(lib, "fake_free");
+    const auto used = (uint64_t(*)())fn(lib, "fake_used"), peak = (uint64_t(*)())fn(lib, "fake_peak");
+    const auto refused = (long(*)())fn(lib, "fake_refused"), allocs = (long(*)())fn(lib, "fake_allocs"), calls = (long(*)())fn(lib, "fake_drivercalls"), queries = (long(*)())fn(lib, "fake_queries");
+    const auto pinnedMost = (void(*)(uint64_t))fn(lib, "fake_pinned");
+    const auto late = (void(*)(int))fn(lib, "fake_late");
+    const auto reset = (void(*)())fn(lib, "fake_reset");
+    const auto take = (int(*)(Ptr*, size_t))fn(lib, "cuMemAlloc_v2");
+    const auto release = (int(*)(Ptr))fn(lib, "cuMemFree_v2");
+    const auto retain = (int(*)(void**, int))fn(lib, "cuDevicePrimaryCtxRetain");
+    const auto setCtx = (int(*)(void*))fn(lib, "cuCtxSetCurrent");
+    const auto clearBatches = (void(*)(int))fn(nv, "fake_batchesclear");
+    const auto batchAt = (int(*)(size_t, size_t*, size_t*, uint64_t*))fn(nv, "fake_batch");
+    const auto batchRoom = (int(*)(size_t, size_t*, size_t*))fn(nv, "fake_batchroom");
+    const auto leastRoom = (size_t(*)())fn(nv, "fake_leastroom");
+    std::string why, e;
+    if(!gpuReadTiffAvailable(why)){ std::printf("FAIL the stand-in driver was not taken: %s\n", why.c_str()); return 1; }
+    void* ctx = nullptr;
+    retain(&ctx, 0);
+    setCtx(ctx);
+    late(1);
+    auto hook = [&](const std::string &h){ setenv("CPPTIFF_GPU_TEST_FAIL", ("countcold:1" + (h.empty() ? "" : "," + h)).c_str(), 1); };
+    auto noCpu = [&](const bool on){ setenv("CPPTIFF_GPU_TEST_NO_CPU", on ? "1" : "0", 1); };
+    hook("");
+    noCpu(true);
+    auto output = [&](const size_t n){ Ptr p = 0; setFree(ease); if(take(&p, n)){ std::printf("FAIL no output\n"); std::exit(1); } return p; };
+    // (what a read did. way: whole by the count, two or one part at a time, by the CPU, or with room by the named size; most: the most calls of nvCOMP for a part; few: batches given too little)
+    struct Went {
+        bool ok = false, isShort = false, counted = false, borrowed = false, line = false;
+        unsigned long long wants = 0, count = 0, freeB = 0, parts = 0;
+        std::string way, err;
+        long refused = 0, made = 0, calls = 0;
+        uint64_t peak = 0, kept = 0;
+        int batches = 0, few = 0, most = 0;
+        size_t behind = 0;     // (the least room between a call's strips and the end mark, ~0: none)
+        std::string rooms;     // (each call's strips and the room between them and the end mark, in KiB; "LESS" where it is less than the rule says, see roomLeast)
+    };
+    // (the room between the strips and the end mark of a part planned by the count, by the rule: what the count saves of the size nvCOMP names, 3.05 times the strips here, up to
+    // 4 MiB. The plan is of the estimate: a tenth more than the dearest strips looked at take, for strips all alike less than 1.25 times their count; no
+    // less than a quarter of the named size or than nvCOMP names for one strip; and 64 bytes, up to 4 KiB)
+    auto roomLeast = [](const size_t total, const uint64_t need, const size_t n) -> size_t {
+        const double named = 3.05*(double)total, planned = std::max({1.25*(double)need, named/4, named/(double)n}) + 4096 + 64;
+        return named < planned + 4096 ? 0 : (size_t)std::min(4.0*(double)MiB, named - planned - 4096);
+    };
+    auto read = [&](const std::vector<const File*> &files, const Ptr out, const double mb, const int threads, GpuTiffScratch* s = nullptr){
+        Went w;
+        setFree(ease);
+        gpuReleaseTiffBuffers();
+        std::vector<GpuTiffRead> reads;
+        uint64_t at = 0;
+        for(const File* f : files){ reads.push_back(GpuTiffRead{f->path, {}, (void*)(uintptr_t)(out + at)}); at += f->v.size()*2; }
+        std::memset((void*)out, 1, at);
+        setFree((uint64_t)(mb*(double)MiB));
+        const uint64_t before = used();
+        refused(); allocs(); calls(); queries();
+        clearBatches(1);
+        leastRoom();
+        const std::string log = dir + "/line.txt";
+        std::fflush(stderr);
+        const int was = dup(2), to = open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        dup2(to, 2);
+        setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+        w.ok = gpuReadTiff(reads, false, nullptr, threads, w.err, s) == 0;
+        unsetenv("CPPTIFF_GPU_PROFILE");
+        std::fflush(stderr);
+        dup2(was, 2);
+        close(was);
+        close(to);
+        w.refused = refused(); w.made = allocs(); w.calls = calls() + queries(); w.peak = peak() - std::min(before, peak()); w.kept = used() - std::min(used(), before);
+        std::string text;
+        if(FILE* q = std::fopen(log.c_str(), "r")){ char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, q))) text.append(b, n); std::fclose(q); }
+        at = 0;
+        if(w.ok) for(const File* f : files){ w.ok = w.ok && !std::memcmp((void*)(out + at), f->v.data(), f->v.size()*2); at += f->v.size()*2; if(!w.ok) w.err = "WRONG VALUES"; }
+        const size_t l = text.find("cpptiff GPU memory: short: ");
+        if(l != std::string::npos && text.find("cpptiff GPU memory: ", l + 9) == std::string::npos){
+            const char* const q = text.c_str() + l + std::strlen("cpptiff GPU memory: short: ");
+            char yes[4] = "", lent[4] = "";
+            long long thread = 0;
+            w.counted = std::sscanf(q, "%3[a-z] (wants %llu MiB, %llu counted, %llu MiB free), borrowed: %3[a-z], batches: %llu, thread %lld\n", yes, &w.wants, &w.count, &w.freeB, lent, &w.parts, &thread) == 7;
+            w.line = w.counted || std::sscanf(q, "%3[a-z] (wants %llu MiB, %llu MiB free), borrowed: %3[a-z], batches: %llu, thread %lld\n", yes, &w.wants, &w.freeB, lent, &w.parts, &thread) == 6 ||
+                     std::sscanf(q, "%3[a-z] (not asked), borrowed: %3[a-z], batches: %llu, thread %lld\n", yes, lent, &w.parts, &thread) == 4;
+            w.isShort = !std::strcmp(yes, "yes");
+            w.borrowed = !std::strcmp(lent, "yes");
+        }
+        auto has = [&](const char* q){ return text.find(q) != std::string::npos; };
+        w.way = has("two parts at a time") ? "two" : has("one part at a time") ? "one" : has("strips decoded on the host and placed") ? "cpu" : has("room by the count") ? "whole" : "room";
+        const size_t up = text.find("by the count, up to ");
+        w.most = up == std::string::npos ? 1 : std::atoi(text.c_str() + up + 20);
+        size_t n = 0, temp = 0;
+        uint64_t need = 0;
+        for(; batchAt((size_t)w.batches, &n, &temp, &need); w.batches++) {
+            w.few += temp < need + (w.counted ? 64 : 0);
+            size_t total = 0, room = 0;
+            batchRoom((size_t)w.batches, &total, &room);
+            w.rooms += " " + std::to_string(total >> 10) + ":" + std::to_string(room >> 10) + (room < roomLeast(total, need, n) ? "LESS" : "");
+        }
+        clearBatches(0);
+        w.behind = leastRoom();
+        return w;
+    };
+    auto shown = [](const Went &w){
+        return " " + w.way + (w.isShort ? ", short" : "") + ", wants " + std::to_string(w.wants) + " MiB" + (w.counted ? ", " + std::to_string(w.count) + " counted" : "") + ", " + std::to_string(w.parts) + " parts in " +
+               std::to_string(w.batches) + " calls, at most " + std::to_string(w.most) + ", " + std::to_string(w.made) + " buffers, " + std::to_string(w.refused) + " refused, " + std::to_string(w.few) + " given too little, " + (w.batches ? std::to_string(w.behind >> 10) + " KiB end room, " : "") +
+               std::to_string(w.kept >> 20) + " MiB kept, " + std::to_string(w.calls) + " driver calls " + w.err.substr(0, 200);
+    };
+    auto fine = [](const Went &w){ return w.ok && w.line && !w.few; };
+    const Ptr out = output(256*MiB);
+    const std::string p = dir + "/gpucount_";
+    const File cam = make(p + "cam.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Camera; });
+    // (nvCOMP started)
+    {
+        const Went w = read({&cam}, out, 6000, 1);
+        check(fine(w) && !w.isShort && !w.counted && w.way == "room", "a read with room:" + shown(w));
+    }
+    // C1
+    const File big = make(p + "big.tif", COMPRESSION_ZSTD, 128, 16, [](uint64_t){ return Camera; });
+    for(const File* f : {&cam, &big}){
+        const uint64_t size = f->v.size()*2 >> 20;
+        const std::string name = "C1 " + std::to_string(size) + " MiB ";
+        const Went w = read({f}, out, 3.4*(double)size, 1);
+        check(fine(w) && w.isShort && w.counted && w.way == "whole" && w.batches == (int)w.parts && w.parts > 1 && w.made == 8 && !w.refused && !w.kept && w.count < w.wants && w.rooms.find("LESS") == std::string::npos && w.peak <= (w.count + 3)*MiB,
+              name + "by the count:" + shown(w) + ", peak " + std::to_string(w.peak >> 20) + " MiB; strips and room of each call, KiB:" + w.rooms);
+        // (cpu, one, two, whole, room: never back as more is free)
+        const std::vector<std::string> order = {"cpu", "one", "two", "whole", "room"};
+        std::string seen, wrong;
+        size_t was = 0;
+        for(uint64_t mb = 12; mb <= 6*size; mb += mb < 3*size ? 4 : 32){
+            const Went g = read({f}, out, (double)mb, 1);
+            const size_t now = std::find(order.begin(), order.end(), g.way) - order.begin();
+            if(seen.empty() || now != was) seen += " " + std::to_string(mb) + " " + g.way;
+            if(!fine(g) || now < was || (now > 1 && g.refused) || (g.isShort && g.kept) || (g.isShort && now && !g.counted) || g.most > 1) wrong += " " + std::to_string(mb) + ":" + shown(g);
+            was = now;
+        }
+        check(wrong.empty() && was == 4, name + "from so many MiB free on:" + seen + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+    }
+    // C2
+    for(const double mb : {220.0, 100.0}){
+        const Went plain = read({&cam}, out, mb, 1);
+        hook("countestimate:33");
+        const Went same = read({&cam}, out, mb, 1);
+        hook("");
+        check(fine(plain) && fine(same) && same.counted && same.most >= 2 && same.batches > plain.batches && (plain.way != "whole" || (same.way == "whole" && same.calls == plain.calls)),
+              "C2 with " + std::to_string((int)mb) + " MiB free:" + shown(plain) + "; a third of the estimate:" + shown(same));
+    }
+    // C3 (the places that the look takes of n strips: (i + 0.5)*n/16)
+    for(const uint64_t rows : {(uint64_t)128, (uint64_t)512}){
+        const uint64_t n = 128*(Y/rows);
+        auto place = [n](const uint64_t s){ for(uint64_t i = 0; i < 16; i++) if((2*i + 1)*n/32 == s) return true; return false; };
+        struct Mix { const char* name; std::function<Kind(uint64_t)> kind; };
+        for(const Mix &m : std::vector<Mix>{{"dense but where it looks", [&](uint64_t s){ return place(s) ? Light : Dense; }}, {"its last quarter dense", [&](uint64_t s){ return s >= n*3/4 ? Dense : Light; }},
+                                            {"a tenth dense, in one place", [&](uint64_t s){ return s >= n/3 && s < n/3 + n/10 ? Dense : Light; }}, {"a tenth dense, scattered", [&](uint64_t s){ return s%10 == 3 ? Dense : Light; }},
+                                            {"the ends light", [&](uint64_t s){ return s < n/8 || s >= n*7/8 ? Light : Dense; }}, {"dense", [&](uint64_t){ return Dense; }}}){
+            const File f = make(p + "mix.tif", COMPRESSION_ZSTD, 128, rows, m.kind);
+            std::string seen, wrong;
+            int most = 0;
+            for(const uint64_t mb : {90, 140, 200, 260, 300, 340, 400, 480}){
+                const Went w = read({&f}, out, (double)mb, 1);
+                most = std::max(most, w.most);
+                seen += " " + std::to_string(mb) + " " + w.way + " " + std::to_string(w.most);
+                if(!fine(w) || w.most > 5 || (w.way == "whole" && w.refused) || (w.way != "room" && w.way != "cpu" && !w.counted)) wrong += " " + std::to_string(mb) + ":" + shown(w);
+            }
+            check(wrong.empty() && (std::strcmp(m.name, "dense but where it looks") || most >= 2) && (std::strcmp(m.name, "its last quarter dense") || most <= 2),
+                  std::string("C3 strips of ") + std::to_string(rows*2) + " KiB, " + m.name + ", MiB free, the way and the most calls a part:" + seen + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+            unlink(f.path.c_str());
+        }
+    }
+    // (and strips that all take more than nvCOMP names: planned with its figure at most, more calls a part)
+    {
+        const File f = make(p + "above.tif", COMPRESSION_ZSTD, 64, 128, [](uint64_t){ return Dense; }, 2048, true);
+        for(const double mb : {90.0, 150.0, 210.0}){
+            const Went w = read({&f}, out, mb, 1);
+            check(fine(w) && w.counted && w.count <= w.wants && w.most >= 2 && w.most <= 5, "C3 strips that take more than nvCOMP names, " + std::to_string((int)mb) + " MiB free:" + shown(w));
+        }
+        unlink(f.path.c_str());
+    }
+    // C4
+    {
+        const File deflate = make(p + "deflate.tif", COMPRESSION_ADOBE_DEFLATE, 4, 128, [](uint64_t){ return Camera; });
+        const File noise = make(p + "noise.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Noise; });
+        const File odd = make(p + "odd.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Camera; }, 8);
+        // (nvCOMP's deflate started)
+        read({&deflate}, out, 6000, 1);
+        struct Case { const char* name; std::vector<const File*> files; std::string hook; const char* part; bool cpu; };
+        for(const Case &c : std::vector<Case>{{"a build that is not known", {&cam}, "nvcount:0", nullptr, false}, {"a cold file", {&cam}, "countcold:0", nullptr, false}, {"deflate beside zstd", {&cam, &deflate}, "", nullptr, false},
+                                              {"parts of a size that was set", {&cam}, "", "16", false}, {"strips stored almost as they are", {&noise}, "", nullptr, false}, {"a frame whose need is not known", {&odd}, "", nullptr, true}})
+            for(const double mb : {220.0, 100.0, 40.0}){
+                noCpu(!c.cpu);
+                if(c.part) setenv("CPPTIFF_GPU_PART_MAX_MB", c.part, 1);
+                hook("nvcount:0");
+                const Went other = read(c.files, out, mb, 1);
+                setenv("CPPTIFF_GPU_TEST_FAIL", c.hook.empty() ? "countcold:1" : c.hook.c_str(), 1);
+                const Went w = read(c.files, out, mb, 1);
+                hook("");
+                unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+                noCpu(true);
+                check(w.ok && w.line && !w.few && !w.counted && w.way == other.way && w.calls == other.calls && w.made == other.made && w.parts == other.parts, std::string("C4 ") + c.name + ", " + std::to_string((int)mb) + " MiB free:" + shown(w) + "; the other build:" + shown(other));
+            }
+        for(const File* f : {&deflate, &noise, &odd}) unlink(f->path.c_str());
+    }
+    {
+        // C9 (parts of a few strips each)
+        setFree(ease);
+        gpuReleaseTiffBuffers();
+        const File few = make(p + "few.tif", COMPRESSION_ZSTD, 1, 8, [](uint64_t){ return Dense; });
+        setenv("CPPTIFF_GPU_STRICT", "1", 1);
+        for(const uint64_t kib : {512, 256, 64, 16}){
+            pinnedMost(kib << 10);
+            const Went a = read({&few}, out, 8, 1);
+            pinnedMost(~0ull);
+            check(fine(a), "C9 1 MiB in strips of 16 KiB, pinned buffers of at most " + std::to_string(kib) + " KiB:" + shown(a));
+        }
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
+        unlink(few.path.c_str());
+    }
+    // C12
+    {
+        noCpu(false);
+        for(const uint64_t rows : {(uint64_t)16, (uint64_t)64, (uint64_t)128, (uint64_t)512}){
+            const File f = make(p + "way.tif", COMPRESSION_ZSTD, 16, rows, [](uint64_t){ return Camera; });
+            int cpu = 0, gpu = 0, counted = 0;
+            std::string wrong;
+            for(const int threads : {1, 2, 4, 16}) for(int mb = 0; mb <= 88; mb++){
+                hook("nvcount:0");
+                const Went other = read({&f}, out, mb, threads);
+                hook("");
+                const Went w = read({&f}, out, mb, threads);
+                const bool byCpu = other.way == "cpu";
+                (byCpu ? cpu : gpu)++;
+                counted += w.counted;
+                if(!fine(w) || !fine(other) || (byCpu ? w.way != "cpu" || w.counted || w.calls != other.calls || w.made != other.made || w.parts != other.parts : w.way == "cpu"))
+                    wrong += " " + std::to_string(threads) + " threads, " + std::to_string(mb) + " MiB:" + shown(w) + "; the other build:" + shown(other);
+            }
+            check(wrong.empty() && cpu && gpu, "C12 16 MiB in strips of " + std::to_string(rows*2) + " KiB, 0 to 88 MiB free, 1 to 16 threads: " + std::to_string(cpu) + " reads by the CPU, " + std::to_string(gpu) + " by the GPU, " +
+                  std::to_string(counted) + " of them planned by the count" + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+            unlink(f.path.c_str());
+        }
+        noCpu(true);
+    }
+    // C13 (400 strips of 256 KiB, every fourth one stored whole for 96 of its 128 rows; the look takes the strips at (i + 0.5)*400/16, the 88th among them.
+    // sized: zstd's frames say how many bytes they hold)
+    for(const bool sized : {true, false}){
+        const uint64_t y = 480, z = 100, rows = 128, n = 4;
+        File f{p + "whole.tif", std::vector<uint16_t>(X*y*z)};
+        std::mt19937 rnd(3);
+        TIFF* const t = TIFFOpen(f.path.c_str(), "w");
+        bool ok = t != nullptr, looked = false;
+        for(uint64_t i = 0; i < 16; i++) looked = looked || ((2*i + 1)*n*z/32) % n == n - 1;
+        for(uint64_t s = 0; ok && s < z; s++){
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+            TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)rows);
+            for(uint64_t q = 0; ok && q < n; q++){
+                std::vector<uint16_t> v(rows*X);
+                for(uint64_t i = 0; i < v.size(); i++) v[i] = (uint16_t)((rnd() & 7) ? i%50 + s : rnd() & 255);
+                std::copy(v.begin(), v.begin() + (ptrdiff_t)(std::min(rows, y - q*rows)*X), f.v.begin() + (ptrdiff_t)((s*y + q*rows)*X));
+                std::vector<char> b(ZSTD_compressBound(v.size()*2));
+                ZSTD_CCtx* const c = ZSTD_createCCtx();
+                ZSTD_CCtx_setParameter(c, ZSTD_c_contentSizeFlag, sized);
+                const size_t got = ZSTD_compress2(c, b.data(), b.size(), v.data(), v.size()*2);
+                ZSTD_freeCCtx(c);
+                ok = !ZSTD_isError(got) && TIFFWriteRawStrip(t, (uint32_t)q, b.data(), (tmsize_t)got) == (tmsize_t)got;
+            }
+            ok = ok && TIFFWriteDirectory(t);
+        }
+        if(t) TIFFClose(t);
+        // (whole from what the parts take by the count, and with two of them 8 MiB more or an eighth of it, see takes: two at a time a little below)
+        const Went less = read({&f}, out, 90, 1);
+        const double from = (double)less.count + std::min(8.0, (double)less.count/8);
+        for(const double mb : {90.0, from - 3, from + 3}){
+            const Went w = read({&f}, out, mb, 1);
+            check(ok && looked && fine(w) && w.counted && w.most == 1 && w.way == (mb > from ? "whole" : "two"), std::string("C13 short last strips stored whole") + (sized ? ", their frames say so, " : ", ") + std::to_string((int)mb) + " MiB free, " + std::to_string((int)from) + " taken:" + shown(w));
+        }
+        unlink(f.path.c_str());
+    }
+    // C10
+    {
+        std::vector<File> ten;
+        for(int i = 0; i < 10; i++) ten.push_back(make(p + "f" + std::to_string(i) + ".tif", COMPRESSION_ZSTD, 8, 16, [](uint64_t){ return Camera; }));
+        std::vector<const File*> all;
+        for(const File &f : ten) all.push_back(&f);
+        const Went w = read(all, out, 250, 1);
+        check(fine(w) && w.counted && w.way == "whole", "C10 ten files of 8 MiB:" + shown(w));
+        for(const File &f : ten) unlink(f.path.c_str());
+    }
+    // C8
+    for(const double mb : {220.0, 60.0}){
+        GpuTiffScratch ask, other;
+        ask.askShort = other.askShort = true;
+        const Went w = read({&cam}, out, mb, 1, &ask);
+        hook("nvcount:0");
+        const Went o = read({&cam}, out, mb, 1, &other);
+        hook("");
+        if(mb > 100) check(fine(w) && !ask.isShort && w.way == "whole" && fine(o), "C8 asks to be told, 220 MiB free: not told," + shown(w) + "; the other build:" + shown(o));
+        else{
+            check(!w.ok && ask.isShort && other.isShort && ask.needed == other.needed && ask.needed > ask.least && w.line && w.isShort && !w.borrowed && !w.parts,
+                  "C8 with 60 MiB free: told, needs " + std::to_string(ask.needed >> 20) + " MiB, the other build " + std::to_string(other.needed >> 20) + "," + shown(w));
+            GpuTiffScratch block;
+            block.bytes = ask.needed;
+            block.fillBlock = true;
+            setFree(ease);
+            Ptr b = 0;
+            take(&b, block.bytes);
+            block.base = (void*)(uintptr_t)b;
+            const Went in = read({&cam}, out, mb, 1, &block);
+            check(fine(in) && in.borrowed && !in.counted, "C8 and read in the block:" + shown(in));
+            release(b);
+        }
+    }
+    // C6
+    for(const int threads : {4, 8}) for(const uint64_t mb : {200, 400, 800}){
+        std::vector<Ptr> outs;
+        for(int t = 0; t < threads; t++) outs.push_back(output(cam.v.size()*2));
+        gpuReleaseTiffBuffers();
+        setFree(mb*MiB);
+        const uint64_t before = used();
+        std::vector<std::string> bad((size_t)threads);
+        for(int k = 0; k < rounds; k++){
+            std::vector<std::thread> all;
+            for(int t = 0; t < threads; t++) all.emplace_back([&, t]{
+                setCtx(ctx);
+                std::memset((void*)outs[(size_t)t], 1, cam.v.size()*2);
+                std::string err;
+                if(gpuReadTiff({GpuTiffRead{cam.path, {}, (void*)(uintptr_t)outs[(size_t)t]}}, false, nullptr, 1, err)) bad[(size_t)t] += " " + err.substr(0, 200);
+                else if(std::memcmp((void*)outs[(size_t)t], cam.v.data(), cam.v.size()*2)) bad[(size_t)t] += " WRONG VALUES";
+            });
+            for(std::thread &t : all) t.join();
+        }
+        std::string wrong;
+        for(const std::string &b : bad) wrong += b;
+        gpuReleaseTiffBuffers();
+        const uint64_t after = used();
+        check(wrong.empty() && after <= before, "C6 " + std::to_string(threads) + " threads, " + std::to_string(mb) + " MiB free, " + std::to_string(rounds) + " rounds: " + std::to_string((after - std::min(after, before)) >> 10) + " KiB more taken after" + wrong.substr(0, 800));
+        for(const Ptr o : outs) release(o);
+    }
+    // C7
+    for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE, COMPRESSION_LZW}) for(const uint64_t rows : {(uint64_t)256, (uint64_t)64}){
+        const File f = make(p + "gap.tif", codec, 8, rows, [](uint64_t){ return Camera; });
+        const std::string name = std::string(codec == COMPRESSION_ZSTD ? "zstd" : codec == COMPRESSION_LZW ? "LZW" : "deflate") + ", 8 MiB in strips of " + std::to_string(rows*2) + " KiB";
+        for(const char* h : {"", "nvcount:0"}){
+            if(*h && codec != COMPRESSION_ZSTD) continue;
+            hook(h);
+            read({&f}, out, 6000, 1);
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            double from = 0;
+            std::string wrong;
+            for(double mb = 1; mb <= 48; mb += 0.25){
+                const Went w = read({&f}, out, mb, 2);
+                if(w.ok && !from) from = mb;
+                if((from > 0 && !w.ok) || w.few || w.err == "WRONG VALUES") wrong += " " + std::to_string(mb).substr(0, 5) + shown(w);
+            }
+            setenv("CPPTIFF_GPU_STRICT", "0", 1);
+            check(from > 0 && wrong.empty(), "C7 " + name + (*h ? ", another build" : "") + ", strict: works from " + std::to_string(from).substr(0, 5) + " MiB free on" + (wrong.empty() ? "" : ". NOT with" + wrong.substr(0, 1200)));
+        }
+        hook("");
+        // (two at once, not strict)
+        std::string wrong;
+        const Ptr outs[2] = {output(f.v.size()*2), output(f.v.size()*2)};
+        for(double mb = 4; mb <= 64; mb += 1.75){
+            gpuReleaseTiffBuffers();
+            setFree((uint64_t)(mb*(double)MiB));
+            std::string err[2];
+            std::vector<std::thread> two;
+            for(int t = 0; t < 2; t++) two.emplace_back([&, t]{
+                setCtx(ctx);
+                std::memset((void*)outs[t], 1, f.v.size()*2);
+                if(!gpuReadTiff({GpuTiffRead{f.path, {}, (void*)(uintptr_t)outs[t]}}, false, nullptr, 1, err[t]) && std::memcmp((void*)outs[t], f.v.data(), f.v.size()*2)) err[t] = "WRONG VALUES";
+            });
+            for(std::thread &t : two) t.join();
+            for(const std::string &x : err) if(!x.empty()) wrong += " " + std::to_string(mb).substr(0, 5) + " " + x.substr(0, 200);
+        }
+        check(wrong.empty(), "C7 " + name + ", two threads at once" + wrong.substr(0, 1000));
+        for(const Ptr o : outs) release(o);
+        unlink(f.path.c_str());
+    }
+    // C4, the read that starts nvCOMP (last: the driver's context is reset for it)
+    {
+        reset();
+        const Ptr again = output(64*MiB);
+        const Went first = read({&cam}, again, 220, 1), next = read({&cam}, again, 220, 1);
+        check(fine(first) && !first.counted && fine(next) && next.counted, "C4 the read that starts nvCOMP:" + shown(first) + "; the next one:" + shown(next));
+    }
+    for(const File* f : {&cam, &big}) unlink(f->path.c_str());
+    unlink((dir + "/line.txt").c_str());
+    std::printf("%d of %d GPU count checks passed\n", total - failures, total);
+    return failures ? 1 : 0;
+}

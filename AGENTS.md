@@ -202,7 +202,7 @@ ones again with `CPPTIFF_GPU_LEND=1`.
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `PYTHONPATH=python python python/tests/gpu_idle.py real torch` (and `real cupy`) |

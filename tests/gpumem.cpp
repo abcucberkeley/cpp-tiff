@@ -4,11 +4,12 @@
 // "next to nothing": all of it, then the last block freed). A 512 MiB stack (256 slices of 1024 x 1024, 16 bits) in
 // zstd, LZW and uncompressed, 8 files of 16 slices for a batch, a tiled zstd file, written by the CPU writer:
 //   E1 a read of the zstd stack and a zstd write of its data at ease: what each keeps (needR, needW);
-//   R1, R2 the read with 0.6 and 0.3 of needR free: right data, the profile line says it was short (with nvCOMP);
+//   R1, R2 the read with 0.6 and 0.3 of needR free: right data, the profile line says it was short, or has room by the count of its strips (with nvCOMP; R1 always so with a build of it whose need of
+//   working memory is known);
 //   P1 right after R1, all the memory back: the first read asks, the second asks nothing and is at ease;
 //   P2 a zstd write, an LZW read or a zstd read alone with 1 GiB free, as the first call or after two small ones, then the
 //   memory back and three more: the first asks at once, and all have the parts of a call at ease;
-//   R3 the least free memory the read works with (by halving), and a read with 1.5 times that;
+//   R3 the least free memory the read works with (by halving), and a read with 1.5 times that, short of memory;
 //   R4 next to nothing free: the sized error ("Not enough GPU memory for this read (...), for its smallest part:
 //   cpp-tiff freed its own kept GPU buffers first; ..."), with no GPU work left running and no buffer kept (or the
 //   right data where a part fits, as without nvCOMP); the read after it is right;
@@ -106,6 +107,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "gpu/cudaapi.h"
+#define ZSTDWORK_NAMESPACE cpptiff_forecast
+#include "gpu/zstdwork.h"
 #include "gpureadtiff.h"
 #include "gpuwritetiff.h"
 #include "parallelreadtiff.h"
@@ -405,6 +408,8 @@ int main(int argc, char** argv){
         return same;
     };
     auto short_ = [&](){ return has(line, "| short of GPU memory"); };
+    // (short by the size nvCOMP names, with room by the count of the zstd strips)
+    auto counted_ = [&](){ return has(line, "| room by the count of its zstd strips"); };
 
     // E1
     gpuReleaseTiffBuffers();
@@ -425,6 +430,8 @@ int main(int argc, char** argv){
           (r ? ": " + err : ""));
     gpuReleaseTiffBuffers();
     // R1, R2 (and P1 right after R1)
+    std::string whyNv;
+    const bool countKnown = nvRead && nvcomp(A, &whyNv) && A->nvcompBuild && cpptiff_forecast::versionTried(A->nvcompNumber, A->nvcompBuild);
     for(const double frac : {0.6, 0.3}){
         std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needR*frac));
         const uint64_t fb = freeNow();
@@ -433,15 +440,15 @@ int main(int argc, char** argv){
         const double dt = since(t0);
         unfill(blocks);
         const bool ok = !r && right(out1, Z);
-        if(ok && !short_()) note(std::string(frac > 0.5 ? "R1" : "R2") + ": the read did not run short (" + (nvRead ? "with" : "without") + " nvCOMP): " + line.substr(line.find("parts of at most")));
-        check(ok && (short_() || !nvRead), std::string(frac > 0.5 ? "R1" : "R2") + " a read with " + std::to_string(frac) + " of what it keeps free (" + mib(fb) + ") gives the data in " +
-              secs(dt) + (r ? ": " + err : ok ? "" : ": DIFFERENT data"));
+        if(ok && !short_() && !counted_()) note(std::string(frac > 0.5 ? "R1" : "R2") + ": the read did not run short (" + (nvRead ? "with" : "without") + " nvCOMP): " + line.substr(line.find("parts of at most")));
+        check(ok && (counted_() || (short_() && !(frac > 0.5 && countKnown)) || !nvRead), std::string(frac > 0.5 ? "R1" : "R2") + " a read with " + std::to_string(frac) + " of what it keeps free (" + mib(fb) + ") gives the data in " +
+              secs(dt) + (counted_() ? ", with room by the count of its strips" : short_() ? ", short of memory" : "") + (r ? ": " + err : ok ? "" : ": DIFFERENT data"));
         if(frac > 0.5){
             // P1: everything unfilled, no release: the first read, whose buffers R1 made of the bytes asked for one part
             // in flight, grows them and asks; the second asks nothing and is at ease (in host mode, under
             // CPPTIFF_GPU_KEEP_MB=64, a read decoded on the host lets its pinned staging go as it ends and pins it again,
             // asking each time: only that both are at ease and right)
-            const bool wasShort = short_();
+            const bool wasShort = short_() || counted_();
             r = readZ();
             const std::string l1 = line;
             const bool ok1 = !r && right(out1, Z) && !has(l1, "| short of GPU memory");
@@ -515,7 +522,7 @@ int main(int argc, char** argv){
         r = readZ();
         const double dt = since(t0);
         unfill(blocks);
-        check(!r && right(out1, Z), "R3 the least free memory the read worked with: " + mib(hi) + " (of the " + mib(needR) + " it keeps at ease); with " + mib(fb) +
+        check(!r && right(out1, Z) && (short_() || !nvRead), "R3 the least free memory the read worked with: " + mib(hi) + " (of the " + mib(needR) + " it keeps at ease); with " + mib(fb) +
               " free it gives the data in " + secs(dt) + (r ? ": " + err : ""));
         gpuReleaseTiffBuffers();
     }

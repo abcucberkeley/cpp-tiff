@@ -74,6 +74,8 @@ A read that decompresses strips on the CPU also limits the pinned memory of a pa
 
 `CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how often it planned its parts, and how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
 
+Each read prints a second, short line when it ends, also when it failed or went to the CPU: `cpptiff GPU memory: short: yes (wants 1225 MiB, 361 counted, 400 MiB free), borrowed: no, batches: 4, thread 4242`. It says whether the read was short of GPU memory, whether it used [borrowed memory](#borrowing-from-pytorch-or-cupy), and how many parts it sent. "wants" goes by the memory that nvCOMP asks for. "counted" is there only for a read [planned by the count](#zstd-reads-planned-by-the-count). A read that did not have to ask the driver says `short: no (not asked)`. The numbers above are an example.
+
 ## When the driver is asked
 
 The driver answers a query for free memory, and makes every allocation and free of GPU and pinned memory, one process at a time for the whole machine. Beside a process that allocates and frees tens of GB on any of the machine's GPUs, a call that does one of these can wait for seconds.
@@ -131,6 +133,19 @@ On a 12 GB GPU a read of a 512 MiB zstd stack, which keeps 3.1 GiB when there is
 A process's first GPU read on a GPU needs about 4 MiB of free memory there for its setup, with `CPPTIFF_GPU_LEND=0` as well. Below that it fails with "for its setup" in [the error](#the-error), also where the CPU could do the work, and so do later reads until there is room. So in a program that fills the GPU, make one small read before that. (Measured on three GPUs with the CUDA context and the output already there: 2 MiB that can be allocated were enough, and a full GPU still reports 1 to 2 MiB as free. A first write needs its setup too, which we did not measure.)
 
 A read that is short of GPU memory takes some of it for good only where decompressing on the GPU is clearly faster: the 38 to 50 MiB of [nvCOMP's start](#nvcomps-start), once for each process and GPU.
+
+### zstd reads planned by the count
+
+nvCOMP asks for about 3 bytes of working memory for each decompressed byte of zstd, whatever the strips hold. Most strips need much less. For the nvCOMP builds that the library knows, it counts the need of each strip from the strip itself.
+
+Whether a read that is short of GPU memory goes to the GPU or to the CPU is settled by nvCOMP's figure ([below](#reads-without-room)); the count does not change it. A read that goes to the GPU, and whose GPU strips are all zstd, then looks at up to 16 of its strips. From them it estimates what its parts need:
+
+- **If the whole read then fits,** it goes in parts of the usual size, two at a time. Its buffers are made without the extra quarter, and none are kept.
+- **Otherwise** its parts are cut to the free memory by the estimate, so they are bigger than nvCOMP's figure would allow.
+
+The estimate only sets the size of the parts. nvCOMP always gets at least what the strips of a call were counted to need. If a part needs more than was planned for it, its strips go to nvCOMP in several calls, one after the other in the same memory.
+
+The read is planned by nvCOMP's figure, as before, if the file is not in the page cache, nvCOMP has not started yet, its build is not known, `CPPTIFF_GPU_PART_MAX_MB` is set, or the strips are stored almost uncompressed. A read in borrowed memory is planned so too.
 
 ### Reads without room
 

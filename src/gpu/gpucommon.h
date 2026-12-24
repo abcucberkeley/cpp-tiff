@@ -59,6 +59,8 @@ void clearNvReports(const Api* a, CUdeviceptr at, size_t bytes, CUstream s);
 std::string nvReportWhy(int status, uint64_t bytes, uint64_t most);
 // Said once in a process: a read whose strips nvCOMP left with no report (nvNoReport), read again on the CPU
 void noteNoReport();
+// (the most room between the strips and the end mark of a part planned by the count of their temporary memory, see tempAsk in gpureadtiff.cpp)
+const uint64_t reserveMost = (uint64_t)4 << 20;
 
 // A part of a GPU read's reusable buffers
 struct Slot {
@@ -1347,8 +1349,11 @@ void testFailure(const char* where, uint64_t n);
 // Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n>, or holds it among hooks separated by commas (for tests: "writetimeout:n",
 // a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0;
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
-// "nvcount:1", every zstd frame taken for one whose need is not known)
+// "nvcount:1", every zstd frame taken for one whose need is not known;
+// "countestimate:<percent>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp)
 bool testHook(const char* where, uint64_t n);
+// The number n of a hook <where>:<n> that is set, dflt where none is
+uint64_t testHookNumber(const char* where, uint64_t dflt);
 // Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
 // context of the device marked so, or a query failed). Two atomic loads when nothing is set aside or marked anywhere;
 // else, under the contexts' lock, each context of the device with a slot set aside is checked valid (else marked stale

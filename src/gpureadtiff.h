@@ -146,7 +146,9 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // read or write is under way on that GPU, in its CUDA context, and no slot of it is set aside: those frees wait for the GPU
 // work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its
 // limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
-// memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
+// memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. A read that is short only by the
+// working memory nvCOMP names for zstd, and has nothing else for the GPU to decode, is planned by what its strips are counted to take
+// where that can be told (docs/gpu-memory.md, "zstd reads planned by the count"): whole if it then fits. If its smallest part
 // still has no room, a read is made with no GPU buffers: the host reads or decodes its strips into pinned memory, from where the
 // driver copies them into the output, or, where they are not whole rows only to be copied (MATLAB's layout, tiles, planes, the other
 // byte order), the kernels place them; and the GPU buffers it had are freed, or kept in the context's list while other calls are

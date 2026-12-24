@@ -92,7 +92,11 @@ static std::atomic<void*> only{nullptr};
 // (queued: the pieces of work queued on other streams than that one, and early: those of them that could run while its work does, since they were last read)
 static std::atomic<long> queuedAll{0}, queuedEarly{0};
 static bool busy(const long work);
+// (the pieces of work queued, and the calls that make or free memory or wait for a stream, since last read)
+static std::atomic<long> driverCalls{0};
+X long fake_drivercalls(){ return driverCalls.exchange(0); }
 static void queue(void* s, const bool waits_ = false){
+    driverCalls++;
     if(only && s != only && !waits_){ queuedAll++; queuedEarly += hangs && !(s && busy(((Stream*)s)->work)); }
     if(s && hangs && (waits_ || !only || s == only)){ ((Stream*)s)->work = hung.load(); stuck = true; }
 }
@@ -160,6 +164,7 @@ X R cuModuleGetFunction(void** f, void*, const char* n){ *f = new F{n}; return 0
 X R cuMemAlloc_v2(P* p, size_t n){
     std::lock_guard<std::mutex> g(M);
     if(!n) return 1;
+    driverCalls++;
     const uint64_t pg = 2u << 20, s0 = small, b0 = big;
     if(n >= pg/2){ const long k = memAsked++; if(k >= memFirst && k - memFirst < memCount){ refused++; return 2; } }
     if(n >= pg/2 && allowed >= 0 && !allowed--){ allowed = 0; refused++; return 2; }
@@ -188,6 +193,7 @@ static bool written(const P p, const size_t n){
 X R cuMemFree_v2(P p){
     behind();
     { std::lock_guard<std::mutex> g(M); auto it = mem.find(p); if(it != mem.end() && written(p, it->second.n)) inUse++; }
+    driverCalls++;
     allEnd();
     std::lock_guard<std::mutex> g(M);
     auto it = mem.find(p);
@@ -219,6 +225,7 @@ X uint64_t fake_intables(){ std::lock_guard<std::mutex> g(M); return tables*(2u 
 X uint64_t fake_mappedmost(){ std::lock_guard<std::mutex> g(M); return mappedMost; }
 X R cuMemHostAlloc(void** p, size_t n, unsigned){
     const long k = pinnedAsked++;
+    driverCalls++;
     if(n > pinnedMost || (k >= refuseFirst && k - refuseFirst < refuseCount)) return 2;
     std::lock_guard<std::mutex> g(M);
     void* base;
@@ -237,6 +244,7 @@ static std::atomic<long> hostFrees{0};
 X long fake_hostfrees(){ return hostFrees.exchange(0); }
 X R cuMemFreeHost(void* p){
     behind();
+    driverCalls++;
     allEnd();
     std::lock_guard<std::mutex> g(M);
     hostFrees++;
@@ -267,6 +275,7 @@ X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ if(gone(q)) return 40
 X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
 X R cuStreamSynchronize(void* s){
     if(gone(s)) return 400;
+    driverCalls++;
     ends(s);
     while(only && s && busy(((Stream*)s)->work)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return 0;

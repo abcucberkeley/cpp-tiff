@@ -2146,6 +2146,14 @@ bool testHook(const char* where, uint64_t n){
     return false;
 }
 
+uint64_t testHookNumber(const char* where, const uint64_t dflt){
+    const char* e = callHooks ? callHooks->c_str() : std::getenv("CPPTIFF_GPU_TEST_FAIL");
+    const size_t k = std::strlen(where);
+    for(const char* q = e && *e ? e : nullptr; q; q = std::strchr(q, ',') ? std::strchr(q, ',') + 1 : nullptr)
+        if(!std::strncmp(q, where, k) && q[k] == ':') return std::strtoull(q + k + 1, nullptr, 10);
+    return dflt;
+}
+
 void testFailure(const char* where, uint64_t n){
     // (several hooks at once, separated by commas, as testHook reads them)
     if(!testHook(where, n)) return;

@@ -289,7 +289,7 @@ Environment variables. Set them before the process's first GPU call, `gpu_nvcomp
 | `CPPTIFF_GPU_WRITE_PART_MB` | The most a write takes from the GPU at once, at least 1. Default: 256, for zstd up to 2048, less on a full GPU |
 | `CPPTIFF_GPU_KEEP_MB` | Limits the pinned host memory kept by reads that decompress on the CPU. Default: 1024, or an eighth of the memory if that is less. If it is set, reads borrow only with `CPPTIFF_GPU_LEND=1` |
 | `CPPTIFF_GPU_LEND` | Not set: only a read short of GPU memory borrows, from what PyTorch or CuPy hold idle, but not of LZW or deflate files, and none if `CPPTIFF_GPU_KEEP_MB` is set; `1`: calls borrow whenever they can; `0`: never (see above) |
-| `CPPTIFF_GPU_PROFILE` | `1`, or any other value: print on stderr where each call's time went, and how big its parts were |
+| `CPPTIFF_GPU_PROFILE` | `1`, or any other value: print on stderr where each call's time went, how big its parts were, and whether a read was short of GPU memory |
 
 #### Processes made by fork()
 Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called.
