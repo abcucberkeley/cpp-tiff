@@ -92,13 +92,13 @@ int main(){
 | `OMP_NUM_THREADS` | default threads per call (Python, C++, MATLAB on macOS and Windows); else every CPU |
 | `CPPTIFF_NVCOMP_LIBRARY` | path of a libnvcomp file to load (else the `gpu` extra's package is found) |
 | `CPPTIFF_NVCOMP` | `0`: never load nvCOMP; zstd and deflate are then done on the CPU |
-| `CPPTIFF_GPU_STRICT` | `1`: GPU reads and writes fail instead of doing zstd/deflate on the CPU for want of nvCOMP or of GPU memory for nvCOMP (its start, a write's compressor) |
+| `CPPTIFF_GPU_STRICT` | `1`: GPU calls fail instead of doing zstd/deflate, or a read, on the CPU for want of nvCOMP or GPU memory |
 | `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work, for other calls when short of GPU memory or as nvCOMP starts, and at its start while one is (default 30 + 1 per 50 MB; `0`: no limit, but the default at the start) |
 | `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU; smaller when GPU memory is short) |
-| `CPPTIFF_GPU_KEEP_MB` | pinned staging a host-decoding GPU read keeps: each of 2 buffers up to half, a strip or tile bigger than a part up to all; 0: none (default min(1024, memory/8)) |
+| `CPPTIFF_GPU_KEEP_MB` | most pinned staging a host-decoding GPU read keeps (default min(1024, memory/8); 0: none); set: borrowing only with `CPPTIFF_GPU_LEND=1`: `docs/gpu-memory.md` |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | `1`: print where each GPU read's or write's time went (stderr) |
-| `CPPTIFF_GPU_LEND` | `1`: GPU calls borrow from PyTorch or CuPy, whose own allocations can then fail; read at the first GPU call (default off) |
+| `CPPTIFF_GPU_LEND` | unset: only a read short of GPU memory borrows what PyTorch/CuPy hold idle (none with `CPPTIFF_GPU_KEEP_MB` set); `1`: all GPU calls borrow, whose own allocations can then fail; `0`: none |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread calls also go to the child's helper thread |
 
 Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRITE_HOST`, `CPPTIFF_COPY_DIRECTORIES`,
@@ -125,8 +125,8 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 - Python calls release the GIL and run at once from several threads. Forked children (multiprocessing, PyTorch
   DataLoader) work: import `cpptiff` before forking; give each thread or worker a share of the CPUs (`num_threads`).
 - GPU calls keep GPU and pinned buffers (GBs after big zstd calls), which `gpu_release_buffers()` frees; with
-  `CPPTIFF_GPU_LEND=1` Python calls borrow them from PyTorch or CuPy. Short of GPU memory, calls free idle buffers, use
-  smaller parts and wait their turn before they raise `GpuError`. Limits and waits: `docs/gpu-memory.md`.
+  `CPPTIFF_GPU_LEND=1` Python calls borrow them from PyTorch or CuPy. Short of GPU memory, calls free idle buffers and use
+  smaller parts; then a read goes to the CPU, and a write waits its turn before `GpuError`. Limits: `docs/gpu-memory.md`.
 
 ### Limits and pitfalls
 
@@ -203,9 +203,10 @@ The C++ tests and MATLAB need that variable; without it they try only `libnvcomp
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu`, `gpucapture`, `gpuwrite`, `gpulost`, `gpulend`, `gpuwarm*`, `gpumem*`, `gpufork_*`, `nvcomp_*` | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpuheld*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
+| reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `PYTHONPATH=python python python/tests/gpu_idle.py real torch` (and `real cupy`) |
 | pinned memory GPU reads keep | CuPy | `PYTHONPATH=python python python/tests/gpu_pinned_trim.py <dir>` |
 | GPU calls in forked children | CuPy | `PYTHONPATH=python python python/tests/pyfork_gpu.py <dir> clean` (and `cudaparent`) |
 | MATLAB GPU sections (11, 12 of test_matlab.m) | Parallel Computing Toolbox | the MATLAB line under "Test" (it builds the GPU MEX files too) |

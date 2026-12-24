@@ -2,7 +2,27 @@
 
 This page gives the exact behavior of cpp-tiff's GPU reads and writes: GPU memory, time limits, waiting, error texts and measurements. The [README](../README.md) says what most users need. The C++ interface is described in [src/gpureadtiff.h](../src/gpureadtiff.h) and [src/gpuwritetiff.h](../src/gpuwritetiff.h).
 
-Unless a paragraph says otherwise, it is about the default, where calls do not borrow GPU memory (`CPPTIFF_GPU_LEND` not set to `1`).
+## In short: does this take GPU memory from my program?
+
+By default a call takes only GPU memory that is free on the device, and keeps it for the next call:
+
+- **What it leaves alone:** memory that PyTorch or CuPy hold, in use or cached. The one exception gives it back: a read that finds too little free memory may use an idle piece of that cache until it returns (after a timeout, until a later cpp-tiff call finds that its GPU work has ended), where nothing else in your program can ask for it meanwhile ([details](#idle-memory-for-a-read-that-is-short)). `CPPTIFF_GPU_LEND=0` turns that off.
+- **What it keeps:** its working buffers, for example 1.5 GiB after a read of a 256 MiB zstd stack ([more figures](#buffers-the-library-keeps)). Your program has that much less until `cpptiff.gpu_release_buffers()` frees them. Each process has buffers of its own.
+- **What stays taken until the process ends:** the memory of its setup (about 4 MiB were enough) and of [nvCOMP's start](#nvcomps-start) (2 MiB for each codec; for reading zstd 38 MiB on a TITAN V and 50 MiB on an A100), once for each process and GPU. The process's CUDA context comes on top, but it is not cpp-tiff's: PyTorch or CuPy make it with the array you pass, or that `gpu=True` returns.
+- **When the GPU is nearly full:** a read works in smaller parts or on the CPU, with the same values, and then keeps no GPU buffers. A write works in smaller parts too; if even the smallest has no room, a zstd write compresses on the CPU, and any other raises `GpuError` ([details](#when-the-gpu-is-short-of-memory)).
+
+**If your own code runs out of GPU memory after a read,** it may lack what the library keeps for the next one. Then do one of these:
+
+- Call `cpptiff.gpu_release_buffers()` after each read. In our tests that added 73 to 97 ms to a read of a 256 MiB zstd stack and 12 to 13 ms to one of 32 MiB (A100 and TITAN V), most of it for making the buffers again. Beside another process that frees and allocates much GPU memory it can be seconds.
+- Set `CPPTIFF_GPU_LEND=1`: calls then [borrow](#borrowing-from-pytorch-or-cupy) from PyTorch's or CuPy's allocator what they would keep. Beside threads that read while your code allocates, it can still run out.
+
+`CPPTIFF_GPU_KEEP_MB` does not help: it limits only pinned host memory.
+
+For a training that needs nearly the whole GPU: make one read for each compression you use, and one zstd write if you write zstd from the GPU, before the memory fills up, then call `cpptiff.gpu_release_buffers()`. Later calls take free memory again, while there is some, and keep it: set `CPPTIFF_GPU_PART_MAX_MB` (reads) or `CPPTIFF_GPU_WRITE_PART_MB` (writes) lower if that is too much. (With the first set, reads borrow only with `CPPTIFF_GPU_LEND=1`.)
+
+## About this page
+
+The sections below describe calls that borrow nothing, unless they say otherwise. Two sections are about borrowing: [with `CPPTIFF_GPU_LEND` not set](#idle-memory-for-a-read-that-is-short), and [with `1`](#borrowing-from-pytorch-or-cupy).
 
 Some words used below:
 
@@ -26,6 +46,8 @@ The library keeps the GPU buffers and the pinned memory of a call for the next o
 
 Most of it is nvCOMP's own work memory. Smaller parts need less.
 
+A read that is short of GPU memory keeps no GPU buffers: it frees its own as it ends, and the library's idle ones (see [below](#when-the-gpu-is-short-of-memory)). It keeps its pinned memory.
+
 `cpptiff.gpu_release_buffers()` frees the buffers (C++: `gpuReleaseTiffBuffers()`; MATLAB: clear parallelReadTiffGPU and parallelWriteTiffGPU). The next call makes new ones.
 
 - While another GPU read or write is under way, it frees nothing and returns at once.
@@ -48,25 +70,25 @@ nvCOMP works on a part's strips side by side, so it needs many of them at once. 
 
 A read that decompresses strips on the CPU also limits the pinned memory of a part, see "Pinned memory" below.
 
-`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. Any value turns it on, `0` too.
+`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
 
 ## When the driver is asked
 
 The driver answers a query for free memory, and makes every allocation and free of GPU and pinned memory, one process at a time for the whole machine. Beside a process that allocates and frees tens of GB on any of the machine's GPUs, a call that does one of these can wait for seconds.
 
-So a call asks for the free memory only when it has to allocate, or when more free memory could help it:
+So a call asks for the free memory only when it has to allocate GPU memory, or when more free memory could help it:
 
 - a process's first call on a GPU;
-- a call whose kept buffers are too small for its parts, as for a bigger file or more files at once;
+- a call whose kept GPU buffers are too small for its parts, as for a bigger file or more files at once;
 - the first call after `gpu_release_buffers()` or after a reset of the GPU's context;
 - a call that runs short of GPU memory;
 - a call that works in more parts than it would with the whole GPU free, going by the free memory found earlier.
 
-A call that allocated asks again as it ends. Of reads that overlap, only the last to end does, or the next call that starts. A last read that allocated and freed nothing asks nothing; the next call that needs to allocate asks then. Calls that ask at the same moment share an answer.
+A call that allocated GPU memory asks again as it ends. One that only made pinned memory anew does not, since the driver takes at most about 2 MiB of the GPU for each GiB of that. Of reads that overlap, only the last to end does, or the next call that starts. A last read that allocated and freed no GPU memory asks nothing; the next call that needs to allocate some asks then. Calls that ask at the same moment share an answer.
 
 A call that allocated nothing, but frees buffers that other calls left, adds their size to the free memory it knows and asks nothing.
 
-Any other call uses the free memory found earlier. If other code has taken GPU memory since, this does no harm, as the call allocates nothing. If other code has given memory back, the first call that this can help asks, and then works in bigger parts.
+Any other call uses the free memory found earlier. If other code has taken GPU memory since, this does no harm, as the call allocates no GPU memory. If other code has given memory back, the first call that this can help asks, and then works in bigger parts.
 
 While most of the GPU is in use, by other code or by cpp-tiff's own kept buffers, calls that work in more parts for it ask every time, as all of 1.9.1's calls did, and so can wait. On a GPU of 12 GB this is common for writes of 256 MB and more.
 
@@ -77,7 +99,7 @@ These calls still allocate each time, and so can wait:
 - a read that decompresses on the CPU with `CPPTIFF_GPU_KEEP_MB` below about 171, or with a strip too big for that limit;
 - a zstd write whose compressed strips outgrow the buffers kept for them.
 
-To keep calls from waiting, make the first call on each GPU with the largest file or batch, leave `CPPTIFF_GPU_KEEP_MB` at its default, and do not call `gpu_release_buffers()` in a loop.
+To keep calls from waiting, make the first call on each GPU with the largest file or batch, leave `CPPTIFF_GPU_KEEP_MB` at its default, and do not call `gpu_release_buffers()` in a loop, unless your own code [runs out of GPU memory](#in-short-does-this-take-gpu-memory-from-my-program) without it.
 
 ## When the GPU is short of memory
 
@@ -86,8 +108,8 @@ A call whose next part has no room does the following, in this order:
 1. It lets its GPU work so far end. A read then works on one part at a time instead of two.
 2. It frees the library's kept buffers that no call is using, if no other GPU read or write is under way on that GPU.
 3. It makes its parts smaller, down to 8 MB (or a quarter of the size limit, if that is less) or one strip.
-4. A zstd write whose smallest part still has no room compresses on the CPU, without waiting for other calls.
-5. If there is still no room, the call waits for the other GPU reads and writes on that GPU to end, and tries once more. All such waits of a call share one time limit, `CPPTIFF_GPU_TIMEOUT` or its default; with `0` they have none.
+4. If the smallest part still has no room, a read goes to the CPU (see below), and a zstd write compresses there, without waiting for other calls. With `CPPTIFF_GPU_STRICT=1` neither does.
+5. Any other write, and with `CPPTIFF_GPU_STRICT=1` every read and write, waits for the other GPU reads and writes on that GPU to end, and tries once more. All such waits of a call share one time limit, `CPPTIFF_GPU_TIMEOUT` or its default; with `0` they have none.
 6. It fails with "Not enough GPU memory".
 
 The values and the files are the same, more slowly. The line of `CPPTIFF_GPU_PROFILE` then ends with "| short of GPU memory: ...".
@@ -95,6 +117,25 @@ The values and the files are the same, more slowly. The line of `CPPTIFF_GPU_PRO
 While a call waits in step 5, other GPU reads and writes that start on that GPU wait before they begin. They go on when that call has its memory or has failed, or when their own limit has passed: `CPPTIFF_GPU_TIMEOUT`, by default 30 s for a read, and 30 s plus 1 s per 50 MB for a write. This limit also holds with `CPPTIFF_GPU_TIMEOUT=0`. A call never fails because of this wait. Calls on other GPUs neither wait nor are waited for.
 
 On a 12 GB GPU a read of a 512 MiB zstd stack, which keeps 3.1 GiB when there is room, worked with 37 MiB free.
+
+A process's first GPU read on a GPU needs about 4 MiB of free memory there for its setup, with `CPPTIFF_GPU_LEND=0` as well. Below that it fails with "for its setup" in [the error](#the-error), also where the CPU could do the work, and so do later reads until there is room. So in a program that fills the GPU, make one small read before that. (Measured on three GPUs with the CUDA context and the output already there: 2 MiB that can be allocated were enough, and a full GPU still reports 1 to 2 MiB as free. A first write needs its setup too, which we did not measure.)
+
+A read that is short of GPU memory takes some of it for good only where decompressing on the GPU is clearly faster: the 38 to 50 MiB of [nvCOMP's start](#nvcomps-start), once for each process and GPU.
+
+### Reads without room
+
+Such a read needs no GPU memory beside its output. The CPU reads or decompresses the strips into pinned host memory, and they go into the output from there: any data type, layout and output, with the same values. The read frees its own GPU buffers and the library's idle ones, and keeps none.
+
+Which reads go this way depends on how their strips get into the output:
+
+- **Copied:** strips of whole rows, in this machine's byte order once they are decompressed, into a row-major output. The copies leave the GPU's processors to your program's own work.
+- **Placed by kernels:** MATLAB's layout (`order='F'`), tiles narrower than the image, planar color, and big-endian uncompressed data. Kernels that read over the bus slow your program's own GPU work, so these reads work in small parts in GPU memory. They go this way only if even the smallest part has no room. Zstd and deflate strips of one sample a pixel in MATLAB's layout are the exception: they go as copied ones do, since the CPU's decompression leaves the GPU to your program for long enough.
+
+A read whose strips are copied and are uncompressed goes this way whenever it is short of GPU memory, as the GPU has nothing to do there. So does one whose strips the CPU decompresses anyway.
+
+A read of zstd or deflate strips that are copied, or of one sample a pixel in MATLAB's layout, goes this way at once if its parts, cut to the free memory, would hold so few strips for each CPU it may use that the CPUs are quicker. Every 128 KiB of a big zstd strip counts as one. Where nvCOMP has not started, the memory for its start is not counted as free. A read whose parts hold enough starts it, if there is room for that and a part of 8 MB; any other never does.
+
+The process says so once for each GPU on stderr: "cpp-tiff: GPU 0 has no room for a read's buffers, so such reads are done on the CPU and copied into the output: slower, with the same values. (Said once.)". With `CPPTIFF_GPU_STRICT=1` such a read stays on the GPU in small parts, and fails if even the smallest has no room.
 
 ### zstd writes
 
@@ -108,7 +149,7 @@ With `CPPTIFF_GPU_STRICT=1` such a write fails instead. A write whose compressed
 
 A call that fails for want of GPU memory raises `cpptiff.GpuError`. No GPU work is left running (`work_may_still_run` is False), and none of its GPU buffers are kept; they are freed later if other calls are under way. A write that fails so has not touched the file. The message says what was needed and what was free:
 
-- "GPU: Not enough GPU memory for this read (57 MiB more needed, 17 MiB free, for its smallest part): ..."
+- "GPU: Not enough GPU memory for this read (57 MiB more needed, 17 MiB free, for its smallest part): ..." (a read only with `CPPTIFF_GPU_STRICT=1`)
 - "... (57 MiB needed; the driver reported 60 MiB free but could not allocate it, ..." if the free memory could not be had, for example because other code took it.
 - "... (17 MiB free, for its setup): ..." if there was no room for the library's kernels, streams or events. "Not enough pinned host memory for this read (cuMemHostAlloc, for its setup)" is the same for pinned memory.
 
@@ -122,7 +163,7 @@ The message ends with a hint if the call lacked memory for its own buffers (the 
 
 The driver keeps some GPU memory for kernels to run in: 250 MiB on a TITAN V, 338 MiB on an A100. When a kernel needs more of it and there is no room, the driver lets go of all of it. This can also be a kernel of your own code.
 
-cpp-tiff takes that memory back before it allocates. If other code has taken it meanwhile, a call tries for 0.1 s more and then fails with "cuLaunchKernel: out of memory; the GPU memory the driver keeps for running kernels was given up when the GPU ran out, and other code has taken it: ...". A write that fails so may have begun; its file then holds the slices finished before.
+cpp-tiff takes that memory back before it allocates. If other code has taken it meanwhile, a call tries for 0.1 s more and then fails with "cuLaunchKernel: out of memory; the GPU memory the driver keeps for running kernels was given up when the GPU ran out, and other code has taken it: ...". So does a call whose kernels lose that memory a second time. A write that fails so may have begun; its file then holds the slices finished before.
 
 ## nvCOMP's start
 
@@ -157,7 +198,7 @@ Some special cases:
 
 ## Time limits
 
-`CPPTIFF_GPU_TIMEOUT` is the number of seconds a call waits for each part's GPU work. By default it is 30, plus 1 for each 50 MB of a read's output or a write's data. With `0` there is no limit. The limit exists because nvCOMP can hang on damaged data.
+`CPPTIFF_GPU_TIMEOUT` is the number of seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. By default it is 30, plus 1 for each 50 MB of a read's output or a write's data. With `0` there is no limit. The limit exists because nvCOMP can hang on damaged data.
 
 Each wait has the limit for itself, and it starts when the work queued before the call on its stream is done. The work of the CPU between the waits is not timed. After an error the call waits for its GPU work once more, up to the limit. So a read that fails normally returns only once its GPU work has ended.
 
@@ -167,7 +208,7 @@ The limit does not count:
 - CUDA's setup at a process's first GPU call on a GPU: loading the kernels and the first allocations;
 - a tiled write's copy of the data to host memory;
 - the copy of a file that the GPU could not decompress and that was read on the CPU instead;
-- freeing, at a call's end, the buffers it outgrew. This waits for the other GPU work in the CUDA context, your own too. It is left for later while another call is under way on that GPU. Calls that start there meanwhile wait for it.
+- freeing buffers, as a call makes room or ends. The call waits for its own GPU work first, and that wait has the limit. But the driver then holds a free until all other GPU work in the CUDA context is done, your own on any stream too: a call that gives memory back waits for a kernel of yours however long it runs, and never returns behind one that never ends. `cpptiff.gpu_release_buffers()` waits in the same way, and so does the first GPU call of a forked child, for its default stream. A read short of GPU memory gives back at its end the GPU buffers it made. Frees are left for later while another call is under way on that GPU. Calls that start there meanwhile wait for them. A read that is short of GPU memory, with `CPPTIFF_GPU_LEND` not set, can free the pinned buffers it outgrew before its GPU work, not after it. Behind a kernel of yours that never ends and keeps the GPU busy, it then waits there for good, where with `CPPTIFF_GPU_LEND=0` it fails with the timeout error.
 
 A setup that failed is not tried again for 3 s. Calls in that time get its error, with a note that it is an earlier attempt's. A setup that failed for want of GPU memory is tried again at the next call. One that cannot succeed, because the driver cannot load the kernels, is not tried again.
 
@@ -232,6 +273,38 @@ A read that decompresses strips on the CPU does so into pinned memory, in two bu
 The limit is for each buffer: every GPU read that runs at the same time has two of its own on its GPU.
 
 The read frees bigger buffers as it ends, if no other GPU call is under way on that GPU and no timed-out work is left there. Bigger buffers made by reads that decompress on the GPU stay.
+
+## Idle memory for a read that is short
+
+This section is about `CPPTIFF_GPU_LEND` not set. The [README](../README.md#borrow-gpu-memory-from-pytorch-or-cupy) says which reads may borrow.
+
+- **When:** the parts the read would use do not fit in the free memory. The library finds this out before it makes or queues anything. A read with room goes on at once.
+- **How much:** the whole need, or what the largest idle piece holds, in steps of 2 MiB; the parts are then sized to fill it. A piece below 16 MiB, or less than a quarter bigger than what the read could have by itself, is left alone. So is one too small for the GPU to be faster than your CPUs, for a zstd read that would go to the CPU otherwise: it must hold as many strips for each CPU as asked [above](#reads-without-room). One that cannot hold the read's smallest part, 8 MB of its data, is left alone too. If the parts have too few even with the whole need, nothing is borrowed.
+- **From whom:** PyTorch's caching allocator for a tensor, CuPy's `MemoryPool` for a CuPy array. The device is never asked for memory, no cache is emptied, and the piece is whole again after the call.
+- **Not while the program's own code could run:** see the README. Finalizers are held off meanwhile: Python's garbage collection is off while the memory is out, if it was on.
+- **Not in the finalizers that run as Python ends:** a read in an `atexit` function borrows as any other, but one in a `__del__` that Python's last garbage collection calls doesn't.
+- **Nor in these cases:**
+  - a CUDA graph is being captured;
+  - PyTorch records its memory history, or has `max_split_size_mb` or `roundup_power2_divisions` in its settings, or, before PyTorch 2.8, the read is made inside `torch.cuda.use_mem_pool`;
+  - CuPy's pool has a limit, or a CuPy memory hook is in use;
+  - `CPPTIFF_GPU_PART_MAX_MB` or `CPPTIFF_GPU_KEEP_MB` is set, or the read needs less than 16 MiB;
+  - work of a timed-out call may still run. After a call that timed out, reads in this process borrow nothing more on that GPU, and nothing on its other GPUs until the work has ended and one more call has run on that GPU.
+- **nvCOMP's start** takes GPU memory for good, so a read that borrows never makes it. Until nvCOMP has started for zstd or deflate, short reads of such files go as with `0`: on the CPU, or, where the GPU is clearly faster, in small parts that start nvCOMP. The next zstd reads can then borrow. A program that fills the GPU before its first compressed read may therefore borrow nothing: make one read first, while there is room.
+- **What stays free for your program** is the same as with `0` after every call, but for the cases [below](#when-your-program-can-have-less-memory-than-with-0): a short read keeps none of the library's GPU buffers, whether it borrowed or not.
+- **What never borrows:** a read whose strips the GPU neither decompresses nor rearranges, such as uncompressed ones read into a row-major output. It needs no GPU memory ([above](#reads-without-room)). Nor does a read of deflate strips: more memory did not make the GPU decompress them faster in our test.
+- **If an allocator does not hand out an idle piece as expected,** the block is given back and reads on that GPU stop borrowing, with one line on stderr.
+- **Pinned memory:** a read that borrows uses the same pinned buffers as with `0`, made at the same moment. Its strips pass through them in pieces where they are smaller than its parts.
+- **Cost:** a read that is short plans its parts twice, about 1 ms more for each 100 slices. After a read that found nothing to borrow, that had no room even with what it borrowed, or whose look at the allocator took more than 10 ms, the next ones do not ask for 50 times as long as that took, at most 5 s.
+
+A read that borrows nothing goes on with the library's own buffers in smaller parts, as with `0`.
+
+### When your program can have less memory than with 0
+
+With the variable not set, borrowing takes no memory that your program would have had with `CPPTIFF_GPU_LEND=0`, except in these cases:
+
+- **Code that cannot be seen.** The [README](../README.md#borrow-gpu-memory-from-pytorch-or-cupy) lists it under "What cannot be seen", such as a C library's threads and those started with the raw `_thread` module. If such code allocates through PyTorch or CuPy during a read that borrows, it does not find the borrowed memory. Set `0` there.
+- **After a read that failed with its GPU work still running,** such as [after a timeout](#after-a-timeout). What it borrowed, or the library's buffers for the part it waited for, stay taken until a later cpp-tiff call finds that work ended. The calls after it find other amounts of memory free than with `0`, so they may keep more of their buffers, until the next read that is short. Reads on that GPU no longer borrow in that process.
+- **Calls that overlap.** Borrowing never happens while another call runs; what the library holds after calls that overlap depends on their order, with or without borrowing.
 
 ## Borrowing from PyTorch or CuPy
 
@@ -351,14 +424,17 @@ A call's GPU work runs on the library's own streams. On your stream it queues on
 
 ## Messages on stderr
 
-Each of these is printed once in a process. `CPPTIFF_GPU_PROFILE` shows the same for each call.
+Each of these is printed once in a process, those with a GPU's number once for each GPU. `CPPTIFF_GPU_PROFILE` shows the same for each call.
 
 - "cpp-tiff: nvCOMP is not available (why), so GPU reads and writes decode and encode zstd and deflate strips on the CPU, ...": `cpptiff.gpu_nvcomp_version()` gives the reason too.
 - "cpp-tiff: a GPU write compressed its zstd strips on the CPU, since the GPU had too little memory for nvCOMP's compressor (...)"
 - "cpp-tiff: a GPU read decoded its zstd strips on the CPU, since ..."
 - "cpp-tiff: a GPU read was made again on the CPU, since nvCOMP could not decompress a strip (...)"
+- "cpp-tiff: GPU 0 has no room for a read's buffers, so such reads are done on the CPU and copied into the output: ...": see [Reads without room](#reads-without-room).
+- "cpp-tiff: reads on GPU 0 no longer borrow idle memory from PyTorch, ...": see [Idle memory](#idle-memory-for-a-read-that-is-short). The reads go on without it.
+- "cpp-tiff: CPPTIFF_GPU_... is not a number ...": the setting is ignored, and the default is used.
 
-`CPPTIFF_GPU_STRICT=1` makes the calls of all four fail instead. Calls that go to the CPU for other reasons, such as damaged data or tiled writes, still do.
+`CPPTIFF_GPU_STRICT=1` makes the calls of the first four fail instead; a read of the fifth then stays on the GPU in small parts, and fails if even the smallest has no room. Calls that go to the CPU for other reasons, such as damaged data or tiled writes, still do.
 
 ## Settings for tests only
 

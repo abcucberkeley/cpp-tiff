@@ -147,7 +147,15 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // work in that context) and cuts its parts down to what the free memory holds, not below 8 MB (or a quarter of its
 // limit) nor one strip or tile: the same values, more slowly (CPPTIFF_GPU_PROFILE's line then ends "| short of GPU
 // memory: ..."), its buffers made of the bytes asked, without the quarter more calls at ease add. If its smallest part
-// still has no room, it waits for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
+// still has no room, a read is made with no GPU buffers: the host reads or decodes its strips into pinned memory, from where the
+// driver copies them into the output, or, where they are not whole rows only to be copied (MATLAB's layout, tiles, planes, the other
+// byte order), the kernels place them; and the GPU buffers it had are freed, or kept in the context's list while other calls are
+// under way. So is, from its start, a short read of strips that are only copied, where the GPU would have nothing to do for them
+// (uncompressed), or where its parts of zstd or deflate strips, cut to the free memory, would be too small for the GPU to decode
+// sooner than the CPUs it may use (partWorth in gpu/gpucommon.h); and, by the same measure, one of zstd or deflate strips of one
+// sample a pixel in MATLAB's layout. Said once a process and GPU on stderr ("cpp-tiff: GPU <n> has no room for a
+// read's buffers, ..."). Not a read with CPPTIFF_GPU_STRICT=1 nor one whose caller lends (GpuTiffScratch): such a read, and
+// a write, waits for the other GPU reads and writes under way on that GPU to end (calls on other GPUs
 // are neither waited for nor held), up to its time limit (CPPTIFF_GPU_TIMEOUT), and tries again (once a part, one limit for
 // all of a call's waits; while it waits, a GPU
 // read or write that starts on that GPU meanwhile waits before it begins, until that call has made its room and its
@@ -157,7 +165,7 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // could not allocate it, ..." where the driver's free memory could not be had), which says whether the library freed
 // its own kept buffers first and what gives memory back, with none of its GPU work left running and none of its GPU
 // buffers kept (freed later while other calls are under way; in a context marked "cannot tell", which frees nothing,
-// the slots keep theirs). It never goes to the CPU reader for it. A call whose
+// the slots keep theirs). A call whose
 // setup (the streams and events of its buffers' slots, made as it starts) finds no GPU memory makes room the same way
 // and tries once more, else fails with "Not enough GPU memory for this read (<n> MiB free, for its setup)" (so does a CUDA
 // context's first call that finds no room for the library's kernels; the next call tries again) (a read whose
@@ -382,6 +390,39 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    has been taken of it since, looked at once a second at most. What is taken counts as taken of it whoever takes it, and a
 //    program that afterwards empties its allocator's cache itself has nothing more come free by it: such reads then stay on the
 //    CPU, where a program that lends nothing may have room for them on the GPU, until as much other memory comes free.
+// 13. askShort (a read; a block passed with it is ignored): the read goes as one with no scratch, at the same cost, but where
+//    its parts as planned, two in flight, have no room (what they need is more than the device has free with the library's idle
+//    buffers let go, which they are then). It then returns 1 before it makes a GPU buffer or queues any work, with isShort set, in
+//    needed what a read like it with plenty of memory needs (point 14's parts), in used the memory it would have had for its
+//    buffers, and in least the least block worth lending it: a caller whose allocator has a block idle that holds as much calls
+//    again with it, any other with no scratch. least is a quarter more than used, or what its smallest part takes in a block if that is
+//    more, but for a read that goes to the CPU without a block: there parts of a small block, like those of little free memory, can take the GPU longer than the CPU, and least is what
+//    the GPU needs to be faster (partWorth), up to needed. It asks the driver nothing that a read with no scratch does not ask.
+//    Not said, and the read goes on, where needed is under 16 MiB, where no block would make it faster (too few strips for each
+//    CPU, or deflate, see partBorrows),
+//    where the GPU has nothing to do (uncompressed strips of whole rows for a row-major output: such a read short of memory goes
+//    from pinned memory into the output, with no GPU buffer), where nvCOMP has not started for such a file, with
+//    CPPTIFF_GPU_PART_MAX_MB set, and in a context where the work of a call that timed out was ever left running.
+//    So a program finds as much GPU memory free after its calls whether they borrow this way or not. The library's state after a
+//    read decides what the next ones make and keep, so it is not enough that a read that borrows leaves less: it must leave the
+//    same. Every read short of memory, borrowing or not, ends with none of the library's GPU buffers kept, and nvCOMP starts in the
+//    same reads. Two limits: borrowing never happens while another call runs; what the library holds after calls that overlap
+//    depends on their order, with or without borrowing. After a read that failed with its GPU work still running the two
+//    differ until that work ends, and later calls, which find other amounts of memory free, may keep more of their buffers until
+//    the next read that is short.
+//    Pinned host memory takes GPU memory too: nothing up to about 880 MiB in the whole process, then 2 MiB for each further GiB. So a
+//    read short of memory makes its pinned buffers before it returns isShort, those of a read with no scratch, and the call with the
+//    block makes no other: it sends the strips of its bigger parts through them in pieces. pinning: the seconds that making them took.
+//    The caller's next read with no scratch, on the same thread and into the same output, plans with the free memory that this one
+//    found, which those buffers can have taken 2 MiB of: so it is the read that a caller which never asks would have made.
+//    Borrowing or not, a context's first call needs memory for its setup (the kernels, the first allocations), a read that ends
+//    up on the CPU too: 2 MiB that can be allocated were enough for a read on a TITAN V, an RTX 6000 and an A100.
+// 14. fillBlock (a read passed a block, with keep false): its parts are planned as for a device with plenty of memory, not for
+//    the free memory there is, and then cut to the largest that fit the block two in flight (not below 8 MiB, a quarter of
+//    their limit, or one strip or tile). So a block of any size up to needed is used whole. It ends as a read short of memory does
+//    (point 13), and starts no part of nvCOMP, whose start takes memory for good: where the part it needs has not started its
+//    strips are decoded on the CPU, into the block (with CPPTIFF_GPU_STRICT=1 it fails with "Not enough GPU memory for this read
+//    (", nothing made or queued).
 struct GpuTiffScratch {
     void* base = nullptr;
     uint64_t bytes = 0;
@@ -397,10 +438,17 @@ struct GpuTiffScratch {
     // (set by the call: it sent its zstd or deflate work to the CPU, a read's strips decoded or a write's compressed on
     // the host, because nvCOMP's start found too little GPU memory: see point 11)
     bool startShort = false;
+    // (a read's only: see points 13 and 14; isShort is set by the call, on every return)
+    bool askShort = false;
+    bool isShort = false;
+    bool fillBlock = false;
+    uint64_t least = 0;
+    // (set by the call, with isShort: the seconds of it that went into the read's pinned buffers, which stay: see point 13)
+    double pinning = 0;
     // Zero, and ignored for now: room for a later release's fields, which take its place, so that a caller built with this
     // header still passes a struct as big as the library reads and writes. Each such field's zero must mean what a call
     // does today. None goes in the padding after the bools above: a caller built with this header need not zero it
-    uint64_t reserved[8] = {};
+    uint64_t reserved[6] = {};
 };
 // gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,

@@ -3,6 +3,10 @@
 // skipped without one): gpuLostTest <dir>
 // grow:    a read whose slots must grow (they were made by a smaller read) ends on its own clock, 1 s, where freeing the
 //          buffers it outgrew would wait for the kernel; those buffers are freed later, by a read that ends alone.
+// frees behind: cuMemFree of memory that nothing uses, beside the kernel on another stream, waits for it: what the library reckons with before each free
+//          (CallSlots in src/gpu/gpucommon.h). Were this to fail with a newer driver, the library would wait where it need not, no more.
+// look:    a read and a write short of one GPU buffer (devalloc, a test hook) behind the kernel, which free those they have made: each ends on its own
+//          clock, 1 s, where the free would wait for the kernel, and works once it has ended.
 // release: gpuReleaseTiffBuffers from another thread while a read is under way behind the kernel returns at once (a
 //          free would wait for the kernel), and that read reads the file right.
 // context: a read in a second context of the same GPU (cuCtxCreate), set up while a read's set-aside work may still
@@ -167,6 +171,40 @@ int main(int argc, char** argv){
         check(!r2 && right(o64, d64) && free1 >= free0 + ((size_t)64 << 20),
               "grow: once the kernel ended, a read that ends alone frees the buffers outgrown (" +
               std::to_string(((long long)free1 - (long long)free0) >> 20) + " MiB)" + (r2 ? ": " + err : ""));
+    }
+    // frees behind
+    {
+        syncAll();
+        const CUdeviceptr spare = alloc((uint64_t)4 << 20);
+        hogFor(3);
+        const auto t0 = std::chrono::steady_clock::now();
+        ck(A->cuMemFree(spare), "cuMemFree");
+        const double sec = since(t0);
+        check(sec > 2, "frees behind: a free of unused memory while a kernel of 3 s runs on another stream: " + std::to_string(sec).substr(0, 5) + " s");
+    }
+    // look
+    for(const bool writes : {false, true}){
+        syncAll();
+        gpuReleaseTiffBuffers();
+        const std::string pw = dir + "/gl_look.tif";
+        auto call = [&](){
+            return writes ? gpuWriteTiff(pw.c_str(), (const void*)(uintptr_t)o64, x, y, 8, 16, 1, 1, "lzw", "w", true, 0, sa, 4, err) : read(p64, o64b, sa, err);
+        };
+        hogFor(6);
+        setTimeout("1");
+        setenv("CPPTIFF_GPU_TEST_FAIL", writes ? "devalloc:3" : "devalloc:2", 1);
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint8_t r = call();
+        const double sec = since(t0);
+        const std::string first = err;
+        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        setTimeout(nullptr);
+        syncAll();
+        const int q = clearWithin(10);
+        const uint8_t r2 = call();
+        check(r && first.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && sec < 3 && q == 0 && !r2, std::string("look: a ") + (writes ? "write" : "read") + " short of a buffer behind the kernel, limit 1 s: " +
+              (r ? "" : "it worked, ") + std::to_string(sec).substr(0, 5) + " s, " + first.substr(0, 90) + "; once it ended: " + (r2 ? err.substr(0, 120) : std::string("right")));
+        std::remove(pw.c_str());
     }
     // release
     {

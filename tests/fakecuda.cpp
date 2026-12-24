@@ -1,0 +1,375 @@
+// A stand-in for the CUDA driver, for checks without a GPU of what GPU reads do as GPU memory runs short: device memory is
+// host memory with a budget (each buffer of 1 MiB or more in pages of 2 MiB, the small ones sharing pages), and every
+// kernel cpp-tiff's reads launch runs at once on the calling thread. Not a model of speed.
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <mutex>
+#include <string>
+#include <atomic>
+#include <thread>
+#include <vector>
+#include <sys/mman.h>
+#define X extern "C" __attribute__((visibility("default")))
+typedef int R; typedef unsigned long long P;
+static std::mutex M;
+struct A { size_t n; unsigned long long id; };
+static std::map<P, A> mem;
+// (pinned buffers: their bytes, and whether page tables on the device hold them. tableStep: a page of 2 MiB is taken for so many bytes pinned
+// in all, where the device has it, and never comes back, as measured on GPUs; 0: none is)
+struct Pinned { size_t n; bool mapped; void* base; size_t bytes; };
+static std::map<void*, Pinned> pinned;
+// (behind pinned memory are 256 MiB that nothing may touch, so that a write past its end, also one far past it, stops the test. They take no memory)
+static void* hostTake(const size_t n, void*& base, size_t& bytes){
+    const size_t page = 4096, whole = (n + page - 1)/page*page;
+    bytes = whole + ((size_t)256 << 20);
+    base = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if(base == MAP_FAILED) return nullptr;
+    if(mprotect(base, whole, PROT_READ | PROT_WRITE)){ munmap(base, bytes); return nullptr; }
+    return (char*)base + (whole - n)/64*64;
+}
+static uint64_t tableStep = 0, tables = 0, mapped = 0, mappedMost = 0, pinnedFreed = 0;
+static unsigned long long nextId = 1;
+static uint64_t total = 8ull << 30, outside = 0, small = 0, big = 0, peak = 0;
+// (so many buffers of 1 MiB or more made, and none after them; -1: no such limit)
+static long allowed = -1;
+static std::atomic<long> launches{0}, copies{0}, refused{0}, allocs{0}, queries{0}, frees{0}, resets{0};
+static std::atomic<bool> hangs{false}, works{true};
+static uint64_t used(){ const uint64_t pg = 2u << 20; return big + (small + pg - 1)/pg*pg + tables*pg; }
+static int ctxObj; static thread_local void* cur = nullptr;
+X void fake_free(uint64_t f){ std::lock_guard<std::mutex> g(M); const uint64_t u = used(); outside = total > u + f ? total - u - f : 0; peak = u; allowed = -1; }
+// (from now on n buffers of 1 MiB or more, and then none, whatever is reported free; until the next fake_free)
+X void fake_allow(long n){ std::lock_guard<std::mutex> g(M); allowed = n; }
+// (requests for 1 MiB or more refused: of those from now on, count from the first-th on; count 0: none)
+static long memAsked = 0, memFirst = 0, memCount = 0;
+X void fake_refuse(long first, long count){ std::lock_guard<std::mutex> g(M); memAsked = 0; memFirst = first; memCount = count; }
+// (the i-th of the device's buffers there are: its number, which no other gets, and its bytes; 0 after the last)
+X unsigned long long fake_memid(int i, uint64_t* n){ std::lock_guard<std::mutex> g(M); for(auto &m : mem) if(!i--){ *n = m.second.n; return m.second.id; } return 0; }
+X uint64_t fake_used(){ std::lock_guard<std::mutex> g(M); return used(); }
+X uint64_t fake_peak(){ std::lock_guard<std::mutex> g(M); return peak; }
+// (parts placed, and, since they were last read, buffers refused and made, and questions for the free memory)
+X long fake_launches(){ return launches; }
+X long fake_refused(){ return refused.exchange(0); }
+X long fake_allocs(){ return allocs.exchange(0); }
+X long fake_queries(){ return queries.exchange(0); }
+// (buffers of 1 MiB or more freed since last read)
+X long fake_frees(){ return frees.exchange(0); }
+// (the context reset: every allocation gone, pinned memory too; how often that was)
+static void allEnd();
+X void fake_reset(){ allEnd(); std::lock_guard<std::mutex> g(M); for(auto &m : mem) std::free((void*)m.first); for(auto &p : pinned) munmap(p.second.base, p.second.bytes); mem.clear(); pinned.clear(); big = small = tables = mapped = mappedMost = 0; resets++; }
+X long fake_resets(){ return resets; }
+// (whether work queued from now on, on any stream but the default one, goes on without end, until it is told not to. A stream or an
+// event with no such work before it is done at once, as on a GPU: hung counts the times, and a stream or event notes the one its work is of)
+static std::atomic<long> hung{0};
+// (born: how many resets of the context there had been: the driver knows no stream and no event of before the last one)
+// (late: copies to the device made on a stream, not the default one, wait there until the stream does something else, or is waited for or asked,
+// itself or by an event recorded on it after them, and take what the host memory holds then. An event asked for them says "not ready" once, as a
+// GPU's does while they run: a caller that does not ask again goes on without them. of, upTo: an event's stream, and its copies before it)
+struct Copy { P to; const void* from; size_t n; };
+struct Stream { std::atomic<long> work{0}; long born = resets; std::vector<Copy> copies; size_t done = 0; Stream* of = nullptr; size_t upTo = 0; bool asked = false; };
+static std::atomic<bool> late{false};
+static std::mutex Q;
+static std::vector<Stream*> waiting;
+static void run(Stream* s, const size_t upTo){ for(; s->done < upTo && s->done < s->copies.size(); s->done++) std::memcpy((void*)s->copies[s->done].to, s->copies[s->done].from, s->copies[s->done].n); }
+static void ends(void* s){ if(s){ std::lock_guard<std::mutex> g(Q); run((Stream*)s, ~(size_t)0); } }
+static void endsBefore(void* e){ std::lock_guard<std::mutex> g(Q); if(((Stream*)e)->of) run(((Stream*)e)->of, ((Stream*)e)->upTo); }
+static void allEnd(){ std::lock_guard<std::mutex> g(Q); for(Stream* s : waiting) run(s, ~(size_t)0); }
+X void fake_late(int on){ allEnd(); late = on != 0; }
+static bool gone(void* s){ return s && ((Stream*)s)->born != resets; }
+// (and a free waits while any such work is queued, on whatever stream, but here for 2 s at most: waits counts them. So do a module's load and
+// nvCOMP's first batch in a context, in fakenvcomp6.cpp: as measured on two GPUs, where nothing else that the library calls did)
+static std::atomic<bool> stuck{false};
+static std::atomic<long> waits{0};
+// (only: the one stream whose work hangs, where a test names it, and those told to wait for it)
+static std::atomic<void*> only{nullptr};
+// (queued: the pieces of work queued on other streams than that one, and early: those of them that could run while its work does, since they were last read)
+static std::atomic<long> queuedAll{0}, queuedEarly{0};
+static bool busy(const long work);
+static void queue(void* s, const bool waits_ = false){
+    if(only && s != only && !waits_){ queuedAll++; queuedEarly += hangs && !(s && busy(((Stream*)s)->work)); }
+    if(s && hangs && (waits_ || !only || s == only)){ ((Stream*)s)->work = hung.load(); stuck = true; }
+}
+X long fake_queued(){ return queuedAll.exchange(0); }
+X long fake_early(){ return queuedEarly.exchange(0); }
+X void fake_only(void* s){ only = s; }
+static void behind(){
+    if(!hangs || !stuck) return;
+    waits++;
+    for(int i = 0; i < 2000 && hangs; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+X long fake_waits(){ return waits.exchange(0); }
+X void fake_behind(){ behind(); }
+static bool busy(const long work){ return hangs && work == hung.load(); }
+X void fake_hang(int on){ if(on){ hung++; stuck = false; } hangs = on != 0; }
+// (a call kept under way beside others, for as long as a test needs: a thread that called fake_hold(1) stays in its first question for an
+// event after a kernel it launched, where a read waits for its part and holds no lock, until any thread calls fake_hold(0). fake_held: there.
+// fake_letgo(n): those go on that called fake_hold(1) before the last n of the threads that did)
+static std::atomic<bool> holds{false}, held{false};
+static std::atomic<int> holders{0}, goneOn{0};
+static thread_local int holdHere = 0, holder = 0;    // (1: at the next question after a launch; 2: launched)
+X void fake_hold(int on){ holds = on != 0; if(on){ holdHere = 1; holder = ++holders; } }
+X void fake_letgo(int but){ goneOn = holders - but; }
+X int fake_held(){ return held; }
+static void hold(){
+    if(holdHere != 2) return;
+    holdHere = 0;
+    held = true;
+    while(holds && holder > goneOn) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    held = false;
+}
+// (0: the kernels do nothing, and strips count as decoded: for tests of the memory alone)
+X void fake_work(int on){ works = on != 0; }
+X int fake_works(){ return works; }
+X R cuInit(unsigned){ return 0; }
+X R cuDriverGetVersion(int* v){ *v = 12080; return 0; }
+X R cuGetErrorString(R r, const char** s){ *s = r == 2 ? "out of memory" : "a stand-in's error"; return 0; }
+X R cuPointerGetAttribute(void* d, int a, P p){
+    std::lock_guard<std::mutex> g(M);
+    auto it = mem.upper_bound(p);
+    if(it == mem.begin()) return 1;
+    --it;
+    if(p >= it->first + it->second.n) return 1;
+    if(a == 1) *(void**)d = &ctxObj; else if(a == 2) *(unsigned*)d = 2; else if(a == 7) *(unsigned long long*)d = it->second.id;
+    else if(a == 9) *(int*)d = 0; else return 1;
+    return 0;
+}
+X R cuCtxGetCurrent(void** c){ *c = cur; return 0; }
+X R cuCtxSetCurrent(void* c){ cur = c; return 0; }
+X R cuDeviceGet(int* d, int){ *d = 0; return 0; }
+X R cuDeviceGetCount(int* n){ *n = 1; return 0; }
+X R cuDevicePrimaryCtxRetain(void** c, int){ *c = &ctxObj; return 0; }
+static thread_local void* st[64]; static thread_local int sp = 0;
+X R cuCtxPushCurrent_v2(void* c){ st[sp++] = cur; cur = c; return 0; }
+X R cuCtxPopCurrent_v2(void** c){ if(c) *c = cur; cur = st[--sp]; return 0; }
+X R cuCtxGetDevice(int* d){ *d = 0; return 0; }
+X R cuDeviceGetAttribute(int* v, int a, int){ *v = a == 75 ? 8 : a == 76 ? 0 : a == 16 ? 80 : 1; return 0; }
+struct F { std::string n; long born = resets; };
+// (modules loaded since last read)
+static std::atomic<long> modules{0};
+X long fake_modules(){ return modules.exchange(0); }
+X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ behind(); modules++; *m = new int; return 0; }
+X R cuModuleUnload(void*){ return 0; }
+X R cuModuleGetFunction(void** f, void*, const char* n){ *f = new F{n}; return 0; }
+X R cuMemAlloc_v2(P* p, size_t n){
+    std::lock_guard<std::mutex> g(M);
+    if(!n) return 1;
+    const uint64_t pg = 2u << 20, s0 = small, b0 = big;
+    if(n >= pg/2){ const long k = memAsked++; if(k >= memFirst && k - memFirst < memCount){ refused++; return 2; } }
+    if(n >= pg/2 && allowed >= 0 && !allowed--){ allowed = 0; refused++; return 2; }
+    if(n >= pg/2) big += (n + pg - 1)/pg*pg; else small += n;
+    if(outside + used() > total){ small = s0; big = b0; refused++; return 2; }
+    allocs++;
+    peak = used() > peak ? used() : peak;
+    void* q = nullptr;
+    if(posix_memalign(&q, 4096, n)) return 2;
+    if(works) std::memset(q, 0xA5, n);
+    mem[(P)q] = {n, nextId++};
+    *p = (P)q;
+    return 0;
+}
+// (frees of memory that is not allocated, or no longer, as after a reset, since last read)
+static std::atomic<long> strays{0};
+X long fake_strays(){ return strays.exchange(0); }
+// (and of memory that a copy queued before still writes to: this driver ends the copy first, but a program may not count on it)
+static std::atomic<long> inUse{0};
+X long fake_freedinuse(){ return inUse.exchange(0); }
+static bool written(const P p, const size_t n){
+    std::lock_guard<std::mutex> g(Q);
+    for(const Stream* s : waiting) for(size_t i = s->done; i < s->copies.size(); i++) if(s->copies[i].to < p + n && s->copies[i].to + s->copies[i].n > p) return true;
+    return false;
+}
+X R cuMemFree_v2(P p){
+    behind();
+    { std::lock_guard<std::mutex> g(M); auto it = mem.find(p); if(it != mem.end() && written(p, it->second.n)) inUse++; }
+    allEnd();
+    std::lock_guard<std::mutex> g(M);
+    auto it = mem.find(p);
+    if(it == mem.end()){ strays++; return 1; }
+    const uint64_t pg = 2u << 20; const size_t n = it->second.n;
+    if(n >= pg/2) frees++;
+    if(n >= pg/2) big -= (n + pg - 1)/pg*pg; else small -= n;
+    if(works) std::memset((void*)p, 0x5A, n);
+    mem.erase(it);
+    std::free((void*)p);
+    return 0;
+}
+X R cuMemGetInfo_v2(size_t* f, size_t* t){ queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
+X R cuMemGetAddressRange_v2(P* b, size_t* n, P p){ std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(p); if(it == mem.begin()) return 1; --it; if(b) *b = it->first; if(n) *n = it->second.n; return 0; }
+// (pinned buffers of more than n bytes refused from now on; ~0: none)
+static std::atomic<uint64_t> pinnedMost{~0ull};
+X void fake_pinned(uint64_t n){ pinnedMost = n; }
+// (requests for pinned memory refused: of those from now on, count from the first-th on; count 0: none)
+static std::atomic<long> pinnedAsked{0}, refuseFirst{0}, refuseCount{0};
+X void fake_pinnedrefuse(long first, long count){ pinnedAsked = 0; refuseFirst = first; refuseCount = count; }
+X void fake_tables(uint64_t step){ std::lock_guard<std::mutex> g(M); tableStep = step; }
+// (all the pinned memory there is, and the device's memory in such pages)
+X uint64_t fake_pinnedheld(){ std::lock_guard<std::mutex> g(M); uint64_t t = 0; for(auto &p : pinned) t += p.second.n; return t; }
+// (the bytes of pinned memory freed so far; the size of the i-th pinned buffer there is, 0 after the last)
+X uint64_t fake_pinnedfreed(){ std::lock_guard<std::mutex> g(M); return pinnedFreed; }
+X uint64_t fake_pinnedsize(int i){ std::lock_guard<std::mutex> g(M); for(auto &p : pinned) if(!i--) return p.second.n; return 0; }
+X uint64_t fake_intables(){ std::lock_guard<std::mutex> g(M); return tables*(2u << 20); }
+// (the most pinned memory that such pages held at once: they are never given back)
+X uint64_t fake_mappedmost(){ std::lock_guard<std::mutex> g(M); return mappedMost; }
+X R cuMemHostAlloc(void** p, size_t n, unsigned){
+    const long k = pinnedAsked++;
+    if(n > pinnedMost || (k >= refuseFirst && k - refuseFirst < refuseCount)) return 2;
+    std::lock_guard<std::mutex> g(M);
+    void* base;
+    size_t bytes;
+    *p = hostTake(n, base, bytes);
+    if(!*p) return 2;
+    uint64_t more = 0;
+    while(tableStep && (tables + more)*tableStep < mapped + n) more++;
+    const bool fits = outside + used() + more*(2u << 20) <= total;
+    if(fits){ tables += more; mapped += n; mappedMost = std::max(mappedMost, mapped); }
+    pinned[*p] = {n, fits, base, bytes};
+    return 0;
+}
+static std::atomic<long> hostFrees{0};
+// (pinned buffers freed since last read)
+X long fake_hostfrees(){ return hostFrees.exchange(0); }
+X R cuMemFreeHost(void* p){
+    behind();
+    allEnd();
+    std::lock_guard<std::mutex> g(M);
+    hostFrees++;
+    auto it = pinned.find(p);
+    if(it == pinned.end()){ strays++; return 1; }
+    if(it->second.mapped) mapped -= it->second.n;
+    pinnedFreed += it->second.n;
+    munmap(it->second.base, it->second.bytes);
+    pinned.erase(it);
+    return 0;
+}
+// (whether d to d + n lies in one allocation: the driver refuses a copy or a fill that goes on into the next, though they touch)
+static bool within(const P d, const size_t n){ std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(d); return it != mem.begin() && (--it, d + n <= it->first + it->second.n); }
+// (the allocation at p made two that touch, the first of n bytes, and with n 0 one again, as it has to be when it is freed)
+X void fake_split(P p, size_t n){
+    std::lock_guard<std::mutex> g(M);
+    A &a = mem.at(p);
+    if(n){ mem[p + n] = {a.n - n, nextId++}; a.n = n; }
+    else{ const auto next = mem.find(p + a.n); a.n += next->second.n; mem.erase(next); }
+}
+// (without work only the tables, the small copies)
+X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ if(gone(q)) return 400; if(!within(d, n)) return 1; copies++; queue(q);
+    if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return 0; }
+    if(works || n < 1u << 20) std::memcpy((void*)d, s, n);
+    return 0;
+}
+X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ if(gone(q)) return 400; if(!within(s, n)) return 1; queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+X R cuStreamSynchronize(void* s){
+    if(gone(s)) return 400;
+    ends(s);
+    while(only && s && busy(((Stream*)s)->work)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return 0;
+}
+X R cuStreamQuery(void* s){ if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
+X R cuStreamCreate(void** s, unsigned){ *s = new Stream; return 0; }
+typedef Stream E;    // (work: that before it on its stream)
+X R cuStreamWaitEvent(void* s, void* e, unsigned){ if(gone(s) || gone(e)) return 400; endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
+X R cuEventCreate(void** e, unsigned){ *e = new E; return 0; }
+X R cuEventRecord(void* e, void* s){ if(gone(s) || gone(e)) return 400; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
+X R cuEventSynchronize(void* e){ endsBefore(e); return 0; }
+X R cuEventQuery(void* e){
+    hold();
+    if(gone(e)) return 400;
+    E* const q = (E*)e;
+    if(!q->asked){
+        q->asked = true;
+        std::lock_guard<std::mutex> g(Q);
+        if(q->of && q->of->done < q->upTo) return 600;
+    }
+    endsBefore(e);
+    return busy(q->work) ? 600 : 0;
+}
+X R cuEventDestroy_v2(void*){ return 0; }
+X R cuEventElapsedTime(float* f, void*, void*){ *f = 0; return 0; }
+struct Unit { uint64_t src, out; uint32_t slice, row0, col0, rows, cols, pitch, x, y; uint16_t samples, plane; uint8_t es, swap, predictor, pad[9]; };
+static uint8_t* dataOf(const Unit &u, P dec, P host){ return (uint8_t*)((u.src >> 63) ? host + (u.src & ~(1ull << 63)) : dec + u.src); }
+template<class T> static T sw(T v){ T r; for(size_t i = 0; i < sizeof(T); i++) ((uint8_t*)&r)[i] = ((uint8_t*)&v)[sizeof(T) - 1 - i]; return r; }
+template<class T> static void place(void** a, bool flip){
+    const Unit* us = *(const Unit**)a[0]; const uint32_t n = *(uint32_t*)a[1];
+    for(uint32_t i = 0; i < n; i++){
+        const Unit &u = us[i];
+        const T* src = (const T*)dataOf(u, *(P*)a[2], *(P*)a[3]); T* out = (T*)u.out;
+        // (a GPU reads and writes elements only where they are aligned, and the CUDA context is lost otherwise)
+        if((uint64_t)src % sizeof(T) || (uint64_t)out % sizeof(T)){ std::fprintf(stderr, "stand-in: a kernel's data are not aligned to their %zu bytes\n", sizeof(T)); std::abort(); }
+        const bool s = u.swap && u.predictor == 1; const uint64_t S = u.samples; const uint32_t spp = u.plane == 0xFFFF ? S : 1;
+        for(uint64_t r = 0; r < u.rows; r++) for(uint64_t c = 0; c < u.cols; c++) for(uint32_t k = 0; k < spp; k++){
+            T v = src[r*u.pitch + c*spp + k]; if(s) v = sw(v);
+            const uint64_t ch = u.plane == 0xFFFF ? k : u.plane, y = u.row0 + r, x = u.col0 + c;
+            if(flip) out[y + (x + (ch + u.slice*S)*u.x)*u.y] = v;
+            else out[(((uint64_t)u.slice*u.y + y)*u.x + x)*S + ch] = v;
+        }
+    }
+}
+template<class T> static void unpred(const Unit &u, uint8_t* b){
+    const uint32_t spp = u.plane == 0xFFFF ? u.samples : 1;
+    for(uint64_t r = 0; r < u.rows; r++){ T* p = (T*)b + r*u.pitch; if(u.swap) for(uint32_t k = 0; k < u.pitch; k++) p[k] = sw(p[k]); for(uint32_t k = spp; k < u.pitch; k++) p[k] = (T)(p[k] + p[k - spp]); }
+}
+// TIFF's LZW, a code after another; false for what the kernel leaves to the CPU (old-style codes, damaged strips)
+static bool lzw(const uint8_t* in, const uint64_t n, uint8_t* out, const uint64_t cap, uint64_t &got){
+    static thread_local uint32_t at[4096], len[4096];
+    uint64_t bit = 0, o = 0; uint32_t next = 258, w = 9; int64_t prev = -1;
+    got = 0;
+    if(n < 2 || (!in[0] && (in[1] & 1))) return false;
+    while(o < cap && bit + w <= 8*n){
+        uint32_t v = 0;
+        for(int i = 0; i < 4; i++) v = v << 8 | (bit/8 + i < n ? in[bit/8 + i] : 0);
+        const uint32_t c = v >> (32 - w - bit%8) & ((1u << w) - 1);
+        bit += w;
+        if(c == 257) break;
+        if(c == 256){ next = 258; w = 9; prev = -1; continue; }
+        const uint64_t start = o;
+        if(c < 256) out[o++] = (uint8_t)c;
+        else{
+            if(prev < 0 || c >= next || (next < 4096 && c == next)) return false;
+            for(uint32_t i = 0; i < len[c] && o < cap; i++, o++) out[o] = out[at[c] + i];
+        }
+        // (the entry to come: this string and the next one's first byte, which follows it in the output)
+        if(next < 4096){ at[next] = (uint32_t)start; len[next] = (uint32_t)(o - start) + 1; next++; }
+        prev = c;
+        if(next == 511 + 1) w = 10; else if(next == 1023 + 1) w = 11; else if(next == 2047 + 1) w = 12;
+    }
+    got = o;
+    return o == cap;
+}
+X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){
+    if(gone(q) || ((F*)f)->born != resets) return 400;
+    if(holdHere == 1) holdHere = 2;
+    const std::string &n = ((F*)f)->n;
+    // (a look at the kernels' memory reads and writes nothing, and need not wait for any other work)
+    if(!only || n != "ct_check" || *(uint32_t*)a[3]) queue(q);
+    ends(q);
+    if(n == "ct_lzw"){
+        const uint64_t *in = *(const uint64_t**)a[0], *nin = *(const uint64_t**)a[1], *cap = *(const uint64_t**)a[2], *out = *(const uint64_t**)a[3];
+        uint64_t* got = *(uint64_t**)a[4]; int* status = *(int**)a[5];
+        for(uint32_t i = 0; i < *(uint32_t*)a[6]; i++){ got[i] = cap[i]; status[i] = works && !lzw((const uint8_t*)in[i], nin[i], (uint8_t*)out[i], cap[i], got[i]); }
+        return 0;
+    }
+    if(!works && n != "ct_check"){ launches += n.rfind("ct_place_", 0) == 0 && *(uint32_t*)a[1] > 0; return 0; }
+    if(n.rfind("ct_place_", 0) == 0){
+        launches += *(uint32_t*)a[1] > 0;    // (not the launches over no elements)
+        const bool flip = n[9] == 'f'; const int b = std::atoi(n.c_str() + 10);
+        if(b == 8) place<uint8_t>(a, flip); else if(b == 16) place<uint16_t>(a, flip); else if(b == 32) place<uint32_t>(a, flip); else place<uint64_t>(a, flip);
+        return 0;
+    }
+    if(n == "ct_unpredict"){
+        const Unit* us = *(const Unit**)a[0]; const uint32_t* l = *(const uint32_t**)a[1]; const uint32_t c = *(uint32_t*)a[2];
+        for(uint32_t i = 0; i < c; i++){ const Unit &u = us[l[i]]; uint8_t* d = dataOf(u, *(P*)a[3], *(P*)a[4]);
+            if(u.es == 1) unpred<uint8_t>(u, d); else if(u.es == 2) unpred<uint16_t>(u, d); else if(u.es == 4) unpred<uint32_t>(u, d); else unpred<uint64_t>(u, d); }
+        return 0;
+    }
+    if(n == "ct_check"){
+        const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5];
+        for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++) if(s[i] || g[i] != w[i]){ ++*bad; if(i < *first) *first = i; }
+        return 0;
+    }
+    if(std::getenv("FAKE_LOUD")) std::fprintf(stderr, "stand-in: kernel %s does nothing\n", n.c_str());
+    return 0;
+}

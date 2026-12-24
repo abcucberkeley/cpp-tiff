@@ -22,8 +22,10 @@
 //   The LZW, zstd and deflate files: RD1, RD2, RD6. WR1 to WR3 the writes of A's data (none, lzw, zstd), as RD1, RD2 (as RD5), RD6; WR4 a
 //   zstd write whose packed strips find no GPU memory (CPPTIFF_GPU_TEST_FAIL=packalloc:<part>). CN: no allocation key
 //   rose in the warm steps by as many as their calls.
-// keep0 (CPPTIFF_GPU_KEEP_MB=0, CPPTIFF_NVCOMP=0): a read decoded on the host pins its staging anew each call, and
-// asks (the exposure README.md names); a read decoded on the GPU under that cap still asks nothing once warm.
+// keep0 (CPPTIFF_GPU_KEEP_MB=0, CPPTIFF_NVCOMP=0): a read decoded on the host pins its staging anew each call, and asks
+// nothing once its GPU buffers are kept: pinned memory takes next to none of the GPU's, and a read that borrows GPU memory
+// makes other pinned buffers than one that does not, which must not change what is asked and planned after it. A read
+// decoded on the GPU under that cap asks nothing once warm either.
 // The test allocates its GPU memory before the first library call, and between a call and its query before the next
 // makes no allocation and no copy from pageable memory; when two of its own queries around an idle moment differ,
 // another process uses the GPU, and the limits are not checked (the counts are).
@@ -455,13 +457,16 @@ int main(int argc, char** argv){
     if(keep0){
         // A zstd file decoded on the host under a cap of 0: its staging pinned and let go every call
         gpuReleaseTiffBuffers();
+        // (known: the free memory as the first read, which makes its GPU buffers, asks for it at its end; the others plan by that)
+        uint64_t known = 0;
         for(int i = 0; i < 4; i++){
-            const uint64_t f = query();
+            const uint64_t f = i ? known : query();
             const Call c = readCall(pAz, outA);
+            if(!i) known = query();
             const bool ok = !c.r && right(ctx, outA, ZA);
             const uint64_t want = readFormula(readPre(c), f);
-            check(ok && some(c) && (!driverCounts || c.driverAlloc >= 1) && limitIs(c, want) && c.line.hostMB > 0,
-                  "keep0 read " + std::to_string(i + 1) + " of A_zstd, decoded on the host, pins its staging anew each call (" +
+            check(ok && (i ? none(c) : some(c)) && (!driverCounts || c.driverAlloc >= 1) && limitIs(c, want) && c.line.hostMB > 0,
+                  "keep0 read " + std::to_string(i + 1) + " of A_zstd, decoded on the host, pins its staging anew each call and " + (i ? "asks nothing" : "asks, the first") + " (" +
                   std::to_string(c.driverAlloc) + " driver memory calls a call; queries: " + counts(c) + "; " + lim(c, want) + ")" +
                   (c.r ? ": " + c.err : ok ? "" : ": DIFFERENT data"));
         }

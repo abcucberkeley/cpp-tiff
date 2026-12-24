@@ -38,6 +38,8 @@ struct GpuFail : Fail { explicit GpuFail(const std::string &m) : Fail(gpuText(m)
 // A kernel, ours or a started nvCOMP's, that found no GPU memory to run in: the memory the driver keeps for the context's
 // kernels was let go and taken (see Ctx::roomM). The call takes it back and queues the part once more (kernelsBack)
 struct NoKernelMemory : GpuFail { using GpuFail::GpuFail; };
+// Pinned host memory that the driver has none of to give (growPinnedLater)
+struct NoPinnedMemory : GpuFail { using GpuFail::GpuFail; };
 // A start of nvCOMP's that failed for good in its context (nvStartRetry)
 struct NvStartFailed : GpuFail { using GpuFail::GpuFail; };
 
@@ -71,6 +73,10 @@ struct Slot {
     size_t compBytes = 0, decBytes = 0, tempBytes = 0, workBytes = 0;
     CUevent done = nullptr;          // recorded after the part's GPU work
     CUstream stream = nullptr;       // its parts' GPU work: the copy, the decompression, the kernels (two slots' parts overlap)
+    CUevent copied = nullptr;        // recorded after the last copy from host, where a read's parts go through it in pieces
+    // (its stream has something beside a part, and no event recorded behind it: see CallSlots. Set and taken back by the
+    // call that holds the slot; read also by a call that frees while that one waits for its turn)
+    std::atomic<bool> beside{false};
 };
 
 // A part of a GPU write's reusable buffers
@@ -92,6 +98,9 @@ struct WriteSlot {
     CUevent done = nullptr;          // recorded after the part's GPU work (and its copy back)
     CUevent sharedDone = nullptr;    // recorded once the part is done with the buffers a write's parts share (see gpuwritetiff.cpp)
     CUstream stream = nullptr;
+    // (its stream has something beside a part, and no event recorded behind it: see CallSlots. Set and taken back by the
+    // call that holds the slot; read also by a call that frees while that one waits for its turn)
+    std::atomic<bool> beside{false};
     // (its GPU buffers are the ones a write lent GPU memory that got no block made there: set by such a write, before
     // it makes them, where both its slots hold no GPU buffers or only buffers left so, the context is not marked "cannot
     // tell" and its parts are not cut below writeSeatParts; it stays until the slot's buffers are let go (dropDevice,
@@ -149,6 +158,7 @@ struct Ctx {
     CUfunction scan = nullptr, pack = nullptr;
     int sms = 1;
     int cc = 0;                      // (its device's compute capability, major * 10 + minor; 0 when not known)
+    int dev = 0;                     // (its device's number)
     // (whether the driver loads a module's kernels all at once, as with CUDA_MODULE_LOADING=EAGER and in drivers before
     // 535, rather than each at its first use: the first of nvCOMP's codecs to start then loads the kernels of all)
     bool eager = false;
@@ -250,6 +260,8 @@ struct Ctx {
     // but not its buffers' beside it (nvBesideNow, nvBesideFor): its need in all, the start's part of it, the free memory
     std::atomic<int64_t> nvBesideUntil{0};
     std::atomic<uint64_t> nvBesideBytes{0}, nvBesideNeed{0}, nvBesideStart{0}, nvBesideFree{0};
+    // Whether a slot was ever set aside here: no read here borrows after that (GpuTiffScratch's point 13)
+    std::atomic<bool> hadLost{false};
     // Whether a caller that lends was asked to give its allocator's cache back to the device for nvCOMP's start here
     // (giveBackWords), once a context for each: zstd's decompressor, deflate's, the compressor (see shortSecondRule)
     std::atomic<bool> nvGiveBackAsked[3]{};
@@ -331,6 +343,39 @@ struct WaitScope {
     WaitScope(const WaitScope&) = delete;
     WaitScope& operator=(const WaitScope&) = delete;
 };
+// The slots of the calling thread's GPU read or write, for what it queues on their streams beside its parts: the look at
+// the kernels' memory before each reservation (kernelsHere) and what nvCOMP may queue as it is asked for a size. A free
+// (cuMemFree, cuMemFreeHost) waits for all GPU work of its context, and with no limit (see context). So such a stream
+// (Slot::beside) is waited for before the call frees anything (makeRoom), before a module is loaded or nvCOMP starts
+// behind a look (startRoom) and before its slot is given back, whose stream any later call's free would wait for:
+// timeout seconds at most (0: no limit), counted once the caller's work before the call is done (after); a look before the
+// slot's first part is not behind that work. A wait that runs out fails the call as one for its parts does (why), the slot
+// set aside (lost), nothing freed. On a GPU that works the look has ended by then. Made on the call's thread, as WaitScope
+struct CallSlots {
+    const CUstream* stream[2] = {nullptr, nullptr};
+    std::atomic<bool>* beside[2] = {nullptr, nullptr};
+    bool lost[2] = {false, false};
+    double timeout = 0;
+    const char* what = "read";
+    const CUevent* after = nullptr;
+    std::string why;
+    CallSlots* prev;
+    CallSlots();
+    ~CallSlots();
+    CallSlots(const CallSlots&) = delete;
+    CallSlots& operator=(const CallSlots&) = delete;
+    template <typename S>
+    void take(const int k, S &s){ stream[k] = &s.stream; beside[k] = &s.beside; }
+};
+// Something other than a part queued on s, a stream of one of the calling thread's slots
+void queuedBeside(CUstream s);
+// (its context current) Whether slot s's stream still has such work
+template <typename S>
+bool besideAtWork(const Api* a, const S &s){
+    return s.beside.load() && s.stream && a->cuStreamQuery(s.stream) == 600 /* CUDA_ERROR_NOT_READY */;
+}
+// Waits until the streams of the calling thread's slots have no such work; throws where the limit runs out (CallSlots)
+void besideEnds(const Api* a);
 // For tests, CPPTIFF_GPU_TEST_FAIL=startslow:0: 0.1 s between the check of the room of nvCOMP's start and the start, with
 // the room lock held, in which what the lock does not keep from that room takes it; startslow:<n>, n from 1 to 9, n tenths
 // of a second, said on stderr as it begins and as it ends, with the steady clock's nanoseconds
@@ -351,7 +396,7 @@ struct RoomLock {
 // (under c's room lock, c current) Whether the memory the driver keeps for the context's kernels is there, taken back if
 // it was let go (see Ctx::roomM): one of our kernels launched over no elements, on s (20 to 50 microseconds; true,
 // launching nothing, for a context without its kernels, as in tests). s: the stream of a slot of the call's, made before it
-// first allocates; nothing waits for the launch. Not a stream of the library's own for it: a full GPU has room for few (9
+// first allocates; the launch is waited for only as CallSlots says. Not a stream of the library's own for it: a full GPU has room for few (9
 // more in a new process on an RTX 6000 Ada), and the call, or other code, that finds none for its stream fails.
 // Made before a call that must allocate asks what is free: with the memory back, what is free no longer counts it.
 // false: no room for it now. reserveDevice allocates all the same, its buffers then perhaps from what the kernels need:
@@ -521,6 +566,23 @@ constexpr uint64_t startStreams[NCodecs] = {128, 64};
 struct StartCpus { int codec; uint64_t belowKiB; int cpus; };   // (strips of codec below so many KiB: at most cpus CPUs)
 constexpr StartCpus startCpus[] = {{Zstd, 64, 8}, {Zstd, ~0ull, 4}, {Deflate, 256, 8}, {Deflate, 768, 4}, {Deflate, 3072, 1}};
 bool startWorth(int codec, uint64_t strips, uint64_t bytes, int cpus);
+// Whether the GPU decodes a part of a read short of GPU memory, of so many strips of a kind (Codec, or LzwKind) and decoded bytes,
+// sooner than cpus CPUs do: where it brings partStreams streams (as startWorth's) for each of them. The parts are as small as the
+// memory left makes them, and a GPU takes about as long for a small part as for a big one, whose streams it decodes side by side:
+// 6 to 9 ms for zstd strips of 128 KiB and more on an RTX 6000, 11 to 13 on an A100, 19 on a TITAN V, where a CPU decodes 560 to
+// 870 MiB/s. Such a read goes to the CPUs otherwise, in parts that need no GPU memory (toPinned in gpureadtiff.cpp). The same number
+// says whether a block is worth borrowing, by the parts it holds. A part counts as half of what the block holds, or of what the read's
+// own memory does, so that both are counted alike. Counted so the GPU and 2 to 8 CPUs took as long for zstd at about 35 to 40 streams a
+// CPU on an RTX 6000, and at 60 to 80 on an A100 and a TITAN V. 60 and not 75: of 590 other cases on an RTX 6000, an A100 and a B200, the
+// worst then took 1.65 times as long as the best way, 1.78 times with 75. (These numbers are nowhere else: the tests take their cases from
+// them)
+constexpr double partStreams[NCodecs + 1] = {60, 24, 0};   // (zstd, deflate, LZW: always)
+// Whether a read short of GPU memory gains by borrowing a block, where it goes in parts that bring as many streams: not one of
+// deflate, whose strips took the GPU as long in small parts as with all the memory the read can use (1.00 to 1.05 times on a TITAN V)
+constexpr bool partBorrows[NCodecs + 1] = {true, false, true};
+bool partWorth(int kind, double strips, double bytes, int cpus);
+// Said once a process and GPU on stderr: a read that goes this way
+void noteReadFromPinned(const Ctx &c);
 // The most a GPU write's part holds (CPPTIFF_GPU_WRITE_PART_MB not set): 256 MiB, for zstd on the GPU (onGpu) 6 x the
 // multiprocessors x the biggest strip if that is more, at most 2 GiB, and no more than a 24th of freeMem (16 MiB at
 // least; freeMem 0: not limited by it)
@@ -825,11 +887,17 @@ bool othersUnderWay(const Ctx &c);
 void dropDevice(Slot &s, std::vector<uint64_t> &dev);
 void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev);
 
+// Whether the context's slots that no call has, or its lists of buffers let go, hold GPU buffers: what makeRoom would free
+bool holdsIdle(Ctx &c);
+// The bytes of the buffers of the context's slots, for CPPTIFF_GPU_PROFILE: GPU memory and pinned. Not those let go but not freed yet
+void heldBytes(Ctx &c, uint64_t &device, uint64_t &pinned);
+
 // Where a call short of GPU memory makes room, with none of its GPU work queued (c current): the buffers in dev and
 // host, those c kept for later and the GPU buffers of every slot of c that no call holds, reads' and writes', are
 // freed now, when no slot of c is set aside and no other call is under way in c but waiting ones (freeOrKeep's test and
 // locks; else dev and host are kept in c for later). Returns whether the frees were made now. Asks the driver nothing:
-// the caller asks after.
+// the caller asks after. Throws, nothing freed, where the wait for what is queued beside the call's parts runs out (see
+// CallSlots).
 bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host);
 
 // GPU buffers of a call's slot made together, before any of the GPU work that uses them is queued. Returns false, with

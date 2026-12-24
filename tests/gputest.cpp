@@ -364,8 +364,9 @@ static uint64_t zstdFirstBlock(const std::vector<uint8_t> &f, uint64_t at, uint6
     return q + 3 <= n ? at + q : 0;
 }
 
-// The reads read on the CPU (the reference) and on the GPU in one call, compared; prints a FAIL line. expectFail:
-// the CPU read fails, and the GPU read must too.
+// The reads read on the CPU (the reference) and on the GPU in one call, compared; then once more by the way of a read that finds too
+// little GPU memory (its strips read or decoded by the CPU and placed from pinned memory: CPPTIFF_GPU_TEST_FAIL=shortread:3, which
+// CPPTIFF_GPU_STRICT=1 does not take); prints a FAIL line. expectFail: the CPU read fails, and the GPU read must too.
 static bool compare(const std::vector<std::string> &paths, const std::vector<std::vector<uint64_t>> &ranges, bool flip,
                     const std::string &label, bool expectFail = false, int threads = 4){
     total++;
@@ -393,20 +394,36 @@ static bool compare(const std::vector<std::string> &paths, const std::vector<std
         ck(A->cuMemsetD8Async(d[i], 0xab, std::max<uint64_t>(bytes[i], 1), nullptr), "cuMemsetD8Async");
         reads.push_back(GpuTiffRead{paths[i], ranges[i], (void*)(uintptr_t)d[i]});
     }
-    std::string err;
-    const uint8_t r = gpuReadTiff(reads, flip, nullptr, threads, err);
-    bool ok = expectFail ? r != 0 : r == 0;
-    if(!ok) std::printf("FAIL  %s: the GPU read %s%s\n", label.c_str(), r ? "failed: " : "did not fail", err.c_str());
-    for(size_t i = 0; ok && !expectFail && i < paths.size(); i++){
-        std::vector<uint8_t> gpu(bytes[i]);
-        ck(A->cuMemcpyDtoHAsync(gpu.data(), d[i], bytes[i], nullptr), "cuMemcpyDtoHAsync");
-        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
-        if(std::memcmp(gpu.data(), cpu[i].data(), bytes[i])){
-            uint64_t at = 0;
-            while(at < bytes[i] && gpu[at] == cpu[i][at]) at++;
-            std::printf("FAIL  %s: read %zu differs from the CPU's at byte %llu of %llu\n", label.c_str(), i,
-                        (unsigned long long)at, (unsigned long long)bytes[i]);
-            ok = false;
+    bool ok = true;
+    for(const bool route : {false, true}){
+        if(!ok) break;
+        const char *strictWas = std::getenv("CPPTIFF_GPU_STRICT"), *hookWas = std::getenv("CPPTIFF_GPU_TEST_FAIL");
+        const std::string strict = strictWas ? strictWas : "", hook = hookWas ? hookWas : "";
+        const char* const way = route ? " (by the way of a read short of GPU memory)" : "";
+        if(route){
+            setEnv("CPPTIFF_GPU_STRICT", nullptr);
+            setEnv("CPPTIFF_GPU_TEST_FAIL", (hook + (hook.empty() ? "" : ",") + "shortread:3").c_str());
+            for(size_t i = 0; i < paths.size(); i++) ck(A->cuMemsetD8Async(d[i], 0xab, std::max<uint64_t>(bytes[i], 1), nullptr), "cuMemsetD8Async");
+        }
+        std::string err;
+        const uint8_t r = gpuReadTiff(reads, flip, nullptr, threads, err);
+        if(route){
+            setEnv("CPPTIFF_GPU_STRICT", strictWas ? strict.c_str() : nullptr);
+            setEnv("CPPTIFF_GPU_TEST_FAIL", hookWas ? hook.c_str() : nullptr);
+        }
+        ok = expectFail ? r != 0 : r == 0;
+        if(!ok) std::printf("FAIL  %s: the GPU read%s %s%s\n", label.c_str(), way, r ? "failed: " : "did not fail", err.c_str());
+        for(size_t i = 0; ok && !expectFail && i < paths.size(); i++){
+            std::vector<uint8_t> gpu(bytes[i]);
+            ck(A->cuMemcpyDtoHAsync(gpu.data(), d[i], bytes[i], nullptr), "cuMemcpyDtoHAsync");
+            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+            if(std::memcmp(gpu.data(), cpu[i].data(), bytes[i])){
+                uint64_t at = 0;
+                while(at < bytes[i] && gpu[at] == cpu[i][at]) at++;
+                std::printf("FAIL  %s: read %zu%s differs from the CPU's at byte %llu of %llu\n", label.c_str(), i, way,
+                            (unsigned long long)at, (unsigned long long)bytes[i]);
+                ok = false;
+            }
         }
     }
     for(CUdeviceptr p : d) A->cuMemFree(p);

@@ -162,7 +162,10 @@ Ctx& context(const Api* a, CUcontext c){
     // (the device's compute capability: below 7.0 the kernels cannot load, and the read or write fails saying so)
     {
         CUdevice d = 0;
-        if(!a->cuCtxGetDevice(&d)) x->cc = computeCapability(a, d);
+        if(!a->cuCtxGetDevice(&d)){
+            x->cc = computeCapability(a, d);
+            x->dev = (int)d;
+        }
         if(x->cc > 0 && x->cc < 70) throw GpuFail(oldGpuText(x->cc));
     }
     // (the kernels, and the sentinel allocation, whose failure, as on a full GPU, fails the setup too: kept without it, a
@@ -346,6 +349,11 @@ bool startWorth(const int codec, const uint64_t strips, const uint64_t bytes, co
     if(streams < startStreams[codec]*(uint64_t)std::max(cpus, 1)) return false;
     for(const StartCpus &q : startCpus) if(q.codec == codec && kib < q.belowKiB) return cpus <= q.cpus;
     return false;
+}
+
+bool partWorth(const int kind, const double strips, const double bytes, const int cpus){
+    if(strips <= 0) return false;
+    return (kind == Zstd ? std::max(strips, bytes/131072) : strips) >= partStreams[kind]*std::max(cpus, 1);
 }
 
 uint64_t writePartLimit(bool onGpu, int sms, uint64_t maxStrip, uint64_t freeMem){
@@ -599,6 +607,7 @@ void setAsideLocked(Ctx &c, S &s){
     if(c.stale) s.dead = true;
     else if(!s.lost){
         s.lost = true;
+        c.hadLost.store(true);
         c.lostCount++;
         setAsideTotal++;
     }
@@ -606,8 +615,8 @@ void setAsideLocked(Ctx &c, S &s){
 }
 
 // (under the slot's context's lock) Whether a set-aside slot's work may still run: its stream, and for a write slot
-// set aside for the other slot's work that stream, not idle; a slot whose work has ended goes back to use, its buffers
-// kept, and one whose stream cannot be queried is dead
+// set aside for the other slot's work that stream, not idle; a slot whose work has ended goes back to use, its pinned
+// buffers kept, and one whose stream cannot be queried is dead
 template <typename S>
 bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
     if(!s.lost) return false;
@@ -623,8 +632,12 @@ bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
         if(r){ s.dead = true; break; }
     }
     s.lost = false;
+    s.beside.store(false);
     c.lostCount--;
     setAsideTotal--;
+    // (its GPU buffers freed by the next call that ends alone: with a block lent it had none, see hadLost. A want of host memory
+    // leaves them the slot's)
+    if(!s.dead){ try{ dropDevice(s, c.laterDev); } catch(...){} }
     return false;
 }
 }  // namespace
@@ -833,6 +846,67 @@ void freeIdle(const Api* a, Ctx &x){
 }
 }  // namespace
 
+namespace {
+thread_local CallSlots* callSlots = nullptr;
+// Waits as CallSlots says until at() is false, which asks whether some stream still has such work. Where the limit runs
+// out left() asks that once more, marking the call's own slots lost. The caller's work before the call is waited for here
+// too, by asking: what comes next would wait for it in the driver
+template <typename At, typename Left>
+bool waitBeside(const Api* a, const At &at, const Left &left){
+    const double limit = callSlots ? callSlots->timeout : gateSeconds(0);
+    const auto begin = std::chrono::steady_clock::now();
+    auto t0 = begin;
+    const auto since = [](const std::chrono::steady_clock::time_point t){ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
+    const auto callers = [&](){ return callSlots && callSlots->after && *callSlots->after && a->cuEventQuery(*callSlots->after) == 600 /* CUDA_ERROR_NOT_READY */; };
+    bool before = callers();
+    while(before || at()){
+        if(before){
+            before = callers();
+            t0 = std::chrono::steady_clock::now();
+        }
+        else if(limit > 0 && since(t0) > limit) return !left();
+        // (asked without a pause at first: a look at the kernels' memory ends within microseconds)
+        if(since(begin) > 100e-6) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return true;
+}
+bool ownAtWork(const Api* a, const bool lost){
+    bool some = false;
+    for(int k = 0; callSlots && k < 2; k++){
+        if(!callSlots->beside[k] || !callSlots->beside[k]->load() || callSlots->lost[k] || !*callSlots->stream[k]) continue;
+        if(a->cuStreamQuery(*callSlots->stream[k]) != 600 /* CUDA_ERROR_NOT_READY */){ callSlots->beside[k]->store(false); continue; }
+        some = true;
+        if(lost) callSlots->lost[k] = true;
+    }
+    return some;
+}
+[[noreturn]] void besideTimedOut(){
+    const std::string why = timeoutText(callSlots ? callSlots->what : "read", callSlots ? callSlots->timeout : gateSeconds(0));
+    if(callSlots) callSlots->why = why;
+    throw GpuFail(why);
+}
+// (c current, c.m held, no part under way in c) The same for all of c's slots, for a free: calls that wait for their turn
+// keep theirs meanwhile, perhaps with a look on their streams. Not for a slot set aside: nothing is freed beside one
+bool allBesideEnd(const Api* a, Ctx &c){
+    const auto at = [&](){
+        for(auto &s : c.slots) if(!s->lost && !s->dead && besideAtWork(a, *s)) return true;
+        for(auto &s : c.writeSlots) if(!s->lost && !s->dead && besideAtWork(a, *s)) return true;
+        return false;
+    };
+    return waitBeside(a, at, [&](){ ownAtWork(a, true); return at(); });
+}
+}  // namespace
+CallSlots::CallSlots() : prev(callSlots){ callSlots = this; }
+CallSlots::~CallSlots(){ callSlots = prev; }
+
+void queuedBeside(const CUstream s){
+    for(int k = 0; s && callSlots && k < 2; k++) if(callSlots->stream[k] && *callSlots->stream[k] == s) callSlots->beside[k]->store(true);
+}
+
+void besideEnds(const Api* a){
+    if(!waitBeside(a, [&](){ return ownAtWork(a, false); }, [&](){ return ownAtWork(a, true); })) besideTimedOut();
+}
+
 void releaseBuffers(const Api* a){
     // (back at once while another GPU read or write is under way, before taking any lock: it may hold the lock of a
     // context whose frees wait for its GPU work)
@@ -993,10 +1067,11 @@ void keepLater(Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
 // ending: the call's own entry in the counts, at its end (null: a call under way that makes room, or one that has none).
 // It leaves the counts here, under the context's lock and after its frees. last (with ending): where the context's lock
 // was not free the call leaves the counts once it has kept its buffers; else it stays counted, for freeOrKeep to look
-// once more (contended set). given: what the frees made give the device back at most (givenBack)
+// once more (contended set). given: what the frees made give the device back at most (givenBack). stuck: set where the
+// wait for what is queued beside parts ran out (see CallSlots), nothing freed then
 void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host, bool trimPinned,
                       uint64_t keepUpTo, bool &freed, bool &stale, bool idle, bool &now, CallInFlight* ending = nullptr,
-                      bool last = true, bool* contended = nullptr, uint64_t* given = nullptr){
+                      bool last = true, bool* contended = nullptr, uint64_t* given = nullptr, bool* stuck = nullptr){
     // (the cap read before any lock: its first read asks the system)
     const uint64_t cap = keptPinnedCap();
     std::unique_lock<std::mutex> g(ctxMutex);
@@ -1017,9 +1092,10 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         if(ending && (last || stale)) ending->end();
         return;
     }
-    // (a context found reset: its buffers went with it, and their addresses may be new allocations')
-    stale = c.stale;
-    if(c.stale){
+    // (a context found reset: its buffers went with it, and their addresses may be new allocations'. A read short of memory, idle, frees
+    // all it has each time it ends, and looks once more right before: it leaves them alone then, and the next call finds the context so)
+    stale = c.stale || (idle && !stillValid(a, c));
+    if(stale){
         dev.clear();
         host.clear();
         if(ending) ending->end();
@@ -1052,15 +1128,22 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
         for(auto &s : c.slots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
         for(auto &s : c.writeSlots) if(!s->busy && !s->lost && !s->dead) dropDevice(*s, dev);
     }
-    now = true;
     // (the frees under c's lock alone: they wait for c's GPU work, and calls on other GPUs go on)
     g.unlock();
+    if((!dev.empty() || !host.empty()) && !allBesideEnd(a, c)){
+        keepLater(c, dev, host);
+        if(stuck) *stuck = true;
+        if(ending) ending->end();
+        return;
+    }
+    now = true;
     // (for tests, CPPTIFF_GPU_TEST_FAIL=freedelay:0: frees that take 4 s, as behind other GPU work)
     if(testHook("freedelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(4));
     // (CPPTIFF_GPU_TEST_FAIL=roomdelay:0: the frees of a call short of GPU memory (idle) take 1 s, so that calls that
     // start meanwhile meet the entry gate)
     if(idle && testHook("roomdelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(1));
-    freed = !dev.empty() || !host.empty();
+    // (pinned buffers alone leave the figure of the free memory as it is: they take next to none of it)
+    freed = !dev.empty();
     if(given) *given = givenBack(a, dev, host);
     for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
@@ -1099,14 +1182,36 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
     // (nor by a read while other calls are under way: the last of them to end asks, or the next call to start, where it is
     // not known. Eight first reads each asked as they ended, one behind another. A read that only freed has nothing to put
     // right then. A write asks as it ends: the writes of the next burst would all wait for it as they start)
+    // (nor by a read short of memory, idle: with none of the library's buffers held the next read asks before it makes any, whatever is
+    // known, so that forgotten here the figure is asked for once a read and not twice. Beside memory given back, see nvOnGivenBack, it is
+    // asked all the same: there each answer is told apart by whose doing it is)
     if(stale || (!changed && !freed)) return;
-    if(setAsideIn(c) || (read && c.callsInFlight.load() - c.callsWaiting.load() > (ending ? 0 : 1))) forgetFreeMemory(c);
+    if(setAsideIn(c) || (read && ((idle && !c.nvGivenLook.load()) || c.callsInFlight.load() - c.callsWaiting.load() > (ending ? 0 : 1)))) forgetFreeMemory(c);
     else if(changed || (!(read && !freeMemoryKnown(c)) && !addFreeMemory(c, given))) askFreeMemory(a, c);
 }
 
+bool holdsIdle(Ctx &c){
+    std::lock_guard<std::mutex> g(c.m);
+    bool some = !c.laterDev.empty();
+    for(auto &s : c.slots) some = some || (!s->busy && !s->lost && !s->dead && (s->comp || s->dec || s->temp || s->work));
+    for(auto &s : c.writeSlots) some = some || (!s->busy && !s->lost && !s->dead && (s->in || s->out || s->temp || s->work || s->packed));
+    return some;
+}
+
+void heldBytes(Ctx &c, uint64_t &device, uint64_t &pinned){
+    std::lock_guard<std::mutex> g(c.m);
+    device = pinned = 0;
+    for(auto &s : c.slots){ device += s->compBytes + s->decBytes + s->tempBytes + s->workBytes; pinned += s->hostBytes; }
+    for(auto &s : c.writeSlots){
+        device += s->inBytes + s->outBytes + s->tempBytes + s->workBytes + s->packedBytes;
+        pinned += s->hostBytes + s->tabBytes + s->resBytes;
+    }
+}
+
 bool makeRoom(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<uint64_t> &host){
-    bool freed = false, stale = false, now = false;
-    freeOrKeepLocked(a, c, dev, host, false, 0, freed, stale, true, now);
+    bool freed = false, stale = false, now = false, stuck = false;
+    freeOrKeepLocked(a, c, dev, host, false, 0, freed, stale, true, now, nullptr, true, nullptr, nullptr, &stuck);
+    if(stuck) besideTimedOut();
     return now && !stale;
 }
 
@@ -1309,7 +1414,9 @@ bool kernelsHere(const Api* a, Ctx &c, const CUstream s){
     CUdeviceptr none = 0;
     uint32_t n = 0;
     void* args[] = {&none, &none, &none, &n, &none, &none};
-    return a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr) != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
+    const CUresult r = a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
+    if(!r) queuedBeside(s);
+    return r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
 }
 
 bool kernelsBack(const Api* a, Ctx &c, const CUstream s){
@@ -1373,6 +1480,8 @@ DONE:
 int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompressor, uint64_t &freeB){
     const char* const gone = "cuLaunchKernel: out of memory";
     if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
+    // (what follows waits for the context's GPU work, the look too, and with no limit: a module's load, nvCOMP's start)
+    besideEnds(a);
     freeB = askFreeMemory(a, c);
     // (a failed query (0) is not taken as short: unknown, as elsewhere)
     if(freeB && freeB < nvStartNeed(c, zstdDecompressor)) return StartShort;
@@ -1391,6 +1500,7 @@ int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompresso
         }
         // (a load that failed can have let go of the kernels' memory: taken back at once)
         if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
+        besideEnds(a);
         if(r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
             c.startMemory.store(StartOther);
             return StartReady;
@@ -1578,10 +1688,15 @@ size_t pinnedSizeFor(const size_t need){
 bool growPinnedLater(const Api* a, uint8_t* &p, size_t &have, const size_t need, std::vector<uint64_t> &later, const size_t keep,
                      const bool marked){
     if(need <= have) return false;
-    const size_t n = marked ? std::max(pinnedSizeFor(need), 2*have) : pinnedSizeFor(need);
+    size_t n = marked ? std::max(pinnedSizeFor(need), 2*have) : pinnedSizeFor(need);
     if(p) roomFor(later, 1);
     void* q = nullptr;
-    ck(a, a->cuMemHostAlloc(&q, n, 0), "Could not allocate pinned host memory (cuMemHostAlloc)");
+    const char* const what = "Could not allocate pinned host memory (cuMemHostAlloc)";
+    CUresult r = a->cuMemHostAlloc(&q, n, 0);
+    // (refused with the spare bytes: without them)
+    if(r == 2 && !marked && need < n) r = a->cuMemHostAlloc(&q, n = need, 0);
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) throw NoPinnedMemory(std::string(what)+": "+errorText(a, r));
+    ck(a, r, what);
     if(keep && p) std::memcpy(q, p, std::min(keep, have));
     if(p) later.push_back((uint64_t)(uintptr_t)p);
     p = static_cast<uint8_t*>(q);
@@ -1822,6 +1937,17 @@ void noteHostDecodeForMemory(const std::string &why, const char* codecs){
     if(was == me || !saidBy.compare_exchange_strong(was, me)) return;
     std::fprintf(stderr, "cpp-tiff: a GPU read decoded its %s strips on the CPU, since %s; CPPTIFF_GPU_STRICT=1 makes such reads fail instead\n",
                  codecs, why.c_str());
+}
+
+void noteReadFromPinned(const Ctx &c){
+    static std::atomic<long> saidBy[64];
+    const int dev = std::max(0, c.dev);
+    const long me = thisProcess();
+    std::atomic<long> &said = saidBy[dev % 64];
+    long was = said.load();
+    if(was == me || !said.compare_exchange_strong(was, me)) return;
+    std::fprintf(stderr, "cpp-tiff: GPU %d has no room for a read's buffers, so such reads are done on the CPU and copied into the output: slower, "
+                 "with the same values. (Said once.)\n", dev);
 }
 
 void nvShortFor(Ctx &c, const double seconds, const uint64_t need, const uint64_t freeB){

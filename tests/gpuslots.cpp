@@ -188,12 +188,22 @@ int main(int argc, char** argv){
         sl.stream = streamAnswering(600);   // (CUDA_ERROR_NOT_READY)
         check(lostWorkPendingLocked(&fake, c) && c.lostCount.load() == 1, "a slot whose stream is busy still counts");
         sl.stream = streamAnswering(0);
+        uint8_t pinned[64];
+        sl.comp = 0x1000;
         sl.compBytes = 1 << 20;
+        sl.host = pinned;
+        sl.hostBytes = sizeof pinned;
         check(!lostWorkPendingLocked(&fake, c) && !sl.lost && !sl.dead && counted(c) && c.lostCount.load() == 0,
               "a slot whose stream is idle goes back to use, counted no more");
         c.slots.back()->busy = false;
         Slot &again = takeSlot(c);
-        check(&again == &sl && sl.compBytes == (size_t)1 << 20, "it is taken again, its buffers kept");
+        // (its GPU buffers go, to be freed by the next call that ends alone: a read in a block had none, and what is held after the two is
+        // to be the same)
+        check(&again == &sl && !sl.comp && !sl.compBytes && c.laterDev == std::vector<uint64_t>{0x1000} && sl.host == pinned && sl.hostBytes == sizeof pinned,
+              "it is taken again, its pinned buffer kept and its GPU buffer in the list of those to be freed");
+        c.laterDev.clear();
+        sl.host = nullptr;
+        sl.hostBytes = 0;
     }
     // A write lent GPU memory that got no block takes the free slot with the most pinned staging (takeWriteSlot's
     // mostPinned): the slots it compressed on the host with before, not the ones a write that compressed on the GPU has
@@ -1004,6 +1014,28 @@ int main(int argc, char** argv){
         check(freed == "900 1005 1006 1007 " && !w[3]->lentOwn && !w[4]->lentOwn && w[1]->work == 1008,
               "the next call that ends alone frees the rest, with its own (freed: " + freed + ")");
         freed.clear();
+        // (a read short of memory frees all it has as it ends, and asks right before whether the context is still the one its buffers are
+        // in: reset by the program during the call, their addresses may be others' by now)
+        {
+            static unsigned long long idNow = 7;
+            const auto was = t.cuPointerGetAttribute;
+            t.cuPointerGetAttribute = +[](void* v, int, CUdeviceptr) -> CUresult { *(unsigned long long*)v = idNow; return 0; };
+            c.sentinel = 0x50; c.sentinelId = 7;
+            std::string seen[2];
+            for(int i = 0; i < 2; i++){
+                idNow = i ? 7 : 8;
+                w[2]->temp = 1020; w[2]->tempBytes = mb;
+                dev = {920}; host = {921};
+                freed.clear();
+                freeOrKeep(&t, c, dev, host, false, 0, true, true);
+                seen[i] = freed;
+            }
+            check(seen[0].empty() && seen[1] == "920 1008 1020 h " && dev.empty() && host.empty() && !w[2]->temp,
+                  "the frees of a read short of memory whose context was reset meanwhile are left out, and made where it was not (freed: " + seen[0] + "/ " + seen[1] + ")");
+            c.sentinel = 0; c.sentinelId = 0;
+            t.cuPointerGetAttribute = was;
+            freed.clear();
+        }
         w[2]->temp = 1010; w[2]->tempBytes = mb; w[2]->lentOwn = true;
         c.cannotTell = true;
         freeOrKeep(&t, c, dev, host, false, 0, false);
@@ -1599,6 +1631,17 @@ int main(int argc, char** argv){
         host = {0x20000};
         freeOrKeep(&t, c, dev, host, false, 0, false);
         check(order == "dhq" && freeMemoryKnown(c) == (uint64_t)6 << 30, "a call that frees asks once, after its frees (" + order + ")");
+        order.clear();
+        host = {0x20000};
+        freeOrKeep(&t, c, dev, host, false, 0, false);
+        check(order == "h" && freeMemoryKnown(c) == (uint64_t)6 << 30, "a call that frees pinned memory alone asks nothing, and the figure stays (" + order + ")");
+        order.clear();
+        // (idle and read: one that was short of GPU memory)
+        dev = {0x9200};
+        freeOrKeep(&t, c, dev, host, false, 0, true, true, nullptr, true);
+        check(order == "d" && !freeMemoryKnown(c), "a read short of memory asks nothing as it ends, and forgets the figure: the next asks before it makes any buffer (" + order + ")");
+        order.clear();
+        askFreeMemory(&t, c);
         order.clear();
         {
             CallInFlight other, self; other.enter(c); self.enter(c);

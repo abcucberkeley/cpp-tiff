@@ -243,6 +243,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
     std::string lostWhy;
     int setAsideN = 0;   // (slots set aside as the write ended, for its error)
     bool lostW[2] = {false, false}, queuedW[2] = {false, false};
+    CallSlots ownSlots;
+    ownSlots.what = "write";
     std::vector<uint64_t> laterDev, laterHost;
     // (whether the write allocated: it did not fit, or a buffer grew after all; it then asks the free memory again as it
     // ends, see freeOrKeep)
@@ -292,10 +294,16 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         // the contexts' lock to take)
         const bool tookSlots = slots[0] || slots[1];
         CUevent wait[2] = {nullptr, nullptr};
+        for(int k = 0; k < 2; k++) lostW[k] = lostW[k] || ownSlots.lost[k];
+        if(!ownSlots.why.empty()){ try{ lostWhy = ownSlots.why; } catch(...){} }
         for(int k = 0; k < 2; k++){
             WriteSlot* sl = slots[k];
             if(!sl || lostW[k] || !sl->done) continue;
-            if(afterError && queuedW[k] && sl->stream){
+            const bool work = afterError && queuedW[k] && sl->stream;
+            // (or something beside its parts still on its stream: as a read's)
+            const bool look = !work && besideAtWork(a, *sl);
+            if(look && (lostW[0] || lostW[1])) lostW[k] = true;
+            else if(work || look){
                 if(a->cuEventRecord(sl->done, sl->stream)) lostW[k] = true;
                 else wait[k] = sl->done;
             }
@@ -339,7 +347,6 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("write", "a CUDA error", queuedW[0] || queuedW[1]); }
             catch(...){}
         }
-        if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         // (the buffers the write made for itself alone go with the ones it outgrew: freed now when it ends alone, else kept
         // in the context's list, also while a slot is set aside, whose work may still use them)
         // (room for them made first; should even that fail for want of host memory, a buffer that cannot be put in the
@@ -358,6 +365,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             try{ freeOrKeep(a, *cx, laterDev, laterHost, false, 0, memChanged, noMemory && setAsideN == 0, &inFlight); }
             catch(...){}
         }
+        // (after the frees, which may still ask for it: see CallSlots)
+        if(callerDone){ a->cuEventDestroy(callerDone); callerDone = nullptr; }
         // (for tests, CPPTIFF_GPU_TEST_FAIL=endlinger:0: the call stays 0.3 s after the frees at its end, so that another
         // call's end falls beside it)
         if(testHook("endlinger", 0)) std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -401,6 +410,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         inFlight.enter(c);
         cx = &c;
         mk.ctx = &c;
+        timeout = ownSlots.timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
+        ownSlots.after = &callerDone;
 
         // A tiled write: copied to the host whole and written by the CPU writer
         if(tileSize){
@@ -623,7 +634,6 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         };
         // (and one that the figure kept cuts into more parts than it need have asks now: see couldBeFewer)
         if(couldBeFewer(parts.size(), totalBytes, partMax, writePartLimit(how == OnGpu, c.sms, maxStrip, c.memTotal.load()))) askAgain();
-        timeout = gpuTimeout(30.0 + (double)totalBytes/50e6);
 
         // (a write lent memory takes the free slots that suit its route, which goes with its block: one that got no block
         // those that hold GPU buffers, then those with the most pinned staging; one with a block the others; and as its
@@ -682,6 +692,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             slots[0] = &takeWriteSlot(c, pick, nullptr, stage[0], stage[1], seats);
             slots[1] = &takeWriteSlot(c, pick, slots[0], stage[0], stage[1], seats);
         }
+        for(int k = 0; k < 2; k++) ownSlots.take(k, *slots[k]);
         // (whether a write with no block may make its GPU buffers in its slots, for the writes that overlap it
         // (WriteSlot::lentOwn): where the slots hold none, or only buffers left so, and not in a context marked "cannot
         // tell", where what a slot holds is kept for good)
@@ -700,7 +711,6 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             ck(a, a->cuEventRecord(callerDone, s), "cuEventRecord");
             for(WriteSlot* sl : slots){
                 if(!sl->stream){ CUstream st = nullptr; ckSetup(a, a->cuStreamCreate(&st, 1 /* CU_STREAM_NON_BLOCKING */), "cuStreamCreate"); sl->stream = st; }
-                ck(a, a->cuStreamWaitEvent(sl->stream, callerDone, 0), "cuStreamWaitEvent");
                 if(!sl->done){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->done = e; }
                 if(!sl->sharedDone){ CUevent e = nullptr; ckSetup(a, a->cuEventCreate(&e, 2 /* CU_EVENT_DISABLE_TIMING */), "cuEventCreate"); sl->sharedDone = e; }
             }
@@ -754,6 +764,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             tempNeed = 0;
             if(how == OnGpu){
                 auto ask = [&](){
+                    if(a->compTempSize6[Zstd]) queuedBeside(sh.stream);
                     return a->compTempSize6[Zstd] ? a->compTempSize6[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes, sh.stream)
                                                   : a->compTempSize5[Zstd](maxN, maxStrip, opts, &tempNeed, maxBytes);
                 };
@@ -784,11 +795,15 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 if(sizes && c.nvComp.load() == NvNotUsed && !testHook("nvstart", 0)){
                     room.take(c);
                     kernelsHere(a, c, sh.stream);
+                    // (nvCOMP's start waits for the context's GPU work, the look's too, and with no limit)
+                    besideEnds(a);
                     const uint64_t f = testHook("startgap", 0) ? ((uint64_t)1 << 20) : askFreeMemory(a, c);
                     // (a failed query (0) is not taken as short: unknown, as the route check takes it)
                     if(f && f < nvStartNeed(c, false)){ startGap = f; return; }
                     slowStartForTests();
                 }
+                // (nvCOMP 5's first sizing takes no memory there, but waits for that work as well)
+                else if(c.nvComp.load() == NvNotUsed) besideEnds(a);
                 // (nvCOMP 5's start is its first compression: see compress, under the guard too)
                 int r = ask();
                 try{
@@ -1201,6 +1216,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 tab[t.inLen + k] = g.bytes(i);
                 tab[t.outPtr + k] = (uint64_t)B.p[1] + k*outSlot;
             }
+            // (behind the caller's work before the write, from the slot's first part on: as the read's behindCaller)
+            if(!queuedW[pi % 2]) ck(a, a->cuStreamWaitEvent(sl.stream, callerDone, 0), "cuStreamWaitEvent");
             queuedW[pi % 2] = true;
             ck(a, a->cuMemcpyHtoDAsync(w, sl.tab, 8*t.hostWords, sl.stream), "cuMemcpyHtoDAsync");
             // (the shared buffers once the part before is done with them)
@@ -1274,6 +1291,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+            sl.beside.store(false);
             // (its packed strips' staging, while the GPU compresses: see stageAhead)
             if(how == OnGpu) memChanged |= stageAhead(a, sl, lent.beside(1), p.bytes, c.packedShare.load(), laterHost, c.cannotTell.load());
             // (for tests: a failure once part pi's GPU work is queued, CPPTIFF_GPU_TEST_FAIL=writepart:pi)
@@ -1388,6 +1406,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 ck(a, a->cuEventRecord(sl.sharedDone, sl.stream), "cuEventRecord");
             }
             ck(a, a->cuEventRecord(sl.done, sl.stream), "cuEventRecord");
+            sl.beside.store(false);
         };
         // The part's strips handed to the writer (but strips compressed on the host: see hostLoop)
         auto publish = [&](size_t pi){
@@ -1418,7 +1437,9 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         auto withKernels = [&](const std::function<void(size_t)> &queue, size_t pi){
             try{ queue(pi); return; }
             catch(const NoKernelMemory &e){ if(!kernelsBack(a, c, slots[pi % 2]->stream)) throw NoKernelMemory(kernelsTakenText(e.what())); }
-            queue(pi);
+            // (taken once more: the write fails, with the same text)
+            try{ queue(pi); }
+            catch(const NoKernelMemory &e){ throw NoKernelMemory(kernelsTakenText(e.what())); }
         };
         // Strips compressed on the host (LZW): a team of threads takes them in order as their parts come back, with no
         // wait at the end of each part (a part's last strips left most threads idle: the write ran 5-7% slower than

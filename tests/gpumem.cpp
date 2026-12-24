@@ -12,6 +12,7 @@
 //   R4 next to nothing free: the sized error ("Not enough GPU memory for this read (...), for its smallest part:
 //   cpp-tiff freed its own kept GPU buffers first; ..."), with no GPU work left running and no buffer kept (or the
 //   right data where a part fits, as without nvCOMP); the read after it is right;
+//   R4c, R4h such reads of all four files as a program has them (R1 to R4 and the rest keep to the GPU by a test hook): right, on the CPU;
 //   R5 the LZW, uncompressed and tiled files with 0.3 of what each keeps;
 //   I1 a zstd write's buffers kept and next to nothing else free: the read frees them and works;
 //   B1 the batch with 0.3 of what it keeps, then with next to nothing ("or read fewer files at a time");
@@ -114,12 +115,17 @@
 using namespace ctcuda;
 
 namespace {
+// (CPPTIFF_GPU_TEST_FAIL set to these hooks and, in every case, shortread:2: a read short of GPU memory then works in smaller parts
+// on the GPU, down to the sized error, as one that lends or runs with CPPTIFF_GPU_STRICT=1 does. That it is right on the CPU instead
+// is what gpushort.cpp checks, without a GPU, and here R4c and R4h)
+const char* const onGpu = "shortread:2";
+void hooks(const std::string &h){ setenv("CPPTIFF_GPU_TEST_FAIL", (h.empty() ? onGpu : h + "," + onGpu).c_str(), 1); }
 // (a lending read taken as worth asking its caller for, GpuTiffScratch's point 12, as the reads here are too small to be:
 // what it is asked, and does then, is what they look at; the hooks set already left as they are)
 struct AllWorth {
-    const bool mine = !std::getenv("CPPTIFF_GPU_TEST_FAIL");
-    AllWorth(){ if(mine) setenv("CPPTIFF_GPU_TEST_FAIL", "startworth:0", 1); }
-    ~AllWorth(){ if(mine) unsetenv("CPPTIFF_GPU_TEST_FAIL"); }
+    const bool mine = std::string(std::getenv("CPPTIFF_GPU_TEST_FAIL")) == onGpu;
+    AllWorth(){ if(mine) hooks("startworth:0"); }
+    ~AllWorth(){ if(mine) hooks(""); }
 };
 const Api* A = nullptr;
 int failures = 0, total = 0;
@@ -239,6 +245,7 @@ int main(int argc, char** argv){
         return 0;
     }
     std::printf("GPU memory tests%s: %s of %s free\n", hostMode ? " (host)" : "", mib(free0).c_str(), mib(totalMem).c_str());
+    hooks("");
     setenv("CPPTIFF_GPU_TIMEOUT", "20", 1);
     const char* strictWas = std::getenv("CPPTIFF_GPU_STRICT");
     const std::string strictRun = strictWas ? strictWas : "";
@@ -527,6 +534,32 @@ int main(int argc, char** argv){
         check(!r && right(out1, Z), "R4 the read after it, at ease, gives the data" + (r ? ": " + err : ""));
         gpuReleaseTiffBuffers();
     }
+    // R4c, R4h: next to nothing free without the hook: every file right, in both of the ways it can go (its parts on the CPU from the
+    // start, R4c; turned to it once the smallest part on the GPU has no room, R4h), with no GPU buffer kept, as the library counts its own
+    // (the free memory may be less by what the driver takes for pinned memory); the next read at ease
+    if(strictRun.empty() || strictRun == "0"){
+        for(const char* way : {"shortread:1", "shortread:0"}) for(const auto &fz : std::vector<std::pair<std::string, uint64_t>>{{pZ, Z}, {pL, Z}, {pU, Z}, {pT, ZT}}){
+            // (gpumem_host makes no LZW and no uncompressed file)
+            if(!fileExists(fz.first)) continue;
+            gpuReleaseTiffBuffers();
+            std::vector<CUdeviceptr> blocks = fillAll();
+            const uint64_t fb = freeNow();
+            setenv("CPPTIFF_GPU_TEST_FAIL", way, 1);
+            const auto t0 = std::chrono::steady_clock::now();
+            r = read(fz.first, out1, fz.second);
+            const double dt = since(t0);
+            hooks("");
+            const uint64_t fa = freeNow();
+            const std::string how = line;
+            unfill(blocks);
+            const bool ok = !r && right(out1, fz.second);
+            r = read(fz.first, out1, fz.second);
+            check(ok && has(how, "placed from pinned memory") && has(how, "the library's buffers: 0 bytes of GPU memory") && !r && right(out1, fz.second) && !short_(),
+                  std::string(way[10] == '1' ? "R4c " : "R4h ") + fz.first.substr(fz.first.rfind('/') + 1) + " with " + mib(fb) + " free: " + (ok ? "right" : "WRONG: " + err) + " in " + secs(dt) + ", " +
+                  mib(fa) + " free after; the next at ease" + (r ? ": " + err : ""));
+        }
+        gpuReleaseTiffBuffers();
+    }
     // R5: the LZW, uncompressed and tiled files with 0.3 of what each keeps
     for(const auto &fz : std::vector<std::pair<std::string, uint64_t>>{{pL, Z}, {pU, Z}, {pT, ZT}}){
         if(hostMode && fz.first != pT) continue;
@@ -704,10 +737,10 @@ int main(int argc, char** argv){
     // W4: packed strips with no GPU memory, 0.6 of needW free
     if(!hostMode && nvWrite){
         std::vector<CUdeviceptr> blocks = fillTo((uint64_t)((double)needW*0.6));
-        setenv("CPPTIFF_GPU_TEST_FAIL", "packalloc:0", 1);
+        hooks("packalloc:0");
         std::remove(pW.c_str());
         r = write(pW, "zstd", "w");
-        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+        hooks("");
         unfill(blocks);
         check(!r && readsBack(pW), "W4 a zstd write with 0.6 of what it keeps free whose packed strips get no GPU memory writes the data" + (r ? ": " + err : ""));
         gpuReleaseTiffBuffers();
@@ -1077,9 +1110,9 @@ int main(int argc, char** argv){
                 stop = true;
                 t.join();
             }
-            setenv("CPPTIFF_GPU_TEST_FAIL", "roomdelay:0", 1);
+            hooks("roomdelay:0");
             const Rounds R = besideRounds(10, true, 1);
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            hooks("");
             const double rate1 = R.dev1.seconds > 0 ? R.dev1.calls/R.dev1.seconds : 0;
             int heldRounds = 0;
             for(double l : R.dev0[0].roundLongest) heldRounds += l >= 0.9;
@@ -1161,7 +1194,7 @@ int main(int argc, char** argv){
             const uint8_t o = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)outS[1]}}, false, nullptr, 2, e0);
             std::vector<CUdeviceptr> blocks = fillTo(target);
             setenv("CPPTIFF_GPU_PART_MAX_MB", "448", 1);
-            setenv("CPPTIFF_GPU_TEST_FAIL", "turndelay:0", 1);
+            hooks("turndelay:0");
             std::atomic<bool> stop{false};
             std::atomic<int> calls{0}, bad{0};
             std::string firstBad;
@@ -1178,7 +1211,7 @@ int main(int argc, char** argv){
             stop = true;
             other.join();
             unsetenv("CPPTIFF_GPU_PART_MAX_MB");
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            hooks("");
             lastLine();
             unfill(blocks);
             shortRounds += short_();
@@ -1263,7 +1296,12 @@ int main(int argc, char** argv){
                 const bool ok1 = !r1 && right(o, ZV) && has(l1, "nvCOMP's start short of GPU memory: its strips decoded on the host") && !byNvcomp();
                 const uint8_t r2 = read(pf, o, ZV);
                 const std::string l2 = line;
-                const bool ok2 = !r2 && right(o, ZV) && queriesOf(l2) == queriesOf(l1) && !byNvcomp();
+                // (the first, short of the start's room, gave its buffers back as it ended: the second makes them again, one query before and
+                // one after, and keeps them, and the third asks nothing)
+                bool ok2 = !r2 && right(o, ZV) && queriesOf(l2) <= queriesOf(l1) + 2 && !byNvcomp();
+                const uint8_t r2b = read(pf, o, ZV);
+                const std::string l2b = line;
+                ok2 = ok2 && !r2b && right(o, ZV) && queriesOf(l2b) == queriesOf(l2) && !byNvcomp();
                 unfill(blocks);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                 const uint8_t r3 = read(pf, o, ZV);
@@ -1271,8 +1309,8 @@ int main(int argc, char** argv){
                 strictAs(strictRun.c_str());
                 check(ok1 && ok2 && ok3, "N1 a context's first zstd read" + std::string(pf == pVp ? " (horizontal predictor)" : pf == pVb ? " (big-endian)" : "") +
                       " with " + mib(f) + " free: " + (r1 ? e1.substr(0, 160) : ok1 ? std::string("right, decoded on the host") : "not right, or not on the host: " + l1.substr(0, 120)) +
-                      "; a second read at once: " + (ok2 ? "right, no query (" + std::to_string(queriesOf(l2)) + ")" : "WRONG (queries " + std::to_string(queriesOf(l1)) + " then " +
-                      std::to_string(queriesOf(l2)) + "): " + err.substr(0, 100)) + "; with the memory back after 1.1 s: " + (ok3 ? "right, nvCOMP's" : "WRONG: " + err.substr(0, 120)));
+                      "; two more at once: " + (ok2 ? "right" : "WRONG: " + err.substr(0, 100)) + " (queries " + std::to_string(queriesOf(l1)) + ", then " + std::to_string(queriesOf(l2)) +
+                      " as the buffers are made again, then " + std::to_string(queriesOf(l2b)) + ")" + "; with the memory back after 1.1 s: " + (ok3 ? "right, nvCOMP's" : "WRONG: " + err.substr(0, 120)));
                 done(cx);
             }
             check(readNotes - notes0 == 1, "N1 the read's note said once in the process: " + std::to_string(readNotes - notes0) + " times");
@@ -1413,10 +1451,10 @@ int main(int argc, char** argv){
                     CUcontext cxC = nullptr;
                     CUdeviceptr oC = 0, srcC = 0;
                     fresh(cxC, oC, srcC, second);
-                    setenv("CPPTIFF_GPU_TEST_FAIL", "setupoom:0", 1);
+                    hooks("setupoom:0");
                     const uint8_t rC = lread(pV, oC);
                     const std::string eC = err;
-                    unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                    hooks("");
                     // (while the work is pending, the context kept to after it: destroying a context, and the frees of
                     // gpuReleaseTiffBuffers, wait for that kernel)
                     if(second){ ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); later.push_back(cxC); }
@@ -1533,7 +1571,7 @@ int main(int argc, char** argv){
                 CUcontext cx = nullptr;
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
-                setenv("CPPTIFF_GPU_TEST_FAIL", "setupoom:0", 1);
+                hooks("setupoom:0");
                 std::string e[5];
                 uint8_t r[5];
                 for(int i = 0; i < 5; i++){
@@ -1546,7 +1584,7 @@ int main(int argc, char** argv){
                     lastLine();
                     e[i] = err;
                 }
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 done(cx);
                 bool allSetup = true;
                 for(int i = 0; i < 5; i++) allSetup = allSetup && r[i] && has(e[i], "for its setup");
@@ -1618,7 +1656,7 @@ int main(int argc, char** argv){
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
                 strictAs(st);
-                setenv("CPPTIFF_GPU_TEST_FAIL", "startlost:0", 1);
+                hooks("startlost:0");
                 const uint8_t rr = read(pV, o, ZV);
                 const std::string er = err, lr = line;
                 const bool readOk = !rr && right(o, ZV) && !byNvcomp() && has(lr, "MB decoded on the host") && !has(lr, " 0.0 MB decoded on the host");
@@ -1631,7 +1669,7 @@ int main(int argc, char** argv){
                     wroteOk = b && !std::memcmp(b, data.data(), ZV*slice) && has(lw, "zstd on the host");
                     std::free(b);
                 }
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 strictAs(strictRun.c_str());
                 done(cx);
                 if(!*st)
@@ -1649,7 +1687,7 @@ int main(int argc, char** argv){
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
                 strictAs(nullptr);
-                setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0,startlost:0", 1);
+                hooks("nvstart:0,startlost:0");
                 const uint8_t rr = read(pV, o, ZV);
                 const std::string er = err, lr = line;
                 const bool readOk = !rr && right(o, ZV) && !byNvcomp() && has(lr, "MB decoded on the host") && !has(lr, " 0.0 MB decoded on the host");
@@ -1662,7 +1700,7 @@ int main(int argc, char** argv){
                     wroteOk = b && !std::memcmp(b, data.data(), ZV*slice) && has(lw, "zstd on the host");
                     std::free(b);
                 }
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 strictAs(strictRun.c_str());
                 done(cx);
                 check(readOk && wroteOk, "N13 a codec found failed to start with no start reserve held: the read " +
@@ -1680,7 +1718,7 @@ int main(int argc, char** argv){
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
                 strictAs(nullptr);
-                setenv("CPPTIFF_GPU_TEST_FAIL", "startgap:0", 1);
+                hooks("startgap:0");
                 err.clear();
                 const uint8_t w1 = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
                 const std::string e1 = err, l1 = lastLine();
@@ -1690,7 +1728,7 @@ int main(int argc, char** argv){
                     ok1 = b && !std::memcmp(b, data.data(), ZV*slice) && has(l1, "zstd on the host");
                     std::free(b);
                 }
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                 err.clear();
                 const uint8_t w2 = gpuWriteTiff(pVw.c_str(), (const void*)(uintptr_t)src, X, Y, ZV, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, err);
@@ -1740,7 +1778,7 @@ int main(int argc, char** argv){
                 CUdeviceptr o = 0, src = 0;
                 fresh(cx, o, src);
                 strictAs(st);
-                setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0", 1);
+                hooks("nvstart:0");
                 // (40 MiB free: room for the read's buffers and its setup, not for nvCOMP's start, which takes 2 MiB and
                 // 0.445 MiB a multiprocessor beside them)
                 std::vector<CUdeviceptr> blocks = fillTo(40*MiB);
@@ -1748,7 +1786,7 @@ int main(int argc, char** argv){
                 const uint8_t r1 = read(pV, o, ZV);
                 const std::string e1 = err;
                 const bool host1 = !r1 && right(o, ZV) && !byNvcomp();
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 unfill(blocks);
                 strictAs(nullptr);
                 const uint8_t r2 = read(pV, o, ZV);
@@ -1894,7 +1932,7 @@ int main(int argc, char** argv){
                     line = lastLine();
                     return r;
                 };
-                setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0", 1);
+                hooks("nvstart:0");
                 // (2 MiB left that can be allocated, room for the write's own buffers and not for the compressor's start;
                 // the free figure the driver reports is more by what it cannot hand out: about 0.3-2.3 MiB on a TITAN V
                 // and up to 4 MiB on an A100. Where the write's setup does not fit there, as on a B200, once more in a new
@@ -1912,7 +1950,7 @@ int main(int argc, char** argv){
                     r1 = writeV();
                 }
                 const std::string e1 = err;
-                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                hooks("");
                 unfill(blocks);
                 void* b1 = r1 ? nullptr : readTiffParallelWrapperNoXYFlip(pVw.c_str());
                 const bool ok1 = !r1 && b1 && !std::memcmp(b1, data.data(), ZV*slice) && has(line, "zstd on the host");
@@ -2052,9 +2090,9 @@ int main(int argc, char** argv){
                             }
                         });
                         int w = 0;
-                        setenv("CPPTIFF_GPU_TEST_FAIL", "startslow:0", 1);
+                        hooks("startslow:0");
                         const int f = burst(cx, os, e, w, false, deflate);
-                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        hooks("");
                         stop = true;
                         thief.join();
                         failed += f;
@@ -2115,7 +2153,7 @@ int main(int argc, char** argv){
                         if(codec && !madeDs) continue;
                         const std::vector<std::string> &f = codec ? pDs : pS;
                         const bool first = !read(f[0], outS[0], ZS) && right(outS[0], ZS) && byNvcomp();
-                        setenv("CPPTIFF_GPU_TEST_FAIL", silent, 1);
+                        hooks(silent);
                         const uint8_t r1 = read(f[1], outS[0], ZS);
                         const bool own = !r1 && right(outS[0], ZS, ZS), old = !r1 && right(outS[0], ZS);
                         const std::string e1 = err;
@@ -2123,7 +2161,7 @@ int main(int argc, char** argv){
                         const uint8_t r2 = read(f[2], outS[0], ZS);
                         const std::string e2 = err;
                         strictAs(nullptr);
-                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        hooks("");
                         const bool later = !read(f[3], outS[0], ZS) && right(outS[0], ZS, 3*ZS) && byNvcomp();
                         check(first && own && r2 && e2.rfind("GPU: nvCOMP could not decompress a strip (", 0) == 0 && has(e2, words) && later && silentNotes == 1,
                               std::string("N22 a ") + what + " read whose nvCOMP calls did nothing: " + (own ? "right, from the CPU" : r1 ? "FAILED: " + e1.substr(0, 160) :
@@ -2143,10 +2181,10 @@ int main(int argc, char** argv){
                             return same;
                         };
                         const bool first = !part(0) && holds(0);
-                        setenv("CPPTIFF_GPU_TEST_FAIL", silent, 1);
+                        hooks(silent);
                         const uint8_t r1 = part(1);
                         const std::string e1 = err;
-                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        hooks("");
                         const bool old = !r1 && holds(0);
                         const bool later = !part(2) && holds(2);
                         lastLine();
@@ -2188,7 +2226,7 @@ int main(int argc, char** argv){
                         gpuReleaseTiffBuffers();
                         lastLine();
                         const long long tenths = std::min<long long>(9, std::max<long long>(1, (5*alone + 99999999)/100000000));
-                        setenv("CPPTIFF_GPU_TEST_FAIL", ("startslow:" + std::to_string(tenths)).c_str(), 1);
+                        hooks(("startslow:" + std::to_string(tenths)).c_str());
                         std::string e2;
                         std::atomic<bool> over{false};
                         bool held = false;
@@ -2201,7 +2239,7 @@ int main(int argc, char** argv){
                                                      : gpuReadTiff({GpuTiffRead{which ? pDs[0] : pV, {}, (void*)(uintptr_t)(which ? os[0] : o)}}, false, nullptr, 8, err);
                         over = true;
                         other.join();
-                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        hooks("");
                         const long long until = heldAt("until");
                         lastLine();
                         bad += r != 0 || (which == 0 && !right(o, ZV)) || (which == 1 && !right(os[0], ZS)) || (held && !right(os[1], ZS, 4*ZS));
@@ -2399,11 +2437,11 @@ int main(int argc, char** argv){
                     strictAs(st);
                     // (room for the read, and not so much that the module is not loaded: startAtEase)
                     std::vector<CUdeviceptr> blocks = fillTo(startN + 300*MiB);
-                    setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+                    hooks(hook);
                     const uint8_t r1 = read(pV, o, ZV);
                     const std::string e1 = err;
                     const bool ok1 = !r1 && right(o, ZV) && byNvcomp() == !memory;
-                    unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                    hooks("");
                     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                     const uint8_t r2 = read(pV, o, ZV);
                     const bool ok2 = !r2 && right(o, ZV) && byNvcomp();
@@ -2537,9 +2575,9 @@ int main(int argc, char** argv){
                         gpuReleaseTiffBuffers();
                         blank(os[0], ZS*slice);
                         std::string why;
-                        setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+                        hooks(hook);
                         const uint8_t r1 = gpuReadTiff({GpuTiffRead{pN, {}, (void*)(uintptr_t)os[0]}}, false, nullptr, 2, why);
-                        unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                        hooks("");
                         const std::string said = lastLine();
                         const bool data = !r1 && right(os[0], ZS);
                         check(data && has(said, "short of GPU memory") && has(said, " in 1 parts") == (hook == std::string("stripsroom:0")),

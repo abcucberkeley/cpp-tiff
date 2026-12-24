@@ -1115,7 +1115,10 @@ int main(int argc, char** argv){
         });
         // X2d: in the short second (begun by a read with no scratch) a read with the bit asks no more free memory than a
         // read with no scratch does there (the library's count of its queries): neither plans nvCOMP's start
+        // (shortread:2, the reads with no scratch kept to the GPU: one that goes by pinned memory instead never looks at nvCOMP's start
+        // and begins no such second, so that the read with the bit was the first to look)
         inNewCtx("X2d", 40*MiB, [&](CUdeviceptr o, CUdeviceptr){
+            setenv("CPPTIFF_GPU_TEST_FAIL", "startworth:0,shortread:2", 1);
             const uint8_t ra = read(pV, o, 2*slice, nullptr);
             const bool aHost = !ra && line.nvMB == 0;
             const unsigned long long qa = line.queries;
@@ -1125,6 +1128,7 @@ int main(int argc, char** argv){
             const uint8_t rc = read(pV, o, 2*slice, &s);
             const std::string ec = err, lc = line.text;
             const unsigned long long qc = line.queries;
+            setenv("CPPTIFF_GPU_TEST_FAIL", "startworth:0", 1);   // (as AllWorth sets it for all of these)
             const bool cHost = !rc && right(o, data.data(), 2*slice) && line.nvMB == 0;
             check(aHost && !rb && cHost && qc - qb <= qb - qa,
                   "X2d in the short second a read with nothingCached asks " + std::to_string(qc - qb) + " free-memory queries, a read with no scratch " +
@@ -1842,21 +1846,23 @@ int main(int argc, char** argv){
     // (CPPTIFF_GPU_TEST_FAIL=devalloc:<i>: buffer i of every reservation refused, 99: every buffer; busythen:0: each
     // reservation that makes room finds another call under way, which is gone when the ladder makes room itself). A
     // zstd write refused its third buffer, nvCOMP's temporary memory, compresses on the host and its file is right; a
-    // write or a read refused every buffer fails with the library's error for want of GPU memory. Each with no block
+    // write or a read refused every buffer fails with the library's error for want of GPU memory, a read with no scratch
+    // only where a test hook keeps it to the GPU (shortread:2), else it is right, on the CPU. Each with no block
     // (lent memory, none given) and with no scratch; the write refused its third buffer and the read also with
     // busythen:0. (A write with no block tried its plan again without end; so did any write, and any read, whose
     // reservations found another call under way each time.) Without nvCOMP the cases of the third buffer, nvCOMP's
     // temporary memory, are skipped (noted); those of every buffer refused run wherever there is a GPU.
     {
         struct Case { const char* what; bool write, block; const char* hooks; bool ends; };
-        const Case cs[8] = {{"a write with no block, its third buffer refused", true, true, "devalloc:2", true},
+        const Case cs[9] = {{"a write with no block, its third buffer refused", true, true, "devalloc:2", true},
                             {"a write with no scratch, its third buffer refused", true, false, "devalloc:2", true},
                             {"a write with no block, every buffer refused", true, true, "devalloc:99", false},
                             {"a read with no block, every buffer refused", false, true, "devalloc:99", false},
                             {"a write with no scratch, its third buffer refused, another call each time", true, false, "devalloc:2,busythen:0", true},
                             {"a write with no block, its third buffer refused, another call each time", true, true, "devalloc:2,busythen:0", true},
-                            {"a read with no scratch, every buffer refused, another call each time", false, false, "devalloc:99,busythen:0", false},
-                            {"a read with no block, every buffer refused, another call each time", false, true, "devalloc:99,busythen:0", false}};
+                            {"a read with no scratch, every buffer refused, another call each time", false, false, "devalloc:99,busythen:0,shortread:2", false},
+                            {"a read with no block, every buffer refused, another call each time", false, true, "devalloc:99,busythen:0", false},
+                            {"such a read with no scratch, not kept to the GPU (shortread:2)", false, false, "devalloc:99,busythen:0", true}};
         // (the refusals said on stderr since the last count)
         static long hookAt = 0;
         auto refusals = [&](){
@@ -1876,12 +1882,12 @@ int main(int argc, char** argv){
         refusals();
         std::string said;
         bool all = true;
-        const int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const int order[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
         std::string skipped;
         int ran = 0;
         for(const int ci : order){
             const Case &q = cs[ci];
-            if(q.ends && !zstdOnGpu){
+            if(q.ends && q.write && !zstdOnGpu){
                 skipped += std::string(skipped.empty() ? "" : "; ") + q.what;
                 continue;
             }
@@ -1916,7 +1922,11 @@ int main(int argc, char** argv){
             const int n = refusals();
             bool ok;
             std::string how;
-            if(q.ends){
+            if(q.ends && !q.write){
+                ok = !r && right(out1, data.data(), bytes) && has(line.text, "placed from pinned memory");
+                how = r ? "failed: " + e.substr(0, 120) : ok ? "right, on the CPU" : "WRONG";
+            }
+            else if(q.ends){
                 const bool host = has(line.text, "zstd on the host"), back = !r && readsBack(pW, false);
                 ok = !r && host && back;
                 how = r ? "failed: " + e.substr(0, 120) : std::string(host ? "on the host" : "not on the host") + (back ? ", the file right" : ", the file wrong");
@@ -1933,7 +1943,7 @@ int main(int argc, char** argv){
         // (and the library reads and writes as before after them)
         const bool after = !read(pZ, out1, bytes, nullptr) && right(out1, data.data(), bytes) && !write(wks[0], nullptr) && readsBack(pW, false);
         gpuReleaseTiffBuffers();
-        check(all && after && ran == (zstdOnGpu ? 8 : 4), "L10 calls whose reservations the driver refuses end (" + std::to_string(ran) + " of 8 cases): " + said +
+        check(all && after && ran == (zstdOnGpu ? 9 : 5), "L10 calls whose reservations the driver refuses end (" + std::to_string(ran) + " of 9 cases): " + said +
               (after ? "; a read and a write after them right" : "; A CALL AFTER THEM FAILED: " + err));
         if(!skipped.empty()) note("L10 skipped, zstd strips not being compressed on the GPU here: " + skipped);
     }
