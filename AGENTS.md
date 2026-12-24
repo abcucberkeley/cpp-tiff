@@ -174,7 +174,7 @@ ones on Linux with the Parallel Computing Toolbox), linked to `install` by RPATH
 
 ```sh
 ctest --test-dir build --output-on-failure              # C++: 2 to 10 min (skipped GPU tests show "Passed")
-PYTHONPATH=python python python/tests/test_python.py    # Python: 1 to 2 min; ends "cpptiff Python tests PASSED"
+PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 

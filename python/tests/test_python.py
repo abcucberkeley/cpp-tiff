@@ -38,44 +38,76 @@ def check(cond, msg):
 
 
 def run_child(args, expect=0, **kw):
-    """subprocess.run, for every child process of the tests: a child that does not end with exit code expect is a failure, whatever
-    it printed before (a crash as the process exits comes after its result). A test whose child is to end otherwise says so."""
+    """subprocess.run, for every child process of the tests: a child that does not end with exit code expect (None: any) is a failure,
+    whatever it printed before (a crash as the process exits comes after its result). A test whose child is to end otherwise says so.
+    So is one still running at its timeout: it is ended, what it had said and its threads' stacks are printed, and the tests go on with
+    what it had said, like those of any child that failed."""
     import signal
     import subprocess
-    child = subprocess.run(args, **kw)
-    if child.returncode != expect:
+    timeout, late = kw.pop('timeout', None), False
+    if kw.pop('capture_output', False):
+        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # (faulthandler answers SIGABRT with the stacks of all threads, wherever they are. Windows has no such signal: there the words alone)
+    stacks = sys.platform != 'win32' and args[0] == sys.executable
+    with subprocess.Popen([args[0], '-X', 'faulthandler', *args[1:]] if stacks else args, **kw) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            late = True
+            for stop in (lambda: p.send_signal(signal.SIGABRT), p.kill) if stacks else (p.kill,):
+                stop()
+                try:
+                    out, err = p.communicate(timeout=30)
+                    break
+                except subprocess.TimeoutExpired as e:
+                    # (a process that the child started may hold its pipes still)
+                    out, err = ((x or b'').decode(errors='replace') if kw.get('text') and not isinstance(x, str) else x for x in (e.stdout, e.stderr))
+        except BaseException:
+            p.kill()
+            raise
+    child = subprocess.CompletedProcess(args, p.returncode, out, err)
+    if late or expect is not None and child.returncode != expect:
         try:
             how = f"signal {signal.Signals(-child.returncode).name}"
         except ValueError:
             how = f"exit code {child.returncode}" + (f" ({child.returncode:#x})" if child.returncode > 255 else "")
         caller = sys._getframe(1)
-        text = child.stderr or ""
-        last = "\n    ".join((text if isinstance(text, str) else text.decode(errors="replace")).strip().splitlines()[-8:])[-1500:]
-        said = f"{caller.f_code.co_name}, line {caller.f_lineno}: a child process ended with {how}, not {expect}; its last lines on stderr:\n    {last or '(none)'}"
+        out, err = ((x if isinstance(x, str) else (x or b'').decode(errors="replace")).strip() for x in (out, err))
+        # (its own last words, and the start of faulthandler's)
+        words, fatal, stack = err.partition("Fatal Python error")
+        last = "\n    ".join(words.strip().splitlines()[-8:])[-1500:] + ("\n    " + "\n    ".join((fatal + stack).splitlines()[:12])[:1500] if fatal else "")
+        said = f"{caller.f_code.co_name}, line {caller.f_lineno}: a child process " + (f"was still running after {timeout} s" if late else
+                                                                                       f"ended with {how}, not {expect}") + f"; its last lines on stderr:\n    {last or '(none)'}"
         check(False, said)
         print("FAIL:", said, flush=True)
+        if late:
+            print(f"All that the child had said:\n{out[-60000:]}\nand on stderr:\n{err[-60000:]}", flush=True)
     return child
 
 
 def test_run_child():
-    """run_child itself: children that print their result and then abort, crash in an exit handler, or exit with code 3 are failures,
+    """run_child itself: children that print their result and then abort, crash in an exit handler, exit with code 3 or never end are failures,
     one that exits with the code its test expects is none."""
     import contextlib
     import io
     result = "import atexit, ctypes, os, sys\ntry:\n    import resource\n    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\nexcept ImportError:\n    pass\n" \
              "print('{}', flush=True)\nprint('last words', file=sys.stderr, flush=True)\n"
     cases = {"aborts": (result + "os.abort()", 0, True), "exits with code 3": (result + "sys.exit(3)", 0, True),
-             "exits with code 3, as expected": (result + "sys.exit(3)", 3, False), "ends well": (result, 0, False)}
+             "exits with code 3, as expected": (result + "sys.exit(3)", 3, False), "ends well": (result, 0, False),
+             "never ends": (result + "import time\ndef stands_still():\n    time.sleep(600)\nstands_still()", 0, True)}
     if sys.platform != "win32":      # (there ctypes turns the access violation into an exception)
         cases["crashes in an exit handler"] = (result + "atexit.register(ctypes.string_at, 0)", 0, True)
     for name, (code, expect, wrong) in cases.items():
         before, said = len(_failures), io.StringIO()
         with contextlib.redirect_stdout(said):
-            child = run_child([sys.executable, "-c", code], expect=expect, capture_output=True, text=True, timeout=120)
+            child = run_child([sys.executable, "-c", code], expect=expect, capture_output=True, text=True, timeout=10 if name == "never ends" else 120)
         found = _failures[before:]
         del _failures[before:]
         check(child.stdout.strip() == "{}" and len(found) == wrong and all("last words" in f for f in found) and ("FAIL:" in said.getvalue()) == wrong,
               f"run_child, a child that prints its result and {name}: {child.returncode}, {child.stdout!r}, failures {found}")
+        if name == "never ends":
+            check("still running after 10 s" in found[0] and (sys.platform == "win32" or "in stands_still" in said.getvalue()),
+                  f"run_child, a child that never ends: its last words and its stack: {said.getvalue()}")
 
 
 def first_tag(path, tag):
@@ -3841,7 +3873,7 @@ assert cu.cuDevicePrimaryCtxGetState(0, ctypes.byref(ctypes.c_uint()), ctypes.by
 print(f"{'right' if (b.cpu().numpy() == x).all() else 'WRONG'}, {torch.cuda.current_device()}, {active.value}, {b.device.index}")
 """
         env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_')}
-        child = subprocess.run([sys.executable, '-c', alone, tmp], env=env, capture_output=True, text=True, timeout=300)
+        child = run_child([sys.executable, '-c', alone, tmp], expect=None, env=env, capture_output=True, text=True, timeout=300)
         check(child.stdout.split() == ['right,', '0,', '0,', '1'], f"a read and a write of tensors on cuda:1 in a program that has not used cuda:0: the values, PyTorch's current "
               f"device, whether GPU 0 has a context, the tensor's device: {child.stdout.strip() or child.stderr[-600:]} (want right, 0, 0, 1)")
     for value in (None, '1', '0'):
@@ -3940,7 +3972,7 @@ os._exit(0)
         return
     env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
     for lib in libs:
-        p = subprocess.run([sys.executable, '-c', code, tmp, lib], env=env, capture_output=True, text=True, timeout=300)
+        p = run_child([sys.executable, '-c', code, tmp, lib], expect=None, env=env, capture_output=True, text=True, timeout=300)
         try:
             got = json.loads(p.stdout.splitlines()[-1])
         except (IndexError, ValueError):
@@ -4322,7 +4354,7 @@ os._exit(0)
     env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
     for first in ('reversed', 'big-endian') + (('torch', 'expandable segments') if have_torch else ()):
         env.update({'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True'} if first == 'expandable segments' else {})
-        p = subprocess.run([sys.executable, '-c', code, tmp, '1' if have_torch else '0', first], env=env, capture_output=True, text=True, timeout=300)
+        p = run_child([sys.executable, '-c', code, tmp, '1' if have_torch else '0', first], expect=None, env=env, capture_output=True, text=True, timeout=300)
         try:
             got = json.loads(p.stdout.splitlines()[-1])
         except (IndexError, ValueError):

@@ -2753,8 +2753,9 @@ def refuses(n):
     raise OutOfMemory('the allocator failed')
 
 
-def one_step(f, k):
-    # (f() with Ctrl+C before instruction k of the wrapper's own functions: where it came, or None where f() ran to its end)
+def one_step(f, k, passed=None):
+    # (f() with Ctrl+C before instruction k of the wrapper's own functions: where it came, or None where f() ran to its end. passed: gets
+    # each instruction before it: its place, which is its function and its offset there, and its line)
     left, came = k, None
 
     def step(frame, event, arg):
@@ -2767,6 +2768,8 @@ def one_step(f, k):
                 came = frame.f_code.co_name, frame.f_lineno
                 raise KeyboardInterrupt('step')
             left -= 1
+            if passed is not None:
+                passed.append(((frame.f_code.co_name, frame.f_code.co_firstlineno, frame.f_lasti), frame.f_lineno))
         return step
     sys.settrace(step)
     try:
@@ -2788,6 +2791,26 @@ def at_each_step(f):
             wrong.append(came or ('at its end', 0))
         if came is None:
             return k, wrong
+
+
+def some_steps(f, kind, seen, g, most):
+    # (as many instructions of f() as keep each place of the code, where trying all takes minutes, as most are the same ones in another
+    # pass of a loop or in another call of the same kind: the first, the second and the last time that f() comes to a place, for each place
+    # that no f() of this kind came to as often before (seen: how often, by kind and place), and up to most of the others, which g draws.
+    # With each the function and line where Ctrl+C must then come. How many instructions f() has in all, too)
+    passed, at = [], {}
+    if one_step(f, -1, passed) is not None:
+        raise AssertionError('stopped before its end')
+    for k, (place, _) in enumerate(passed):
+        at.setdefault(place, []).append(k)
+    steps = set()
+    for place, ks in at.items():
+        if len(ks) > seen.get((kind, place), 0):
+            seen[kind, place] = len(ks)
+            steps.update((*ks[:2], ks[-1]))
+    others = [k for k in range(len(passed)) if k not in steps]
+    steps.update(g.sample(others, min(most, len(others))))
+    return len(passed), [(k, (passed[k][0][0], passed[k][1])) for k in sorted(steps)] + [(len(passed), None)]
 
 
 sys.modules['cupy'], kept, made_on, made_with = cupy, [], [], []
@@ -3095,8 +3118,10 @@ cube, copies = np.arange(4 * 6 * 8, dtype='u2').reshape(4, 6, 8), np.zeros((4, 6
 views = [cube[:, ::-1], cube[::-1, ::-1, ::-1], cube.transpose(2, 0, 1), cube[1:3, ::2, ::-3], cube[2, ::-1], cube.T[::-1]]
 # (current, the memory's, the memory's device. A thread without a context gets the primary one of its device by the questions before, as ever)
 places = [(now, of, 0) for now in (1, OWN, OTHER) for of in (1, OWN)] + [(1, 2, 1), (OWN, 2, 1), (1, OWN + 1, 1), (0, 2, 1), (0, OWN, 0)]
+# (Ctrl+C at a part of the steps, see some_steps. GPU_IDLE_SEED: another draw; GPU_IDLE_STEPS: another number a write, all from 5000 on)
+draw, drawn = int(os.environ.get('GPU_IDLE_SEED') or random.randrange(10 ** 6)), int(os.environ.get('GPU_IDLE_STEPS') or 60)
 for name, make in (('CuPy', Data), ('PyTorch', TensorData)):
-    wrong, steps = [], 0
+    wrong, steps, of_all, seen, draws = [], 0, 0, {}, random.Random(draw)
     for alone in (False, True) if name == 'PyTorch' else (False,):
         # (alone: PyTorch without CuPy, whose streams then wait)
         if alone:
@@ -3289,12 +3314,20 @@ for name, make in (('CuPy', Data), ('PyTorch', TensorData)):
                             wrong.append((now, of, stream, 'captured in', only[0], str(e)[:200], did[:]))
                     is_as_before('captured in another context')
                 world.capturing, only[0] = None, None
-                k = 0
-                while k is not None and stream not in (0, 2, 79):
-                    wr._gpu_primary.clear()
-                    came = one_step(lambda: write(views[1], stream), k)
-                    is_as_before(came)
-                    k, steps = k + 1 if came else None, steps + 1
+                if stream not in (0, 2, 79):
+                    def anew():
+                        # (each run from the same state)
+                        wr._gpu_primary.clear()
+                        wr._lend_inside.discard(threading.get_ident())
+                        write(views[1], stream)
+                    in_all, tried = some_steps(anew, (crossed, alone), seen, draws, drawn)
+                    is_as_before('all of its steps')
+                    for k, expected in tried:
+                        came = one_step(anew, k)
+                        if came != expected:
+                            wrong.append((now, of, stream, alone, 'step', k, came, 'not', expected))
+                        is_as_before(came)
+                    steps, of_all = steps + len(tried) - 1, of_all + in_all
             # (a number that is no handle, which crashed where a library was asked about it: refused with the same words on each way, before
             # anything is copied, waited for or queued)
             for way in (lambda: write(whole[0], -5), lambda: write(views[0], -5), lambda: wr._read_gpu([('x.tif', None, make(cube, device))], 'C', 1, -5)):
@@ -3336,7 +3369,9 @@ for name, make in (('CuPy', Data), ('PyTorch', TensorData)):
             current.whole = True
             back()
         sys.modules['cupy'] = cupy
-    check(not wrong and steps > 1000, f"11 {name}, writes of data that must be copied, in the GPU's own or the program's CUDA context, and Ctrl+C at {steps} steps: "
+    came_to = len({place for _, place in seen})
+    check(not wrong and came_to >= 1500, f"11 {name}, writes of data that must be copied, in the GPU's own or the program's CUDA context, and Ctrl+C at {came_to} places, "
+          f"at {steps} of {of_all} steps (GPU_IDLE_SEED={draw}): "
           f"{'right' if not wrong else f'WRONG in {len(wrong)}: {wrong[:3]}'}")
 wr.pybind11_write_tiff_gpu, wr.write_tiff, runtime.streamIsCapturing = library_write, host_write, runtime_asks
 torch.cuda.current_stream, torch.cuda.is_current_stream_capturing = torch_asks
