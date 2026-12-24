@@ -356,7 +356,12 @@ class BatchedFile final : public RawFile {
 public:
     // compressed: the data comes from compressing, so on NFS its sending is
     // started early (see open).
-    BatchedFile(bool stable, bool compressed) : stable_(stable), compressed_(compressed) {}
+    // [stable, stable + stableBytes): the caller's array, which outlives the write (NULL: none). Only what lies in it waits
+    // in the queue by its address: libtiff frees its own buffers once they are written, so that a slice's strip offsets
+    // and byte counts of 64 KB or more (16,384 strips, or 8,192 with 8-byte offsets), queued so in an uncompressed "wc" or
+    // "a" write, went to the file as whatever was in that memory by then.
+    BatchedFile(const uint8_t* stable, uint64_t stableBytes, bool compressed)
+        : stable_((uintptr_t)stable), stableEnd_((uintptr_t)stable + (uintptr_t)(stable ? stableBytes : 0)), compressed_(compressed) {}
     ~BatchedFile(){ if(fd_ >= 0) ::close(fd_); }
     bool open(const char* fileName, bool append){
         // (close-on-exec: a program another thread starts while the file is written does not inherit it)
@@ -419,7 +424,7 @@ public:
         if(!n) return size;
         // Past the end, after a gap that libtiff fills in later.
         if(pos_ > end_) appendSmall(NULL, pos_ - end_);
-        if(n >= kLarge && stable_){
+        if(n >= kLarge && (uintptr_t)src >= stable_ && (uintptr_t)src < stableEnd_){
             segs_.push_back(Seg{end_, n, src, 0});
             end_ += n;
             queued_ += n;
@@ -589,7 +594,8 @@ private:
         16;
 #endif
     int fd_ = -1;
-    bool stable_, compressed_, failed_ = false;
+    uintptr_t stable_, stableEnd_;
+    bool compressed_, failed_ = false;
     uint64_t pos_ = 0, base_ = 0, end_ = 0, queued_ = 0;   // file [base_, end_) is queued
     uint64_t writebackStep_ = 0, writebackFrom_ = 0;   // sending was started for the file before writebackFrom_
     dev_t dev_ = 0;
@@ -899,7 +905,7 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
 #ifndef _WIN32
     // Uncompressed row-major strips come straight from the caller's array,
     // which outlives the write, so they can wait in the queue.
-    BatchedFile io(j.direct(), j.compression != COMPRESSION_NONE);
+    BatchedFile io(j.direct() ? j.data : NULL, j.nSlices*j.sliceBytes(), j.compression != COMPRESSION_NONE);
     const bool opened = io.open(fileName, append);
     const bool adds = append && (!opened || io.size() > 0);
 #else
@@ -1264,6 +1270,18 @@ uint8_t makeJob(WriteJob& j, uint64_t x, uint64_t y, uint64_t z, const void* dat
     if(!x || !y || z <= startSlice){
         printf("Error: there is nothing to write (%llu x %llu pixels, %llu slices)\n", (unsigned long long)x,
                (unsigned long long)y, (unsigned long long)(z > startSlice ? z - startSlice : 0));
+        return 1;
+    }
+    // TIFF holds these numbers in 32 bits, and larger ones were cut to them without a word: a file that read back wrong,
+    // or a crash. More rows per strip than that are the whole image in one.
+    if(x > UINT32_MAX || y > UINT32_MAX){
+        printf("Error: %llu x %llu pixels: a TIFF image is at most 4294967295 pixels wide and high\n", (unsigned long long)x, (unsigned long long)y);
+        return 1;
+    }
+    if(stripSize > UINT32_MAX) stripSize = y;
+    // (a tile is made whole in memory: one of this size takes 256 TB)
+    if(tileSize > ((uint64_t)1 << 24)){
+        printf("Error: tile size %llu is too large (at most 16777216)\n", (unsigned long long)tileSize);
         return 1;
     }
     // The compression, by name in any case: "lzw", "zstd", or "none" ("" too).

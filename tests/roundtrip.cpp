@@ -2202,6 +2202,69 @@ int main(int argc, char** argv){
         std::remove(f.c_str());
     }
 
+    // ---- Slices of so many strips that their offsets and byte counts take 64 KB or more, uncompressed: they are written
+    // from libtiff's own memory, which is freed at once, and waited in the writer's queue by its address, so that a "wc"
+    // or "a" write reported success and its file could not be read
+    {
+        const uint64_t sx = 16, sy = 40000, sz = 3;
+        std::vector<uint8_t> src(sx*sy*(sz + 1));
+        for(uint64_t i = 0; i < src.size(); i++) src[i] = (uint8_t)((i*2654435761u) >> 11);
+        const std::string f = dir + "/many-strips.tif";
+        for(const char* mode : {"w", "wc", "a"})
+            for(int classic : {0, 1}){
+                if(classic && std::strcmp(mode, "a")) continue;
+                total++;
+                step("many-strips", mode, "write and read");
+                // ("a": three slices added to one, of a BigTIFF or of a classic TIFF)
+                const bool add = !std::strcmp(mode, "a");
+                bool ok = !add || (classic ? writePlainTiff(f, src.data(), sx, sy, 1, 1, 8)
+                                           : !writeTiffParallelWrapper(sx, sy, 1, f.c_str(), src.data(), 8, 0, 0, "wc", false, "lzw", 1, 0, 1));
+                ok = ok && !writeTiffParallelWrapper(sx, sy, sz, f.c_str(), src.data() + (add ? sx*sy : 0), 8, 0, 1, mode, false, "none", 1, 0, 1);
+                void* back = ok ? readTiffParallelWrapperNoXYFlip(f.c_str(), {}) : nullptr;
+                TiffInfo info;
+                ok = back && !getTiffInfo(f.c_str(), info) && info.z == sz + add && std::memcmp(back, src.data(), sx*sy*(sz + add)) == 0;
+                free(back);
+                std::remove(f.c_str());
+                if(ok) std::printf("PASS  many-strips      mode %s%s\n", mode, classic ? ", to a classic file" : "");
+                else { std::printf("FAIL  many-strips      mode %s%s\n", mode, classic ? ", to a classic file" : ""); failures++; }
+            }
+    }
+
+    // ---- Numbers past the 32 bits TIFF has for them: rows per strip are the whole image, and images and tiles of such
+    // sizes are refused before a file is made (they were cut to 32 bits: files that read back wrong, and a crash)
+    {
+        const std::string f = dir + "/past-32-bits.tif";
+        const uint64_t two32 = (uint64_t)1 << 32;
+        std::vector<uint16_t> src(30*40*2);
+        for(uint64_t i = 0; i < src.size(); i++) src[i] = (uint16_t)(i*31 + 7);
+        for(const char* mode : {"w", "wc"})
+            for(uint64_t rows : {two32 - 1, two32, two32 + 5, ~(uint64_t)0}){
+                total++;
+                step("rows-per-strip", mode, "past 32 bits");
+                const uint8_t r = writeTiffParallelWrapper(30, 40, 2, f.c_str(), src.data(), 16, 0, rows, mode, false, "lzw", 1, 0, 1);
+                void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+                if(back && std::memcmp(back, src.data(), src.size()*2) == 0) std::printf("PASS  rows-per-strip   %llu, mode %s\n", (unsigned long long)rows, mode);
+                else { std::printf("FAIL  rows-per-strip   %llu, mode %s (returned %d)\n", (unsigned long long)rows, mode, (int)r); failures++; }
+                free(back);
+                std::remove(f.c_str());
+            }
+        // (refused from the numbers alone: the data are never read)
+        const struct { const char* name; uint64_t x, y, tile; } sizes[] = {
+            {"tile of 2^32", 30, 40, two32}, {"tile of 2^32 + 16", 30, 40, two32 + 16}, {"tile of 2^60", 30, 40, (uint64_t)1 << 60},
+            {"width of 2^32", two32, 1, 0}, {"height of 2^32 + 1", 1, two32 + 1, 0},
+        };
+        for(const auto& c : sizes){
+            total++;
+            step("past-32-bits", c.name, "refused");
+            const uint8_t r = writeTiffParallelWrapper(c.x, c.y, 1, f.c_str(), src.data(), 16, 0, 0, "w", false, "none", 1, c.tile, 1);
+            FILE* there = std::fopen(f.c_str(), "rb");
+            if(there) std::fclose(there);
+            if(r && !there) std::printf("PASS  past-32-bits     %s refused\n", c.name);
+            else { std::printf("FAIL  past-32-bits     %s (returned %d)\n", c.name, (int)r); failures++; }
+            std::remove(f.c_str());
+        }
+    }
+
     // ---- Directories unlike the first. The readers plan a read from the first
     // directory, and a directory laid out otherwise read wrong data with no
     // error (more rows per strip in the first, planar after chunky) or failed
