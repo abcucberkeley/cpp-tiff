@@ -77,6 +77,9 @@
 #include "helperfunctions.h"
 #include "tiffio.h"
 typedef unsigned long long Ptr;
+// The entries of ctest that the groups of checks are spread over, gpuparts_0 and on, each some minutes long, to run beside each other. A group says which it is in (mine);
+// one that does not runs in every one. CMakeLists.txt says how many there are, and any other number than this fails
+enum Entry { Part0, Part1, Part2, Part3, Part4, entries };
 static int total_ = 0, failures = 0;
 static void check(const bool ok, const std::string &what){
     total_++;
@@ -106,6 +109,10 @@ int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     hooks("");
     const bool fine = argc > 2 && !std::strcmp(argv[2], "fine"), keep0 = argc > 2 && !std::strcmp(argv[2], "keep0");
+    // (gpuPartsTest <folder> part <k> <of how many>: the groups of one entry. Without: all)
+    const int part = argc > 3 && !std::strcmp(argv[2], "part") ? std::atoi(argv[3]) : -1;
+    if(argc > 2 && !std::strcmp(argv[2], "part") && (argc < 5 || std::atoi(argv[4]) != entries || part < 0 || part >= entries)){ std::printf("FAIL there are %d parts of this test\n", (int)entries); return 1; }
+    const auto mine = [&](const Entry k){ return part < 0 || part == k; };
     // (a read that goes on without end fails the test: 10 minutes for each check, set anew by the one before)
     std::signal(SIGALRM, endless);
     alarm(600);
@@ -387,7 +394,7 @@ int main(int argc, char** argv){
     }
     // (a file whose first strips take little of the pinned buffer and whose later ones as much as they decode to: the parts, two at a time in what
     // is free, have different sizes, the first of each slot not the biggest of any buffer)
-    for(const char* codec : {"zstd", "lzw"}){
+    if(mine(Part4)) for(const char* codec : {"zstd", "lzw"}){
         const uint64_t z = 256;
         std::vector<uint16_t> v(x*y*z);
         uint32_t noise = 1;
@@ -431,7 +438,7 @@ int main(int argc, char** argv){
     // (every buffer refused from the n-th request on, in MATLAB's layout: a stack in parts of 16 MiB, then an image that is one strip of 32 MiB, which no
     // buffer made for those holds and which cannot be cut. Where the stack's first parts had their buffers, they come from the GPU, and that strip from
     // pinned memory)
-    for(const bool z : {true, false}){
+    if(mine(Part2)) for(const bool z : {true, false}){
         const uint32_t high = 32;
         const Rows small = rowFile("gpupartsone", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 40, 64), tall = rowFile("gpupartsone2", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, high, (uint32_t)y*high, 0, high);
         const size_t bytes = (small.v.size() + tall.v.size())*2;
@@ -477,7 +484,7 @@ int main(int argc, char** argv){
         unlink(small.path.c_str());
         unlink(tall.path.c_str());
     }
-    {
+    if(mine(Part4)){
         const Rows zstd = rowFile("gpupartsz", COMPRESSION_ZSTD, 160, 64), lzw = rowFile("gpupartsl", COMPRESSION_LZW, 200, 128), little = rowFile("gpupartss", COMPRESSION_LZW, 96, 16), many = rowFile("gpupartsm", COMPRESSION_ZSTD, 96, 16);
         Ptr out = 0, block = 0;
         output(out, 400*MiB);
@@ -661,7 +668,7 @@ int main(int argc, char** argv){
         release(out);
     }
     early += freedInUse();
-    {
+    if(mine(Part1)){
         for(const char* folder : {"/one", "/two"}) mkdir((dir + folder).c_str(), 0700);
         // (one name for two files that differ in codec, values and slices)
         const Rows crops = rowFile("one/same", COMPRESSION_ZSTD, 9, 64), same = rowFile("two/same", COMPRESSION_LZW, 4, 128), cut = rowFile("one/cut", COMPRESSION_ZSTD, 6, 64);
@@ -716,7 +723,7 @@ int main(int argc, char** argv){
         release(out);
     }
     early += freedInUse();
-    {
+    if(mine(Part1)){
         // (16 MiB a strip, a few of them stored. A context that nvCOMP has not started in for each read, of which no more is told than another's failed
         // start leaves behind)
         const Rows wide = rowFile("gpupartswide", COMPRESSION_ZSTD, 128, 16*512, 0, 16);
@@ -744,7 +751,7 @@ int main(int argc, char** argv){
         shown("P12 zstd strips of 16 MiB, nvCOMP found not to start as the first part is sent, parts with so much free", seen, gpu > 0);
         unlink(wide.path.c_str());
     }
-    {
+    if(mine(Part1)){
         struct Near { const char* what; int codec; uint32_t rows; uint64_t from, to, step; };
         for(const Near &q : {Near{"LZW, 256 MiB", COMPRESSION_LZW, 64, 200, 800, 12}, Near{"zstd, 256 MiB in strips of 32 KiB", COMPRESSION_ZSTD, 16, 400, 2000, 32}}){
             const Rows f = rowFile("gpupartsnear", q.codec, 256, q.rows);
@@ -775,7 +782,7 @@ int main(int argc, char** argv){
     // (P11: in brackets the same read with CPPTIFF_GPU_STRICT=1, which goes as planned, or one part at a time where a buffer is refused: where it goes
     // as planned the read must do just as it does, and keep as much. Parts are cut by a twentieth and by whole strips, so that one may be over where
     // the free memory is just enough for fewer; two go at a time there all the same)
-    {
+    if(mine(Part2)){
         const Rows z32 = rowFile("gpuparts32", COMPRESSION_ZSTD, 32, 64), z64 = rowFile("gpuparts64", COMPRESSION_ZSTD, 64, 128), z160 = rowFile("gpuparts160", COMPRESSION_ZSTD, 160, 64), l64 = rowFile("gpupartsl64", COMPRESSION_LZW, 64, 64), l200 = rowFile("gpupartsl200", COMPRESSION_LZW, 200, 64),
                    big = rowFile("gpupartsbig", COMPRESSION_LZW, 144, 72*512, 0, 72);
         Ptr out = 0;
@@ -857,7 +864,7 @@ int main(int argc, char** argv){
         for(const Rows* f : {&z32, &z64, &z160, &l64, &l200, &big}) unlink(f->path.c_str());
     }
     // (P14: the file of P7. P15 and P16: slices of 1 MiB in strips of 128 KiB)
-    for(const char* codec : {"zstd", "lzw"}){
+    if(mine(Part3)) for(const char* codec : {"zstd", "lzw"}){
         const uint64_t z = 256;
         Rows f{dir + "/gpupartsuneven.tif", std::vector<uint16_t>(x*y*z), 0};
         uint32_t noise = 1;
@@ -896,7 +903,7 @@ int main(int argc, char** argv){
         release(out);
         unlink(f.path.c_str());
     }
-    for(const bool z : {false, true}){
+    if(mine(Part3)) for(const bool z : {false, true}){
         const Rows f = rowFile("gpupartsgrows", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 60, 128), eight = rowFile("gpupartseight", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 8, 128);
         const std::string name = z ? "zstd" : "LZW";
         Ptr out = 0;
@@ -946,7 +953,7 @@ int main(int argc, char** argv){
     }
     // (LZW in strips of 256 KiB, too few for halves, see mayHalve in gpureadtiff.cpp; and of 128 KiB, in two halves with room, whose later reads go in three parts
     // or more, as the free memory cuts them)
-    for(const int kind : {0, 1, 2}){
+    if(mine(Part3)) for(const int kind : {0, 1, 2}){
         const bool z = kind == 1, halves = kind == 2;
         const int codec = z ? COMPRESSION_ZSTD : COMPRESSION_LZW;
         const std::string name = z ? "zstd" : halves ? "LZW in halves" : "LZW";
@@ -1059,7 +1066,7 @@ int main(int argc, char** argv){
         unlink(f.path.c_str());
         unlink(big.path.c_str());
     }
-    {
+    if(mine(Part4)){
         const Rows small = rowFile("gpupartssmall", COMPRESSION_LZW, 64, 64), f = rowFile("gpupartsheld", COMPRESSION_LZW, 128, 64), flat = rowFile("gpupartsflat", COMPRESSION_LZW, 160, 64, 0, 1, true);
         Ptr out = 0, block = 0;
         output(out, 160*MiB);
@@ -1178,7 +1185,12 @@ int main(int argc, char** argv){
             unlink(zstd.path.c_str());
         }
         release(out);
+        for(const Rows* r : {&small, &f, &flat}) unlink(r->path.c_str());
+    }
+    if(mine(Part0)){
         // (P30)
+        Ptr out = 0;
+        std::string seen;
         struct Halves { const char* name; int codec; uint64_t z; uint32_t rows; bool halved; };
         using namespace ctcuda;
         const auto least = [&](const int kind){ return halfLeast[kind]*2/MiB; };
@@ -1225,7 +1237,12 @@ int main(int argc, char** argv){
             release(out);
             unlink(many.path.c_str());
         }
+    }
+    if(mine(Part4)){
         // (P34. An eighth of the free memory cuts the first read; the buffers it makes, a quarter bigger, do not hold 256 MiB below 1,638 MiB free)
+        const Rows small = rowFile("gpupartssmall", COMPRESSION_LZW, 64, 64);
+        Ptr out = 0;
+        std::string seen;
         setenv("CPPTIFF_GPU_TEST_FAIL", "halfcpus:5", 1);
         struct Cut { const char* name; int codec; uint64_t z; int threads; bool flat; };
         for(const Cut &q : {Cut{"deflate, 256 MiB, 1 thread", COMPRESSION_ADOBE_DEFLATE, 256, 1, false}, Cut{"LZW, 256 MiB, 1 thread", COMPRESSION_LZW, 256, 1, false}, Cut{"LZW of 1/20, 256 MiB, 1 thread", COMPRESSION_LZW, 256, 1, true},
@@ -1308,10 +1325,12 @@ int main(int argc, char** argv){
             unlink(many.path.c_str());
         }
         hooks("");
-        for(const Rows* r : {&small, &f, &flat}) unlink(r->path.c_str());
+        unlink(small.path.c_str());
     }
+    // (also in the groups after the last that asked, whichever this entry has)
+    early += freedInUse();
     check(!early, "P8 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");
-    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
+    if(mine(Part4)) check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

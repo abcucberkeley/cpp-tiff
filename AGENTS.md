@@ -173,7 +173,7 @@ ones on Linux with the Parallel Computing Toolbox), linked to `install` by RPATH
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 13 to 22 min on 8 cores, more on CI's Linux (skipped GPU tests show "Passed")
+ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 22 (skipped GPU tests show "Passed")
 PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
@@ -202,7 +202,7 @@ ones again with `CPPTIFF_GPU_LEND=1`.
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `PYTHONPATH=python python python/tests/gpu_idle.py real torch` (and `real cupy`) |

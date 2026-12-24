@@ -35,7 +35,7 @@
 //      big for that, though a smaller one of the same call could keep its own
 //   R25 (with keep) a read that makes only pinned buffers anew asks the driver for no free memory, as one that makes none: right, with no GPU
 //      buffer made or refused, also where other code took the GPU's memory since. One that needs a GPU buffer asks before it makes it
-//   R26 a read or a write that finds no room for a buffer on a GPU that has stopped: the error after one time limit, its slot set aside, and no free or
+//   R26 (gpuShortTest <folder> clock) a read or a write that finds no room for a buffer on a GPU that has stopped: the error after one time limit, its slot set aside, and no free or
 //      load of a module made behind the looks at the kernels' memory that it queued, also where it had nothing to free, so that no later call or
 //      gpuReleaseTiffBuffers waits for them either. The next call is right once the GPU goes on. No limit runs while the caller's work before the call does,
 //      and a call that fails with nothing to free and nothing queued does not wait for that work
@@ -302,6 +302,192 @@ int main(int argc, char** argv){
         for(const Strips* q : {&f, &g, &h}) unlink(q->path.c_str());
         for(const Strips* q : files) unlink(q->path.c_str());
         check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
+        std::printf("%d of %d GPU shortage checks passed\n", total_ - failures, total_);
+        return failures ? 1 : 0;
+    }
+    if(part == "clock"){
+        // (R26: the GPU stopped before the call. devalloc refuses one buffer of each reservation, the ones before it made: those are what the call then
+        // frees. The second read finds too little by itself. A write that the GPU does not compress fails for that where the GPU goes on, too)
+        const auto waits = (long(*)())fn("fake_waits");
+        const Strips f = stripFile("gpushortstop", COMPRESSION_LZW, {4, 4, 4, 4}, true), g = stripFile("gpushortstopnone", COMPRESSION_NONE, std::vector<int>(12, 1), true);
+        Ptr out = 0;
+        output(out, 32*MiB);
+        // (thrown away: a process's first read starts nvCOMP)
+        readStrips({&g}, out, nullptr);
+        const std::string w = dir + "/gpushortstopw.tif";
+        auto write = [&](const char* codec, void* stream){
+            e.clear();
+            return gpuWriteTiff(w.c_str(), (void*)(uintptr_t)out, 1024, 512, 16, 16, 1, 1, codec, "w", true, 0, stream, 2, e) == 0;
+        };
+        struct Case { const char* what; const char* hook; const char* codec; const Strips* file; uint64_t mb; const char* most; };
+        for(const Case &c : {Case{"a read", "devalloc:2", nullptr, &f, 1024, nullptr}, Case{"a read with 6 MiB free", "", nullptr, &g, 6, "2"},
+                             Case{"a write", "devalloc:3", "none", nullptr, 1024, nullptr}, Case{"an LZW write", "devalloc:3", "lzw", nullptr, 1024, nullptr},
+                             Case{"a zstd write", "devalloc:2", "zstd", nullptr, 1024, nullptr}}){
+            bool done[2] = {false, false}, next = false;
+            double took[2] = {0, 0};
+            long waited[2] = {0, 0};
+            int aside[2] = {0, 0};
+            std::string text;
+            alarm(120);
+            for(const int stops : {0, 1}){
+                setFree(ease);
+                gpuReleaseTiffBuffers();
+                setFree(c.mb*MiB);
+                who(c.hook);
+                if(c.most) setenv("CPPTIFF_GPU_PART_MAX_MB", c.most, 1);
+                waits();
+                if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
+                const auto t0 = std::chrono::steady_clock::now();
+                done[stops] = c.codec ? write(c.codec, nullptr) : readStrips({c.file}, out, nullptr);
+                took[stops] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                text = e;
+                waited[stops] = waits();
+                aside[stops] = gpuTiffSetAsideOn(0);
+                hang(0);
+                unsetenv("CPPTIFF_GPU_TIMEOUT");
+                unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+                who("");
+            }
+            setFree(ease);
+            next = c.codec ? write(c.codec, nullptr) : readStrips({c.file}, out, nullptr);
+            const std::string after = e;
+            const bool timedOut = text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos;
+            char line[160];
+            std::snprintf(line, sizeof line, "%s after %.1f s where it goes on, %s after %.1f s where not", done[0] ? "right" : "an error", took[0], done[1] ? "NO ERROR" : "an error", took[1]);
+            const bool fails = c.codec && c.codec[0] != 'z';
+            check(done[0] != fails && !done[1] && timedOut && took[1] < took[0] + 1.9 && !waited[0] && !waited[1] && !aside[0] && aside[1] == 1 && next,
+                  std::string("R26 ") + c.what + " short of a buffer on a GPU that has stopped, a time limit of 1 s: " + line + ", " + std::to_string(waited[1]) + " frees behind it, set aside " +
+                  std::to_string(aside[1]) + (timedOut || done[1] ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)) + (next ? ", the next call right" : ", the next call: " + after.substr(0, 200)));
+        }
+        // (the caller's work before the call goes on for 2 s, the limit is 1)
+        for(const bool writes : {false, true}){
+            setFree(ease);
+            gpuReleaseTiffBuffers();
+            setFree(1024*MiB);
+            who("devalloc:2");
+            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
+            waits();
+            only(callers);
+            hang(1);
+            std::vector<GpuTiffRead> reads{GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}};
+            if(wipe(out, 1, 16, callers)) e = "no work queued";
+            std::atomic<bool> gone{false};
+            std::thread t([&]{ std::this_thread::sleep_for(std::chrono::seconds(2)); gone = true; hang(0); });
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = writes ? write("zstd", callers) : askedRead(reads, false, callers, 2, e) == 0;
+            const bool waited = gone;
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            t.join();
+            only(nullptr);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            who("");
+            check(ok && waited && !waits(), std::string("R26 ") + (writes ? "a write" : "a read") + " behind 2 s of its caller's work, a time limit of 1 s: " + (ok ? "right" : e.substr(0, 200)) + ", " + std::to_string(took).substr(0, 3) + " s");
+        }
+        // (nothing free, so that not even the first buffer is made, and the slots without any: nothing to free. The look is all there is, and the call after
+        // this one, of the other kind, is not to wait for it, nor gpuReleaseTiffBuffers, which would free pinned memory)
+        const auto since = [](const std::chrono::steady_clock::time_point t){ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
+        for(const bool writes : {false, true}){
+            setFree(ease);
+            gpuReleaseTiffBuffers();
+            setFree(0);
+            const bool first = readStrips({&f}, out, nullptr);
+            const uint64_t kept = pinnedHeld();
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
+            hang(1);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool strict = writes ? write("none", nullptr) : readStrips({&f}, out, nullptr);
+            const double took = since(t0);
+            const std::string text = e;
+            const int aside = gpuTiffSetAsideOn(0);
+            const auto t1 = std::chrono::steady_clock::now();
+            const bool other = writes ? readStrips({&f}, out, nullptr) : write("none", nullptr);
+            const std::string after = e;
+            gpuReleaseTiffBuffers();
+            const double tookAfter = since(t1);
+            const long waited = waits();
+            hang(0);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            setenv("CPPTIFF_GPU_STRICT", "0", 1);
+            gpuReleaseTiffBuffers();
+            const uint64_t left = pinnedHeld();
+            setFree(ease);
+            const bool next = readStrips({&f}, out, nullptr);
+            check(first && kept > MiB && !strict && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && text.find("Not enough GPU memory") != std::string::npos && took > 0.9 && took < 1.9 && aside == 1 &&
+                  !other && after.find("still running the work of an earlier call") != std::string::npos && tookAfter < 0.5 && !waited && left < MiB && next,
+                  std::string("R26 a ") + (writes ? "write" : "strict read") + " with nothing to free on a GPU that has stopped, a time limit of 1 s: an error after " + std::to_string(took).substr(0, 3) + " s, set aside " + std::to_string(aside) +
+                  ", the next call and gpuReleaseTiffBuffers " + (other ? "WORKED" : "refused") + " after " + std::to_string(tookAfter).substr(0, 3) + " s, " + std::to_string(waited) + " waits behind it, pinned " + std::to_string(kept >> 20) + ", then " +
+                  std::to_string(left >> 20) + " MiB once it goes on" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
+        }
+        // (nor does such a call wait for the caller's work before it, which goes on without end here)
+        for(const bool writes : {false, true}){
+            setFree(ease);
+            gpuReleaseTiffBuffers();
+            setFree(0);
+            const bool first = readStrips({&f}, out, nullptr);
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
+            waits();
+            only(callers);
+            hang(1);
+            wipe(out, 1, 16, callers);
+            std::atomic<bool> back{false};
+            std::thread t([&]{ for(int i = 0; i < 200 && !back; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50)); hang(0); });
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool strict = writes ? write("none", callers) : !askedRead({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e);
+            const double took = since(t0);
+            const std::string text = e;
+            const int aside = gpuTiffSetAsideOn(0);
+            back = true;
+            t.join();
+            only(nullptr);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            setenv("CPPTIFF_GPU_STRICT", "0", 1);
+            setFree(ease);
+            const bool next = readStrips({&f}, out, nullptr);
+            check(first && !strict && text.find("Not enough GPU memory") != std::string::npos && text.find("its work may still") == std::string::npos && took < 0.9 && !aside && !waits() && next,
+                  std::string("R26 a ") + (writes ? "write" : "strict read") + " with nothing to free behind its caller's work, which never ends: " + (strict ? "NO ERROR" : "an error") + " after " + std::to_string(took).substr(0, 4) + " s, set aside " +
+                  std::to_string(aside) + (text.find("Not enough GPU memory") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)) + (next ? "" : ", the next read: " + e.substr(0, 200)));
+        }
+        // (nvCOMP's start with so little free that the library loads a module for it, right behind a look: a new context, its kernels loaded by a read before)
+        const auto reset = (void(*)())fn("fake_reset");
+        const auto modules = (long(*)())fn("fake_modules");
+        const Strips n = stripFile("gpushortstopz", COMPRESSION_ZSTD, {4, 4, 4, 4}, true);
+        long loaded[2] = {0, 0}, waited = 0;
+        bool done[2] = {false, false}, warm = true;
+        double took[2] = {0, 0};
+        std::string text;
+        for(const int stops : {0, 1}){
+            reset();
+            output(out, 32*MiB);
+            warm = readStrips({&f}, out, nullptr) && warm;
+            setFree(130*MiB);
+            who("shortread:0");
+            modules();
+            waits();
+            if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
+            const auto t0 = std::chrono::steady_clock::now();
+            done[stops] = readStrips({&n}, out, nullptr);
+            took[stops] = since(t0);
+            text = e;
+            loaded[stops] = modules();
+            waited += waits();
+            hang(0);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            who("");
+        }
+        setFree(ease);
+        const bool next = readStrips({&n}, out, nullptr);
+        check(warm && done[0] && loaded[0] == 1 && !done[1] && !loaded[1] && !waited && took[1] < took[0] + 1.9 && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && next,
+              "R26 nvCOMP's start on a GPU that has stopped, a time limit of 1 s: " + std::to_string(loaded[0]) + " module loaded where it goes on, " + std::to_string(loaded[1]) + " where not, " + (done[1] ? "NO ERROR" : "an error") + " after " +
+              std::to_string(took[1]).substr(0, 3) + " s" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
+        unlink(n.path.c_str());
+        release(out);
+        unlink(w.c_str());
+        unlink(f.path.c_str());
+        unlink(g.path.c_str());
+        const long early = freedInUse();
+        check(!early, "R14 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");
         std::printf("%d of %d GPU shortage checks passed\n", total_ - failures, total_);
         return failures ? 1 : 0;
     }
@@ -998,186 +1184,6 @@ int main(int argc, char** argv){
         release(out);
         unlink(a.path.c_str());
         unlink(b.path.c_str());
-    }
-    {
-        // (R26: the GPU stopped before the call. devalloc refuses one buffer of each reservation, the ones before it made: those are what the call then
-        // frees. The second read finds too little by itself. A write that the GPU does not compress fails for that where the GPU goes on, too)
-        const auto waits = (long(*)())fn("fake_waits");
-        const Strips f = stripFile("gpushortstop", COMPRESSION_LZW, {4, 4, 4, 4}, true), g = stripFile("gpushortstopnone", COMPRESSION_NONE, std::vector<int>(12, 1), true);
-        Ptr out = 0;
-        output(out, 32*MiB);
-        const std::string w = dir + "/gpushortstopw.tif";
-        auto write = [&](const char* codec, void* stream){
-            e.clear();
-            return gpuWriteTiff(w.c_str(), (void*)(uintptr_t)out, 1024, 512, 16, 16, 1, 1, codec, "w", true, 0, stream, 2, e) == 0;
-        };
-        struct Case { const char* what; const char* hook; const char* codec; const Strips* file; uint64_t mb; const char* most; };
-        for(const Case &c : {Case{"a read", "devalloc:2", nullptr, &f, 1024, nullptr}, Case{"a read with 6 MiB free", "", nullptr, &g, 6, "2"},
-                             Case{"a write", "devalloc:3", "none", nullptr, 1024, nullptr}, Case{"an LZW write", "devalloc:3", "lzw", nullptr, 1024, nullptr},
-                             Case{"a zstd write", "devalloc:2", "zstd", nullptr, 1024, nullptr}}){
-            bool done[2] = {false, false}, next = false;
-            double took[2] = {0, 0};
-            long waited[2] = {0, 0};
-            int aside[2] = {0, 0};
-            std::string text;
-            alarm(120);
-            for(const int stops : {0, 1}){
-                setFree(ease);
-                gpuReleaseTiffBuffers();
-                setFree(c.mb*MiB);
-                who(c.hook);
-                if(c.most) setenv("CPPTIFF_GPU_PART_MAX_MB", c.most, 1);
-                waits();
-                if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
-                const auto t0 = std::chrono::steady_clock::now();
-                done[stops] = c.codec ? write(c.codec, nullptr) : readStrips({c.file}, out, nullptr);
-                took[stops] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                text = e;
-                waited[stops] = waits();
-                aside[stops] = gpuTiffSetAsideOn(0);
-                hang(0);
-                unsetenv("CPPTIFF_GPU_TIMEOUT");
-                unsetenv("CPPTIFF_GPU_PART_MAX_MB");
-                who("");
-            }
-            setFree(ease);
-            next = c.codec ? write(c.codec, nullptr) : readStrips({c.file}, out, nullptr);
-            const std::string after = e;
-            const bool timedOut = text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos;
-            char line[160];
-            std::snprintf(line, sizeof line, "%s after %.1f s where it goes on, %s after %.1f s where not", done[0] ? "right" : "an error", took[0], done[1] ? "NO ERROR" : "an error", took[1]);
-            const bool fails = c.codec && c.codec[0] != 'z';
-            check(done[0] != fails && !done[1] && timedOut && took[1] < took[0] + 1.9 && !waited[0] && !waited[1] && !aside[0] && aside[1] == 1 && next,
-                  std::string("R26 ") + c.what + " short of a buffer on a GPU that has stopped, a time limit of 1 s: " + line + ", " + std::to_string(waited[1]) + " frees behind it, set aside " +
-                  std::to_string(aside[1]) + (timedOut || done[1] ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)) + (next ? ", the next call right" : ", the next call: " + after.substr(0, 200)));
-        }
-        // (the caller's work before the call goes on for 2 s, the limit is 1)
-        for(const bool writes : {false, true}){
-            setFree(ease);
-            gpuReleaseTiffBuffers();
-            setFree(1024*MiB);
-            who("devalloc:2");
-            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
-            waits();
-            only(callers);
-            hang(1);
-            std::vector<GpuTiffRead> reads{GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}};
-            if(wipe(out, 1, 16, callers)) e = "no work queued";
-            std::atomic<bool> gone{false};
-            std::thread t([&]{ std::this_thread::sleep_for(std::chrono::seconds(2)); gone = true; hang(0); });
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = writes ? write("zstd", callers) : askedRead(reads, false, callers, 2, e) == 0;
-            const bool waited = gone;
-            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            t.join();
-            only(nullptr);
-            unsetenv("CPPTIFF_GPU_TIMEOUT");
-            who("");
-            check(ok && waited && !waits(), std::string("R26 ") + (writes ? "a write" : "a read") + " behind 2 s of its caller's work, a time limit of 1 s: " + (ok ? "right" : e.substr(0, 200)) + ", " + std::to_string(took).substr(0, 3) + " s");
-        }
-        // (nothing free, so that not even the first buffer is made, and the slots without any: nothing to free. The look is all there is, and the call after
-        // this one, of the other kind, is not to wait for it, nor gpuReleaseTiffBuffers, which would free pinned memory)
-        const auto since = [](const std::chrono::steady_clock::time_point t){ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
-        for(const bool writes : {false, true}){
-            setFree(ease);
-            gpuReleaseTiffBuffers();
-            setFree(0);
-            const bool first = readStrips({&f}, out, nullptr);
-            const uint64_t kept = pinnedHeld();
-            setenv("CPPTIFF_GPU_STRICT", "1", 1);
-            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
-            hang(1);
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool strict = writes ? write("none", nullptr) : readStrips({&f}, out, nullptr);
-            const double took = since(t0);
-            const std::string text = e;
-            const int aside = gpuTiffSetAsideOn(0);
-            const auto t1 = std::chrono::steady_clock::now();
-            const bool other = writes ? readStrips({&f}, out, nullptr) : write("none", nullptr);
-            const std::string after = e;
-            gpuReleaseTiffBuffers();
-            const double tookAfter = since(t1);
-            const long waited = waits();
-            hang(0);
-            unsetenv("CPPTIFF_GPU_TIMEOUT");
-            setenv("CPPTIFF_GPU_STRICT", "0", 1);
-            gpuReleaseTiffBuffers();
-            const uint64_t left = pinnedHeld();
-            setFree(ease);
-            const bool next = readStrips({&f}, out, nullptr);
-            check(first && kept > MiB && !strict && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && text.find("Not enough GPU memory") != std::string::npos && took > 0.9 && took < 1.9 && aside == 1 &&
-                  !other && after.find("still running the work of an earlier call") != std::string::npos && tookAfter < 0.5 && !waited && left < MiB && next,
-                  std::string("R26 a ") + (writes ? "write" : "strict read") + " with nothing to free on a GPU that has stopped, a time limit of 1 s: an error after " + std::to_string(took).substr(0, 3) + " s, set aside " + std::to_string(aside) +
-                  ", the next call and gpuReleaseTiffBuffers " + (other ? "WORKED" : "refused") + " after " + std::to_string(tookAfter).substr(0, 3) + " s, " + std::to_string(waited) + " waits behind it, pinned " + std::to_string(kept >> 20) + ", then " +
-                  std::to_string(left >> 20) + " MiB once it goes on" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
-        }
-        // (nor does such a call wait for the caller's work before it, which goes on without end here)
-        for(const bool writes : {false, true}){
-            setFree(ease);
-            gpuReleaseTiffBuffers();
-            setFree(0);
-            const bool first = readStrips({&f}, out, nullptr);
-            setenv("CPPTIFF_GPU_STRICT", "1", 1);
-            setenv("CPPTIFF_GPU_TIMEOUT", "1", 1);
-            waits();
-            only(callers);
-            hang(1);
-            wipe(out, 1, 16, callers);
-            std::atomic<bool> back{false};
-            std::thread t([&]{ for(int i = 0; i < 200 && !back; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50)); hang(0); });
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool strict = writes ? write("none", callers) : !askedRead({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e);
-            const double took = since(t0);
-            const std::string text = e;
-            const int aside = gpuTiffSetAsideOn(0);
-            back = true;
-            t.join();
-            only(nullptr);
-            unsetenv("CPPTIFF_GPU_TIMEOUT");
-            setenv("CPPTIFF_GPU_STRICT", "0", 1);
-            setFree(ease);
-            const bool next = readStrips({&f}, out, nullptr);
-            check(first && !strict && text.find("Not enough GPU memory") != std::string::npos && text.find("its work may still") == std::string::npos && took < 0.9 && !aside && !waits() && next,
-                  std::string("R26 a ") + (writes ? "write" : "strict read") + " with nothing to free behind its caller's work, which never ends: " + (strict ? "NO ERROR" : "an error") + " after " + std::to_string(took).substr(0, 4) + " s, set aside " +
-                  std::to_string(aside) + (text.find("Not enough GPU memory") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)) + (next ? "" : ", the next read: " + e.substr(0, 200)));
-        }
-        // (nvCOMP's start with so little free that the library loads a module for it, right behind a look: a new context, its kernels loaded by a read before)
-        const auto reset = (void(*)())fn("fake_reset");
-        const auto modules = (long(*)())fn("fake_modules");
-        const Strips n = stripFile("gpushortstopz", COMPRESSION_ZSTD, {4, 4, 4, 4}, true);
-        long loaded[2] = {0, 0}, waited = 0;
-        bool done[2] = {false, false}, warm = true;
-        double took[2] = {0, 0};
-        std::string text;
-        for(const int stops : {0, 1}){
-            reset();
-            output(out, 32*MiB);
-            warm = readStrips({&f}, out, nullptr) && warm;
-            setFree(130*MiB);
-            who("shortread:0");
-            modules();
-            waits();
-            if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
-            const auto t0 = std::chrono::steady_clock::now();
-            done[stops] = readStrips({&n}, out, nullptr);
-            took[stops] = since(t0);
-            text = e;
-            loaded[stops] = modules();
-            waited += waits();
-            hang(0);
-            unsetenv("CPPTIFF_GPU_TIMEOUT");
-            who("");
-        }
-        setFree(ease);
-        const bool next = readStrips({&n}, out, nullptr);
-        check(warm && done[0] && loaded[0] == 1 && !done[1] && !loaded[1] && !waited && took[1] < took[0] + 1.9 && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && next,
-              "R26 nvCOMP's start on a GPU that has stopped, a time limit of 1 s: " + std::to_string(loaded[0]) + " module loaded where it goes on, " + std::to_string(loaded[1]) + " where not, " + (done[1] ? "NO ERROR" : "an error") + " after " +
-              std::to_string(took[1]).substr(0, 3) + " s" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
-        unlink(n.path.c_str());
-        release(out);
-        unlink(w.c_str());
-        unlink(f.path.c_str());
-        unlink(g.path.c_str());
     }
     {
         // (slots 0 and 1 are left with big pinned buffers by a read that goes by the CPU, slot 0 with GPU buffers too, which hold a part of the read

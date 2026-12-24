@@ -102,8 +102,16 @@ jobs:
             *)       bash .github/scripts/check_exports.sh install/lib/libcppTiff.so ;;
           esac
 
+      # Beside each other on Linux only, which has the many tests of the GPU code (CMakeLists.txt says which run alone)
       - name: C++ tests
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          JOBS=1
+          if [ "$RUNNER_OS" = Linux ]; then
+            nproc
+            free -g
+            JOBS=4
+          fi
+          ctest --test-dir build --output-on-failure -j "$JOBS"
 
       # Compiles the extension straight against the library built above, linked
       # as setup.py links the wheels' (its static C++ runtime kept private to it,
