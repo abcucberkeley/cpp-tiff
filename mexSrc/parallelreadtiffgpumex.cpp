@@ -9,7 +9,6 @@
 #if defined(__linux__)
 #include <cxxabi.h>
 #endif
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -19,6 +18,7 @@
 #include "gpu/mxGPUArray.h"
 #include "../src/gpureadtiff.h"
 #include "../src/helperfunctions.h"
+#include "tiffmexargs.h"
 #include "tiffmexgpu.h"
 
 // At clear (of this MEX file, or clear mex) and when MATLAB exits, the GPU memory GPU reads and writes keep for the next
@@ -39,23 +39,8 @@ void mexFunction(int nlhs, mxArray *plhs[],
         registered = true;
     }
     if(nrhs < 1 || nrhs > 2) mexErrMsgIdAndTxt("tiff:inputError","This function takes one or two arguments only");
-    char* fileName = NULL;
-    if(!mxIsClass(prhs[0], "string")){
-        if(!mxIsChar(prhs[0])) mexErrMsgIdAndTxt("tiff:inputError","The first argument must be a string");
-        fileName = mxArrayToUTF8String(prhs[0]);   // (paths are UTF-8 on every platform)
-    }
-    else{
-        mxArray* mString[1];
-        mxArray* mCharA[1];
-        mString[0] = mxDuplicateArray(prhs[0]);
-        mexCallMATLAB(1, mCharA, 1, mString, "char");
-        fileName = mxArrayToUTF8String(mCharA[0]);
-    }
-    #ifndef _WIN32
-    // A leading ~ or ~name is that home folder; nothing else in the path is expanded
-    std::string expandedName = expandTilde(fileName);
-    fileName = &expandedName[0];
-    #endif
+    const std::string name = mexFileName(prhs[0]);
+    const char* const fileName = name.c_str();
 
     if(mxInitGPU() != MX_GPU_SUCCESS) mexErrMsgIdAndTxt("tiff:gpuError","No GPU MATLAB can use (mxInitGPU failed)");
     std::string why;
@@ -66,21 +51,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     uint64_t z = info.z, startSlice = 0;
     std::vector<uint64_t> zRange;
     if(nrhs == 2){
-        // [first last], 1-based and inclusive, two whole numbers of any numeric class (as parallelReadTiff takes it)
-        if(!mxIsNumeric(prhs[1]) || mxIsComplex(prhs[1]) || mxGetNumberOfElements(prhs[1]) != 2)
-            mexErrMsgIdAndTxt("tiff:inputError","The range must be two numbers, [first last]");
-        mxArray* range = NULL;
-        mxArray* given = const_cast<mxArray*>(prhs[1]);
-        mexCallMATLAB(1, &range, 1, &given, "double");
-        const double first = mxGetPr(range)[0], last = mxGetPr(range)[1];
-        mxDestroyArray(range);
-        // (last below 2^64 as well: (double)info.z rounds up to 2^64 for a z near it, and converting 2^64 to uint64_t
-        // is undefined)
-        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z ||
-           last >= 18446744073709551616.0)
-            mexErrMsgIdAndTxt("tiff:rangeOutOfBound","Range is out of bounds");
-        startSlice = (uint64_t)first - 1;
-        z = (uint64_t)last - startSlice;
+        mexSliceRange(prhs[1], info.z, startSlice, z);
         zRange = {startSlice, startSlice + z};
     }
 
@@ -99,6 +70,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     if(info.samples > 1) dim.push_back((mwSize)info.samples);
     dim.push_back((mwSize)z);
     const uint64_t bits = info.bits, fmt = info.sampleFormat;
+    mexRefuseHalf(info, fileName);
     mxClassID classID = mxUINT8_CLASS;
     if(bits == 8)       classID = fmt == 2 ? mxINT8_CLASS : mxUINT8_CLASS;
     else if(bits == 16) classID = fmt == 2 ? mxINT16_CLASS : mxUINT16_CLASS;
@@ -133,7 +105,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
             try{ keptAfterLostWork.push_back(out); } catch(...){}
         }
         else mxGPUDestroyGPUArray(out);
-        mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",err.c_str());
+        mexErrMsgIdAndTxt(mexErrorId(err, "tiff:tiffError"),"%s",mexCounted(err).c_str());
     }
     plhs[0] = mxGPUCreateMxArrayOnGPU(out);
     mxGPUDestroyGPUArray(out);

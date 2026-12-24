@@ -77,6 +77,110 @@ function test_matlab(mexDir)
         fprintf('PASS  %s\n', t);
     end
 
+    % 1b. What parallelWriteTiff does not write is refused, before any folder or
+    %     file is made: a sparse matrix (its buffer holds its nonzero values
+    %     only, and what followed them in MATLAB's memory was written), other
+    %     classes, and empty data. (A file of a write that is not refused holds
+    %     such memory: deleted whatever happens.)
+    dNew = fullfile(tmp, 'refused');
+    fNew = fullfile(dNew, 'x.tif');
+    sp = sparse([1 5], [2 7], [3 4], 24, 40);
+    bad = {'sparse', sp; 'complex sparse', sp*1i; 'sparse logical', sp > 0; 'all-zero sparse', sparse(24, 40)
+           'logical', true(24, 40); 'char', repmat('a', 24, 40); 'cell', cell(24, 40); 'struct', struct('a', 1)
+           'string', "abc"; 'empty', []; '0 x n', zeros(0, 5); '5-D', zeros(2, 2, 3, 2, 2)};
+    for r = 1:size(bad, 1)
+        id = errorOf(@() parallelWriteTiff(fNew, bad{r, 2}));
+        made = exist(dNew, 'dir') ~= 0;
+        rmdirQuiet(dNew);
+        assert(~isempty(id), 'write: %s data was written', bad{r, 1});
+        assert(~made, 'write: a refused %s write left a folder', bad{r, 1});
+    end
+    try
+        parallelWriteTiff(fNew, sp);
+    catch me
+        assert(strcmp(me.identifier, 'tiff:dataTypeError') && contains(me.message, 'full(data)'), 'write: sparse: %s', me.message);
+    end
+    rmdirQuiet(dNew);
+    % Complex data, of which the real part alone was written: refused, also
+    % where every imaginary part is 0, with no folder left behind and an
+    % existing file as it was; real(data) is written
+    keep = fullfile(tmp, 'keep.tif');
+    parallelWriteTiff(keep, magic(16));
+    before = bytesOf(keep);
+    x = reshape(1:24*40, 24, 40);
+    for t = {complex(x, 1), single(complex(x, 1)), complex(int16(x), int16(1)), complex(x), complex(uint8(ones(4, 5, 3)))}
+        for f = {fNew, keep}
+            msg = messageOf(@() parallelWriteTiff(f{1}, t{1}));
+            assert(contains(msg, 'real(data)'), 'write: complex %s: "%s"', class(t{1}), msg);
+        end
+        assert(~exist(dNew, 'dir') && isequal(bytesOf(keep), before), 'write: refused complex %s data left a folder or changed a file', class(t{1}));
+        parallelWriteTiff(fNew, real(t{1}));
+        assert(isequal(parallelReadTiff(fNew), real(t{1})), 'write: real(complex %s)', class(t{1}));
+        rmdirQuiet(dNew);
+    end
+    delete(keep);
+    parallelWriteTiff(fNew, full(sp));
+    assert(isequal(parallelReadTiff(fNew), full(sp)), 'write: full(sparse)');
+    % The other arguments: tile sizes and rgb of any numeric class or sparse;
+    % not whole, NaN, Inf (which gave a tile size of any number), several that
+    % differ, complex or a mode that is not text: refused
+    d = makeData([64 48 3], 'uint16');
+    for t = {32, single(32), int32(32), sparse(32), [32 32], sparse([32; 32])}
+        parallelWriteTiff(fNew, d, 'w', 'lzw', t{1}, sparse(true));
+        assert(any(tileWidthOf(fNew) == [32 -1]) && isequal(size(parallelReadTiff(fNew)), [64 48 3]), 'write: tile size %s', class(t{1}));
+    end
+    parallelWriteTiff(fNew, d, "w", "none", sparse(0), sparse(false));
+    assert(isequal(parallelReadTiff(fNew), d), 'write: string arguments, sparse zeros');
+    for t = {NaN, Inf, -16, 16.5, 8, 2^32, [16 32], sparse([0 16]), 16i, '16', true, [], {16}}
+        assert(throws(@() parallelWriteTiff(fNew, d, 'w', 'lzw', t{1})), 'write: tile size %s was taken', class(t{1}));
+    end
+    for t = {NaN, 1i, [1 0], [], 'a', {1}}
+        assert(throws(@() parallelWriteTiff(fNew, d, 'w', 'lzw', 0, t{1})), 'write: rgb %s was taken', class(t{1}));
+    end
+    % Text arguments: char rows and columns and string scalars work; anything
+    % else is refused (a mode that was a string, a number or [] crashed MATLAB)
+    f = fullfile(tmp, 'text.tif');
+    for t = {"w", 'w', "wc"}
+        parallelWriteTiff(string(f), d, t{1}, "lzw");
+        parallelWriteTiff(f', d, t{1}, ['l'; 'z'; 'w']);
+        assert(isequal(parallelReadTiff(string(f)), d) && isequal(getImageSizeMex(string(f)), [64 48 3]), 'write: text arguments');
+    end
+    for t = {5, [], sparse(1), {'w'}, ["w" "w"], ["w"; "w"], strings(0), string(NaN), feval('missing'), ['w '; 'lz'], true, struct()}
+        fns = {@() parallelWriteTiff(f, d, t{1}), @() parallelWriteTiff(f, d, 'w', t{1}), @() parallelWriteTiff(t{1}, d), ...
+               @() parallelReadTiff(t{1}), @() getImageSizeMex(t{1})};
+        for k = 1:numel(fns)
+            assert(throws(fns{k}), 'text argument %d of class %s was taken', k, class(t{1}));
+        end
+    end
+    assert(throws(@() parallelReadTiff('')) && throws(@() getImageSizeMex("")) && throws(@() parallelWriteTiff('', d)), 'an empty file name');
+    delete(f);
+    rmdirQuiet(dNew);
+    assert(throws(@() parallelWriteTiff(fNew, d, 'x')) && ~exist(dNew, 'dir'), 'write: an unknown mode was taken, or left a folder');
+    fprintf('PASS  refused arguments\n');
+
+    % 1c. A slice that would read wrong fails the reads that hold it, with an
+    %     error that says which directory it is and what it holds; files of
+    %     16-bit floats, which came back as uint16 arrays of their bits, fail
+    %     with one that says so.
+    d = makeData([24 40 5], 'uint16');
+    f = fullfile(tmp, 'odd.tif');
+    for t = {0, 16}
+        parallelWriteTiff(f, d, 'w', 'lzw', t{1});
+        setSampleFormat(f, 4, 3);
+        for z = {{}, {[4 4]}, {[2 5]}}
+            msg = messageOf(@() parallelReadTiff(f, z{1}{:}));
+            assert(contains(msg, 'Directory 3 holds samples of another type') && contains(msg, 'odd.tif') && contains(msg, 'counted from 0'), 'odd slice: "%s"', msg);
+        end
+        assert(isequal(parallelReadTiff(f, [1 3]), d(:, :, 1:3)) && isequal(parallelReadTiff(f, [5 5]), d(:, :, 5)), 'odd slice: the others');
+        parallelWriteTiff(f, d, 'w', 'lzw', t{1});
+        setSampleFormat(f, 1:5, 3);
+        msg = messageOf(@() parallelReadTiff(f));
+        assert(contains(msg, '16-bit floating-point') && contains(msg, 'Python'), '16-bit floats: "%s"', msg);
+        assert(isequal(getImageSizeMex(f), [24 40 5]), '16-bit floats: getImageSizeMex');
+    end
+    delete(f);
+    fprintf('PASS  slices that would read wrong\n');
+
     % 2. z-range reads (1-indexed, inclusive), striped and tiled.
     vol = makeData([40 50 6], 'uint16');
     for tile = tiles
@@ -94,9 +198,12 @@ function test_matlab(mexDir)
         assert(isequal(parallelReadTiff(f, uint8([5; 6])), vol(:,:,5:6)), 'zrange tile%d: uint8 column range', tile);
         % Reversed, starting at 0, past the end, not whole numbers, or not two:
         % refused (a reversed range was read as no slices and crashed the reader)
-        bad = {[3 2], [5 2], [0 2], [1 7], [6 7], [1.5 2], [2 NaN], [1 Inf], [1 2 3], 3, 'ab'};
+        % (a sparse one with a zero was read past its buffer, which holds its nonzero values only)
+        assert(isequal(parallelReadTiff(f, sparse([2 3])), vol(:,:,2:3)), 'zrange tile%d: sparse range', tile);
+        bad = {[3 2], [5 2], [0 2], [1 7], [6 7], [1.5 2], [2 NaN], [1 Inf], [1 2 3], 3, 'ab', ...
+               sparse([0 2]), sparse([2 0]), sparse([0 0]), [1 2i], [], [true true]};
         for r = 1:numel(bad)
-            assert(throws(@() parallelReadTiff(f, bad{r})), 'zrange tile%d: range %s was read', tile, mat2str(bad{r}));
+            assert(throws(@() parallelReadTiff(f, bad{r})), 'zrange tile%d: range %d was read', tile, r);
         end
         delete(f);
     end
@@ -506,6 +613,38 @@ function test_matlab(mexDir)
         parallelWriteTiff(fc, d, 'w', 'lzw', 32);
         assert(isequal(bytesOf(fg), bytesOf(fc)), 'gpu write: tiled');
         assert(throws(@() parallelWriteTiffGPU(fg, d)), 'gpu write: host data was accepted');
+        % (sparse gpuArrays, whose buffer holds their nonzero values only, refused with no folder or file made)
+        sp = gpuArray(sparse([1 5], [2 7], [3 4], 24, 40));
+        id = errorOf(@() parallelWriteTiffGPU(fNew, sp));
+        made = exist(dNew, 'dir') ~= 0;
+        rmdirQuiet(dNew);
+        assert(strcmp(id, 'tiff:dataTypeError') && ~made, 'gpu write: sparse data gave "%s", folder made: %d', id, made);
+        assert(contains(messageOf(@() parallelWriteTiffGPU(fNew, gpuArray(complex(d)))), 'real(data)') && ~exist(dNew, 'dir'), 'gpu write: complex data');
+        for t = {NaN, Inf, 16.5, [16 32], sparse([0 16])}
+            assert(throws(@() parallelWriteTiffGPU(fg, gpuArray(d), 'w', 'lzw', t{1})), 'gpu write: a bad tile size was taken');
+        end
+        assert(throws(@() parallelWriteTiffGPU(fNew, gpuArray(d), 'x')) && ~exist(dNew, 'dir'), 'gpu write: an unknown mode was taken, or left a folder');
+        assert(throws(@() parallelReadTiffGPU(fg, sparse([0 2]))), 'gpu read: a sparse range with a zero was read');
+        % (a slice of another type, and 16-bit floats: the errors that name them, as from parallelReadTiff)
+        q = makeData([24 40 5], 'uint16');
+        parallelWriteTiff(fg, q);
+        setSampleFormat(fg, 5, 3);
+        msg = messageOf(@() parallelReadTiffGPU(fg));
+        assert(contains(msg, 'Directory 4 holds samples of another type') && contains(msg, 'counted from 0'), 'gpu read: an odd slice: "%s"', msg);
+        parallelWriteTiff(fg, q);
+        setSampleFormat(fg, 1:5, 3);
+        msg = messageOf(@() parallelReadTiffGPU(fg));
+        assert(contains(msg, '16-bit floating-point'), 'gpu read: 16-bit floats: "%s"', msg);
+        % (text as the CPU functions take it)
+        parallelWriteTiffGPU(string(fg), gpuArray(d), "w", "lzw");
+        assert(isequal(gather(parallelReadTiffGPU(string(fg))), d), 'gpu: string arguments');
+        for t = {5, [], {'w'}, ["w" "w"], ["w"; "w"], strings(0), string(NaN), feval('missing'), ['w '; 'lz']}
+            fns = {@() parallelWriteTiffGPU(fg, gpuArray(d), t{1}), @() parallelWriteTiffGPU(fg, gpuArray(d), 'w', t{1}), ...
+                   @() parallelWriteTiffGPU(t{1}, gpuArray(d)), @() parallelReadTiffGPU(t{1})};
+            for k = 1:numel(fns)
+                assert(throws(fns{k}), 'gpu text argument %d of class %s was taken', k, class(t{1}));
+            end
+        end
         % reset(gpuDevice), which frees every GPU allocation (the buffers GPU reads and writes keep too), and clear of
         % the MEX files, which frees those buffers: the reads and writes after them are right
         d = makeData([64 48 5], 'uint16');
@@ -695,6 +834,37 @@ function tf = throws(fn)
     catch
         tf = true;
     end
+end
+
+function id = errorOf(fn)
+%ERROROF The identifier of the error calling fn raises ('none' without one), or '' if it raises none.
+    id = '';
+    try
+        fn();
+    catch me
+        id = me.identifier;
+        if isempty(id), id = 'none'; end
+    end
+end
+
+function msg = messageOf(fn)
+%MESSAGEOF The message of the error calling fn raises, or '' if it raises none.
+    msg = '';
+    try
+        fn();
+    catch me
+        msg = me.message;
+    end
+end
+
+function setSampleFormat(f, dirs, value)
+%SETSAMPLEFORMAT Set the SampleFormat (tag 339, one SHORT) of directories (1-based) of a file parallelWriteTiff wrote, a BigTIFF.
+    b = bytesOf(f);
+    at = strfind(b(:)', uint8([83 1 3 0 1 0 0 0 0 0 0 0]));
+    b(at(dirs) + 12) = value;
+    fid = fopen(f, 'w');
+    fwrite(fid, b, 'uint8');
+    fclose(fid);
 end
 
 function data = makeData(sz, t)

@@ -372,7 +372,7 @@ im = parallelReadTiff('path/to/file.tif',[1 10]);
 % Read slice 5 alone
 im = parallelReadTiff('path/to/file.tif',[5 5]);
 ````
-It reads and refuses what the Python reader does (see "What it reads" in the Python section).
+It reads and refuses what the Python reader does (see "What it reads" in the Python section). 16-bit floats, for which MATLAB has no class, give an error; Python reads them.
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
 For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU. zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it, which the warning tiff:noNvcomp says once in a MATLAB session.
@@ -404,7 +404,7 @@ im = rand(100,100,100);
 parallelWriteTiff('path/to/file.tif',im);
 ````
 
-The data can be of any integer class, single or double: convert logical masks first, as in uint8(mask). Folders that are missing are made. The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds only whole slices: those finished by then, of which the last few can be missing.
+The data can be of any integer class, single or double: convert logical masks first, as in uint8(mask). Sparse matrices and complex data give an error: pass full(data) or real(data). Folders that are missing are made. Text arguments are one 'char' vector or one "string". The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds only whole slices: those finished by then, of which the last few can be missing.
 
 'wc' writes each directory after its slice's data, as cpp-tiff wrote 'w' before. On macOS 'w' writes the classic layout, as 'wc' does, because there linking each finished slice made the write wait for the disk at its end; 'wf' puts the directories first there.
 ````

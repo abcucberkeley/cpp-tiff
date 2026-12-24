@@ -19,23 +19,8 @@
 #include "../src/gpuwritetiff.h"
 #include "../src/gpureadtiff.h"
 #include "../src/helperfunctions.h"
+#include "tiffmexargs.h"
 #include "tiffmexgpu.h"
-
-// A char array or string argument as UTF-8
-static std::string textArg(const mxArray* a, const char* what){
-    mxArray* chars = nullptr;
-    if(mxIsClass(a, "string")){
-        mxArray* s = mxDuplicateArray(a);
-        mexCallMATLAB(1, &chars, 1, &s, "char");
-        a = chars;
-    }
-    else if(!mxIsChar(a)) mexErrMsgIdAndTxt("tiff:inputError", "The %s must be a string", what);
-    char* c = mxArrayToUTF8String(a);
-    std::string out = c ? c : "";
-    mxFree(c);
-    if(chars) mxDestroyArray(chars);
-    return out;
-}
 
 // At clear (of this MEX file, or clear mex) and when MATLAB exits, the GPU memory GPU reads and writes keep for the next
 // call is freed (gpuReleaseTiffBuffers). After reset(gpuDevice), which frees it all, the next call makes new buffers.
@@ -55,41 +40,29 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
     (void)nlhs; (void)plhs;
     if(nrhs < 2 || nrhs > 6) mexErrMsgIdAndTxt("tiff:inputError","This function takes 2 to 6 arguments");
-    std::string fileName = textArg(prhs[0], "first argument (the file name)");
-    #ifndef _WIN32
-    // A leading ~ or ~name is that home folder; nothing else in the path is expanded
-    fileName = expandTilde(fileName.c_str());
-    #endif
+    const std::string fileName = mexFileName(prhs[0]);
     if(mxInitGPU() != MX_GPU_SUCCESS) mexErrMsgIdAndTxt("tiff:gpuError","No GPU MATLAB can use (mxInitGPU failed)");
     if(!mxIsGPUArray(prhs[1])) mexErrMsgIdAndTxt("tiff:inputError","The data must be a gpuArray (parallelWriteTiff writes other arrays)");
-    const std::string mode = nrhs >= 3 ? textArg(prhs[2], "third argument (the mode)") : "w";
+    const std::string mode = nrhs >= 3 ? mexMode(prhs[2]) : "w";
     std::string compression = "lzw";
     if(nrhs >= 4){
-        compression = textArg(prhs[3], "fourth argument (the compression)");
+        compression = mexText(prhs[3], "fourth argument (the compression)");
         for(char &ch : compression) ch = (char)std::tolower((unsigned char)ch);
         if(compression != "lzw" && compression != "zstd" && compression != "none" && !compression.empty())
             mexErrMsgIdAndTxt("tiff:inputError","The compression must be 'lzw', 'zstd' or 'none'");
     }
-    uint64_t tileSize = 0;
-    if(nrhs >= 5){
-        if(!mxIsNumeric(prhs[4]) || mxIsEmpty(prhs[4]))
-            mexErrMsgIdAndTxt("tiff:inputError","The fifth argument (tile size) must be a number");
-        const double t = mxGetScalar(prhs[4]);
-        if(t < 0) mexErrMsgIdAndTxt("tiff:inputError","Tile size cannot be negative");
-        tileSize = (uint64_t)t;
-        if(tileSize % 16) mexErrMsgIdAndTxt("tiff:inputError","Tile size must be a multiple of 16");
-    }
-    bool rgb = false;
-    if(nrhs >= 6){
-        if(!(mxIsLogical(prhs[5]) || mxIsNumeric(prhs[5])) || mxGetNumberOfElements(prhs[5]) != 1)
-            mexErrMsgIdAndTxt("tiff:inputError","The sixth argument (rgb) must be true or false");
-        rgb = mxGetScalar(prhs[5]) != 0;
-    }
+    const uint64_t tileSize = nrhs >= 5 ? mexTileSize(prhs[4]) : 0;
+    const bool rgb = nrhs >= 6 && mexRgb(prhs[5]);
 
     const mxGPUArray* g = mxGPUCreateFromMxArray(prhs[1]);
     if(mxGPUGetComplexity(g) != mxREAL){
         mxGPUDestroyGPUArray(g);
-        mexErrMsgIdAndTxt("tiff:dataTypeError","Complex data cannot be written");
+        mexErrMsgIdAndTxt("tiff:dataTypeError",MEX_COMPLEX_REFUSED);
+    }
+    // (its buffer holds its nonzero values only: what followed them in the GPU's memory would be written)
+    if(mxGPUIsSparse(g)){
+        mxGPUDestroyGPUArray(g);
+        mexErrMsgIdAndTxt("tiff:dataTypeError","Sparse data cannot be written: pass full(data)");
     }
     const mwSize nDims = mxGPUGetNumberOfDimensions(g);
     const mwSize* dims = mxGPUGetDimensions(g);

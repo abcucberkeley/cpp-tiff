@@ -6,6 +6,7 @@
 #include "tiffio.h"
 #include "../src/helperfunctions.h"
 #include "../src/parallelwritetiff.h"
+#include "tiffmexargs.h"
 
 
 void mexFunction(int nlhs, mxArray *plhs[],
@@ -20,38 +21,18 @@ void mexFunction(int nlhs, mxArray *plhs[],
 #endif
     if(nrhs < 2) mexErrMsgIdAndTxt("tiff:inputError","This function requires at least 2 arguments");
 
-    // Check if the fileName is a char array or matlab style
-    char* fileName = NULL;
-    if(!mxIsClass(prhs[0], "string")){
-        if(!mxIsChar(prhs[0])) mexErrMsgIdAndTxt("tiff:inputError","The first argument must be a string");
-        fileName = mxArrayToUTF8String(prhs[0]);   // (paths are UTF-8 on every platform)
-    }
-    else{ 
-        mxArray* mString[1];
-        mxArray* mCharA[1];
-
-        // Convert string to char array
-        mString[0] = mxDuplicateArray(prhs[0]);
-        mexCallMATLAB(1, mCharA, 1, mString, "char");
-        fileName = mxArrayToUTF8String(mCharA[0]);
-    }
+    const std::string name = mexFileName(prhs[0]);
+    const char* const fileName = name.c_str();
+    // (a sparse array's buffer holds its nonzero values only: written as rows x columns values, the file got what followed
+    // them in MATLAB's memory)
+    if(mxIsSparse(prhs[1])) mexErrMsgIdAndTxt("tiff:dataTypeError","Sparse data cannot be written: pass full(data)");
+    // (only its real part was written. Also where every imaginary part is 0)
+    if(mxIsComplex(prhs[1])) mexErrMsgIdAndTxt("tiff:dataTypeError",MEX_COMPLEX_REFUSED);
     if(mxIsEmpty(prhs[1])) mexErrMsgIdAndTxt("tiff:inputError","All input data axes must be of at least size 1");
 
     std::string compression = "lzw";
     if(nrhs >= 4){
-        if(!mxIsClass(prhs[3], "string")){
-            if(!mxIsChar(prhs[3])) mexErrMsgIdAndTxt("tiff:inputError","The fourth argument must be a string");
-            compression = mxArrayToString(prhs[3]);
-        }
-        else{
-            mxArray* mString[1];
-            mxArray* mCharA[1];
-
-            // Convert string to char array
-            mString[0] = mxDuplicateArray(prhs[3]);
-            mexCallMATLAB(1, mCharA, 1, mString, "char");
-            compression = mxArrayToString(mCharA[0]);
-        }
+        compression = mexText(prhs[3], "fourth argument (the compression)");
         // In any case. Other names were written as LZW without an error.
         for(char& ch : compression) ch = (char)tolower((unsigned char)ch);
         if(compression != "lzw" && compression != "zstd" && compression != "none" && !compression.empty())
@@ -60,54 +41,15 @@ void mexFunction(int nlhs, mxArray *plhs[],
 
     // Optional fifth argument: tile size (0/omitted = striped, the default).
     uint64_t tileSize = 0;
-    if(nrhs >= 5){
-        if(!mxIsNumeric(prhs[4]) || mxIsEmpty(prhs[4]))
-            mexErrMsgIdAndTxt("tiff:inputError","The fifth argument (tile size) must be a number");
-        double t = mxGetScalar(prhs[4]);
-        if(t < 0) mexErrMsgIdAndTxt("tiff:inputError","Tile size cannot be negative");
-        tileSize = (uint64_t)t;
-        if(tileSize && tileSize % 16)
-            mexErrMsgIdAndTxt("tiff:inputError","Tile size must be a multiple of 16");
-    }
+    if(nrhs >= 5) tileSize = mexTileSize(prhs[4]);
 
     // Optional sixth argument: true writes 3D (y, x, c) data as one RGB (c = 3)
     // or RGBA (c = 4) image instead of c grayscale slices. 4D (y, x, c, z) data
     // is always color.
     bool rgb = false;
-    if(nrhs >= 6){
-        if(!(mxIsLogical(prhs[5]) || mxIsNumeric(prhs[5])) || mxGetNumberOfElements(prhs[5]) != 1)
-            mexErrMsgIdAndTxt("tiff:inputError","The sixth argument (rgb) must be true or false");
-        rgb = mxGetScalar(prhs[5]) != 0;
-    }
+    if(nrhs >= 6) rgb = mexRgb(prhs[5]);
 
-    // Handle the tilde character in filenames on Linux/Mac
-    #ifndef _WIN32
-    // A leading ~ or ~name is that home folder; nothing else in the path is expanded
-    std::string expandedName = expandTilde(fileName);
-    fileName = &expandedName[0];
-    #endif
-
-    // Check if folder exists, if not then make it (recursive if needed)
-    char* folderName = strdup(fileName);
-    char* lastSlash = strrchr(folderName, '/');
-    #ifdef _WIN32
-    // Either separator, whichever comes last (a path named with / found no folder)
-    char* lastBackslash = strrchr(folderName, '\\');
-    if(lastBackslash && (!lastSlash || lastBackslash > lastSlash)) lastSlash = lastBackslash;
-    #endif
-    if(lastSlash){
-        *lastSlash = '\0';
-        mkdirRecursive(folderName);   // (which does nothing when the folder exists)
-    }
-    free(folderName);
-
-    const char* mode;
-    if(nrhs > 2){
-         mode = mxArrayToString(prhs[2]);
-    }
-    else{
-        mode = "w";
-    }
+    const std::string mode = nrhs > 2 ? mexMode(prhs[2]) : "w";
     int nDims = (int) mxGetNumberOfDimensions(prhs[1]);
     if(nDims < 2 || nDims > 4) mexErrMsgIdAndTxt("tiff:inputError","Data must be 2D, 3D, or 4D (y, x, c, z) color");
     uint64_t* dims = (uint64_t*) mxGetDimensions(prhs[1]);
@@ -146,10 +88,24 @@ void mexFunction(int nlhs, mxArray *plhs[],
         mexErrMsgIdAndTxt("tiff:dataTypeError","Data type not suppported");
     }
 
+    // Check if folder exists, if not then make it (recursive if needed), once nothing above refused the arguments
+    char* folderName = strdup(fileName);
+    char* lastSlash = strrchr(folderName, '/');
+    #ifdef _WIN32
+    // Either separator, whichever comes last (a path named with / found no folder)
+    char* lastBackslash = strrchr(folderName, '\\');
+    if(lastBackslash && (!lastSlash || lastBackslash > lastSlash)) lastSlash = lastBackslash;
+    #endif
+    if(lastSlash){
+        *lastSlash = '\0';
+        mkdirRecursive(folderName);   // (which does nothing when the folder exists)
+    }
+    free(folderName);
+
     // 0 lets the writer choose the rows per strip from the image size.
     uint64_t stripSize = 0;
     void* data = mxGetData(prhs[1]);
-    uint8_t err = writeTiffParallelWrapper(x,y,z,fileName,data,bits,startSlice,stripSize,mode,true,compression,sampleFormat,tileSize,samples);
+    uint8_t err = writeTiffParallelWrapper(x,y,z,fileName,data,bits,startSlice,stripSize,mode.c_str(),true,compression,sampleFormat,tileSize,samples);
 
     if(err) mexErrMsgIdAndTxt("tiff:tiffError","An Error occured within the write function");
 }

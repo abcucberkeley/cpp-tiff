@@ -1,4 +1,3 @@
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -6,6 +5,7 @@
 #include "tiffio.h"
 #include "../src/helperfunctions.h"
 #include "../src/parallelreadtiff.h"
+#include "tiffmexargs.h"
 
 
 void mexFunction(int nlhs, mxArray *plhs[],
@@ -19,28 +19,8 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
 #endif
     if(nrhs < 1 || nrhs > 2) mexErrMsgIdAndTxt("tiff:inputError","This function takes one or two arguments only");
-    // Check if the fileName is a char array or matlab style
-    char* fileName = NULL;
-    if(!mxIsClass(prhs[0], "string")){
-        if(!mxIsChar(prhs[0])) mexErrMsgIdAndTxt("tiff:inputError","The first argument must be a string");
-        fileName = mxArrayToUTF8String(prhs[0]);   // (paths are UTF-8 on every platform)
-    }
-    else{ 
-        mxArray* mString[1];
-        mxArray* mCharA[1];
-
-        // Convert string to char array
-        mString[0] = mxDuplicateArray(prhs[0]);
-        mexCallMATLAB(1, mCharA, 1, mString, "char");
-        fileName = mxArrayToUTF8String(mCharA[0]);
-    }
-
-    // Handle the tilde character in filenames on Linux/Mac
-    #ifndef _WIN32
-    // A leading ~ or ~name is that home folder; nothing else in the path is expanded
-    std::string expandedName = expandTilde(fileName);
-    fileName = &expandedName[0];
-    #endif
+    const std::string name = mexFileName(prhs[0]);
+    const char* const fileName = name.c_str();
 
     uint8_t flipXY = 1;
     //uint8_t flipXY = 0;
@@ -61,26 +41,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
     if(nrhs == 1){
         z = info.z;
     }
-    else{
-        // [first last], 1-based and inclusive: two whole numbers of any numeric
-        // class. In unsigned arithmetic a reversed range like [3 2] got through as
-        // no slices, which crashed the reader, and [0 2] and [5 2] wrapped around
-        // the check; other classes than double were read as a double's bytes.
-        if(!mxIsNumeric(prhs[1]) || mxIsComplex(prhs[1]) || mxGetNumberOfElements(prhs[1]) != 2)
-            mexErrMsgIdAndTxt("tiff:inputError","The range must be two numbers, [first last]");
-        mxArray* range = NULL;
-        mxArray* given = const_cast<mxArray*>(prhs[1]);
-        mexCallMATLAB(1, &range, 1, &given, "double");
-        const double first = mxGetPr(range)[0], last = mxGetPr(range)[1];
-        mxDestroyArray(range);
-        // ((double)info.z of a crafted ImageJ count near 2^64 is 2^64, which a uint64_t cannot hold)
-        if(first != std::floor(first) || last != std::floor(last) || first < 1 || last < first || last > (double)info.z ||
-           last >= 18446744073709551616.0){
-            mexErrMsgIdAndTxt("tiff:rangeOutOfBound","Range is out of bounds");
-        }
-        startSlice = (uint64_t)first - 1;
-        z = (uint64_t)last - startSlice;
-    }
+    else mexSliceRange(prhs[1], info.z, startSlice, z);
 
     uint64_t samples = spp;
 
@@ -95,6 +56,7 @@ void mexFunction(int nlhs, mxArray *plhs[],
 
     // Pick the MATLAB class from bit depth + sample format (2=signed int, 3=float, else unsigned).
     uint64_t sampleFormat = info.sampleFormat;
+    mexRefuseHalf(info, fileName);
     mxClassID classID = mxUINT8_CLASS;
     if(bits == 8)       classID = (sampleFormat == 2) ? mxINT8_CLASS  : mxUINT8_CLASS;
     else if(bits == 16) classID = (sampleFormat == 2) ? mxINT16_CLASS : mxUINT16_CLASS;
@@ -109,6 +71,12 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // reader (and reads a stack of a few large slices one slice at a time with
     // every thread, which the choice made here did not) and gives the readers
     // where the directories start, from the walk above.
-    if(!readTiffParallelInfo(fileName, info, tiff, flipXY, {startSlice, startSlice + z}))
-        mexErrMsgIdAndTxt("tiff:tiffError","An Error occured within the read function");
+    const std::vector<uint64_t> range = {startSlice, startSlice + z};
+    if(!readTiffParallelInfo(fileName, info, tiff, flipXY, range)){
+        // (which directory it was and what it holds, where that is why: what the library prints does not reach the
+        // Command Window)
+        std::string why;
+        if(!readTiffRefusal(fileName, info, why, range)) why = "it is damaged or uses an unsupported layout";
+        mexErrMsgIdAndTxt("tiff:tiffError","File \"%s\" could not be read: %s",fileName,mexCounted(why).c_str());
+    }
 }

@@ -3,6 +3,7 @@
 #include <string>
 #include "mex.h"
 #include "../src/helperfunctions.h"
+#include "tiffmexargs.h"
 
 
 void mexFunction(int nlhs, mxArray *plhs[],
@@ -16,29 +17,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
     }
 #endif
     if(nrhs != 1) mexErrMsgIdAndTxt("tiff:inputError","This function requires one argument only");
-    // Check if the fileName is a char array or matlab style
-    char* fileName = NULL;
-    if(!mxIsClass(prhs[0], "string")){
-        if(!mxIsChar(prhs[0])) mexErrMsgIdAndTxt("tiff:inputError","The first argument must be a string");
-        fileName = mxArrayToUTF8String(prhs[0]);   // (paths are UTF-8 on every platform)
-    }
-    else{ 
-        mxArray* mString[1];
-        mxArray* mCharA[1];
+    const std::string name = mexFileName(prhs[0]);
+    const char* const fileName = name.c_str();
 
-        // Convert string to char array
-        mString[0] = mxDuplicateArray(prhs[0]);
-        mexCallMATLAB(1, mCharA, 1, mString, "char");
-        fileName = mxArrayToUTF8String(mCharA[0]);
-    }
-
-    // Handle the tilde character in filenames on Linux/Mac
-    #ifndef _WIN32
-    // A leading ~ or ~name is that home folder; nothing else in the path is expanded
-    std::string expandedName = expandTilde(fileName);
-    fileName = &expandedName[0];
-    #endif
-    
     // Read the size through the library rather than calling libtiff here: a
     // direct call binds to MATLAB's own libtiff once Tiff or imread has loaded it
     TiffInfo info;
