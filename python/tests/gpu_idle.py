@@ -740,11 +740,25 @@ from cpptiff import cpptiffwrappers as wr               # noqa: E402
 wr._find_nvcomp = lambda: None
 # (the driver, which the wrapper asks for the thread's context beside PyTorch)
 def interrupt(number, frame):
-    # (a signal handler: as no handler of Python's runs in the driver, one that comes in retain is raised after it)
+    # (a signal handler: as no handler of Python's runs in the driver, one that comes in retain is raised after it. Python can run it
+    # some time after the alarm, also when the call that the alarm was for is over: it raises only while armed, and once each time)
+    if not armed[0]:
+        return
     if frame.f_code is retain.__code__:
         signal.setitimer(signal.ITIMER_REAL, 1e-5)
     else:
+        armed[0] = False
         raise KeyboardInterrupt
+
+
+armed = [False]
+
+
+def alarms_end(before):
+    # (the handler of alarms before the test again. Ignored first: that drops one still on its way, which would end this process)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    signal.signal(signal.SIGALRM, before)
 
 
 def retain(context, d):
@@ -1768,23 +1782,21 @@ if hasattr(signal, 'setitimer'):
                 took = min(took or 9, time.perf_counter() - began)
                 continue
             try:
+                armed[0] = True
                 signal.setitimer(signal.ITIMER_REAL, g.uniform(1e-5, 1.3 * took))
                 wr._read_gpu([('a.tif', [], Tensor())], 'C', 1, None)
             finally:
+                armed[0] = False
                 signal.setitimer(signal.ITIMER_REAL, 0)
         except KeyboardInterrupt:
             hits += 1
         if A.used or not gc.isenabled() or current.kept:
             left.append((i, len(A.used), gc.isenabled(), current.kept[:]))
             gc.enable()
-    signal.signal(signal.SIGALRM, real_alarm)
+    alarms_end(real_alarm)
     check(hits and not left, f'7 {i + 1} reads, {hits} of them interrupted at random moments: a block out or collections off after {len(left)} {left[:3]}')
     # (CPPTIFF_GPU_LEND=1, an allocator that refuses beside many refusals noted before, old and recent: the thread's capture mode is put back)
-    mode, armed, hits, left, until = [0], [False], 0, 0, time.monotonic() + 3
-
-    def interrupts(*a):
-        if armed[0]:
-            raise KeyboardInterrupt
+    mode, hits, left, until = [0], 0, 0, time.monotonic() + 3
 
     # (the binding's pybind11_gpu_relaxed runs its function in one call of C and sets the mode back in it: so does Context.run. The other two
     # functions are for a wrapper that sets it back itself)
@@ -1795,7 +1807,7 @@ if hasattr(signal, 'setitimer'):
         if not (mode[0] or relaxed_there.get()):
             strict.append(True)
         raise MemoryError('out of memory')
-    real_alarm, none = signal.signal(signal.SIGALRM, interrupts), lambda *a: None
+    real_alarm, none = signal.signal(signal.SIGALRM, interrupt), lambda *a: None
     take_now = types.FunctionType(wr._Lend.take_now.__code__, dict(
         vars(wr), pybind11_gpu_relaxed=as_relaxed.run, pybind11_gpu_relax_capture_mode=lambda: mode.__setitem__(0, 1) or 0, pybind11_gpu_restore_capture_mode=lambda m: mode.__setitem__(0, m), _lend_alloc=no_memory, _lend_refusal=lambda e: True,
         _lend_idle_clear=none, pybind11_gpu_gave_back=none, _lend_holds=lambda *a: (0, 0), _lend_idle_pop=none, _lend_cupy_requested={}, _lend_refused={}), 'take_now', wr._Lend.take_now.__defaults__)
@@ -1813,8 +1825,7 @@ if hasattr(signal, 'setitimer'):
         except KeyboardInterrupt:
             armed[0] = False
             hits, left = hits + 1, left + mode[0]
-    signal.setitimer(signal.ITIMER_REAL, 0)
-    signal.signal(signal.SIGALRM, real_alarm)
+    alarms_end(real_alarm)
     check(hits > 100 and not left and not strict, f'7 {hits} refused requests of CPPTIFF_GPU_LEND=1 interrupted at random moments: the capture mode left relaxed after {left}, '
           f'not relaxed in {len(strict)}')
 
