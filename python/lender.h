@@ -3,7 +3,7 @@
 // The two Python functions with which a GPU read borrows idle memory in the middle of its call (GpuTiffScratch::Lender in gpureadtiff.h says
 // when it is asked), for the binding of the read. The binding's lender is (lend, back[, kind[, when]]), kind and when as in Lender, and its box a list:
 //   lend(box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller)   offers: ((bytes, pieces, ms), ...); caller: the
-//     thread that called the library. -> 0 or None: nothing; -1: nothing now, but a piece fits a part that has been read; or (k, ((address, bytes), ...)):
+//     thread that called the library. -> 0 or None: nothing; (-1, bytes): nothing now, but a piece fits once the part has been read, that of the offer of so many bytes (-1 alone: it is not said which); or (k, ((address, bytes), ...)):
 //     offers[k-1], with its pieces. What it takes is in box from before it asks an allocator for it, so that an error at any point leaves it to be found there
 //   back(box, state, reason)   gives back, or after MayRun keeps, everything in box, and takes each block out of it once that is done
 // The library calls both on a thread of its own, on which Python runs no signal handler, while the calling thread waits in the library without
@@ -254,6 +254,14 @@ private:
             if(n == -1 && !PyErr_Occurred()) l.reason = Scratch::Unread;
             if(n == 0 || n == -1) return 0;
         }
+        if(PyTuple_Check(r) && PyTuple_GET_SIZE(r) == 2 && PyLong_Check(PyTuple_GET_ITEM(r, 0)) && PyLong_AsLong(PyTuple_GET_ITEM(r, 0)) == -1 && !PyErr_Occurred()){
+            const unsigned long long bytes = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(r, 1));
+            if(PyErr_Occurred()) return 0;
+            l.reason = Scratch::Unread;
+            pieces[0].bytes = bytes;
+            return 0;
+        }
+        PyErr_Clear();
         unsigned long long k = 0;
         PyObject* got = nullptr;
         if(!PyTuple_Check(r) || !PyArg_ParseTuple(r, "KO!", &k, &PyTuple_Type, &got)){

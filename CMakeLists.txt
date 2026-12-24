@@ -706,6 +706,8 @@ if(BUILD_TESTS)
         add_test(NAME gpuask COMMAND gpuAskTest ${CMAKE_CURRENT_BINARY_DIR}/gpuask)
         set_tests_properties(gpuask PROPERTIES ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp61>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
+        # (its group "waits" measures times)
+        set_tests_properties(gpuask PROPERTIES RUN_SERIAL TRUE)
         # (which cards its forecast knows)
         add_executable(forecastClockTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/forecastclock.cpp)
         set_target_properties(forecastClockTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

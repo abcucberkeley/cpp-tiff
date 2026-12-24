@@ -37,5 +37,7 @@ strict 14
 taken 9
 threads 4
 uncounted 2
+unread 34
 unwound 1
+waits 24
 wrapper 9

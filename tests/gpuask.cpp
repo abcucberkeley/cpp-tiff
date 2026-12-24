@@ -10,6 +10,7 @@
 //   parts     the number of parts told to the forecast for the read's own way is the number it then runs, for strips and tiles of many sizes
 //   edge      reads with the switch off, at amounts of free memory where the parts change: as many as before a read planned its own way before it asked, and
 //             where that way is the CPU no GPU buffer is asked for
+//   unread    a lender that lends only for bytes that are read already: they are read first, then it is asked once more, with one offer; every other end
 //   storage   a read that waited for storage teaches nothing; where a thread's waits are not counted none does, said once
 //   capture   a capture of another stream by another thread, begun before the read: whole
 //   none      no question: a cold file, a read with room, a pause, a lender's own read
@@ -35,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <sys/resource.h>
 #include <cstdlib>
@@ -48,6 +50,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <time.h>
 #include <vector>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -69,6 +72,24 @@ static void check(const bool ok, const std::string &what){
     failures += !ok;
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     std::fflush(stdout);
+}
+// (a clock of the program's own, for checks of what the library counts as a wait and what as a cost: it stands but for 0.1 us each time that it is looked at and for what
+// is slept, so that none of these times depends on how fast or how busy this machine is. The library and the stand-ins take both functions from this program)
+static std::atomic<int64_t> clockNs{0};      // (0: the machine's)
+extern "C" int clock_gettime(clockid_t id, struct timespec* t) noexcept {
+    static const auto machine = (int(*)(clockid_t, struct timespec*))dlsym(RTLD_NEXT, "clock_gettime");
+    if(id != CLOCK_MONOTONIC || !clockNs.load()) return machine(id, t);
+    const int64_t ns = clockNs.fetch_add(100);
+    t->tv_sec = (time_t)(ns/1000000000);
+    t->tv_nsec = (long)(ns%1000000000);
+    return 0;
+}
+extern "C" int nanosleep(const struct timespec* t, struct timespec* rest){
+    static const auto machine = (int(*)(const struct timespec*, struct timespec*))dlsym(RTLD_NEXT, "nanosleep");
+    if(!clockNs.load()) return machine(t, rest);
+    clockNs += (int64_t)t->tv_sec*1000000000 + t->tv_nsec;
+    sched_yield();
+    return 0;
 }
 static double since(const Clock::time_point t){ return 1e3*std::chrono::duration<double>(Clock::now() - t).count(); }
 static void* fn(const char* n){ static void* const l = dlopen("libcuda.so.1", RTLD_NOW); void* const p = l ? dlsym(l, n) : nullptr; if(!p){ std::printf("FAIL no stand-in's %s\n", n); std::exit(1); } return p; }
@@ -114,6 +135,13 @@ struct Lends : S::Lender {
     uint64_t given = 0, first = 0;
     double ms = 0;
     bool gives = false;
+    // (unread: as one that holds up the program's other threads: while parts are left to read it says Unread, with the bytes of the offer fits, less some, or
+    // with none for -1. count, rest: how many offers each question had, and its parts left to read; twice: run in the question with none left)
+    bool unread = false;
+    int fits = 0;
+    uint64_t less = 0;
+    std::vector<uint64_t> count, rest;
+    std::function<void()> twice;
     int asked = 0, back_ = 0;
     std::vector<S::Offer> offers;
     double zeroMs = 0;
@@ -129,6 +157,14 @@ struct Lends : S::Lender {
             if(l.inside) l.inside();
             l.did += l.did.empty() ? "lend" : " lend";
             l.first = n->restReads;
+            l.count.push_back(n->count);
+            l.rest.push_back(n->restReads);
+            if(l.unread && n->restReads){
+                if(l.fits >= 0) p[0].bytes = n->offers[std::min<uint64_t>((uint64_t)l.fits, n->count - 1)].bytes - l.less;
+                l.reason = S::Unread;
+                return 0;
+            }
+            if(l.unread && l.twice) l.twice();
             if(!l.gives || !n->count) return 0;
             const uint64_t k = l.serve < 0 ? 0 : std::min<uint64_t>((uint64_t)l.serve, n->count - 1);
             l.given = n->offers[k].bytes;
@@ -1148,7 +1184,7 @@ static void context(){
 
 // Files of other kinds, made as they are needed: rows a strip, or tiles of tile; planes: 3 samples in planes; predictor; raw: every n-th slice stored as it is;
 // slices of X x Y x 2 bytes
-struct Kind { uint32_t rows, tile; int samples; bool predictor; int raw; uint64_t z, dense = 0, noise = 0; uint32_t rowsDense = 0; };
+struct Kind { uint32_t rows, tile; int samples; bool predictor; int raw; uint64_t z, dense = 0, noise = 0; int level = 0; uint32_t rowsDense = 0; };
 // (dense: from that slice on, 0 for none, every value one of its own, which zstd stores in blocks of many literals; noise: before that slice
 // nothing but noise, which it stores as it is; rowsDense: as dense, in each slice from that row on)
 static uint16_t valueOf(const Kind &k, const uint64_t z, const uint64_t q, const uint64_t i){
@@ -1169,6 +1205,7 @@ static std::string make(const Kind &k, const int number){
         TIFFSetField(t, TIFFTAG_PLANARCONFIG, k.samples > 1 ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
         TIFFSetField(t, TIFFTAG_COMPRESSION, raw ? COMPRESSION_NONE : COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
         if(k.predictor && !raw) TIFFSetField(t, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+        if(k.level && !raw) TIFFSetField(t, TIFFTAG_ZSTD_LEVEL, k.level);
         if(k.tile){ TIFFSetField(t, TIFFTAG_TILEWIDTH, k.tile); TIFFSetField(t, TIFFTAG_TILELENGTH, k.tile); }
         else TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, k.rows);
         for(int q = 0; ok && q < k.samples; q++){
@@ -1239,7 +1276,7 @@ static void serve(){
     warm(s);
     const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
         {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}},
-        {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 90}}}};
+        {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 0, 90}}}};
     int number = 0;
     for(auto &x : all) for(const bool flip : {false, true}){
         std::vector<std::string> f;
@@ -1495,6 +1532,141 @@ static void grow(){
         fake_block(0, 0);
         check(d.ok && told(l) == "lend back 4/0 (4/0)" && runsOf(d) == 2 && l.calledOut.empty() && l.untouched(), "grow, no memory for the kernels at launch "+std::to_string(at)+": "+told(l)+", out:"+l.calledOut+"; "+d.err);
     }
+}
+// A lender that says Unread while strips are left to read: the read's bytes come first, then the second question, with the one offer. The files hold nothing
+// but 0xFF while the block is out, so that a strip read then is no strip
+struct Hidden {
+    std::vector<std::string> names, held;
+    explicit Hidden(const std::vector<std::string> &f) : names(f) { for(auto &n : f){ std::ifstream i(n, std::ios::binary); held.emplace_back(std::istreambuf_iterator<char>(i), std::istreambuf_iterator<char>()); } }
+    void put(const bool real) const { for(size_t i = 0; i < names.size(); i++){ std::fstream o(names[i], std::ios::binary | std::ios::in | std::ios::out); const std::string none(held[i].size(), (char)0xFF); o.write((real ? held[i] : none).data(), (std::streamsize)held[i].size()); } }
+};
+static void unread(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    int number = 0;
+    // (with so little free that every kind here goes by the CPU: then the pinned buffer holds all the strips. One that goes in small parts on the GPU has a smaller one)
+    const uint64_t byCpu = 20*MiB;
+    const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
+        {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}}, {"zstd's level 19", {{32, 0, 1, false, 0, 64, 32, 0, 19}}}};
+    for(auto &x : all) for(const bool flip : {false, true}){
+        std::vector<std::string> f;
+        for(auto &k : x.second) f.push_back(make(k, number++));
+        const Did z = reads(nullptr, "", f, x.second, flip, s, byCpu);
+        const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+        const Hidden h(f);
+        Lends l;
+        l.gives = l.watches = l.unread = true;
+        l.twice = [&]{ h.put(false); };
+        l.inBack = [&]{ h.put(true); };
+        const Did d = reads(&l, "borrow:1", f, x.second, flip, s, byCpu);
+        fake_log(0);
+        check(z.ok && d.ok && told(l) == "lend lend back 3/0 (3/0)" && l.count.size() == 2 && l.count[0] > 1 && l.count[1] == 1 && l.rest[0] == 1 && l.rest[1] == 0 && l.batches == 1 && l.calledOut.empty() && !fake_misplaced() && fake_inblock() > 0 && l.untouched() && runsOf(d) == 1 &&
+              fake_used() == held && fake_pinnedheld() == pinnedB, std::string("unread, ")+x.first+(flip ? ", MATLAB's order: " : ": ")+told(l)+", offers "+std::to_string(l.count.empty() ? 0 : l.count[0])+" and "+std::to_string(l.count.size() < 2 ? 0 : l.count[1])+
+              ", parts "+std::to_string(l.batches)+", out:"+l.calledOut+", misplaced "+std::to_string(fake_misplaced())+" ("+fake_wrong()+"), held "+std::to_string(fake_used())+" for "+std::to_string(held)+", pinned "+std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.err+d.line);
+        fake_block(0, 0);
+        for(auto &q : f) unlink(q.c_str());
+    }
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], number++)};
+    Did z = reads(nullptr, "", f, k, false, s, shortFree);
+    const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+    // (no reading: no piece told, one a byte too small for the first offer, one for a smaller offer, one for a first offer of two parts. The next read asks at once)
+    for(int what = 0; what < 4; what++){
+        for(int again = 0; again < 2; again++){
+            Lends l;
+            l.gives = l.unread = true;
+            l.fits = what == 0 ? -1 : what == 2 ? 1 : 0;
+            l.less = what == 1;
+            const Did d = reads(&l, what == 3 ? "borrow:2,sayslend:1,onepart:0" : "borrow:2,sayslend:1", f, k, false, s, shortFree);
+            check(d.ok && told(l) == "lend (1/10)" && d.has("nothing lent"), std::string("unread, ")+(what == 3 ? "no offer of one part" : what == 0 ? "no piece told" : what == 1 ? "a piece too small" : "a smaller offer's piece")+": "+told(l)+"; "+d.err+d.line);
+        }
+    }
+    // (a no to the second question)
+    {
+        z = reads(nullptr, "", f, k, false, s, shortFree);
+        int fine = 0;
+        std::string why;
+        for(int i = 0; i < 200; i++){
+            Lends l;
+            l.unread = true;
+            const Did d = reads(&l, "borrow:1", f, k, false, s, shortFree);
+            const bool one = d.ok && told(l) == "lend lend (1/0)" && fake_used() == held && fake_pinnedheld() == pinnedB;
+            fine += one;
+            if(!one && why.empty()) why = told(l)+", held "+std::to_string(fake_used())+" for "+std::to_string(held)+", pinned "+std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.err+d.line;
+        }
+        check(fine == 200, "unread, a no to the second question: "+std::to_string(fine)+" of 200 reads as with 0; "+why);
+    }
+    // (and where the read's own way is parts on the GPU: its plan is as it was)
+    {
+        Lends l;
+        l.unread = true;
+        const Did d = reads(&l, "borrow:1,shortread:0", f, k, false, s, 88*MiB);
+        check(d.ok && told(l) == "lend lend (1/0)" && d.has("by the GPU/GPU"), "unread, a no, parts on the GPU: "+told(l)+"; "+d.err+d.line);
+    }
+    // (a block too small, and one whose room gives the part other places)
+    for(const bool page : {true, false}){
+        const Hidden h(f);
+        Lends l;
+        l.gives = l.unread = true;
+        l.bad = page;
+        l.twice = [&]{ h.put(false); };
+        l.inBack = [&]{ h.put(true); };
+        const Did d = reads(&l, page ? "borrow:1" : "borrow:1,lentless:20480", f, k, false, s, shortFree);
+        check(d.ok && told(l) == "lend lend back 2/3 (2/3)" && l.untouched() && runsOf(d) == 1, std::string("unread, a block ")+(page ? "a page" : "20 MiB")+" too small: "+told(l)+"; "+d.err+d.line);
+    }
+    // (work put on the caller's stream as the lender was asked again: at most 1 ms of waiting with the block out)
+    {
+        Lends l;
+        l.gives = l.unread = true;
+        l.twice = [&]{ fake_kernel(s, 60, 0, 0, 0); };
+        double out_ = 0;
+        const auto t = Clock::now();
+        l.inBack = [&]{ out_ = since(t); };
+        const Did d = reads(&l, "borrow:1", f, k, false, s, shortFree);
+        check(d.ok && told(l) == "lend lend back 2/11 (2/11)" && out_ < 60, "unread, the stream busy again: "+told(l)+", back after "+std::to_string((int)out_)+" ms; "+d.err+d.line);
+    }
+    // (the program's work before the read: waited for as long as told, and no longer than the block wins)
+    {
+        { Lends g; g.gives = true; check(read(&g, "borrow:1", s).ok && g.state == S::Used, "unread, a read that borrows ends the pause after so many a no"); }
+        Did d;
+        for(int i = 0; i < 4; i++){ kernelNext(s, 25); d = read(nullptr, "borrow:2,sayslend:1", s); Lends l; kernelNext(s, 25); d = read(&l, "borrow:2,sayslend:0", s); }
+        for(const double ms : {25., 1500.}){
+            Lends l;
+            l.gives = l.unread = true;
+            usleep(200000);
+            kernelNext(s, ms);
+            d = read(&l, "borrow:2,sayslend:1", s);
+            check(d.ok && (ms < 100 ? told(l) == "lend lend back 3/0 (3/0)" : told(l) == "lend (1/10)" && d.has("the program's work goes on")), "unread, work of "+std::to_string((int)ms)+" ms before the read: "+told(l)+"; "+d.err+d.line);
+        }
+    }
+    const std::string whole = Hidden(f).held[0];
+    // (a strip that is damaged: as with 0, asked once)
+    {
+        TIFF* const t = TIFFOpen(f[0].c_str(), "r");
+        TIFFSetDirectory(t, 40);
+        const uint64_t at = TIFFGetStrileOffset(t, 5);
+        TIFFClose(t);
+        { std::fstream o(f[0], std::ios::binary | std::ios::in | std::ios::out); o.seekp((std::streamoff)at); o.write("\0\0\0\0", 4); }
+        const Did as0 = reads(nullptr, "", f, k, false, s, shortFree);
+        Lends l;
+        l.gives = l.unread = true;
+        const Did d = reads(&l, "borrow:1", f, k, false, s, shortFree);
+        check(!as0.ok && !d.ok && !as0.err.empty() && d.err == as0.err && told(l) == "lend (1/10)" && d.has("cannot be read first"), "unread, a damaged strip: "+told(l)+"; "+d.err+" ; as with 0: "+as0.err+" ; "+d.line);
+    }
+    // (small parts on the GPU, and a pinned buffer for one of them only: nothing read ahead, and no pause: the next read asks too)
+    {
+        { std::fstream o(f[0], std::ios::binary | std::ios::in | std::ios::out); o.write(whole.data(), (std::streamsize)whole.size()); }
+        { Lends g; g.gives = true; check(read(&g, "borrow:1", s).ok && g.state == S::Used, "unread, a read that borrows ends the pause after so many a no"); }
+        gpuReleaseTiffBuffers();
+        for(int again = 0; again < 2; again++){
+            Lends l;
+            l.gives = l.unread = true;
+            const Did d = reads(&l, "borrow:2,sayslend:1", f, k, false, s, shortFree);
+            check(d.ok && told(l) == "lend (1/10)" && d.has("does not hold its strips") && d.has("by the GPU/GPU"), "unread, small parts on the GPU: "+told(l)+"; "+d.err+d.line);
+        }
+    }
+    unlink(f[0].c_str());
 }
 static void damage(){
     F(void, fake_result, long, long, size_t, size_t, size_t, int, long);
@@ -1954,6 +2126,111 @@ static void asking(){
         check(good, std::string("asking, own way the ")+(byCpu ? "CPU's" : "GPU's")+", work of "+std::to_string((int)work)+" ms: told to take"+did);
     }
 }
+// What asking costs a read is the time by which it ends later because it asked. Beside 5 (the CPU's way: 17), 50 and 500 ms of the program's own work, for reads whose own way is the GPU's and
+// the CPU's, with a lender that says Unread first, so that the read waits for that work before it asks again: with a block, with none and with one it cannot use, whether later
+// reads ask, and what the pause goes by. By a clock of this program's own (clockNs): it shows what the account does with a wait, not that the wait works in real time, which
+// the groups busy, behind and threads do
+static void waits(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], 0)};
+    // (one that asks first: whether this system counts a thread's waits is looked at once, by a sleep)
+    { Lends l; reads(&l, "borrow:2,sayslend:0", f, k, false, s, shortFree); }
+    // (the first strips take 2 ms to read where the GPU decodes and 16 where the CPU does, the hook nap: all else takes no time. The library learns the 16 ms as what the CPU's way needs)
+    clockNs = Clock::now().time_since_epoch().count();
+    const auto sleeps = [](const double ms){ std::this_thread::sleep_for(std::chrono::microseconds((long)(1e3*ms))); };
+    // (the library and the driver's stand-in must go by it as well: a read that sleeps for 10 s behind 20 s of the program's work says that it took both, and takes no such time. It teaches nothing)
+    const auto machine = []{ struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW, &t); return 1e3*(double)t.tv_sec + 1e-6*(double)t.tv_nsec; };
+    std::signal(SIGALRM, [](int){ static const char why[] = "FAIL waits: the library or the driver's stand-in sleeps by the machine's clock, not by this program's\n"; if(write(1, why, sizeof why - 1)){} _exit(1); });
+    alarm(60);
+    fake_kernel(s, 20000, 0, 0, 0);
+    Lends one;
+    const double began = machine();
+    const Did d = reads(&one, "borrow:2,sayslend:0,shortread:1,nap:10000000,readin:0", f, k, false, s, shortFree);
+    alarm(0);
+    const double machines = machine() - began, whole = d.number(", end ");
+    const bool ours = d.ok && whole > 29990 && whole < 30100 && machines < 9000;
+    check(ours, "waits: the library and the driver's stand-in go by this program's clock: a read of 10 s behind 20 s of work told as "+std::to_string(whole)+" ms, in "+std::to_string(machines)+" ms: "+d.err+d.line);
+    if(!ours) return;     // (nothing below would hold by the machine's)
+    // (short work beside the CPU's way: over before the strips are read, 16 ms, but longer than the CPU needs to decode them: so clearly less is lost than the question took)
+    for(const bool byCpu : {false, true}) for(const double work : {byCpu ? 17. : 5., 50., 500.}){
+        const std::string name = std::string("waits, own way the ")+(byCpu ? "CPU's" : "GPU's")+", work of "+std::to_string((int)work)+" ms: ";
+        int number = 0;
+        const auto go = [&](Lends &l, const std::string &hooks, const bool busy){
+            sleeps(5);
+            // (each time 1 % shorter, so that it never goes on for longer than the last reads saw: then a read that wins little gives up)
+            if(busy) fake_kernel(s, work*(1 - 0.01*number++), 0, 0, 0);
+            return reads(&l, (hooks+(byCpu ? ",shortread:1,nap:16000" : ",shortread:0,nap:2000")).c_str(), f, k, false, s, byCpu ? shortFree : 88*MiB);
+        };
+        // (so that the pinned buffer holds all the strips: a read by the CPU leaves such a one)
+        { Lends l; reads(&l, "borrow:2,sayslend:0,shortread:1,nap:16000", f, k, false, s, shortFree); }
+        const double least = std::max(0.0, 0.5*work - 10);
+        int asked = 0, high = 0;
+        double lost = 0;     // (the account of what borrowing may cost, as the last read left it)
+        std::string prices;
+        const auto lends = [&](std::string &did){
+            Lends l;
+            l.gives = l.unread = true;
+            const Did d = go(l, "borrow:2,sayslend:1", true);
+            const bool one = d.ok && told(l) == "lend lend back 3/0 (3/0)" && d.has(byCpu ? "by the CPU/" : "by the GPU/") && d.number("stood ") >= least;
+            if(!one) did += "; "+d.err+told(l)+" "+d.line;
+            // (told at the second question: for how long the block would be out from there on, and what the read takes from there on without it. That work is over)
+            asked += l.asked > 0;
+            lost = d.number("lost ");
+            high += l.offers.empty() || l.offers[0].ms > 0.5*work || l.zeroMs > 0.5*work;
+            if(!l.offers.empty()) prices += " "+std::to_string(l.offers[0].ms)+"/"+std::to_string(l.zeroMs);
+            return one;
+        };
+        std::string did, no;
+        // (reads that say how long that work goes on now)
+        for(int i = 0; i < 3; i++){ Lends l; go(l, "borrow:2,sayslend:0", true); }
+        int fine = 0;
+        for(int i = 0; i < 12; i++) fine += lends(did);
+        check(fine == 12, name+"each given a block: "+std::to_string(12 - asked)+" of 12 did not ask, "+std::to_string(fine)+" waited and got it"+did);
+        if(work > 100) check(!high, name+"the second question's times, the block's and without it, hold that work in "+std::to_string(high)+" of 12 reads:"+prices);
+        for(const bool unused : {false, true}){
+            Lends l;
+            l.unread = true;
+            l.gives = unused;
+            l.bad = unused ? 1 : 0;
+            const double before = lost;
+            const Did d = go(l, "borrow:2,sayslend:1", true);
+            // (all but the wait is lost: the strips are read again. The wait only for as long as the CPU would have decoded meanwhile)
+            const double all = d.number("question "), own = d.number("its own work "), stood = d.number("stood "), pause = d.number("pause "), cost = pause/50;
+            // (it costs no more than what of the question did not wait: the strips, which take the time here, are read before that wait, and once more after a no)
+            const bool right = cost > (work < 20 ? 0.05 : byCpu ? 5 : 0.3) && cost < all - (work < 20 ? 0 : stood) + 0.01, booked = std::fabs(d.number("lost ") - before - cost) < 0.1;
+            sleeps(std::max(0.0, pause) + 5);
+            no.clear();
+            const bool asksOn = lends(no);
+            check(d.ok && told(l) == (unused ? "lend lend back 2/3 (2/3)" : "lend lend (1/0)") && stood >= least && right && booked && own > 0.05 && own < cost + 0.01 && own < all - stood + 0.01 && asksOn, name+(unused ? "a block it cannot use" : "nothing")+": asking took "+std::to_string(all)+", waited "+std::to_string(stood)+
+                  " of it, a pause for "+std::to_string(cost)+" ms, its own work "+std::to_string(own)+", booked "+std::to_string(d.number("lost ") - before)+": "+told(l)+" "+d.err+d.line+"; after the pause"+no);
+        }
+        if(byCpu && work == 50){
+            // (strips that are read at once, and a CPU's way that needs as long as the reads before took: while it waited the CPU would have decoded them, so that time is lost. But no work of the
+            // library's own: that is only what of the question neither waited nor was the lender's, 1.5 ms for each answer here, and what the pause goes by)
+            Lends l;
+            l.unread = true;
+            l.ms = 1.5;
+            const double before = lost;
+            const Did d = go(l, "borrow:2,sayslend:1,nap:0,readin:0", true);
+            const double all = d.number("question "), own = d.number("its own work "), stood = d.number("stood "), cost = d.number("asking cost ");
+            sleeps(std::max(0.0, d.number("pause ")) + 5);
+            check(d.ok && told(l) == "lend lend (1/0)" && all - stood < 5 && cost > 5 && cost < 16.1 && own > 0.05 && own < all - stood + 0.01 && std::fabs(d.number("lost ") - before - cost) < 0.1, name+"nothing, for strips read at once: asking took "+
+                  std::to_string(all)+", waited "+std::to_string(stood)+" of it, cost "+std::to_string(cost)+", its own work "+std::to_string(own)+", booked "+std::to_string(d.number("lost ") - before)+": "+told(l)+" "+d.err+d.line);
+        }
+        if(work > 20) continue;
+        // (a lender that takes its time over a no: that is in what asking cost, and not in the library's own work of it)
+        Lends l;
+        l.ms = 40;
+        const Did d = go(l, "borrow:2,sayslend:1", true);
+        const double cost = d.number("asking cost "), own = d.number("its own work ");
+        sleeps(std::max(0.0, d.number("pause ")) + 5);
+        check(d.ok && l.asked == 1 && cost > 33 && cost < 60 && own > 0.02 && own < 10, name+"40 ms for a no: "+std::to_string(cost)+" ms, "+std::to_string(own)+" of them its own work: "+told(l)+" "+d.err+d.line);
+    }
+    unlink(f[0].c_str());
+}
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     folder = dir;
@@ -1962,10 +2239,10 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
+                                 {"grow", grow, 14}, {"unread", unread, 34}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

@@ -2723,6 +2723,124 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             own.parts = pinnedParts;
             planNeed = 0;
         }
+        // The part's reads: a unit each, but runs of uncompressed units that follow each other in the file and in
+        // the staging read with one call each, of at most 4 MB (as the CPU reader reads a slice's strips: on
+        // network storage every read call costs). A part that only reads hands each thread runs of about a quarter
+        // of its share at a time, in the file's order: one at a time each thread's reads jumped around the file,
+        // which made cold reads of small deflate strips from VAST 1.7-2.2 times as slow (the NFS client's
+        // read-ahead follows each open file's reads); a part that decodes on the host (LZW with CPPTIFF_GPU_LZW=0,
+        // and the codecs the GPU does not decode) hands them out one at a time, which balances the decoding (warm
+        // LZW 1.13 times as fast as in runs; cold as fast), as runs of 16 did not (a part of a few dozen big strips
+        // left most threads idle)
+        typedef std::vector<std::pair<size_t, size_t>> Tasks;
+        auto tasksOf = [](const std::vector<Planned> &us, const Part &p, const uint64_t most){
+            Tasks tasks;
+            for(size_t i = p.begin; i < p.end; i++){
+                const Planned &q = us[i];
+                if(!tasks.empty() && q.how == Raw){
+                    const size_t f = tasks.back().first, l = tasks.back().second - 1;
+                    const Planned &prev = us[l];
+                    if(prev.how == Raw && prev.read == q.read && prev.at + prev.stored == q.at && prev.stage + prev.stored == q.stage &&
+                       q.stage + q.stored - us[f].stage <= most){
+                        tasks.back().second = i + 1;
+                        continue;
+                    }
+                }
+                tasks.push_back({i, i + 1});
+            }
+            return tasks;
+        };
+        // (tasks first to last of part p of us, their strips put where byte at of the part's staging is at to. readBad: the reads with a strip that cannot be read; stripWork: what
+        // each zstd strip of the part takes, by its place in the part; holds, if not null: what all of them hold, for the forecast)
+        auto fillTasks = [&](const std::vector<Planned> &us, const Part &p, const Tasks &tasks, const size_t first, const size_t last, uint8_t* const to, const uint64_t at, const bool decodes, const bool trees,
+                         std::atomic<uint8_t>* const readBad, std::vector<uint64_t> &stripWork, cpptiff_forecast::Work* const holds){
+        const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)(last - first)/(4*(int64_t)threads));
+        const uint32_t countVersion = zstdCountVersion(a);
+        const bool notKnown = testHook("nvcount", 1);
+        const bool noTree = trees && testHook("trees", 0);
+        // (for tests, CPPTIFF_GPU_TEST_FAIL=slowread:<ms>: every eighth of the reads sleeps so long, as one that waits for its storage)
+        // (nap:<us>: the call's first read sleeps so long, as one that waits for another thread's of the same page)
+        const uint64_t slow = testHookNumber("slowread", 0), nap = p.begin ? 0 : testHookNumber("nap", 0);
+        // (each thread's share ends before the loop's barrier: see StorageSeen)
+        std::vector<cpptiff_forecast::Work> held(holds ? (size_t)threads : 0);
+        #pragma omp parallel num_threads(threads)
+        {
+        const StorageSeen::Share share(lending.storage);
+        #pragma omp for schedule(dynamic, run) nowait
+        for(int64_t ti = (int64_t)first; ti < (int64_t)last; ti++){
+            const Planned &q = us[tasks[(size_t)ti].first];
+            const Planned &last = us[tasks[(size_t)ti].second - 1];
+            if(rs[q.read].cpu || readBad[q.read]) continue;
+            if(slow && ti % 8 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow));
+            if(nap && !ti) std::this_thread::sleep_for(std::chrono::microseconds(nap));
+            const int t = omp_get_thread_num();
+            TIFF* tif = hs.get(t, q.read);
+            bool ok = tif != nullptr;
+            uint8_t* dst = to + (q.stage - at);
+            if(ok && q.how == Host){
+                ok = toDirectory(tif, q.dir, rs[q.read].info);
+                const tmsize_t n = !ok ? -1 : q.tiled ? decodeTile(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t])
+                                                    : decodeStrip(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t]);
+                ok = ok && n == (tmsize_t)q.decoded;
+            }
+            else if(ok){
+                const uint64_t n = last.stage + last.stored - q.stage;
+                thandle_t h = TIFFClientdata(tif);
+                ok = TIFFGetSeekProc(tif)(h, (toff_t)q.at, SEEK_SET) == (toff_t)q.at &&
+                     (uint64_t)TIFFGetReadProc(tif)(h, dst, (tmsize_t)n) == n;
+                // (a zlib stream nvCOMP takes: deflate, no preset dictionary, a valid header check)
+                if(ok && q.how == GpuDeflate)
+                    ok = (dst[0] & 0x0F) == 8 && (dst[0] >> 4) <= 7 && !(dst[1] & 0x20) && ((dst[0] << 8) | dst[1]) % 31 == 0;
+                // (a zstd frame laid out as zstd decodes it, as far as its headers tell, and of the strip's size:
+                // nvCOMP does not check its input, so frames are checked first)
+                if(ok && q.how == GpuZstd) {
+                    cpptiff_forecast::Work w;
+                    ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w, trees) && !noTree;
+                    const uint64_t need = ok && !notKnown ? cpptiff_forecast::workBytes(w, countVersion, 0) : 0;
+                    // (0: a need that is not known)
+                    ok = need != 0;
+                    stripWork[tasks[(size_t)ti].first - p.begin] = need;
+                    if(holds) addWork(held[(size_t)t], w);
+                }
+            }
+            if(!ok) readBad[q.read] = 1;
+        }
+        }
+        for(const cpptiff_forecast::Work &w : held) addWork(*holds, w);
+        };
+        // The bytes of a part, units first to last, read before its block is asked for: where the lender holds up the program's other threads while the block is
+        // out, nothing may be read from storage then. Into the pinned buffer that all parts go through, at the places that they have in a part of a block
+        // with just these units: layOut counts them from 0. On a copy of the units, as the read's own plan has written its places into them. What each strip
+        // takes of nvCOMP's memory is counted by the loop that reads it, and kept with the bytes. false, and nothing marked, where a strip cannot be read or
+        // is not sound (the read's own way finds it), where the CPU has a strip to decode, or where the buffer does not hold the part whole
+        // (tooBig: nothing was read, as the buffer is too small)
+        struct ReadAhead { bool there = false, tooBig = false; Part part; std::vector<Planned> units; std::vector<uint64_t> work; cpptiff_forecast::Work holds; } ahead;
+        auto readAhead = [&](const size_t first, const size_t last){
+            ahead = ReadAhead();
+            for(size_t i = first; i < last; i++) if(units[i].how == Host) return false;
+            ahead.units = units;
+            Part &p = ahead.part;
+            p.begin = first;
+            p.end = last;
+            layOut(ahead.units, p, c, packed);
+            if(!window || p.staging > window->hostBytes){ ahead.tooBig = true; return false; }
+            const auto tf = std::chrono::steady_clock::now();
+            std::unique_ptr<std::atomic<uint8_t>[]> bad(new std::atomic<uint8_t>[rs.size()]);
+            for(size_t i = 0; i < rs.size(); i++) bad[i] = 0;
+            ahead.work.resize(p.nGpu[Zstd] ? last - first : 0);
+            const Tasks tasks = tasksOf(ahead.units, p, (uint64_t)4 << 20);
+            fillTasks(ahead.units, p, tasks, 0, tasks.size(), window->host, 0, false, true, bad.get(), ahead.work, &ahead.holds);
+            tFill += secondsSince(tf);
+            for(size_t i = 0; i < rs.size(); i++) if(bad[i]) return false;
+            return ahead.there = true;
+        };
+        // (whether part p of the plan there is now has the strips just where they were read to)
+        auto asRead = [&](const Part &p){
+            const Part &q = ahead.part;
+            if(p.begin != q.begin || p.end != q.end || p.staging != q.staging || p.unitsAt != q.unitsAt) return false;
+            for(size_t i = p.begin; i < p.end; i++) if(units[i].stage != ahead.units[i].stage || units[i].how != ahead.units[i].how) return false;
+            return true;
+        };
         // The ways through a block that a read may offer its lender, fewest parts first. Reckoned from sums over the units first to last, which are
         // only read: layOut writes the places of a plan into them, and the read goes on by its own plan where nothing is lent. An offer has room
         // for the plan that a block of its size is given: the strips rounded up as layOut places them, the tables of the biggest part, and nvCOMP's
@@ -2967,6 +3085,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 // (none taken: the one told to take the least)
                 if(answers.empty() && (l.sizes == 1 || x.way == f::Borrow || x.lentMs < l.answer.lentMs)) l.answer = x;
                 if(x.way != f::Borrow && (!always || (l.atOnce && x.counts && x.lentMs > x.zeroMs))) continue;
+                // (for tests: a block of one part is not worth it here, one of more parts is)
+                if(w.parts == 1 && testHook("onepart", 0)) continue;
                 offers.push_back({w.bytes, 1, std::max(0.0, x.lentMs - before)});
                 answers.push_back(x);
                 kept.push_back(std::move(w));
@@ -2996,13 +3116,63 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 int relaxed = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
                 if(a->cuThreadExchangeStreamCaptureMode) a->cuThreadExchangeStreamCaptureMode(&relaxed);
             }));
-            l.questions++;
-            l.lookAtLocks("asked", {&shortLook.m});
-            const auto t = std::chrono::steady_clock::now();
-            const uint64_t got = l.thread->lend(need, pieces);
-            who.askMs += 1e3*secondsSince(t);
+            const auto put = [&]() -> uint64_t {
+                l.questions++;
+                l.lookAtLocks("asked", {&shortLook.m});
+                const auto t = std::chrono::steady_clock::now();
+                const uint64_t got = l.thread->lend(need, pieces);
+                who.askMs += 1e3*secondsSince(t);
+                if(!got) who.state = S::Nothing;
+                return got;
+            };
+            uint64_t got = put();
+            // Unread: a piece would serve, but only a read that has nothing left to read from storage. Where the piece holds the read in one part, its bytes
+            // are read and the lender is asked once more, with that offer alone
+            S::Offer one;
+            if(!got && who.reason == S::Unread && ways[0].parts == 1 && pieces[0].bytes >= ways[0].bytes){
+                // (a no from here on: the bytes are forgotten, and the read's own way reads them again. All that it took is booked, see Lending::askedAll)
+                const auto inVain = [&](const char* const why) -> uint64_t {
+                    ahead = ReadAhead();
+                    l.answered = Lending::Unread;
+                    return no(why);
+                };
+                const auto began = std::chrono::steady_clock::now();
+                if(!readAhead(0, units.size())) return inVain(ahead.tooBig ? "the pinned buffer does not hold its strips" : "its strips cannot be read first");
+                l.readMs = 1e3*secondsSince(began);
+                // (the forecast once more, from the headers of all strips)
+                if(zstd) q.work = &ahead.holds;
+                const f::Batch b = batches(1);
+                q.lent.batches = &b; q.lent.count = 1; q.lent.inFlight = 1;
+                f::Answer x = f::ask(c.lend.zstd, l.constants, q);
+                if(says < 2) x.way = says ? f::Borrow : f::AsWithZero;
+                l.answer = x;
+                if(x.way != f::Borrow && !always) return inVain("as with 0, by all its strips");
+                // (the program's work on the caller's stream, waited for before the lender holds up anybody: where it is known how long that work goes on, for
+                // that long and for what the block is told to win, from the call's beginning)
+                const double most = always || x.busyMs < 0 ? 1e300 : x.busyMs + std::max(0.0, x.zeroMs - x.lentMs);
+                const auto since = std::chrono::steady_clock::now();
+                for(;;){
+                    if(!streamFree(a, s)) return inVain("a capture");
+                    there = a->cuEventQuery(l.events.first);
+                    if(there != 600 /* CUDA_ERROR_NOT_READY */) break;
+                    if(1e3*secondsSince(caller.start) > most || secondsSince(since) > timeout) return inVain("the program's work goes on");
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
+                l.stoodMs += 1e3*secondsSince(since);
+                l.stoodTo = l.at(std::chrono::steady_clock::now());
+                if(there) return inVain("the stream cannot be asked");
+                // (a value of its own, not what asking cost the read, see Lending::cost: for how long the block is out from here on, and what the read takes from here on
+                // without it, its bytes read again. The program's work is done)
+                q.busyMs = 0;
+                const f::Answer now = f::ask(c.lend.zstd, l.constants, q);
+                one = {ways[0].bytes, 1, std::max(0.0, now.lentMs - before - l.readMs)};
+                ways.resize(1);
+                answers.assign(1, x);
+                need.offers = &one; need.count = 1; need.restReads = 0; need.zeroMs = now.zeroMs;
+                got = put();
+                if(!got) ahead = ReadAhead();
+            }
             if(!got){
-                who.state = S::Nothing;
                 // (neither the program's threads nor a piece that waits for the strips says that there is no memory. What the question took counts all the same)
                 l.answered = who.reason == S::OthersRun ? Lending::OthersRan : who.reason == S::Unread ? Lending::Unread : Lending::NoBlock;
                 return no("nothing lent");
@@ -3036,6 +3206,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(queuedOn[0] || queuedOn[1]) throw GpuFail("a read asked for memory with work of its own queued: an error in cpp-tiff");
             if(!streamFree(a, s) || a->cuEventRecord(l.events.second, s)) return l.back(S::Unused, S::Capture);
             l.events.now = l.events.second;
+            // (the lender holds up the program's other threads now: work that one of them has put on the stream since the question is not waited for)
+            if(ahead.there){
+                const auto since = std::chrono::steady_clock::now();
+                CUresult there;
+                while((there = a->cuEventQuery(l.events.second)) == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(since) < 1e-3){}
+                if(there) return l.back(S::Unused, S::Busy);
+            }
             // (the plan in the block: the parts of the offer it serves)
             const uint64_t was = plannedFor, wasNeed = planNeed, pinnedParts = own.parts;
             inTurn = way.parts <= 2;
@@ -3047,7 +3224,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (for tests, CPPTIFF_GPU_TEST_FAIL=lentless:<KiB>: a block with so much less than its offer)
             lent.set(piece.base, way.bytes - std::min(way.bytes, testHookNumber("lentless", 0) << 10));
             const uint64_t need = planLent();
-            if(!need || (need > lent.room() + 8192 && !cutToRoom(lent.room(), 8192, minPart, planLent))){
+            if(!need || (need > lent.room() + 8192 && !cutToRoom(lent.room(), 8192, minPart, planLent)) || (ahead.there && (parts.size() != 1 || !asRead(parts[0])))){
                 // (its own parts laid out anew: the plan above wrote its places into the units)
                 l.back(S::Unused, S::TooSmall);
                 inTurn = false;
@@ -3081,6 +3258,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             struct AskedAll { Lending &l; ~AskedAll(){ l.askedAll(); } } askedAll{lending};
             if(shortNow) ownNeed = planLent();
             if(const uint64_t got = lending.second ? 0 : askToLend()) useBlock(got);
+            if(!borrows) ahead = ReadAhead();
             // (as though it had not asked: the pinned buffers that its own way makes are others)
             if(shortNow && !borrows){
                 window = nullptr;
@@ -3749,87 +3927,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             for(size_t i = 0; i < rs.size(); i++) readBad[i] = 0;
             // (what each zstd strip of the part takes of nvCOMP's temporary memory, see zstdWorkNeed: written by the thread that reads it)
             std::vector<uint64_t> stripWork(p.nGpu[Zstd] ? p.end - p.begin : 0);
-            // The part's reads: a unit each, but runs of uncompressed units that follow each other in the file and in
-            // the staging read with one call each, of at most 4 MB (as the CPU reader reads a slice's strips: on
-            // network storage every read call costs). A part that only reads hands each thread runs of about a quarter
-            // of its share at a time, in the file's order: one at a time each thread's reads jumped around the file,
-            // which made cold reads of small deflate strips from VAST 1.7-2.2 times as slow (the NFS client's
-            // read-ahead follows each open file's reads); a part that decodes on the host (LZW with CPPTIFF_GPU_LZW=0,
-            // and the codecs the GPU does not decode) hands them out one at a time, which balances the decoding (warm
-            // LZW 1.13 times as fast as in runs; cold as fast), as runs of 16 did not (a part of a few dozen big strips
-            // left most threads idle)
-            std::vector<std::pair<size_t, size_t>> tasks;
-            for(size_t i = p.begin; i < p.end; i++){
-                const Planned &q = units[i];
-                if(!tasks.empty() && q.how == Raw){
-                    const size_t f = tasks.back().first, l = tasks.back().second - 1;
-                    const Planned &prev = units[l];
-                    if(prev.how == Raw && prev.read == q.read && prev.at + prev.stored == q.at && prev.stage + prev.stored == q.stage &&
-                       q.stage + q.stored - units[f].stage <= (inPieces ? std::min((uint64_t)4 << 20, half - 64) : (uint64_t)4 << 20)){
-                        tasks.back().second = i + 1;
-                        continue;
-                    }
-                }
-                tasks.push_back({i, i + 1});
-            }
             if(!keepSet) hostRoute = hostRoute || decodes;
-            // (tasks first to last, their strips put where byte at of the part's staging is at to)
-            auto fillTasks = [&](const size_t first, const size_t last, uint8_t* const to, const uint64_t at){
-            const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)(last - first)/(4*(int64_t)threads));
-            const uint32_t countVersion = zstdCountVersion(a);
-            const bool notKnown = testHook("nvcount", 1);
+            Tasks tasks = tasksOf(units, p, inPieces ? std::min((uint64_t)4 << 20, half - 64) : (uint64_t)4 << 20);
             // (zstd's frames checked more fully, see zstdFrameOk, for a part in lent memory, or that may go there where its strips are read
             // before its buffers are made; not for one in the read's own: 0.6 us a tree, 8 KiB strips read in 1.1 to 1.2 times the time)
             const bool trees = stripsFirst ? lent.has() : !fromPinned && bufs[k].from == 1;
-            const bool noTree = trees && testHook("trees", 0);
-            // (for tests, CPPTIFF_GPU_TEST_FAIL=slowread:<ms>: every eighth of the reads sleeps so long, as one that waits for its storage)
-            // (nap:<us>: the call's first read sleeps so long, as one that waits for another thread's of the same page)
-            const uint64_t slow = testHookNumber("slowread", 0), nap = p.begin ? 0 : testHookNumber("nap", 0);
-            // (each thread's share ends before the loop's barrier: see StorageSeen)
-            #pragma omp parallel num_threads(threads)
-            {
-            const StorageSeen::Share share(lending.storage);
-            #pragma omp for schedule(dynamic, run) nowait
-            for(int64_t ti = (int64_t)first; ti < (int64_t)last; ti++){
-                Planned &q = units[tasks[(size_t)ti].first];
-                const Planned &last = units[tasks[(size_t)ti].second - 1];
-                if(rs[q.read].cpu || readBad[q.read]) continue;
-                if(slow && ti % 8 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow));
-                if(nap && !ti) std::this_thread::sleep_for(std::chrono::microseconds(nap));
-                const int t = omp_get_thread_num();
-                TIFF* tif = hs.get(t, q.read);
-                bool ok = tif != nullptr;
-                uint8_t* dst = to + (q.stage - at);
-                if(ok && q.how == Host){
-                    ok = toDirectory(tif, q.dir, rs[q.read].info);
-                    const tmsize_t n = !ok ? -1 : q.tiled ? decodeTile(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t])
-                                                        : decodeStrip(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t]);
-                    ok = ok && n == (tmsize_t)q.decoded;
-                }
-                else if(ok){
-                    const uint64_t n = last.stage + last.stored - q.stage;
-                    thandle_t h = TIFFClientdata(tif);
-                    ok = TIFFGetSeekProc(tif)(h, (toff_t)q.at, SEEK_SET) == (toff_t)q.at &&
-                         (uint64_t)TIFFGetReadProc(tif)(h, dst, (tmsize_t)n) == n;
-                    // (a zlib stream nvCOMP takes: deflate, no preset dictionary, a valid header check)
-                    if(ok && q.how == GpuDeflate)
-                        ok = (dst[0] & 0x0F) == 8 && (dst[0] >> 4) <= 7 && !(dst[1] & 0x20) && ((dst[0] << 8) | dst[1]) % 31 == 0;
-                    // (a zstd frame laid out as zstd decodes it, as far as its headers tell, and of the strip's size:
-                    // nvCOMP does not check its input, so frames are checked first)
-                    if(ok && q.how == GpuZstd) {
-                        cpptiff_forecast::Work w;
-                        ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w, trees) && !noTree;
-                        const uint64_t need = ok && !notKnown ? cpptiff_forecast::workBytes(w, countVersion, 0) : 0;
-                        // (0: a need that is not known)
-                        ok = need != 0;
-                        stripWork[tasks[(size_t)ti].first - p.begin] = need;
-                    }
-                }
-                if(!ok) readBad[q.read] = 1;
-            }
-            }
+            auto fill = [&](const size_t first, const size_t last, uint8_t* const to, const uint64_t at){
+                fillTasks(units, p, tasks, first, last, to, at, decodes, trees, readBad.get(), stripWork, nullptr);
             };
-            if(!inPieces) fillTasks(0, tasks.size(), host, 0);
+            // (read before the block was asked for: never a second time while it is out)
+            if(ahead.there){
+                if(&from != window || inPieces || !asRead(p)) throw GpuFail("the strips of a part were read for another plan than the one it has in the block lent to the read");
+                stripWork = ahead.work;
+            }
+            else if(!inPieces) fill(0, tasks.size(), host, 0);
             else{
                 // (in the staging's order, which is the file's where one codec has all the strips; a piece begins at the multiple of 64 before
                 // its first strip, so that each is as aligned there as in the staging)
@@ -3841,7 +3952,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     const uint64_t at = stage(t)/64*64;
                     for(last = t + 1; last < tasks.size() && ends(last) - at <= half; ) last++;
                     uint8_t* const to = pieceAt(ends(last - 1) - at);
-                    fillTasks(t, last, to, at);
+                    fill(t, last, to, at);
                     send(k, to + (stage(t) - at), bufs[k].p[0] + stage(t), ends(last - 1) - stage(t));
                 }
             }
@@ -3875,6 +3986,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 const Planned &q = units[i];
                 if(rs[q.read].cpu) continue;
                 if(q.how == GpuZstd){
+                    // (nvCOMP is never called for a strip whose need was not counted: it would be given too little memory)
+                    if(!stripWork[i - p.begin]) throw GpuFail("what a zstd strip takes of nvCOMP's temporary memory was not counted: an error in cpp-tiff");
                     nActive[Zstd]++;
                     zstdWork += stripWork[i - p.begin];
                     zstdMost = std::max(zstdMost, stripWork[i - p.begin]);

@@ -488,7 +488,8 @@ struct GpuTiffScratch {
     };
     // What became of the call's last question. MayRun: the read's work may still use the pieces: keep them alive and unused for good. Off:
     // the library's switch says never. Unread, which lend sets as it returns 0: a piece would serve, but only a read that has nothing left
-    // to read from storage; the library then reads the first part and asks once more. Busy: other work came onto the caller's stream
+    // to read from storage; the library then reads the first part and asks once more. lend writes the bytes of the offer that would have fitted
+    // into pieces[0], with no address: 0 there, or fewer than the first offer's, and the library neither reads nor asks again. Busy: other work came onto the caller's stream
     // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
     // Threw: lend or back did not return, see Lender. The library puts off its next question after one in vain, for twice as long each
     // time, until a read of that size or a larger one has borrowed: in vain are Nothing and Unused, Busy and TakenBack among them, and a

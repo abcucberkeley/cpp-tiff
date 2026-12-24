@@ -210,6 +210,7 @@ struct Lending {
     void bookVain(){
         answerIsThere();
         const double ms = costMs = cost();
+        ownMs = ownCost();
         if(answered == OthersRan) c->lend.othersRun(who->kind, decoded, ownCost(), ms);
         else if(answered == Unread) c->lend.otherAnswer(who->kind, decoded);
         else c->lend.inVain(who->kind, decoded, ownCost(), ms, std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
@@ -250,27 +251,29 @@ struct Lending {
     // What asking costs a read: the time by which it ends later because it asked. The one value (cost) for all that goes by it: whether too little is to be won, the
     // pause after a question in vain, the account of what borrowing may cost, and what is not in the time taught. The asking took so many ms from askedAt on;
     // the GPU begins with the read once the program's work ends (workEnds) and the way it goes has done its part on the CPU. So a wait for that work that this
-    // way has too costs nothing.
+    // way has too costs nothing, nor do the strips' bytes read before a second question (readMs), which a loan keeps and a no does not.
+    // The price of the second offer is another value and stays one: for how long the block is out from that question on, not what asking cost the read.
     // All on the clock of events.at
-    double askedAt = 0, tookMs = 0, costMs = 0;
+    double askedAt = 0, tookMs = 0, costMs = 0, ownMs = 0;
     bool got = false;                         // (it has a block)
+    double readMs = 0, stoodMs = 0, stoodTo = -1;  // (stoodMs, stoodTo: how long it waited for that work before a second question, and until when)
     double at(const std::chrono::steady_clock::time_point t) const { return 1e3*std::chrono::duration<double>(t - events.at).count(); }
     // (not known, as while it runs: as long as the forecast reckoned with, and no less than to the asking's end)
     double workEnds() const {
         if(empty) return 0;
         if(busyMs >= 0) return busyMs;
         const double known = events.busyMs();
-        return known >= 0 ? known : std::max(askedAt + tookMs, answer.busyMs);
+        return known >= 0 ? known : stoodTo >= 0 ? stoodTo : std::max(askedAt + tookMs, answer.busyMs);
     }
     double cost() const {
         // (its part on the CPU. By the GPU: as the constants have it, since what such reads took more, or less, is the GPU's; the CPU's way: as they took,
         // and all of it where that is not known)
-        const double host = got ? answer.hostLentMs : !answer.zeroOnCpu ? answer.hostZeroMs : answer.hostZeroMs > 0 ? answer.times*answer.hostZeroMs : 1e9, ends = workEnds(), ready = askedAt + host;
-        return std::max(0.0, std::max(ends, ready + tookMs) - std::max(ends, ready));
+        const double host = got ? std::max(answer.hostLentMs, readMs) : !answer.zeroOnCpu ? answer.hostZeroMs : answer.hostZeroMs > 0 ? answer.times*answer.hostZeroMs : 1e9, ends = workEnds(), ready = askedAt + host;
+        return std::max(0.0, std::max(ends, ready + tookMs - (got ? readMs : 0)) - std::max(ends, ready));
     }
-    // Of it, at most, what the library did itself: without the lender's time. Both are what the pause goes by
-    double ownCost() const { return std::min(cost(), std::max(0.0, tookMs - notOwn())); }
-    double notOwn() const { return who->askMs + who->backMs; }
+    // Of it, at most, what the library did itself: without the lender's time and the wait for the program's work. Both are what the pause goes by
+    double ownCost() const { return std::min(cost(), std::max(0.0, tookMs - (got ? readMs : 0) - notOwn())); }
+    double notOwn() const { return who->askMs + who->backMs + stoodMs; }
     int runs = 0, looks = 0, questions = 0, offers = 0;
     // (the parts of the read's own way as the forecast was told them, and those that ran)
     uint64_t ownTold = 0, ownRan = 0;
@@ -331,9 +334,9 @@ struct Lending {
         char one[64];
         for(const Told &x : by){ std::snprintf(one, sizeof one, " %llu:%.3f", (unsigned long long)x.parts, x.ms); all += one; }
         std::fprintf(stderr, "cpp-tiff lending: %s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, parts and told:%s\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, stood %.3f, asking cost %.3f, its own work %.3f, parts and told:%s\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
                      answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
-                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, all.empty() ? " none" : all.c_str());
+                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, stoodMs, costMs, ownMs, all.empty() ? " none" : all.c_str());
     }
 };
 }  // namespace

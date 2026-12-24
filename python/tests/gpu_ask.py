@@ -32,7 +32,7 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     # (one process a group: what a group switches off stays so)
     GROUPS = 'values loop never binding conditions errors text back lost gc threads ends'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=4, binding=7, conditions=21, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2)
+    WANT = dict(values=12, loop=4, never=4, binding=10, conditions=21, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -557,6 +557,16 @@ def binding():
     hooks('borrow:1')
     r = read(out)
     check(borrowed(r), f'binding: the read after it borrows: {r[1:]}')
+    # ((-1, bytes): a piece would serve once the read's bytes are there: they are read, and the same lender is asked again. -1 alone: no)
+    for says, times in (((-1, None), 2), (-1, 1), ((-1, 'x'), 1)):
+        heard = []
+
+        def lend(*a):
+            heard.append((len(a[5]), a[7]))
+            return 0 if not a[7] else (-1, a[5][0][0]) if says == (-1, None) else says
+        o, calls, kept, error = raw(out, (lend, lambda *a: heard.append('back')), [])
+        check(o[0] is True and heard[0][0] > 1 and heard[0][1] and heard[1:] == [(1, 0)] * (times - 1) and o[4][:2] == ((1, 0) if times == 2 else (1, 10) if says == -1 else (1, 8)),
+              f'binding: the answer {says}: {heard}, {o}, {error}')
 
 
 def conditions():
