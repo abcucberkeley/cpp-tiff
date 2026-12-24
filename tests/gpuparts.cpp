@@ -50,6 +50,10 @@
 //      plenty; and so do always zstd with one thread, halves that would be too small (halfLeast in gpucommon.h), big strips and files cut by the image's rows, and a read with plenty after one in halves takes these
 //   P32 (gpuPartsTest <folder> bycard, with FAKE_CC) which zstd stacks go in two halves so, by the GPU's compute capability: one on each side of every border, by the
 //      limit of a part and not only their number, for three reads, the buffers made by the first; and with plenty as ever
+//   P34 stacks that the free memory cuts in their first read into parts whose buffers do not hold those of plenty: of deflate and LZW never in halves but for LZW whose next reads would go so again,
+//      each read in parts of an eighth of the memory that the buffers held leave, of zstd with 5 threads in halves, each read, but where they are
+//      short of memory. And the deflate stack, with memory for halves, first read with the buffers of a small file held: as the free memory cuts it; the zstd one read
+//      with those of one of 400 MiB held, which take its halves and the parts of plenty: in halves; and the deflate one where nvCOMP cannot size its parts of plenty, which are only looked at: no failure
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -1197,7 +1201,7 @@ int main(int argc, char** argv){
             std::vector<uint64_t> amounts = {keeps + 2*q.z, border - 64, border, border + 64, 2*border};
             if(q.z < 150) amounts.insert(amounts.begin(), keeps*9/10);
             for(const uint64_t mb : amounts){
-                const bool halved = q.halved && mb < border;
+                const bool halved = q.halved && mb < border && (plenty.parts == 1 || mb*5/32 > 256);   // (else its buffers do not hold the parts of plenty, see P34)
                 const Went one = memoryOnly([&]{ return once({&many}, out, mb, 1); });
                 bool right = one.kept <= plenty.kept + 8*MiB && (halved ? one.parts == 2 && one.limit <= (q.z/2 + 1)*MiB : one.parts <= plenty.parts && (one.parts == 1 || one.limit > (q.z/2 + 1)*MiB));
                 right = right && (mb < border || (one.kept == plenty.kept && one.made == plenty.made && one.asked == plenty.asked));
@@ -1221,6 +1225,89 @@ int main(int argc, char** argv){
             release(out);
             unlink(many.path.c_str());
         }
+        // (P34. An eighth of the free memory cuts the first read; the buffers it makes, a quarter bigger, do not hold 256 MiB below 1,638 MiB free)
+        setenv("CPPTIFF_GPU_TEST_FAIL", "halfcpus:5", 1);
+        struct Cut { const char* name; int codec; uint64_t z; int threads; bool flat; };
+        for(const Cut &q : {Cut{"deflate, 256 MiB, 1 thread", COMPRESSION_ADOBE_DEFLATE, 256, 1, false}, Cut{"LZW, 256 MiB, 1 thread", COMPRESSION_LZW, 256, 1, false}, Cut{"LZW of 1/20, 256 MiB, 1 thread", COMPRESSION_LZW, 256, 1, true},
+                            Cut{"LZW, 288 MiB, 5 threads", COMPRESSION_LZW, 288, 5, false},
+                            Cut{"zstd, 288 MiB, 5 threads", COMPRESSION_ZSTD, 288, 5, false}}){
+            const Rows many = rowFile("gpupartscut", q.codec, q.z, 32, 0, 1, q.flat);
+            output(out, q.z*MiB);
+            memoryOnly([&]{ return once({&many}, out, 6000, q.threads); });
+            seen.clear();
+            for(const uint64_t mb : {1400, 1500, 1600}){
+                // (zstd with 1,400 MiB free: short of memory, which goes two parts at a time and holds no buffers after it, so that each read makes its 8 again)
+                const bool isShort = q.codec == COMPRESSION_ZSTD && mb == 1400;
+                Went w = memoryOnly([&]{ return once({&many}, out, mb, q.threads); });
+                const uint64_t bare = w.held - w.kept;
+                // (zstd otherwise in halves, whose buffers its later reads take again; and LZW that compresses well, whose buffers leave an eighth above a half)
+                const bool halved = (q.codec == COMPRESSION_ZSTD && !isShort) || q.flat;
+                bool right = w.two == isShort && !w.one && w.parts == (isShort ? 3 : 2) && (halved ? w.limit >= q.z/2*MiB && w.limit <= (q.z/2 + 1)*MiB : w.limit/MiB == mb/8);
+                const uint64_t held = w.held;
+                seen += (seen.empty() ? " " : "; ") + how(w) + "/" + std::to_string(w.limit/MiB);
+                for(int k = 2; k <= 5; k++){
+                    const uint64_t cut = (mb*MiB - (w.held - bare))/8;
+                    w = memoryOnly([&]{ return once({&many}, out, mb, q.threads, nullptr, false, -1, true); });
+                    right = right && w.ok && (isShort ? w.two && !w.one && w.parts <= 3 && w.limit/MiB == mb/8 && w.made <= 8 : halved ? w.parts == 2 && w.limit >= q.z/2*MiB && w.limit <= (q.z/2 + 1)*MiB && !w.made && w.held == held : w.limit <= cut + MiB && cut <= w.limit + MiB);
+                    seen += " " + how(w) + "/" + std::to_string(w.limit/MiB) + (w.made ? "+" + std::to_string(w.made) : "");
+                }
+                seen += " with " + std::to_string(mb);
+                if(!right) wrong += " with " + std::to_string(mb) + " MiB free;";
+            }
+            // (the first read of a stack that goes in halves, below 2,048 MiB free as its buffers, a quarter bigger, would hold the parts of plenty, but not where
+            // a read of another file left buffers, which do not take it)
+            if(q.codec == COMPRESSION_ADOBE_DEFLATE) for(const uint64_t mb : {1800, 2000, 2200, 2400}){
+                const Went alone = memoryOnly([&]{ return once({&many}, out, mb, q.threads); });
+                memoryOnly([&]{ return once({&small}, out, 6000, q.threads); });
+                setFree(mb*MiB);
+                const Went w = memoryOnly([&]{ return once({&many}, out, mb, q.threads, nullptr, false, -1, true); });
+                seen += "; " + how(alone) + "/" + std::to_string(alone.limit/MiB) + ", with another file's buffers held " + how(w) + "/" + std::to_string(w.limit/MiB) + " with " + std::to_string(mb);
+                if(!w.ok || !w.made || w.parts != 2 || w.limit <= (q.z/2 + 1)*MiB || alone.parts != 2 || alone.limit > (q.z/2 + 1)*MiB) wrong += " with " + std::to_string(mb) + " MiB free and another file's buffers held;";
+            }
+            // (parts of plenty that nvCOMP cannot size, which the read does not take: as the free memory cuts it, and no failure)
+            if(q.codec == COMPRESSION_ADOBE_DEFLATE){
+                setenv("FAKE_SIZE_MOST", std::to_string(240*MiB).c_str(), 1);
+                const Went w = once({&many}, out, 1500, q.threads);
+                unsetenv("FAKE_SIZE_MOST");
+                seen += "; " + how(w) + "/" + std::to_string(w.limit/MiB) + " with 1500 where nvCOMP sizes no part above 240 MiB";
+                if(!w.ok || w.parts != 2 || w.limit/MiB != 1500/8) wrong += " where nvCOMP sizes no part of plenty;";
+            }
+            // (a later read whose buffers held, those of a bigger file's read, take its halves and the parts of plenty: halves, where the free memory cuts it. The bigger file is
+            // read with so little free that its buffers leave less than the parts of plenty ask for: a read whose buffers fit goes by the figure from before)
+            if(q.codec == COMPRESSION_ZSTD){
+                const Rows more = rowFile("gpupartsmore", q.codec, 400, 32);
+                release(out);
+                output(out, 400*MiB);
+                for(const uint64_t mb : {2800, 3000}){
+                    const Went first = memoryOnly([&]{ return once({&more}, out, mb, q.threads); });
+                    memoryOnly([&]{ return once({&many}, out, mb, q.threads, nullptr, false, -1, true); });
+                    const Went w = memoryOnly([&]{ return once({&many}, out, mb, q.threads, nullptr, false, -1, true); });
+                    seen += "; with the buffers of 400 MiB in " + how(first) + "/" + std::to_string(first.limit/MiB) + " held " + how(w) + "/" + std::to_string(w.limit/MiB) + " with " + std::to_string(mb);
+                    if(!w.ok || first.parts != 2 || w.parts != 2 || w.made || w.limit > (q.z/2 + 1)*MiB || w.held != first.held) wrong += " with a bigger file's buffers held, " + std::to_string(mb) + " MiB free;";
+                }
+                unlink(more.path.c_str());
+            }
+            shown(std::string("P34 ") + q.name + ", five reads, parts/the most MiB of one (+ buffers made), MiB free", seen, true);
+            release(out);
+            unlink(many.path.c_str());
+        }
+        // (and of LZW in 768 strips of 342 KiB, where an eighth of what the first read leaves is less than a half, but holds less than 4 strips for each multiprocessor,
+        // with which a later read keeps no three parts: halves too)
+        {
+            const Rows many = rowFile("gpupartscut", COMPRESSION_LZW, 256, 171, 0, 1, true);
+            output(out, 256*MiB);
+            memoryOnly([&]{ return once({&many}, out, 6000, 1); });
+            seen.clear();
+            for(int k = 0; k < 5; k++){
+                const Went w = memoryOnly([&]{ return once({&many}, out, 1100, 1, nullptr, false, -1, k > 0); });
+                seen += " " + how(w) + "/" + std::to_string(w.limit/MiB) + (w.made ? "+" + std::to_string(w.made) : "");
+                if(!w.ok || w.two || w.one || w.parts != 2 || w.limit < 128*MiB || w.limit > 130*MiB || (k > 0 && w.made)) wrong += " in read " + std::to_string(k + 1) + ";";
+            }
+            shown("P34 LZW of 1/20 in strips of 171 rows, 256 MiB, 1 thread, five reads with 1100 MiB free, parts/the most MiB of one (+ buffers made)", seen, true);
+            release(out);
+            unlink(many.path.c_str());
+        }
+        hooks("");
         for(const Rows* r : {&small, &f, &flat}) unlink(r->path.c_str());
     }
     check(!early, "P8 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");

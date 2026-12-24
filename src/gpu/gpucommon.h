@@ -612,8 +612,8 @@ constexpr double borrowCpuStreams = 110;
 // 0.62, one was refused). Parts that are as small as they may be leave half of it at least. Where the driver refuses a part's buffers all the
 // same, the read goes on with one part at a time: slower, but it does not fail
 constexpr uint64_t roomSpare = (uint64_t)8 << 20;
-// A read of deflate or LZW strips with room is cut in two halves if what its buffers leave free would cut the next read of the same files (see mayHalve in
-// gpureadtiff.cpp). halfLeast: the least half, in decoded bytes, by codec (0: never). halfRest: one that goes in two parts with plenty of memory, only where the
+// A read of deflate or LZW strips with room is cut in two halves if what its buffers leave free would cut the next read of the same files, and these buffers
+// would hold the parts of plenty of memory or, for LZW, the next read would go in halves again (see mayHalve and halvedAgain in gpureadtiff.cpp). halfLeast: the least half, in decoded bytes, by codec (0: never). halfRest: one that goes in two parts with plenty of memory, only where the
 // second decodes less than this: with a bigger one, halves won on one card and lost on another. With as many strips on the GPU at once, two halves must gain more
 // than the wait at the end of the first one's reading costs. Time with halves over the time without, strips of 64 KiB, plenty of memory:
 //   deflate: 128 MiB for one part, 1, 5 and 16 threads: at most 0.816 on an RTX 6000 Ada, 0.867 on a TITAN V, 0.912 on an A100 and 1.012 on a B200

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <zstd.h>
 #include <libdeflate.h>
@@ -94,7 +95,13 @@ X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin,
     return batch(startedIn, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
 }
 X int nvcompBatchedDeflateDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
-X int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){ *t = total; return 0; }
+// (FAKE_SIZE_MOST: no size for a deflate part that decodes to more bytes than that)
+X int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){
+    const char* const most = std::getenv("FAKE_SIZE_MOST");
+    if(most && total > std::strtoull(most, nullptr, 10)) return 10;
+    *t = total;
+    return 0;
+}
 X int nvcompBatchedDeflateDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void*, size_t, void* const* out, O, int* st, void*){
     libdeflate_decompressor* const d = libdeflate_alloc_decompressor();
     const int r = batch(deflateIn, cap, got, n, st, out, [&](size_t i, size_t &g){ return libdeflate_deflate_decompress(d, in[i], nin[i], out[i], cap[i], &g) == LIBDEFLATE_SUCCESS; });

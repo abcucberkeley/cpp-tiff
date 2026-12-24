@@ -588,7 +588,7 @@ if(BUILD_TESTS)
             set_tests_properties(gpuparts_cc${cc} PROPERTIES ENVIRONMENT
                 "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2;FAKE_CC=${cc}")
         endforeach()
-        # (10 to 12 minutes on 2 cores of a 2.6 GHz server CPU: more than the 25 that ctest gives, for one several times slower)
+        # (about 15 minutes on 2 cores of a server CPU: more than the 25 that ctest gives, for one several times slower)
         set_tests_properties(gpuparts PROPERTIES TIMEOUT 1800 ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
         add_executable(gpuListTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpulist.cpp)

@@ -1951,10 +1951,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // biggest part, so that the next read of the same files would be cut. That one took the first one's parts again, from its buffers, and with one part, or
         // one and a scrap, nothing runs beside the first part's reading and upload. Two halves take at most 8 MiB more memory. Each holds the least of its codec and 4 strips for each
         // multiprocessor at least. With more memory free than that every read stays as it was, but for a later one that finds buffers held, of whatever reads,
-        // that take its halves and not its one part: it takes them, in place of making bigger ones. halfMost: half of what is staged or decoded, with the 64 bytes that cutInto counts for each strip,
+        // that take its halves, where the free memory would cut it or they do not take its bigger part: it goes in them, in place of making others. halfMost: half of what is staged or decoded, with the 64 bytes that cutInto counts for each strip,
         // and the strip that is cut at. LZW reads with room whose parts have a limit of their own do not come here)
         bool mayHalve = !scratch && !limitSet && !byRows && codecUnits >= 8*(uint64_t)std::max(1, c.sms);
-        bool zstd = false;
+        bool zstd = false, lzw = false;
         uint64_t stagedAll = 0, decodedAll = 0;
         if(mayHalve) for(const Planned &q : units){
             const int codec = q.how == GpuZstd ? Zstd : q.how == GpuDeflate ? Deflate : q.how == GpuLzw ? LzwKind : -1;
@@ -1962,6 +1962,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(codec < 0) continue;
             decodedAll += q.decoded + 64;
             zstd = zstd || codec == Zstd;
+            lzw = lzw || codec == LzwKind;
             mayHalve = mayHalve && (codec == Zstd || (halfLeast[codec] && codecBytes >= 2*halfLeast[codec]));
         }
         const uint64_t halfMost = (std::max(stagedAll, decodedAll) + 1)/2 + unitMost + 64;
@@ -1978,7 +1979,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 mayHalve = (rest >= zstdHalfRest || (least && codecBytes >= 2*least)) && std::min(threads, (int)testHookNumber("halfcpus", omp_get_num_procs())) >= zstdHalfThreads;
             }
         }
-        // (a later read: the halves where the buffers held take them and not the parts of plenty. Three parts or more that fill the GPU by themselves, see
+        // (a later read: the halves where the buffers held take them, and the free memory would cut it or they do not take its parts. Three parts or more that fill the GPU by themselves, see
         // readPartLimit, and fit the buffers stay: of deflate, 3 of 87 MiB took less time than 2 of 128. Not of zstd,
         // whose halves took less time than 3 to 6 parts)
         bool halved = false;
@@ -2123,7 +2124,29 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             // (nothing left is 1: 0 is a figure not known)
             const uint64_t left = std::max<uint64_t>(1, freeUsed - std::min(freeUsed, room.grown));
-            if(biggest > halfMost && limitFor(left) < biggest){
+            // (of deflate and LZW only where these buffers, a quarter bigger where there is room for that, hold the parts of plenty too: the next reads would take
+            // those. Else the free memory cuts them, and two even buffers mostly change only where: they hold less, and 125 + 125 + 6 MiB of deflate took longer
+            // than 111 + 111 + 34, cut beside bigger buffers. Just below the amount from where these hold the parts of plenty, an eighth of what halves leave can
+            // be a half, and later reads would stay in halves. Those of LZW do, see halvedAgain: files that compress to 1/20 with 1,380 to 1,620 MiB free for 256 MiB
+            // and 1,540 to 1,620 for 288, over a smaller range where they compress worse. Of deflate, 256 MiB with about 1,520 to 1,640 MiB free go in three parts,
+            // which took 1.022 times as long as halves on an RTX 6000 Ada, 0.995 on a TITAN V and 0.972 on a B200. Not of zstd, whose two halves took less time than
+            // the 5 parts of 64 MiB that such later reads went in)
+            const bool quarter = room.grown + roomSpare + start <= freeUsed;
+            auto holdPlenty = [&](){
+                for(size_t pi = 0; pi < parts.size(); pi++){
+                    Part &p = parts[pi];
+                    size_t temp = 0;
+                    // (parts that may not be taken: one that nvCOMP cannot size is no reason to fail)
+                    if(tempAsk(p, *slots[pi % 2], temp)) return false;
+                    const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), temp};
+                    for(int i = 0; i < 4; i++) if(need[i] > (quarter ? grownBytes((size_t)room.most[pi % 2][i], false) : room.most[pi % 2][i])) return false;
+                }
+                return true;
+            };
+            // (and LZW reads whose next ones would go in halves again, see above)
+            const auto halvedAgain = [&](){ return lzw && (limitFor(left) >= halfMost || limitFor(left)*codecUnits < 4*(uint64_t)std::max(1, c.sms)*codecBytes); };
+            const uint64_t most = limitFor(c.memTotal.load());
+            if(biggest > halfMost && limitFor(left) < biggest && (zstd || halvedAgain() || ifCut(most, stagingFor(most), 2, holdPlenty))){
                 const uint64_t was = plannedFor;
                 const Room before = room;
                 plan(8*halfMost);
