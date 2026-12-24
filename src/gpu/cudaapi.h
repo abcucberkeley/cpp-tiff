@@ -8,6 +8,7 @@
 #define CPPTIFF_CUDAAPI_H
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #ifdef __linux__
 #include <link.h>
@@ -156,6 +157,8 @@ bool driverOfThisProcess();
 // (gpuTiffRelaxCaptureMode, gpuTiffRestoreCaptureMode), which must not wait behind another thread's first load of nvCOMP,
 // made under that lock
 const Api* apiLoadedHere();
+// (for heldLocks: the lock under which the driver and nvCOMP are loaded)
+std::mutex &loadLock();
 
 // Whether nvCOMP (version 5 or 6) is loaded into a, loading it the first time it is asked for, when a GPU read
 // has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.

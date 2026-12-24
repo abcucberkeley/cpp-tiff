@@ -14,6 +14,20 @@
 //   capture   a capture of another stream by another thread, begun before the read: whole
 //   none      no question: a cold file, a read with room, a pause, a lender's own read
 //   context   a thread with no current context: every event is destroyed, with one
+// and of a read in the block that it was lent:
+//   serve     strips, tiles, planes, a predictor, raw strips beside zstd's, two files, both layouts: every offer served at exactly its bytes, by the parts it
+//             names; no call between lend and back that frees or waits; every part in its place; the block untouched once it is back; then as with 0
+//   ends      the ways a read ends, by failures at given places and blocks that will not do: what back is told, how many runs, the values or 0's error
+//   lost, lostused, escaped, escapedearly, unwound, hung   the same, where work may still run or an exception leaves the read
+//   grow      strips that need more of nvCOMP's memory than planned, one that fits nowhere, no memory for the kernels
+//   damage    a wrong size, a mark changed, bytes changed that are not the read's: the block is back before the CPU reads a file
+//   inside    a lender that reads and writes itself while another thread's read waits for its turn; another's read with room while lend waits
+//   strict    CPPTIFF_GPU_STRICT=1, a lender that gives nothing or too little, strips of 7 sizes: nothing read again by the CPU
+//   threads   4 and 8 threads that start while the first one's lender is asked
+//   behind    work that the program queued on its stream before it lent the block: in the block, and longer than the time limit
+//   once      a lender to be asked always (CPPTIFF_GPU_LEND=1) and a library with idle buffers of earlier reads
+//   captured  a capture of another stream that lasts longer than the read: whole, and the buffers let go of as without it
+//   locks     no lock held while the lender is called; every lock of the GPU sources is in the list that this looks at
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -23,6 +37,8 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <sys/stat.h>
+#include <mutex>
 #include <regex>
 #include <string>
 #include <thread>
@@ -34,6 +50,7 @@
 #include <unistd.h>
 #include <omp.h>
 #include "gpureadtiff.h"
+#include "gpuwritetiff.h"
 #include "tiffio.h"
 typedef unsigned long long Ptr;
 typedef GpuTiffScratch S;
@@ -53,7 +70,12 @@ F(void, fake_free, uint64_t); F(void, fake_log, int); F(long, fake_logged, int, 
 F(void, fake_seen, void*); F(long, fake_records, void); F(long, fake_streamqueries, void); F(long, fake_eventsleft, void); F(long, fake_nocontext, void); F(void, fake_makes, int, long, long);
 F(int, cuInit, unsigned); F(int, cuDevicePrimaryCtxRetain, void**, int); F(int, cuCtxSetCurrent, void*); F(int, cuMemAlloc_v2, Ptr*, size_t); F(int, cuMemFree_v2, Ptr);
 F(int, cuStreamCreate, void**, unsigned); F(int, cuStreamSynchronize, void*); F(int, cuStreamBeginCapture_v2, void*, int); F(int, cuStreamEndCapture, void*, void**);
-F(uint64_t, fake_used, void); F(uint64_t, fake_pinnedheld, void);
+F(uint64_t, fake_used, void); F(uint64_t, fake_pinnedheld, void); F(void, fake_block, Ptr, size_t); F(long, fake_misplaced, void); F(long, fake_inblock, void);
+F(const char*, fake_wrong, void); F(void, fake_exit, long); F(void, fake_launchrefuse, long, long); F(void, fake_hang, int);
+#undef F
+// (nvCOMP's stand-in, which the library loads)
+static void* nv(const char* n){ static void* const l = dlopen(std::getenv("CPPTIFF_NVCOMP_LIBRARY"), RTLD_NOW); void* const p = l ? dlsym(l, n) : nullptr; if(!p){ std::printf("FAIL no stand-in's %s\n", n); std::exit(1); } return p; }
+#define F(ret, name, ...) static const auto name = (ret(*)(__VA_ARGS__))nv(#name)
 
 static std::vector<uint16_t> values;
 static std::string path;
@@ -61,8 +83,28 @@ static void* ctx = nullptr;
 static Ptr out = 0, block = 0;
 static const uint64_t blockBytes = 512*MiB, shortFree = 40*MiB;
 
-// The lender: gives nothing, or its block for the last offer (the smallest); takes ms; runs inside in its question
+typedef std::map<std::string, long> Calls;
+static Calls calls();
+// (what no read may call while a block is out)
+static std::string forbidden(const Calls &c){
+    std::string t;
+    for(auto &x : c) for(const char* n : {"cuMemGetInfo", "cuMemAlloc", "cuMemFree", "cuMemHostAlloc", "cuMemFreeHost", "cuModuleLoad", "cuModuleUnload", "cuCtxSynchronize", "cuStreamSynchronize", "cuStreamCreate"})
+        if(x.first == n || x.first.find(std::string(n)+" ") == 0) t += " "+x.first;
+    return t;
+}
+// The lender: gives nothing, or its block for the first offer or the one named; takes ms; runs inside in its question
 struct Lends : S::Lender {
+    // (serve: the offer, or -1 for the first; bad: 1 a block 4 KiB too small, 2 host memory, 3 one that begins 16 bytes off, 4 taken back before the answer;
+    // watches: the driver's calls while the block is out, and the block looked at. did: what was called, in order, with what back was told)
+    int serve = -1, bad = 0;
+    bool watches = false;
+    Ptr mine = 0;
+    std::string did, calledOut;
+    std::function<void()> inBack;
+    Ptr base() const { return mine ? mine : block; }
+    // (whether the block still holds what back filled it with: nothing of the read came after)
+    bool untouched() const { const unsigned char* const b = (const unsigned char*)(uintptr_t)base(); for(uint64_t i = 0; i < given; i += 61) if(b[i] != 0x77) return false; return true; }
+    uint64_t given = 0, first = 0;
     double ms = 0;
     bool gives = false;
     int asked = 0, back_ = 0;
@@ -78,11 +120,31 @@ struct Lends : S::Lender {
             l.zeroMs = n->zeroMs;
             if(l.ms > 0) std::this_thread::sleep_for(std::chrono::microseconds((long)(1000*l.ms)));
             if(l.inside) l.inside();
-            if(!l.gives) return 0;
-            for(uint64_t k = 0; k < n->count; k++) if(n->offers[k].bytes <= blockBytes){ p[0].base = (void*)(uintptr_t)block; p[0].bytes = n->offers[k].bytes; return k + 1; }
-            return 0;
+            l.did += l.did.empty() ? "lend" : " lend";
+            l.first = n->restReads;
+            if(!l.gives || !n->count) return 0;
+            const uint64_t k = l.serve < 0 ? 0 : std::min<uint64_t>((uint64_t)l.serve, n->count - 1);
+            l.given = n->offers[k].bytes;
+            static char host[4096] __attribute__((aligned(4096)));
+            p[0].base = l.bad == 2 ? (void*)host : (void*)(uintptr_t)(l.base() + (l.bad == 3 ? 16 : 0));
+            p[0].bytes = l.given - (l.bad == 1 ? 4096 : 0);
+            if(l.watches) fake_block(l.base(), l.given);
+            if(l.bad == 4){
+                uint64_t was = S::Untouched;
+                l.claim.compare_exchange_strong(was, S::TakenByLender);
+                std::memset((void*)(uintptr_t)l.base(), 0x77, l.given);
+            }
+            if(l.watches) fake_log(1);
+            return k + 1;
         };
-        back = [](void* me, uint64_t, uint64_t){ ((Lends*)me)->back_++; };
+        back = [](void* me, uint64_t st, uint64_t why){
+            Lends &l = *(Lends*)me;
+            if(l.watches) l.calledOut += forbidden(calls());
+            l.back_++;
+            l.did += " back "+std::to_string(st)+"/"+std::to_string(why);
+            if(l.inBack) l.inBack();
+            if(st != S::MayRun && l.given) std::memset((void*)(uintptr_t)l.base(), 0x77, l.given);
+        };
     }
 };
 // What a read leaves: its error, whether its values are right, and the line that the hook lendsays has it write
@@ -124,7 +186,6 @@ static Did read(S::Lender* l, const char* hooks, void* stream = nullptr, const u
     d.line = said();
     return d;
 }
-typedef std::map<std::string, long> Calls;
 static Calls calls(){ Calls m; char n[200]; for(int i = 0; const long k = fake_logged(i, n, sizeof n); i++) m[n] = k; return m; }
 static std::string differ(Calls a, const Calls &b){    // (a less b)
     for(auto &x : b) a[x.first] -= x.second;
@@ -251,7 +312,7 @@ static void records(){
             if(kernel) kernelNext(s, 5);
             fake_seen(s);
             const Did d = read(way ? &l : nullptr, way == 1 ? "" : "borrow:1", s);
-            check(d.ok && fake_records() == 1 && !fake_streamqueries() && l.asked == (way > 1 ? k + 1 : 0), std::string("records: ")+(way == 0 ? "no lender" : way == 1 ? "the switch off" : way == 2 ? "lent nothing" : "lent and given back")+(kernel ? ", a kernel there" : "")+
+            check(d.ok && fake_records() == (way == 3 ? 2 : 1) && !fake_streamqueries() && l.asked == (way > 1 ? k + 1 : 0), std::string("records: ")+(way == 0 ? "no lender" : way == 1 ? "the switch off" : way == 2 ? "lent nothing" : "lent and given back")+(kernel ? ", a kernel there" : "")+
                   ": "+std::to_string(fake_records())+" events, "+std::to_string(fake_streamqueries())+" questions; "+d.err);
         }
     }
@@ -718,9 +779,8 @@ static void exchanged(){
         fake_free(shortFree);
         std::string err;
         const bool ok = !gpuReadTiff({GpuTiffRead{named, {}, (void*)(uintptr_t)wide}}, false, nullptr, 2, err, &s, &sizes);
-        // (a lender's block goes back as it came: no part runs in it yet)
         const bool same = now == path, lent = !untouched(block, blockBytes);
-        check((same ? ok && right(wide) && lent == before && (before || l.asked == 1) : !ok && err.find("was changed while it was read") != std::string::npos && untouched(wide, (Z + 16)*MiB) && !lent && !l.asked) && l.asked == l.back_ && fake_used() == held,
+        check((same ? ok && right(wide) && lent && (before || l.asked == 1) : !ok && err.find("was changed while it was read") != std::string::npos && untouched(wide, (Z + 16)*MiB) && !lent && !l.asked) && l.asked == l.back_ && fake_used() == held,
               std::string("exchanged, ")+(before ? "a block lent before the read, " : "a lender, ")+(same ? "the same file" : now == larger ? "a larger one" : "a smaller one")+": asked "+std::to_string(l.asked)+", given back "+std::to_string(l.back_)+
               (lent ? ", the block written" : ", the block untouched")+", "+std::to_string((long long)(fake_used() - held))+" bytes more held; "+err);
     }
@@ -747,8 +807,688 @@ static void context(){
     check(fake_eventsleft() == was && !fake_nocontext(), "context: 6 reads of a thread with none: "+std::to_string(fake_eventsleft() - was)+" events left");
 }
 
-static void* nv(const char* n){ static void* const l = dlopen(std::getenv("CPPTIFF_NVCOMP_LIBRARY"), RTLD_NOW); void* const p = l ? dlsym(l, n) : nullptr; if(!p){ std::printf("FAIL no stand-in's %s\n", n); std::exit(1); } return p; }
+// Files of other kinds, made as they are needed: rows a strip, or tiles of tile; planes: 3 samples in planes; predictor; raw: every n-th slice stored as it is;
+// slices of X x Y x 2 bytes
+struct Kind { uint32_t rows, tile; int samples; bool predictor; int raw; uint64_t z, dense = 0, noise = 0; uint32_t rowsDense = 0; };
+// (dense: from that slice on, 0 for none, every value one of its own, which zstd stores in blocks of many literals; noise: before that slice
+// nothing but noise, which it stores as it is; rowsDense: as dense, in each slice from that row on)
+static uint16_t valueOf(const Kind &k, const uint64_t z, const uint64_t q, const uint64_t i){
+    const uint16_t v = values[((z + q*7) % Z)*X*Y + i];
+    const uint64_t r = (z*X*Y + i + 1)*0x9E3779B97F4A7C15ull;
+    if(z < k.noise) return (uint16_t)((r ^ (r >> 29))*0xBF58476D1CE4E5B9ull >> 40);
+    return (k.dense && z >= k.dense) || (k.rowsDense && i >= k.rowsDense*X) ? (uint16_t)(v ^ ((i*2654435761u ^ (z*40503u)) >> 13 & 0x3ff)) : v;
+}
 static std::string folder;
+static std::string make(const Kind &k, const int number){
+    const std::string name = folder+"/ask_"+std::to_string(getpid())+"_"+std::to_string(number)+".tif";
+    TIFF* const t = TIFFOpen(name.c_str(), "w");
+    bool ok = t != nullptr;
+    std::vector<uint16_t> tile, slice(X*Y);
+    for(uint64_t z = 0; ok && z < k.z; z++){
+        const bool raw = k.raw && z % (uint64_t)k.raw == 0;
+        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16); TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, k.samples);
+        TIFFSetField(t, TIFFTAG_PLANARCONFIG, k.samples > 1 ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
+        TIFFSetField(t, TIFFTAG_COMPRESSION, raw ? COMPRESSION_NONE : COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        if(k.predictor && !raw) TIFFSetField(t, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+        if(k.tile){ TIFFSetField(t, TIFFTAG_TILEWIDTH, k.tile); TIFFSetField(t, TIFFTAG_TILELENGTH, k.tile); }
+        else TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, k.rows);
+        for(int q = 0; ok && q < k.samples; q++){
+            for(uint64_t i = 0; i < slice.size(); i++) slice[i] = valueOf(k, z, (uint64_t)q, i);
+            const uint16_t* const from = slice.data();
+            if(k.tile){
+                tile.resize((size_t)k.tile*k.tile);
+                uint32_t at = (uint32_t)q*TIFFNumberOfTiles(t)/(uint32_t)k.samples;
+                for(uint32_t y = 0; ok && y < Y; y += k.tile) for(uint32_t x = 0; ok && x < X; x += k.tile){
+                    for(uint32_t r = 0; r < k.tile; r++) std::memcpy(&tile[(size_t)r*k.tile], from + (y + r)*X + x, 2*k.tile);
+                    ok = TIFFWriteEncodedTile(t, at++, tile.data(), (tmsize_t)(2*tile.size())) >= 0;
+                }
+            }
+            else{
+                uint32_t at = (uint32_t)q*TIFFNumberOfStrips(t)/(uint32_t)k.samples;
+                for(uint32_t y = 0; ok && y < Y; y += k.rows){
+                    std::vector<uint16_t> strip(from + y*X, from + std::min<uint64_t>(Y, y + k.rows)*X);
+                    ok = TIFFWriteEncodedStrip(t, at++, strip.data(), (tmsize_t)(2*strip.size())) >= 0;
+                }
+            }
+        }
+        ok = ok && TIFFWriteDirectory(t);
+    }
+    if(t) TIFFClose(t);
+    if(!ok) check(false, "no file "+name);
+    return name;
+}
+// (what the values of such a file are: the samples of a pixel side by side, or in MATLAB's order y, x, sample, slice)
+static bool holds(const Ptr at, const Kind &k, const bool flip){
+    const uint16_t* const o = (const uint16_t*)(uintptr_t)at;
+    const uint64_t n = (uint64_t)k.samples;
+    for(uint64_t z = 0; z < k.z; z++) for(uint64_t q = 0; q < n; q++)
+        for(uint64_t y = 0; y < Y; y++) for(uint64_t x = 0; x < X; x++)
+            if(o[flip ? y + (x + (q + z*n)*X)*Y : ((z*Y + y)*X + x)*n + q] != valueOf(k, z, q, y*X + x)) return false;
+    return true;
+}
+static Did reads(S::Lender* l, const char* hooks, const std::vector<std::string> &files, const std::vector<Kind> &kinds, const bool flip, void* stream, const uint64_t freeB, S* given = nullptr){
+    Did d;
+    fake_free(freeB);
+    setenv("CPPTIFF_GPU_TEST_FAIL", (std::string("lendsays:0,countcold:1,waits:0,")+hooks).c_str(), 1);
+    said();
+    S own, &s = given ? *given : own;
+    s.lender = l;
+    std::vector<GpuTiffRead> r;
+    std::vector<Ptr> at;
+    uint64_t off = 0;
+    for(size_t i = 0; i < files.size(); i++){
+        at.push_back(out + off);
+        r.push_back(GpuTiffRead{files[i], {}, (void*)(uintptr_t)(out + off)});
+        off += X*Y*2*kinds[i].z*(uint64_t)kinds[i].samples;
+    }
+    std::memset((void*)(uintptr_t)out, 0, off);
+    const auto t = Clock::now();
+    const uint8_t bad = gpuReadTiff(r, flip, stream, 2, d.err, l || given ? &s : nullptr);
+    d.ms = since(t);
+    cuStreamSynchronize(stream);
+    d.ok = !bad;
+    for(size_t i = 0; i < files.size() && d.ok; i++) d.ok = holds(at[i], kinds[i], flip);
+    d.line = said();
+    return d;
+}
+static std::string told(const Lends &l){ return l.did+" ("+std::to_string(l.state)+"/"+std::to_string(l.reason)+")"; }
+static int runsOf(const Did &d){ return (int)d.number("runs "); }
+
+static void serve(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
+        {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}},
+        {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 90}}}};
+    int number = 0;
+    for(auto &x : all) for(const bool flip : {false, true}){
+        std::vector<std::string> f;
+        for(auto &k : x.second) f.push_back(make(k, number++));
+        const std::string name = std::string("serve, ")+x.first+(flip ? ", MATLAB's order" : "")+": ";
+        Did z = reads(nullptr, "", f, x.second, flip, s, shortFree);
+        const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+        Lends none;
+        reads(&none, "borrow:1", f, x.second, flip, s, shortFree);
+        const int n = (int)none.offers.size();
+        bool good = z.ok && n > 1;
+        std::string why = z.err+std::to_string(n)+" offers";
+        uint64_t before = 0;
+        for(int k = 0; k < n; k++){
+            Lends l;
+            l.gives = l.watches = true;
+            l.serve = k;
+            const Did d = reads(&l, "borrow:1", f, x.second, flip, s, shortFree);
+            const bool parts = l.batches > before && (k || l.batches == l.first);
+            const bool fine = d.ok && told(l) == "lend back 3/0 (3/0)" && l.calledOut.empty() && !fake_misplaced() && fake_inblock() > 0 && l.untouched() && parts && runsOf(d) == 1 &&
+                              fake_used() == held && fake_pinnedheld() == pinnedB;
+            if(!fine) why += "; offer "+std::to_string(k)+": "+d.err+told(l)+", out:"+l.calledOut+", misplaced "+std::to_string(fake_misplaced())+" ("+fake_wrong()+") of "+std::to_string(fake_inblock())+", untouched "+
+                             std::to_string(l.untouched())+", parts "+std::to_string(l.batches)+", held "+std::to_string(fake_used())+" for "+std::to_string(held)+", pinned "+std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.line;
+            good = good && fine;
+            before = l.batches;
+            fake_block(0, 0);
+            fake_log(0);
+        }
+        z = reads(nullptr, "", f, x.second, flip, s, shortFree);
+        check(good && z.ok && fake_used() == held, name+why);
+        for(auto &q : f) unlink(q.c_str());
+    }
+}
+// A block taken whatever way the read planned for itself (see planOwn): two parts at a time, one at a time in parts cut smaller, or by the CPU. It leaves
+// nothing of that plan: the values, what is told of the block, and the profile's words are those of a read in a block
+static void taken(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{path};
+    warm(s);
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    struct Way { const char *what, *runs, *words; uint64_t freeB; };
+    for(const Way &w : {Way{"two parts at a time", "by the GPU/GPU", "memory: two parts at a time", 88*MiB}, Way{"one part at a time", "by the GPU/GPU", "(down to ", 40*MiB}, Way{"by the CPU", "by the CPU/CPU", "strips decoded on the host", 16*MiB}}){
+        Lends no;
+        const Did z = reads(&no, "borrow:1,shortread:0", f, k, false, s, w.freeB);
+        check(z.ok && z.has(w.runs) && z.has(w.words) && no.offers.size() > 1, std::string("taken, ")+w.what+": the read's own way: "+std::to_string(no.offers.size())+" offers; "+z.err+z.line);
+        for(const bool last : {false, true}){
+            Lends l;
+            l.gives = l.watches = true;
+            l.serve = last ? (int)no.offers.size() - 1 : 0;
+            const Did d = reads(&l, "borrow:1,shortread:0", f, k, false, s, w.freeB);
+            check(d.ok && told(l) == "lend back 3/0 (3/0)" && l.calledOut.empty() && !fake_misplaced() && fake_inblock() > 0 && l.untouched() && runsOf(d) == 1 && d.has("borrowed: yes") && !d.has("two parts at a time") && !d.has("(down to ") &&
+                  !d.has("strips decoded on the host"), std::string("taken, ")+w.what+(last ? ", last offer: " : ", first offer: ")+told(l)+", out:"+l.calledOut+", misplaced "+std::to_string(fake_misplaced())+" ("+fake_wrong()+"); "+d.err+d.line);
+            fake_block(0, 0);
+            fake_log(0);
+        }
+    }
+}
+static void ends(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    read(nullptr, "", s);
+    const uint64_t held = fake_used();
+    // (hooks; bad; what lend and back were told; runs; whether the read works; the profile's word)
+    struct End { const char* hooks; int bad; const char* told; int runs; bool works; const char* borrowed; };
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    for(const End &e : std::vector<End>{{"", 0, "lend back 3/0 (3/0)", 1, true, "yes"}, {"lent:0", 0, "lend back 2/0 (2/0)", 2, true, "no"}, {"lent:1", 0, "lend back 2/0 (2/0)", 2, true, "no"},
+                                        {"lent:2", 0, "lend back 4/0 (4/0)", 2, true, "again"}, {"part:1", 0, "lend back 4/0 (4/0)", 2, false, "again"}, {"lentless:200000", 0, "lend back 2/3 (2/3)", 1, true, "no"},
+                                        {"", 1, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 2, "lend back 2/2 (2/2)", 1, true, "no"}, {"", 3, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 4, "lend back 2/12 (2/12)", 1, true, "no"},
+                                        {"lent:0", 4, "lend back 2/12 (2/12)", 1, true, "no"}, {"lentless:200000,part:1", 0, "lend back 2/3 (2/3)", 1, false, "no"}}){
+        Lends l;
+        l.gives = l.watches = true;
+        l.serve = 9;
+        l.bad = e.bad;
+        const std::string hooks = std::string("borrow:1")+(*e.hooks ? "," : "")+e.hooks;
+        const Did d = read(&l, hooks.c_str(), s);
+        fake_block(0, 0);
+        fake_log(0);
+        const uint64_t after = fake_used();
+        const bool untouched = l.untouched();
+        const Did z = e.works ? Did() : read(nullptr, hooks.c_str(), s);
+        check(d.ok == e.works && told(l) == e.told && runsOf(d) == e.runs && l.calledOut.empty() && untouched && d.has((std::string("borrowed: ")+e.borrowed).c_str()) && (e.works ? after == held : !d.err.empty() && d.err == z.err),
+              std::string("ends, ")+(e.bad ? "a block that will not do, " : "")+hooks+": "+told(l)+", "+std::to_string(runsOf(d))+" runs, out:"+l.calledOut+(untouched ? "" : ", block written")+", held "+std::to_string(after)+" for "+std::to_string(held)+"; "+d.err+" | "+z.err);
+    }
+    // (after a block that will not do the read goes step by step as one that asked nobody, by the GPU in small parts or by the CPU: but for the question's own calls)
+    for(const char* const way : {"", ",shortread:1"}){
+        Did a, d;
+        // (once before, for the pinned buffer that its way makes and keeps)
+        logged(nullptr, (std::string("borrow:1")+way).c_str(), a, s);
+        const Calls none = logged(nullptr, (std::string("borrow:1")+way).c_str(), a, s);
+        for(int bad = 1; bad < 6; bad++){
+            Lends l;
+            l.gives = true;
+            l.serve = 9;
+            l.bad = bad < 5 ? bad : 0;
+            const Calls c = logged(&l, (std::string("borrow:1")+way+(bad == 5 ? ",lentless:200000" : "")).c_str(), d, s);
+            const std::string more = differ(c, none);
+            check(d.ok && l.state == S::Unused && more == (bad < 5 ? "1 cuEventCreate" : "1 cuEventCreate, 1 cuEventRecord"), "ends, as with 0 after a block that will not do, "+std::to_string(bad)+way+": "+more);
+        }
+    }
+    // (a capture of the caller's stream that the program begins as it is asked, or as the block goes back after a failure)
+    for(int mode = 0; mode < 3; mode++) for(const bool later : {false, true}){
+        Lends l;
+        l.gives = l.watches = true;
+        const auto begin = [&]{ cuStreamBeginCapture_v2(s, mode); };
+        if(later) l.inBack = begin; else l.inside = begin;
+        fake_free(shortFree);
+        std::memset((void*)(uintptr_t)out, 0, Z*MiB);
+        setenv("CPPTIFF_GPU_TEST_FAIL", later ? "countcold:1,borrow:1,lent:2" : "countcold:1,borrow:1", 1);
+        S g; g.lender = &l;
+        std::string err;
+        const bool bad = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, s, 2, err, &g);
+        void* graph = nullptr;
+        const bool whole = !cuStreamEndCapture(s, &graph) && graph;
+        fake_block(0, 0);
+        fake_log(0);
+        check(!bad && right(out) && whole && told(l) == (later ? "lend back 4/0 (4/0)" : "lend back 2/5 (2/5)"), std::string("ends, a capture begun ")+(later ? "as a failed read gives back" : "as it is asked")+", mode "+std::to_string(mode)+": "+told(l)+(whole ? "" : ", spoiled")+err);
+    }
+    // (a file that is not there: the error of 0, nobody asked)
+    {
+        Lends l;
+        l.gives = true;
+        const Did d = read(&l, "borrow:1", s, shortFree, 2, (path+".none").c_str()), z = read(nullptr, "borrow:1", s, shortFree, 2, (path+".none").c_str());
+        check(!d.ok && !l.asked && d.err == z.err && runsOf(d) == 1, "ends, a missing file: "+d.err);
+    }
+    // (one cut short before the call, and one behind the question: its strips are not all there then, and the CPU, which reads the file again once the block is back, says so)
+    for(const bool behind : {false, true}){
+        const Kind k{32, 0, 1, false, 0, 64};
+        const std::string f = make(k, 90), g = make(k, 91);
+        struct stat st;
+        stat(f.c_str(), &st);
+        const auto cut = [&](const std::string &n){ if(truncate(n.c_str(), st.st_size/3)) check(false, "ends: not cut"); };
+        Lends l;
+        l.gives = l.watches = true;
+        if(behind) l.inside = [&]{ cut(f); }; else cut(f);
+        cut(g);
+        Did d = reads(&l, "borrow:1", {f}, {k}, false, s, shortFree);
+        fake_log(0);
+        Did z;
+        if(!behind) z = reads(nullptr, "borrow:1", {f}, {k}, false, s, shortFree);
+        fake_block(0, 0);
+        const size_t at = d.err.find(f);
+        check(!d.ok && !d.err.empty() && at != std::string::npos && (behind ? told(l) == "lend back 3/0 (3/0)" && runsOf(d) == 1 && l.untouched() && l.calledOut.empty() : !l.asked && runsOf(d) == 1 && d.err == z.err),
+              std::string("ends, a file cut short ")+(behind ? "behind the question" : "before")+": "+told(l)+", "+std::to_string(runsOf(d))+" runs; "+d.err+" | "+z.err);
+        unlink(f.c_str()); unlink(g.c_str());
+    }
+}
+// (hooks that leave a context or a slot as after lost work: a process each)
+static void last(const char* name, const std::string &hooks, const char* want, const int runs, const bool throws, const std::string &error = std::string()){
+    warm();
+    Lends l;
+    l.gives = l.watches = true;
+    Did d;
+    bool threw = false;
+    try{ d = read(&l, ("borrow:1,"+hooks).c_str()); }
+    catch(const std::exception&){ threw = true; d.line = said(); }
+    fake_log(0);
+    check(threw == throws && !d.ok && told(l) == want && l.calledOut.empty() && (throws || runsOf(d) == runs) && (l.state == S::MayRun || l.untouched()) && d.err.find(error) != std::string::npos, std::string(name)+": "+told(l)+", "+std::to_string(runsOf(d))+" runs"+(threw ? ", thrown" : "")+", out:"+l.calledOut+"; "+d.err);
+}
+static void lost(){
+    // (work that may still run, though none of it was in the block: the error says that nothing was queued, and why the read failed)
+    last("lost", "lent:0,part:0,slotlost:0", "lend back 2/0 (2/0)", 1, false, "it had queued no GPU work, so nothing of it writes into out");
+    // (the slot is free again once its work is seen done: the next read works)
+    const Did d = read(nullptr, "");
+    check(d.ok, "lost: a read after it: "+d.err);
+}
+static void lostused(){ last("lostused", "lent:2,slotlost:0", "lend back 5/0 (5/0)", 1, false); }
+static void escaped(){ last("escaped", "escape:0", "lend back 5/0 (5/0)", 1, true); }
+static void escapedearly(){ last("escapedearly", "lent:0,escape:0", "lend back 2/0 (2/0)", 1, true); }
+static void hung(){
+    setenv("CPPTIFF_GPU_TIMEOUT", "0.3", 1);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    Lends l;
+    l.gives = l.watches = true;
+    l.inside = []{ fake_hang(1); };
+    l.inBack = []{ fake_hang(0); };
+    const Did d = read(&l, "borrow:1", s);
+    fake_log(0);
+    check(!d.ok && told(l) == "lend back 5/0 (5/0)" && runsOf(d) == 1 && l.calledOut.empty(), "hung: "+told(l)+", out:"+l.calledOut+"; "+d.err);
+}
+static void unwound(){
+    warm();
+    Lends l;
+    l.gives = l.watches = true;
+    fake_free(shortFree);
+    setenv("CPPTIFF_GPU_TEST_FAIL", "countcold:1,borrow:1", 1);
+    l.inside = []{ fake_exit(2); };
+    S g; g.lender = &l;
+    std::string err;
+    bool returned = false;
+    std::thread([&]{
+        cuCtxSetCurrent(ctx);
+        gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, err, &g);
+        returned = true;
+    }).join();
+    fake_exit(0);
+    fake_log(0);
+    check(!returned && told(l) == "lend back 5/0 (5/0)" && l.calledOut.empty(), "unwound: a thread ended with the block out: "+told(l)+", out:"+l.calledOut+(returned ? ", it returned" : ""));
+}
+static void grow(){
+    F(void, fake_names, double);
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    struct Case { const char* hooks; double names; int serve; const char* told; };
+    for(const Case &c : std::vector<Case>{{"", 0.9, 0, "lend back 3/0 (3/0)"}, {"", 0.9, 2, "lend back 3/0 (3/0)"}, {"", 0.9, 9, "lend back 3/0 (3/0)"}, {"countestimate:20", 3.05, 9, "lend back 3/0 (3/0)"},
+                                          {"temproom:0", 3.05, 2, "lend back 3/0 (3/0)"}, {"temproom:0", 3.05, 0, "lend back 3/0 (3/0)"}}){
+        fake_names(c.names);
+        Lends l;
+        l.gives = l.watches = true;
+        l.serve = c.serve;
+        const Did d = read(&l, (std::string("borrow:1")+(*c.hooks ? "," : "")+c.hooks).c_str(), s);
+        fake_log(0);
+        check(d.ok && told(l) == c.told && l.calledOut.empty() && !fake_misplaced() && l.untouched(), "grow, "+std::string(c.hooks)+", named "+std::to_string(c.names)+", offer "+std::to_string(c.serve)+": "+told(l)+", out:"+l.calledOut+", misplaced "+
+              std::to_string(fake_misplaced())+" "+fake_wrong()+"; "+d.err+d.line);
+        fake_block(0, 0);
+    }
+    fake_names(3.05);
+    // (files whose last slices take more than their first strips let on, with little named: a strip that fits by itself once its part's memory grew, one
+    // that does so nowhere, several calls of nvCOMP in a part planned by the size named, and that memory grown)
+    struct Late { uint64_t dense, noise; double names; int serve; const char* hooks; const char* told; const char* says; };
+    for(const Late &c : std::vector<Late>{{60, 0, 0.01, 9, "", "lend back 3/0 (3/0)", "up to 954368 given a call"}, {60, 0, 0.05, 2, "", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.1, 2, "", "lend back 3/0 (3/0)", "up to 2 calls a part"},
+                                          {0, 61, 0.1, 2, ",stripfits:0", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.01, 0, "", "lend back 3/0 (3/0)", "up to 1219839 given"},
+                                          // (a build whose need is not counted, asked by CPPTIFF_GPU_LEND=1's lender)
+                                          {0, 61, 0.1, 9, ",nvcount:0", "lend back 3/0 (3/0)", "borrowed: yes"}}){
+        const Kind k{512, 0, 1, false, 0, 64, c.dense, c.noise};
+        const std::string f = make(k, 0);
+        fake_names(c.names);
+        Lends l;
+        l.gives = l.watches = true;
+        l.serve = c.serve;
+        if(std::strstr(c.hooks, "nvcount")) l.when = S::AskAlways;
+        const Did d = reads(&l, (std::string("borrow:1,sayslend:1")+c.hooks).c_str(), {f}, {k}, false, s, shortFree);
+        fake_log(0);
+        check(d.ok && told(l) == c.told && d.has(c.says) && l.calledOut.empty() && !fake_misplaced() && l.untouched(), "grow, strips that take more"+std::string(c.hooks)+", named "+std::to_string(c.names)+": "+told(l)+", misplaced "+
+              std::to_string(fake_misplaced())+" "+fake_wrong()+"; "+d.err+d.line);
+        fake_block(0, 0);
+        unlink(f.c_str());
+    }
+    fake_names(3.05);
+    for(const long at : {0L, 2L}){
+        Lends l;
+        l.gives = l.watches = true;
+        l.inside = [=]{ fake_launchrefuse(at, 1); };
+        const Did d = read(&l, "borrow:1", s);
+        fake_launchrefuse(0, 0);
+        fake_log(0);
+        fake_block(0, 0);
+        check(d.ok && told(l) == "lend back 4/0 (4/0)" && runsOf(d) == 2 && l.calledOut.empty() && l.untouched(), "grow, no memory for the kernels at launch "+std::to_string(at)+": "+told(l)+", out:"+l.calledOut+"; "+d.err);
+    }
+}
+static void damage(){
+    F(void, fake_result, long, long, size_t, size_t, size_t, int, long);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    const std::vector<Kind> two{{32, 0, 1, false, 0, 30}, {32, 0, 1, false, 0, 34}};
+    const std::vector<std::string> f{make(two[0], 0), make(two[1], 1)};
+    struct Case { const char* what; size_t at, n, size; int status; bool works; };
+    for(const bool batch : {false, true}) for(const Case &c : std::vector<Case>{{"a wrong size", 0, 0, 77, 0, true}, {"a status", 0, 0, 0, 12, true}, {"a mark changed", 0, 8, 0, 0, true}, {"bytes changed that are not the read's", 16, (4 << 20) + 64, 0, 0, false}}){
+        warm(s);
+        Lends l;
+        l.gives = l.watches = true;
+        l.serve = 0;
+        const long strips = batch ? 64L*16 : 64L*32;
+        l.inside = [&]{ fake_result(-1, strips - 1, c.at, c.n, c.size, c.status, -1); };
+        l.inBack = [&]{ fake_result(-1, -1, 0, 0, 0, 0, -1); fake_log(1); };
+        const Did d = batch ? reads(&l, "borrow:1", f, two, false, s, shortFree) : read(&l, "borrow:1", s);
+        // (each file copied whole on the caller's stream, all of it after back)
+        long whole = 0;
+        for(auto &x : calls()) for(const uint64_t b : {(uint64_t)64, (uint64_t)30, (uint64_t)34}) if(x.first == "copy to "+std::to_string(b*MiB)) whole += x.second;
+        fake_log(0);
+        fake_block(0, 0);
+        const bool named = c.works || d.err.find("The GPU decoder failed on") != std::string::npos;
+        check((d.ok || !c.works) && named && told(l) == "lend back 3/0 (3/0)" && runsOf(d) == 1 && l.calledOut.empty() && whole == (batch ? 2 : 1), std::string("damage, ")+(batch ? "two files, " : "")+c.what+": "+told(l)+", "+std::to_string(whole)+
+              " files copied after it, out:"+l.calledOut+"; "+d.err);
+    }
+    for(auto &q : f) unlink(q.c_str());
+}
+static void inside(){
+    setenv("CPPTIFF_GPU_TIMEOUT", "8", 1);
+    warm();
+    Ptr o[3];
+    fake_free(4096*MiB);
+    for(Ptr &x : o) if(cuMemAlloc_v2(&x, Z*MiB)) check(false, "inside: no memory");
+    const auto deep = [&](const char* when){
+        for(int what = 0; what < 2; what++){
+            const auto t = Clock::now();
+            Lends in; S s; s.lender = &in;
+            std::string err;
+            const uint8_t bad = !what ? gpuReadTiff({GpuTiffRead{path, {0, 4}, (void*)(uintptr_t)o[0]}}, false, nullptr, 1, err, &s)
+                                      : gpuWriteTiff((folder+"/ask_inside.tif").c_str(), (void*)(uintptr_t)out, X, Y, 2, 16, 1, 1, "zstd", "w", false, 0, nullptr, 1, err);
+            check(!bad && !in.asked && since(t) < 4000, std::string("inside, ")+(what ? "a write" : "a read")+" made in "+when+": "+std::to_string((int)since(t))+" ms, asked "+std::to_string(in.asked)+"; "+err);
+        }
+    };
+    // (another thread's read that needs more than there is and may not go to the CPU: it waits for its turn, and the gate is up)
+    std::thread other;
+    std::string otherErr;
+    int otherAsked = -1;
+    Lends l;
+    l.gives = true;
+    l.inside = [&]{
+        other = std::thread([&]{
+            cuCtxSetCurrent(ctx);
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            Lends w; S s; s.lender = &w;
+            gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)o[1]}}, false, nullptr, 1, otherErr, &s);
+            otherAsked = w.asked;
+        });
+        fake_free(1*MiB);
+        usleep(700000);
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
+        fake_free(shortFree);
+        deep("lend");
+    };
+    l.inBack = [&]{ deep("back"); };
+    const Did d = read(&l, "borrow:1");
+    check(d.ok && l.state == S::Used, "inside: the read that asked: "+told(l)+d.err);
+    if(other.joinable()) other.join();
+    check(otherAsked == 0, "inside: the read that waited asked nobody: "+std::to_string(otherAsked)+", "+otherErr);
+    // (a read with room, begun while lend waits, ends before it)
+    Lends slow;
+    slow.gives = true;
+    bool ended = false;
+    std::string err;
+    slow.inside = [&]{ fake_free(4096*MiB); std::thread([&]{ cuCtxSetCurrent(ctx); ended = !gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)o[2]}}, false, nullptr, 1, err); }).join(); fake_free(shortFree); };
+    const Did e = read(&slow, "borrow:1");
+    check(e.ok && ended && right(o[2]), "inside: another's read with room while lend waits: "+err+e.err+told(slow));
+    unlink((folder+"/ask_inside.tif").c_str());
+}
+static void strictly(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    setenv("CPPTIFF_GPU_STRICT", "1", 1);
+    setenv("CPPTIFF_GPU_TEST_NO_CPU", "1", 1);
+    int number = 0;
+    for(const uint32_t rows : {3u, 7u, 16u, 45u, 100u, 256u, 512u}) for(const int raw : {0, 17}){
+        const Kind k{rows, 0, 1, rows == 45, raw, 57};
+        const std::string f = make(k, number++);
+        std::string why;
+        bool good = true;
+        for(int way = 0; way < 3; way++){
+            Lends l;
+            l.gives = way > 0;
+            l.serve = 9;
+            const Did d = reads(&l, way == 1 ? "borrow:1,lentless:200000" : "borrow:1", {f}, {k}, rows == 7, s, shortFree);
+            const bool fine = d.ok && l.asked == 1 && l.state == (uint64_t)(way == 0 ? S::Nothing : way == 1 ? S::Unused : S::Used);
+            if(!fine) why += "; way "+std::to_string(way)+": "+told(l)+d.err+d.line;
+            good = good && fine;
+        }
+        check(good, "strict, strips of "+std::to_string(rows)+" rows"+(raw ? ", some raw" : "")+why);
+        unlink(f.c_str());
+    }
+}
+static void threads(){
+    warm();
+    const Kind k{16, 0, 1, false, 0, 24};
+    const std::string f = make(k, 0);
+    fake_free(4096*MiB);
+    std::vector<Ptr> o(8), b(8);
+    for(int i = 0; i < 8; i++) if(cuMemAlloc_v2(&o[i], 24*MiB) || cuMemAlloc_v2(&b[i], 160*MiB)) check(false, "threads: no memory");
+    for(const int n : {4, 8}) for(const uint64_t freeB : {16*MiB, 30*MiB}){
+        int wrong = 0, borrowed = 0, without = 0, unpaired = 0;
+        std::string err;
+        for(int round = 0; round < 50; round++){
+            gpuReleaseTiffBuffers();
+            fake_free(freeB);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "countcold:1,borrow:1", 1);
+            std::vector<std::thread> t;
+            std::atomic<int> bad{0}, lent{0}, pairs{0};
+            std::atomic<bool> go{false};
+            std::mutex m;
+            const auto one = [&](const int i){
+                cuCtxSetCurrent(ctx);
+                Lends l;
+                l.gives = i % 2 == 0;
+                l.mine = b[(size_t)i];
+                if(!i) l.inside = [&]{ go = true; };
+                S s; s.lender = &l;
+                std::string e;
+                const uint8_t r = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)o[(size_t)i]}}, false, nullptr, 1, e, &s);
+                if(!i) go = true;
+                if(r || !holds(o[(size_t)i], k, false)){ bad++; std::lock_guard<std::mutex> g(m); err = e; }
+                lent += l.state == S::Used;
+                pairs += l.back_ != (l.gives ? l.asked : 0);
+            };
+            t.emplace_back(one, 0);
+            while(!go) usleep(50);
+            for(int i = 1; i < n; i++) t.emplace_back(one, i);
+            for(auto &x : t) x.join();
+            wrong += bad; borrowed += lent; without += !lent; unpaired += pairs;
+        }
+        gpuReleaseTiffBuffers();
+        check(!wrong && !without && !unpaired, "threads: "+std::to_string(n)+", "+std::to_string(freeB >> 20)+" MiB free, 50 rounds: "+std::to_string(wrong)+" wrong, "+std::to_string(borrowed)+" borrowed, "+std::to_string(without)+
+              " rounds without, "+std::to_string(unpaired)+" not given back once; "+err);
+    }
+    unlink(f.c_str());
+}
+static void behind(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    // (its bytes come at the kernel's end: ends early and late in the read)
+    for(int k = 0; k < 12; k++){
+        Lends l;
+        l.gives = true;
+        l.serve = k % 3 * 4;
+        l.watches = true;
+        l.inside = [&]{ fake_kernel(s, k < 3 ? 3 : k < 6 ? 10 : k < 9 ? 25 : 50, block, blockBytes, 9); };
+        const Did d = read(&l, "borrow:1", s);
+        fake_log(0);
+        check(d.ok && l.state == S::Used && !fake_misplaced() && fake_inblock(), "behind: a kernel that writes the block, queued before it was lent: "+told(l)+d.err+", "+std::to_string(fake_misplaced())+" "+fake_wrong());
+        fake_block(0, 0);
+    }
+    setenv("CPPTIFF_GPU_TIMEOUT", "0.4", 1);
+    for(int k = 0; k < 2; k++){
+        Lends l;
+        l.gives = true;
+        l.inside = [&]{ fake_kernel(s, 900, 0, 0, 0); };
+        const Did d = read(&l, "borrow:1", s);
+        check(d.ok && l.state == S::Used, "behind: a kernel longer than the time limit: "+told(l)+d.err);
+    }
+}
+static void once(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{path};
+    warm(s);
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    // (idle: the library holds the buffers of a read before)
+    for(const bool idle : {false, true}) for(int way = 0; way < 5; way++){
+        const auto prepare = [&]{
+            gpuReleaseTiffBuffers();
+            if(!idle) return;
+            // (the forecast taught that a block is faster: by itself it says that the way with idle buffers is)
+            for(int i = 0; i < 6; i++){
+                Lends t;
+                t.gives = i % 2;
+                reads(&t, i % 2 ? "borrow:1,sayslend:1,fixzero:200,fixlent:20" : "borrow:1,sayslend:0,fixzero:200,fixlent:20", f, k, false, s, shortFree);
+            }
+            fake_free(4096*MiB);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+            std::string e;
+            if(gpuReadTiff({GpuTiffRead{path, {0, 20}, (void*)(uintptr_t)out}}, false, s, 2, e)) check(false, "once: "+e);
+        };
+        prepare();
+        S plain, given;
+        const Did z = reads(nullptr, "", f, k, false, s, shortFree, &plain);
+        const uint64_t pinnedB = fake_pinnedheld();
+        prepare();
+        Lends l;
+        l.when = S::AskAlways;
+        l.gives = way > 0;
+        l.serve = way == 3 ? 0 : 9;
+        l.watches = way > 0;
+        const uint64_t before = fake_used();
+        const Did d = reads(&l, way == 1 ? "borrow:1,lentless:200000" : way == 4 ? "borrow:1,lent:0" : "borrow:1", f, k, false, s, shortFree, &given);
+        fake_log(0);
+        // (no more pinned memory after a no than after a call that asks nobody)
+        if(way == 0) check(fake_pinnedheld() <= pinnedB, "once, a no"+std::string(idle ? ", idle buffers" : "")+": "+std::to_string(fake_pinnedheld())+" pinned bytes for "+std::to_string(pinnedB));
+        const char* const want = way == 0 ? "lend (1/0)" : way == 1 ? "lend back 2/3 (2/3)" : way == 4 ? "lend back 2/0 (2/0)" : "lend back 3/0 (3/0)";
+        check(z.ok && d.ok && told(l) == want && l.calledOut.empty() && given.needed == plain.needed && !given.used && ((way && way != 1) || d.has("through pinned memory") == z.has("through pinned memory")) && (way < 2 || (fake_used() <= before && !fake_misplaced() && l.untouched())), "once, "+std::string(idle ? "idle buffers, " : "")+"way "+std::to_string(way)+
+              ": "+told(l)+", needed "+std::to_string(given.needed >> 20)+" for "+std::to_string(plain.needed >> 20)+", out:"+l.calledOut+", held "+std::to_string(fake_used())+" before "+std::to_string(before)+"; "+d.err+d.line);
+        fake_block(0, 0);
+    }
+    // (the parts told are those cut by what is free once the library lets its own go, as they are then: at most one more, where only the rest is cut)
+    for(const uint64_t freeB : {4*MiB, 16*MiB}){
+        gpuReleaseTiffBuffers();
+        fake_free(4096*MiB);
+        setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+        std::string e;
+        const bool ok = !gpuReadTiff({GpuTiffRead{path, {0, 20}, (void*)(uintptr_t)out}}, false, s, 2, e);
+        Lends l;
+        l.when = S::AskAlways;
+        const Did d = reads(&l, "borrow:1", f, k, false, s, freeB);
+        const double toldN = d.number("own parts "), ran = std::atof(d.line.c_str() + std::min(d.line.size(), d.line.find("/", d.line.find("own parts ")) + 1));
+        check(ok && d.ok && l.asked == 1 && ran > 1 && std::abs(toldN - ran) <= 1, "once, "+std::to_string(freeB/MiB)+" MiB free beside the library's own: told "+std::to_string((int)toldN)+", ran "+std::to_string((int)ran)+"; "+e+d.err+d.line);
+    }
+    // (with room: asked nothing)
+    Lends l;
+    l.when = S::AskAlways;
+    l.gives = true;
+    S given;
+    const Did d = reads(&l, "borrow:1", f, k, false, s, 4096*MiB, &given);
+    check(d.ok && !l.asked, "once: a read with room: "+told(l)+d.line);
+}
+// (a capture of another stream, by another thread, that begins before the read and ends after it: with the buffers that the library lets go of once the block is back)
+static void captured(){
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{path};
+    void *mine = nullptr, *other[2];
+    cuStreamCreate(&mine, 1);
+    for(int b = 0; b < 2; b++) cuStreamCreate(&other[b], b ? 0 : 1);
+    warm(mine);
+    for(const bool always : {false, true}) for(int mode = 0; mode < 3; mode++) for(const bool blocks : {false, true}){
+        const auto prepare = [&]{
+            gpuReleaseTiffBuffers();
+            fake_free(4096*MiB);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+            std::string e;
+            // (idle: the buffers of a read before; of a few slices where by them the read would have room)
+            if(gpuReadTiff({GpuTiffRead{path, {0, always ? 20u : 2u}, (void*)(uintptr_t)out}}, false, mine, 2, e)) check(false, "captured: "+e);
+        };
+        const char* const hooks = always ? "borrow:2,sayslend:1" : "borrow:1,sayslend:1";
+        uint64_t after[2] = {0, 0};
+        std::string why;
+        bool good = true;
+        for(const bool capturing : {false, true}){
+            prepare();
+            std::atomic<int> step{0};
+            bool whole = true;
+            std::thread t([&]{
+                if(!capturing) return;
+                cuCtxSetCurrent(ctx);
+                cuStreamBeginCapture_v2(other[blocks], mode);
+                step = 1;
+                while(step != 2) usleep(100);
+                void* g = nullptr;
+                whole = !cuStreamEndCapture(other[blocks], &g) && g;
+            });
+            while(capturing && step != 1) usleep(100);
+            Lends l;
+            l.gives = l.watches = true;
+            l.when = always ? S::AskAlways : S::ByForecast;
+            const Did d = reads(&l, hooks, f, k, false, mine, shortFree);
+            fake_log(0);
+            after[capturing] = fake_used();
+            step = 2;
+            t.join();
+            good = good && d.ok && whole && l.state == S::Used && l.calledOut.empty();
+            why += (whole ? " whole, " : " SPOILED, ")+told(l)+l.calledOut+d.err+(l.asked ? "" : d.line)+";";
+        }
+        check(good && after[0] == after[1], "captured, "+std::string(always ? "asked always, " : "")+"mode "+std::to_string(mode)+(blocks ? ", blocking" : "")+":"+why+" held "+std::to_string(after[0])+" and "+std::to_string(after[1]));
+    }
+}
+static void locks(){
+    warm();
+    for(const char* hooks : {"borrow:1,heldlocks:0", "borrow:1,heldlocks:0,lent:2"}) for(const bool always : {false, true}){
+        Lends l;
+        l.gives = true;
+        l.when = always ? S::AskAlways : S::ByForecast;
+        S given;
+        const Did d = reads(&l, hooks, {path}, {{16, 0, 1, false, 0, 64}}, false, nullptr, shortFree, &given);
+        check(d.ok && d.has("held: asked: none; back: none; |"), std::string("locks, ")+hooks+": "+d.err+d.line);
+    }
+    // (two files, and what the first read of a process that asks finds)
+    {
+        const std::vector<Kind> two{{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}};
+        const std::vector<std::string> f{make(two[0], 0), make(two[1], 1)};
+        Lends l;
+        l.gives = true;
+        const Did d = reads(&l, "borrow:1,heldlocks:0", f, two, true, nullptr, shortFree);
+        check(d.ok && d.has("held: asked: none; back: none; |"), "locks, two files: "+d.err+d.line);
+        for(auto &q : f) unlink(q.c_str());
+    }
+    // (a new lock in the GPU sources: into heldLocks in gpucommon.cpp, and its number here. Not looked at: the fork handling's, held only while a thread starts, the
+    // lender's thread's, let go as the lender is called, and planRead's own, which ends with it)
+    int found = 0;
+    std::string where;
+    for(const char* name : {"gpureadtiff.cpp", "gpuwritetiff.cpp", "lendask.h", "forksafety.cpp", "gpu/gpucommon.h", "gpu/gpucommon.cpp", "gpu/cudaapi.h", "gpu/cudaapi.cpp", "gpu/lender_form.h", "gpu/lendkept.h"}){
+        FILE* const file = std::fopen((std::string(GPUASK_SOURCES)+"/"+name).c_str(), "r");
+        if(!file){ check(false, std::string("locks: no ")+name); continue; }
+        char line[4096];
+        int here = 0;
+        while(std::fgets(line, sizeof line, file)){
+            for(const char* at = line; (at = std::strstr(at, "std::")); ){
+                at += 5;
+                size_t n = 0;
+                for(const char* kind : {"mutex ", "timed_mutex ", "recursive_mutex ", "shared_mutex ", "recursive_timed_mutex "}) if(!std::strncmp(at, kind, std::strlen(kind))) n = std::strlen(kind);
+                if(!n) continue;
+                const char* q = at + n;
+                const size_t w = std::strspn(q, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789");
+                here += w && (q[w] == ';' || q[w] == '[');
+            }
+        }
+        std::fclose(file);
+        found += here;
+        if(here) where += std::string(" ")+name+" "+std::to_string(here);
+    }
+    check(found == 13, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
+}
+
 // (free memory in steps of a page around what nvCOMP's start needs beside a read's buffers: a read whose lender has nothing goes as with 0, by the same way, in
 // the same parts, with the same buffers kept and the start made or not, and so does the read after it. nvCOMP not started, its start's memory taken by the
 // module that the library loads for that (the sign 1) or not (0), and started. CPPTIFF_GPU_LEND=1, whose reads are several calls of the wrapper's: gpu_ask.py)
@@ -884,7 +1624,9 @@ int main(int argc, char** argv){
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
     const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"slowlook", slowLook, 6}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"storage", storage, 7}, {"uncounted", uncounted, 2},
-                                 {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1}, {"narrow", narrow, 6}};
+                                 {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
+                                 {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

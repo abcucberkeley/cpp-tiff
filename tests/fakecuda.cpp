@@ -1,6 +1,7 @@
 // A stand-in for the CUDA driver, for checks without a GPU of what GPU reads do as GPU memory runs short: device memory is
 // host memory with a budget (each buffer of 1 MiB or more in pages of 2 MiB, the small ones sharing pages), and every
 // kernel cpp-tiff's reads launch runs at once on the calling thread. Not a model of speed.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <thread>
+#include <pthread.h>
 #include <vector>
 #include <sys/mman.h>
 #define X extern "C" __attribute__((visibility("default")))
@@ -221,6 +223,59 @@ static bool spoils(void* s){
     for(auto &x : captures) if(x.s == s || (!s && blocking.count(x.s))){ x.whole = false; r = true; }
     return r;
 }
+// A block of the device's memory that a read's parts run in (fake_block: from now on; n 0: none). A part's front is what is copied, set to 0 and read as
+// tables there, its rest what its strips decode into, with the marks and nvCOMP's work memory. Wrong, and counted: a front not before all strips of a part under
+// way, its own too, places of two parts under way or of one that overlap, a place out of the block, a rest or work memory that does not begin at a page of
+// 4 KiB. A part is over once an event behind its check was seen done
+struct Place { P at; size_t n; };
+struct Runs { std::vector<Place> front, rest; Place temp{0, 0}; bool checked = false, over = false; };
+static std::mutex Bm;
+static Place watched{0, 0};
+static std::map<void*, Runs> runs;
+static std::atomic<long> misplaced{0}, inBlock{0};
+static std::string firstWrong;
+X void fake_block(P at, size_t n){ std::lock_guard<std::mutex> g(Bm); watched = {at, n}; runs.clear(); misplaced = 0; inBlock = 0; firstWrong.clear(); }
+X long fake_misplaced(){ return misplaced; }
+X long fake_inblock(){ return inBlock; }    // (the parts' decoded places seen there)
+X const char* fake_wrong(){ return firstWrong.c_str(); }
+static void wrong(const char* what){ if(!misplaced++) firstWrong = what; }
+static bool crosses(const Place &a, const Place &b){ return a.at < b.at + b.n && b.at < a.at + a.n; }
+static void placed(void* q, const Place p, const int kind){    // (0: front, 1: rest, 2: work memory)
+    std::lock_guard<std::mutex> g(Bm);
+    if(!watched.n || !p.n || p.at + p.n <= watched.at || p.at >= watched.at + watched.n) return;
+    if(p.at < watched.at || p.at + p.n > watched.at + watched.n) wrong("out of the block");
+    {
+        // (work of the program's that writes there and ends only after what this stream waits for)
+        const Clock::time_point from = std::max(Clock::now(), untilOf(q));
+        std::lock_guard<std::mutex> k(K);
+        for(auto &x : kernels) if(x.n && crosses(p, {x.p, x.n}) && x.until > from) wrong("beside the program's work");
+    }
+    Runs &mine = runs[q];
+    if(mine.over || (kind == 0 && mine.checked)) mine = Runs();
+    // (a front begun anew, lower than all of it before: of a part given up before its strips, whose copies ended, tried again in another place)
+    if(kind == 0 && mine.rest.empty() && !mine.temp.n && std::all_of(mine.front.begin(), mine.front.end(), [&](const Place &f){ return p.at < f.at; })) mine = Runs();
+    if(kind && p.at % 4096) wrong("not at a page");
+    for(auto &x : runs){
+        const Runs &r = x.second;
+        if(r.over) continue;
+        const bool own = x.first == q;
+        for(const Place &f : r.front){ if(kind ? f.at + f.n > p.at : !own && crosses(f, p)) wrong(kind ? "strips before a front" : "two fronts in one place"); }
+        for(const Place &o : r.rest) if(kind ? (own ? kind == 2 && crosses(o, p) : crosses(o, p)) : p.at + p.n > o.at) wrong(kind ? "two parts' strips in one place" : "a front not before the strips");
+        if(r.temp.n && (!own || kind != 2) && crosses(r.temp, p)) wrong("nvCOMP's memory in another's place");
+    }
+    if(kind == 2) mine.temp = {std::min(mine.temp.n ? mine.temp.at : p.at, p.at), std::max(mine.temp.n, p.n)};
+    else (kind ? mine.rest : mine.front).push_back(p);
+    inBlock += kind == 1;
+}
+X void fake_work_at(P at, size_t n, void* q){ placed(q, {at, n}, 2); }
+static void partChecked(void* q){ std::lock_guard<std::mutex> g(Bm); if(watched.n && runs.count(q)) runs[q].checked = true; }
+static void partSeen(void* q){ std::lock_guard<std::mutex> g(Bm); if(watched.n && runs.count(q) && runs[q].checked) runs[q].over = true; }
+// (the thread that makes the n-th copy to the device from now on ended there, by an unwinding from outside; 0: none)
+static std::atomic<long> exitAt{0};
+// (launches refused for want of memory for the kernels: of those of from now on, count from the first-th on; count 0: none)
+static std::atomic<long> launchAsked{0}, launchFirst{0}, launchCount{0};
+X void fake_launchrefuse(long first, long count){ launchAsked = 0; launchFirst = first; launchCount = count; }
+X void fake_exit(long n){ exitAt = n; }
 X R cuInit(unsigned){ calls++; return 0; }
 X R cuDriverGetVersion(int* v){ calls++; *v = 12080; return 0; }
 X R cuGetErrorString(R r, const char** s){ calls++; *s = r == 2 ? "out of memory" : "a stand-in's error"; return 0; }
@@ -378,13 +433,13 @@ X void fake_split(P p, size_t n){
     else{ const auto next = mem.find(p + a.n); a.n += next->second.n; mem.erase(next); }
 }
 // (without work only the tables, the small copies)
-X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("copy to", n); settle(untilOf(q)); copies++; queue(q);
+X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("copy to", n); placed(q, {d, n}, 0); if(exitAt > 0 && --exitAt == 0) pthread_exit(nullptr); settle(untilOf(q)); copies++; queue(q);
     if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return 0; }
     if(works || n < 1u << 20) std::memcpy((void*)d, s, n);
     return 0;
 }
 X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; note("copy from", n); settle(untilOf(q)); queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
-X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("memset", n); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("memset", n); placed(q, {d, n}, 0); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
 X R cuStreamSynchronize(void* s){ calls++;
     if(ended) return ended;
     if(gone(s)) return 400;
@@ -416,7 +471,9 @@ X R cuEventQuery(void* e){ calls++;
         if(q->of && q->of->done < q->upTo) return 600;
     }
     endsBefore(e);
-    return busy(q->work) ? 600 : 0;
+    if(busy(q->work)) return 600;
+    partSeen(q->of);
+    return 0;
 }
 X R cuEventDestroy_v2(void*){ calls++; if(!cur){ noContext++; return 201; } eventsLeft--; return 0; }
 X R cuEventElapsedTime(float* f, void* a, void* b){ calls++;
@@ -528,6 +585,7 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
     if(endsAfter > 0 && --endsAfter == 0){ ended = endsWith.load(); return 0; }
     if(gone(q) || ((F*)f)->born != resets) return 400;
     if(holdHere == 1) holdHere = 2;
+    { const long k = launchAsked++; if(k >= launchFirst && k - launchFirst < launchCount) return 2; }
     const std::string &n = ((F*)f)->n;
     note(n.c_str());
     settle(untilOf(q));
@@ -561,6 +619,7 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
         { std::lock_guard<std::mutex> g(M); if(!ka || !kb || !keysSeen.insert({ka, kb}).second) keysAgain++; }
         for(uint32_t i = 0; i < *(uint32_t*)a[2]; i++) if(inMemory(out[i] + size[i])) mark((uint8_t*)(out[i] + size[i]), ka, kb, i, true);
         if(inMemory(*(uint64_t*)a[3])) mark((uint8_t*)*(uint64_t*)a[3], ka, kb, 0xFFFFFFFFu, true);
+        if(*(uint32_t*)a[2]){ uint64_t from = out[0]; for(uint32_t i = 0; i < *(uint32_t*)a[2]; i++) from = std::min(from, out[i]); placed(q, {from, (size_t)(*(uint64_t*)a[3] + 16 - from)}, 1); }
         return 0;
     }
     if(n == "ct_adler"){
@@ -574,6 +633,7 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
         return 0;
     }
     if(n == "ct_check"){
+        partChecked(q);
         const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5];
         const uint64_t *out = *(const uint64_t**)a[6], ka = *(uint64_t*)a[9], kb = *(uint64_t*)a[10], *least = *(const uint64_t**)a[11]; const uint32_t marked = works ? *(uint32_t*)a[7] : 0;     // (without work nothing was marked, and the big copies are not made either: what least holds is not known)
         for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++)

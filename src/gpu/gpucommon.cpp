@@ -387,6 +387,7 @@ void giveSlot(Ctx &c, Slot &s){
 
 bool MakeTurn::take(Ctx &c, Slot &sl, const size_t staging, const size_t need[4], const uint64_t pinned, const uint64_t device){
     leave();
+    if(insideQuestion()) return false;
     // (the smallest idle set that will do. The buffers alone change places: each slot keeps its stream, its event and its
     // check's results. An idle slot's GPU work has ended, see giveSlot's callers, so another stream may use them at once)
     auto takeIdle = [&]{
@@ -785,6 +786,29 @@ void markUntold(const CallMark &mk, const uint8_t result, const std::string &err
 void markEscaped(const CallMark &mk){
     if(!mk.ctx) return;
     try{ markCannotTell(*mk.ctx); } catch(...){}
+}
+
+std::string heldLocks(Ctx &c){
+    std::string held;
+    const auto look = [&](std::mutex &m, const char* what){
+        for(int i = 0; i < 1000; i++){
+            if(m.try_lock()){ m.unlock(); return; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        held += (held.empty() ? "" : ", ")+std::string(what);
+    };
+    look(c.m, "Ctx::m");
+    look(c.roomTurnM, "Ctx::roomTurnM");
+    look(c.memM, "Ctx::memM");
+    for(std::mutex &m : c.nvStartM) look(m, "Ctx::nvStartM");
+    look(c.roomM, "Ctx::roomM");
+    look(ctxMutex, "ctxMutex");
+    look(primaryMutex, "primaryMutex");
+    look(loadLock(), "loadMutex");
+    bool making;
+    { std::lock_guard<std::mutex> g(c.m); making = c.making != 0; }
+    if(making) held += (held.empty() ? "" : ", ")+std::string("Ctx::making");
+    return held;
 }
 
 uint64_t setAsideOnSlowQueries(){ return setAsideSlow.load(); }
@@ -1556,6 +1580,8 @@ std::string nvStartFailedText(const char* what){
 
 bool roomWantedNow(const Ctx &c){ return c.roomWanted.load(std::memory_order_relaxed) > 0; }
 void waitAtGate(const Ctx &c, const double seconds){
+    // (a call that a lender makes waits for none: the one that waits here may wait for the read that asks that lender)
+    if(insideQuestion()) return;
     const auto t0 = std::chrono::steady_clock::now();
     while(c.roomWanted.load() > 0){
         if(seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds) return;
@@ -1577,6 +1603,8 @@ RoomTurn::~RoomTurn(){
     if(held) ctx->roomTurnM.unlock();
 }
 bool RoomTurn::wait(Ctx &c, const double limit){
+    // (nor here)
+    if(insideQuestion()) return false;
     ctx = &c;
     // (what the call's waits before this one left of the limit; none left: looked for once)
     const double seconds = limit > 0 ? std::max(1e-3, limit - (callWaits ? callWaits->spent : 0)) : 0;

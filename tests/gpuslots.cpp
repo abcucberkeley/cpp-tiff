@@ -4033,6 +4033,34 @@ int main(int argc, char** argv){
         check(lentBytes(need, 4) == 8192 + 4096 + 4096 && v.p[0] == 0x100000 && v.p[1] == 0 && v.p[2] == 0x100000 + 8192 &&
               v.p[3] == 0x100000 + 8192 + 4096 && v.b[0] == 5000 && v.b[1] == 0 && v.b[2] == 4096 && v.b[3] == 1 && v.from == 1,
               "LE lentBytes and placeLent: 4 KiB aligned places, none for a buffer not needed");
+        // (a read's parts: their fronts before both places; one front: one part at a time, whatever room another's strips would have)
+        const size_t MB = 1 << 20;
+        const size_t needA[4] = {5*MB, 20*MB, 100, 9*MB}, needB[4] = {3*MB, 30*MB, 5000, 8*MB};
+        const LentPart pa = lentPart(needA), pb = lentPart(needB), both[2] = {pa, pb};
+        const uint64_t sum = lentBlock(both, 2, false), turns = lentBlock(both, 2, true);
+        check(pa.front == 5*MB + 4096 && pa.rest == 29*MB && pb.front == 3*MB + 8192 && pb.rest == 38*MB && sum == 2*(5*MB + 4096) + 67*MB + 8192 && turns == 5*MB + 4096 + 38*MB + 8192 &&
+              lentBlock(&pa, 1, false) == 34*MB + 4096 + 8192 && !lentBlock(both, 0, false), "LE a read's parts: what a block for them takes");
+        for(const uint64_t off : {(uint64_t)0, (uint64_t)256, (uint64_t)4095}){
+            Lent r;
+            r.set((void*)(uintptr_t)(0x10000000 + off), sum);
+            CUdeviceptr fa = 0, ra = 0, fb = 0, rb = 0, f = 0, q = 0;
+            const CUdeviceptr at = al4k(0x10000000 + off);
+            const bool two = r.setFronts(2, pa.front) && r.takePart(1, pa, fa, ra) && r.takePart(2, pb, fb, rb);
+            PartBufs va, vb;
+            placePart(va, fa, ra, needA);
+            placePart(vb, fb, rb, needB);
+            check(two && va.p[0] == at && vb.p[0] == at + pa.front && va.p[2] == at + 5*MB && va.p[1] == at + 2*pa.front && va.p[3] == va.p[1] + 20*MB && vb.p[1] == r.hi - pb.rest &&
+                  vb.p[3] == vb.p[1] + 30*MB && va.p[3] + 9*MB <= vb.p[1] && vb.p[3] + 8*MB <= 0x10000000 + off + sum, "LE a read's two parts in a block at "+std::to_string(off)+": both fronts before all strips");
+            r.give(1);
+            check(!r.setFronts(1, pb.front) && r.takePart(1, pa, f, q) && f == fa && q == ra, "LE its fronts stay while a part is there, and the next part takes the first's place");
+            r.give(1);
+            r.give(2);
+            check(r.setFronts(1, pa.front) && r.takePart(1, pa, f, q) && f == at && !r.takePart(2, LentPart(4096, 4096), f, q), "LE one front: no second part beside the first");
+            r.give(1);
+            check(r.takePart(2, pb, f, q) && f == at, "LE and the other once the first is over");
+            r.give(2);
+            check(!r.setFronts(2, sum), "LE no fronts bigger than the block");
+        }
         Lent none;
         none.set(nullptr, 0);
         Lent l;

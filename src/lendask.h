@@ -123,11 +123,54 @@ struct StorageSeen {
     }
 };
 
+// The frees at the end of a read whose block is still out: made only once the block is back, while the call still counts as under way and its
+// capture mode is relaxed. Nothing may be freed before: a free waits for other work of the context, which may wait for the lender
+struct AfterBack {
+    const Api* a = nullptr;
+    CUcontext ctx = nullptr;
+    Ctx* c = nullptr;
+    std::vector<uint64_t> dev, host;
+    bool hostRoute = false, changed = false, idle = false;
+    uint64_t hostKeep = 0;
+    CallInFlight* ending = nullptr;
+    AfterBack() = default;
+    AfterBack(const AfterBack&) = delete;
+    AfterBack& operator=(const AfterBack&) = delete;
+    ~AfterBack(){
+        if(!c) return;
+        const CtxScope scope(a, ctx);
+        try{ freeOrKeep(a, *c, dev, host, hostRoute, hostKeep, changed, idle, ending, true); }
+        catch(...){}
+    }
+};
+
 // What a read with a lender does and notes, from its entry on: made in readRun, outside the read itself
 struct Lending {
     GpuTiffScratch::Lender* who = nullptr;    // (null: the read asks nobody)
     // (always: wherever there is an offer, whatever the forecast says and however long ago the last question in vain was)
     bool always = false;
+    // (atOnce: the lender of CPPTIFF_GPU_LEND=1, asked by any read that is short. second: this is the call's second run, after one that failed in
+    // a block: it asks nobody, and goes by the first one's events on the caller's stream)
+    bool atOnce = false, second = false;
+    // The block. given: the lender gave one; used: work of the read may have been queued in it; mayRun: work of the read may still run
+    // as its body ends; gaveBack: it is back. decoded: the read's bytes, by which questions in vain pause
+    bool given = false, used = false, mayRun = false, gaveBack = false;
+    double decoded = 0;
+    bool out() const { return given && !gaveBack; }
+    // The block given back, once, on whichever way the read ends
+    void back(const uint64_t state, const uint64_t reason){
+        if(!out()) return;
+        lookAtLocks("back");
+        gaveBack = true;
+        const auto t = std::chrono::steady_clock::now();
+        who->state = state;
+        who->reason = reason;
+        thread->back(state, reason);
+        who->backMs += 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        if(!c) return;
+        if(state == GpuTiffScratch::Used) c->lend.borrowed(who->kind);
+        else c->lend.inVain(who->kind, decoded);
+    }
     CallerEvents events;
     StorageSeen storage;
     int threads = 1;
@@ -170,7 +213,7 @@ struct Lending {
         const double host = got ? answer.hostLentMs : !answer.zeroOnCpu ? answer.hostZeroMs : answer.hostZeroMs > 0 ? answer.times*answer.hostZeroMs : 1e9, ends = workEnds(), ready = askedAt + host;
         return std::max(0.0, std::max(ends, ready + tookMs) - std::max(ends, ready));
     }
-    int looks = 0, questions = 0, offers = 0;
+    int runs = 0, looks = 0, questions = 0, offers = 0;
     // (the parts of the read's own way as the forecast was told them, and those that ran)
     uint64_t ownTold = 0, ownRan = 0;
     bool toldCpu = false, ranCpu = false;     // (and whether by the CPU)
@@ -178,6 +221,18 @@ struct Lending {
     double workMs = -1, busyMs = -1;
     bool asTold = false;                      // (it went the way that the forecast was asked about)
     std::unique_ptr<LenderThread<GpuTiffScratch, insideQuestion>> thread;
+    // For tests (CPPTIFF_GPU_TEST_FAIL=heldlocks:0, said by say): the library's locks that the call holds as it calls the lender, tried from a thread of
+    // its own. more: locks of the call alone
+    std::string held;
+    void lookAtLocks(const char* const when, const std::vector<std::mutex*> &more = {}){
+        if(!c || !testHook("heldlocks", 0)) return;
+        std::string h;
+        std::thread([&]{
+            h = heldLocks(*c);
+            for(std::mutex* m : more){ if(m->try_lock()) m->unlock(); else h += " one of the call's own"; }
+        }).join();
+        held += std::string(" ")+when+": "+(h.empty() ? "none" : h)+";";
+    }
     // What the read took goes into what the context has learnt. Returns why not, null where it did
     const char* teach(){
         if(!asked) return "not asked";
@@ -203,9 +258,9 @@ struct Lending {
             add(s.spentUs.load()); add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
             for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max<uint64_t>(pauses, y.ms.load());
         }
-        std::fprintf(stderr, "cpp-tiff lending: %s | looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx\n", step, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
-                     answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught",
+        std::fprintf(stderr, "cpp-tiff lending: %s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
+                     "%s | held:%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
                      c ? c->lend.zstd.reads.load() : 0, (unsigned long long)pauses, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h);
     }
 };

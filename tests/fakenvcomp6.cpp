@@ -18,7 +18,7 @@ struct O { int b, a, c; char r[52]; };
 struct Al { size_t i, o, t; };
 // (what its first batch in a context takes of the device's memory for good, as nvCOMP's start does; and in which context, counted
 // by resets, it did)
-extern "C" { int cuMemAlloc_v2(unsigned long long*, size_t); long fake_resets(); int fake_works(); void fake_behind(); }
+extern "C" { int cuMemAlloc_v2(unsigned long long*, size_t); long fake_resets(); int fake_works(); void fake_behind(); void fake_work_at(unsigned long long, size_t, void*); }
 static size_t startBytes = 0;
 static long startedIn = -1, deflateIn = -1;
 X void fake_start(size_t bytes){ startBytes = bytes; }
@@ -28,7 +28,10 @@ static long decodes = 0;
 X long fake_decodes(){ const long n = decodes; decodes = 0; return n; }
 X int nvcompGetProperties(uint32_t* p){ p[0] = 6100; p[1] = 12090; return 0; }
 X int nvcompBatchedZstdDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
-X int nvcompBatchedZstdDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){ *t = (size_t)(3.05*(double)total); return 0; }
+// (of: 3.05 but where a test wants less named than the strips take)
+static double named = 3.05;
+X void fake_names(double of){ named = of; }
+X int nvcompBatchedZstdDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){ *t = (size_t)(named*(double)total); return 0; }
 // (for tests/gpuchecks.cpp: a result otherwise than it should be, in one batch, counted from this call on, or in every one (-1))
 static struct { long batch = -1, which = -1, from = -1; size_t at = 0, n = 0, size = 0; int status = 0; } result;
 static long batches = 0;
@@ -80,7 +83,8 @@ X void fake_batchesclear(int on){ std::lock_guard<std::mutex> g(givenM); given.c
 X int fake_batch(size_t i, size_t* n, size_t* temp, uint64_t* need){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *n = given[i].n; *temp = given[i].temp; *need = given[i].need; return 1; }
 // (its strips' bytes, and the room between the last of them and the end mark)
 X int fake_batchroom(size_t i, size_t* total, size_t* room){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *total = given[i].total; *room = given[i].room; return 1; }
-X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void* temp, size_t tempBytes, void* const* out, O, int* st, void*){
+X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void* temp, size_t tempBytes, void* const* out, O, int* st, void* stream){
+    fake_work_at((unsigned long long)temp, tempBytes, stream);
     if(watch){
         fake_zstdwork::Work w;
         for(size_t i = 0; i < n; i++) fake_zstdwork::addFrame(w, (const uint8_t*)in[i], nin[i], cap[i]);

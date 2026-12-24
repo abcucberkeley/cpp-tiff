@@ -11,7 +11,10 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <new>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include "cudaapi.h"
 #include "lendkept.h"
@@ -1089,11 +1092,10 @@ inline uint64_t lentBytes(const size_t* need, const size_t n){
     for(size_t i = 0; i < n; i++) if(need[i]) t += al4k(need[i]);
     return t;
 }
-// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0), the last of them first with lastFirst
-inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n, const bool lastFirst = false){
+// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0)
+inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n){
     CUdeviceptr q = at;
-    for(size_t k = 0; k < n; k++){
-        const size_t i = !lastFirst ? k : k ? k - 1 : n - 1;
+    for(size_t i = 0; i < n; i++){
         v.p[i] = need[i] ? q : 0;
         v.b[i] = need[i];
         q += need[i] ? al4k(need[i]) : 0;
@@ -1101,32 +1103,101 @@ inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, con
     v.from = 1;
 }
 
+// What a read's part takes of lent memory: its front, which holds what the library itself reads and goes by (the statuses and sizes that nvCOMP reports,
+// the stored bytes, the tables and nvCOMP's pointers), and the rest, its decoded strips, the end room and nvCOMP's work memory. need: the
+// bytes of its staging, decoded strips, work and temporary buffers
+struct LentPart {
+    uint64_t front = 0, rest = 0;
+    LentPart() = default;
+    LentPart(const uint64_t f, const uint64_t r) : front(f), rest(r) {}
+};
+inline LentPart lentPart(const size_t need[4]){
+    LentPart p;
+    p.front = al4k(need[0]) + al4k(need[2]);
+    p.rest = al4k(need[1]) + al4k(need[3]);
+    return p;
+}
+// The bytes of a block for n parts of a read, two next to each other in flight, or one after another (inTurn), each as big a front as the
+// biggest: THE one sum, by which blocks are asked for, planned for and told as needed (with the alignment inside a block of any alignment, up
+// to 4 KiB at each end). 0 for no parts
+inline uint64_t lentBlock(const LentPart* p, const size_t n, const bool inTurn){
+    uint64_t front = 0, rest = 0, prev = 0;
+    for(size_t i = 0; i < n; i++){
+        front = std::max(front, p[i].front);
+        rest = std::max(rest, p[i].rest + (inTurn ? 0 : prev));
+        prev = p[i].rest;
+    }
+    return front || rest ? (n > 1 && !inTurn ? 2 : 1)*front + rest + 8192 : 0;
+}
+// A read's part in its place: its front at one address, the rest at another
+inline void placePart(PartBufs &v, const CUdeviceptr front, const CUdeviceptr rest, const size_t need[4]){
+    v.p[0] = front;
+    v.p[2] = front + al4k(need[0]);
+    v.p[1] = rest;
+    v.p[3] = need[3] ? rest + al4k(need[1]) : 0;
+    for(int i = 0; i < 4; i++) v.b[i] = need[i];
+    v.from = 1;
+}
+
 // The GPU memory lent to one call (GpuTiffScratch), and what the call needed: the places in flight (up to two; an owner
 // each, a read's slot (1, 2), a write's buffers its parts share (1) and the packed strips of the part packing (2)) laid
 // out in it, the first from its start and the second from its end, so that the two fit whenever their bytes do together,
-// whichever ends first
+// whichever ends first. A read's block has the fronts of its parts (LentPart) before both places, as many as it has parts in flight, so that
+// what it goes by lies before all strips: front 1 | front 2 | strips 1, end room, work 1 | (free) | strips 2, end room, work 2
 struct Lent {
-    CUdeviceptr lo = 0, hi = 0;      // (the block's room, 4 KiB aligned inside it: none when lo == hi)
+    CUdeviceptr lo = 0, hi = 0;      // (the block's room, 4 KiB aligned inside it: none when lo == hi; a read's: behind its fronts)
+    CUdeviceptr front0 = 0;          // (a read's: where its fronts begin, how many there are, and the bytes of each)
+    int fronts = 0;
+    uint64_t frontEach = 0;
     CUdeviceptr endLo = 0, startHi = 0;
     uint64_t ownerLo = 0, ownerHi = 0;
     uint64_t used = 0, needed = 0;
     // (what each place in flight needs, laid out: the most of their sum is needed)
-    uint64_t wantOwner[2] = {0, 0}, wantBytes[2] = {0, 0};
+    uint64_t wantOwner[2] = {0, 0}, wantBytes[2] = {0, 0}, wantFront[2] = {0, 0};
     void set(const void* base, const uint64_t bytes){
         if(!base || !bytes) return;
         const CUdeviceptr b = (CUdeviceptr)(uintptr_t)base, e = (b + bytes) & ~CUdeviceptr(4095);
         lo = al4k(b);
         hi = e > lo ? e : lo;
     }
-    bool has() const { return hi > lo; }
-    uint64_t room() const { return hi - lo; }
+    bool has() const { return hi > start(); }
+    uint64_t room() const { return hi - start(); }
+    CUdeviceptr start() const { return fronts ? front0 : lo; }
+    // A read's: n fronts of each bytes put off the block's beginning. Only while no place is out (empty); false where the block does not hold them
+    bool empty() const { return !ownerLo && !ownerHi; }
+    bool setFronts(const int n, const uint64_t each){
+        const CUdeviceptr at = start();
+        if(!empty() || hi < at || (uint64_t)n*each > hi - at) return false;
+        front0 = at;
+        fronts = n;
+        frontEach = each;
+        endLo = lo = at + (uint64_t)n*each;
+        startHi = hi;
+        return true;
+    }
+    // A read's part in the block, as take: where its front and its rest go. With one front there is one part at a time in the block, whatever room
+    // the strips of another would have
+    bool takePart(const uint64_t owner, const LentPart &p, CUdeviceptr &front, CUdeviceptr &rest){
+        leave(owner);
+        if(!fronts || p.front > frontEach || (fronts == 1 && !empty())) return false;
+        rest = take(owner, p.rest);
+        front = front0 + (fronts > 1 && ownerHi == owner ? frontEach : 0);
+        return rest != 0;
+    }
+    void wantPart(const uint64_t owner, const LentPart &p){ count(owner, p.rest, p.front); }
     // A place of owner needs n bytes (laid out): counted, beside the other place in flight, in needed
-    void want(const uint64_t owner, const uint64_t n){
+    void want(const uint64_t owner, const uint64_t n){ count(owner, n, 0); }
+    void count(const uint64_t owner, const uint64_t n, const uint64_t front){
         int k = wantOwner[0] == owner ? 0 : wantOwner[1] == owner ? 1 : wantOwner[0] == 0 ? 0 : 1;
         wantOwner[k] = owner;
         wantBytes[k] = n;
-        // (with the alignment inside a block of any alignment: up to 4 KiB at each end)
-        needed = std::max<uint64_t>(needed, wantBytes[0] + wantBytes[1] + 8192);
+        wantFront[k] = front;
+        needed = std::max<uint64_t>(needed, wanted());
+    }
+    uint64_t wanted() const {
+        const LentPart p[2] = {{wantFront[0], wantBytes[0]}, {wantFront[1], wantBytes[1]}};
+        const int from = wantOwner[0] ? 0 : 1, n = (wantOwner[0] != 0) + (wantOwner[1] != 0);
+        return lentBlock(p + from, (size_t)n, false);
     }
     // Where n bytes for owner go in the block, or 0 when they do not fit beside the other place in it (a place owner
     // held before is let go first: its part has ended; what owner wants stays counted)
@@ -1169,14 +1240,14 @@ struct Lent {
     void give(const uint64_t owner){
         if(!owner) return;
         leave(owner);
-        for(int k = 0; k < 2; k++) if(wantOwner[k] == owner){ wantOwner[k] = 0; wantBytes[k] = 0; }
+        for(int k = 0; k < 2; k++) if(wantOwner[k] == owner){ wantOwner[k] = 0; wantBytes[k] = wantFront[k] = 0; }
     }
     // The call turned to another route (a read to the CPU for want of nvCOMP's start): needed counts from the places in
     // flight now on, and no longer what the parts of the route it left wanted
-    void restart(){ needed = wantBytes[0] + wantBytes[1] ? wantBytes[0] + wantBytes[1] + 8192 : 0; }
+    void restart(){ needed = wanted(); }
     // What the block holds beside owner's place at its start, whoever uses it now (0 when owner has none there)
     uint64_t beside(const uint64_t owner) const { return owner && ownerLo == owner ? hi - endLo : 0; }
-    void note(){ used = std::max<uint64_t>(used, (ownerLo ? endLo - lo : 0) + (ownerHi ? hi - startHi : 0)); }
+    void note(){ used = std::max<uint64_t>(used, (uint64_t)fronts*frontEach + (ownerLo ? endLo - lo : 0) + (ownerHi ? hi - startHi : 0)); }
 };
 
 // Whether lent memory (base, bytes) is GPU device memory of context ctx (made current), at its first and its last byte;
@@ -1407,6 +1478,9 @@ enum Borrow { BorrowNever = 0, BorrowAlways = 1, BorrowForecast = 2, BorrowOldQu
 int borrowSwitch();
 // Whether this thread is one that a read asks its caller on, and is in the caller's lend or back now (lender_form.h): a read made there asks nobody
 bool &insideQuestion();
+// For tests: the locks that calls in c and the process hold now, by name, each tried for a second at most (from a thread that holds none). A lock
+// that a GPU read or write takes must be here: no read may hold one while it asks its caller for memory
+std::string heldLocks(Ctx &c);
 // The number the system gives the calling thread (Linux: gettid's)
 uint64_t threadNumber();
 // Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
@@ -1455,6 +1529,18 @@ struct CtxScope {
     ~CtxScope(){ if(pushed){ CUcontext was = nullptr; a->cuCtxPopCurrent(&was); } }
     CtxScope(const CtxScope&) = delete;
     CtxScope& operator=(const CtxScope&) = delete;
+};
+
+// A T made later than the place it has, which ends with that place
+template <class T> struct Late {
+    template <class... Args> T &make(Args&&... args){ return *(it = new (&room) T(std::forward<Args>(args)...)); }
+    T* it = nullptr;
+    Late() = default;
+    ~Late(){ if(it) it->~T(); }
+    Late(const Late&) = delete;
+    Late& operator=(const Late&) = delete;
+private:
+    typename std::aligned_storage<sizeof(T), alignof(T)>::type room;
 };
 
 // (by a mask where a is a power of two, as nearly every a is: a plan that is only tried rounds up twice a strip, and the divisions were half of its time)

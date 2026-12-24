@@ -434,7 +434,11 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    The switch says never: no read asks, state is NotAsked and reason Off, and askShort (point 13) is not answered either: a read
 //    that sets it, or a lender whose when is not AskAlways, goes in every step as one with no scratch, and one whose when is AskAlways as
 //    if lender were null, but that a read with a lender first asks the driver for its thread's context (one cuCtxGetCurrent more). (For tests, CPPTIFF_GPU_TEST_FAIL=borrow:3: askShort answered as point 13 says; borrow:1 and borrow:2, the
-//    switch at always and at the library's forecast: reads ask a lender whose when is not AskAlways, and give what it lends back unused.)
+//    switch at always and at the library's forecast: reads then ask, and go as follows.)
+//    A read that was given a block runs in it, holds nothing while it is out, frees and asks for no GPU memory until it is back, and keeps no
+//    GPU buffers after, as one that is short and was given nothing. If it fails in the block, or before it used it, and nothing of its work may
+//    still run, it is made once more without one, by the way it would have gone; so its errors are those of a read that borrows nothing.
+//    used stays 0 for such a read, and needed says what the read's own way needs.
 struct GpuTiffScratch {
     void* base = nullptr;
     uint64_t bytes = 0;

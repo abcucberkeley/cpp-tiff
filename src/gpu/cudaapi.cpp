@@ -488,4 +488,6 @@ std::string errorText(const Api* a, CUresult r){
     return (s ? std::string(s) : "CUDA error "+std::to_string(r))+(endsContext(r) ? contextEndedText : "");
 }
 
+std::mutex &loadLock(){ return loadMutex; }
+
 }  // namespace ctcuda
