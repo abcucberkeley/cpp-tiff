@@ -927,7 +927,7 @@ size_t grownBytes(size_t need, bool exact);
 // A call's count of the GPU's free memory, for the checks before its buffers are made: what it last asked of the
 // driver, less what it has allocated since (known false: not asked in this call, or changed by frees since)
 // looksAgain: the call looks at the room for nvCOMP's start once more, right before the start (startRoom, reads)
-struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; };
+struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; double lookMs = 0; };   // (lookMs: what the looks at the free memory took in all)
 // Whether that count holds bytes 8 times over for each call under way in c: memory at ease, where a call relies on its count
 // and asks the driver nothing more (reserveDevice), and a read makes its buffers in turn (MakeTurn). (The calls counted: of 16
 // first reads at once, each found 8 times its own buffers and nvCOMP's start free, which all of them together did not have)

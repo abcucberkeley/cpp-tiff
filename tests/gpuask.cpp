@@ -17,6 +17,7 @@
 // and of a read in the block that it was lent:
 //   serve     strips, tiles, planes, a predictor, raw strips beside zstd's, two files, both layouts: every offer served at exactly its bytes, by the parts it
 //             names; no call between lend and back that frees or waits; every part in its place; the block untouched once it is back; then as with 0
+//   costs     what is learnt of a read: its own GPU buffers made and given back, or the block given back; the times told of every size
 //   ends      the ways a read ends, by failures at given places and blocks that will not do: what back is told, how many runs, the values or 0's error
 //   lost, lostused, escaped, escapedearly, unwound, hung   the same, where work may still run or an exception leaves the read
 //   grow      strips that need more of nvCOMP's memory than planned, one that fits nowhere, no memory for the kernels
@@ -28,8 +29,10 @@
 //   once      a lender to be asked always (CPPTIFF_GPU_LEND=1) and a library with idle buffers of earlier reads
 //   captured  a capture of another stream that lasts longer than the read: whole, and the buffers let go of as without it
 //   locks     no lock held while the lender is called; every lock of the GPU sources is in the list that this looks at
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <sys/resource.h>
 #include <cstdlib>
@@ -40,6 +43,7 @@
 #include <sys/stat.h>
 #include <mutex>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,7 +70,7 @@ static void check(const bool ok, const std::string &what){
 static double since(const Clock::time_point t){ return 1e3*std::chrono::duration<double>(Clock::now() - t).count(); }
 static void* fn(const char* n){ static void* const l = dlopen("libcuda.so.1", RTLD_NOW); void* const p = l ? dlsym(l, n) : nullptr; if(!p){ std::printf("FAIL no stand-in's %s\n", n); std::exit(1); } return p; }
 #define F(ret, name, ...) static const auto name = (ret(*)(__VA_ARGS__))fn(#name)
-F(void, fake_free, uint64_t); F(void, fake_log, int); F(long, fake_logged, int, char*, size_t); F(void, fake_kernel, void*, double, Ptr, size_t, int);
+F(void, fake_free, uint64_t); F(void, fake_slow, int, int); F(void, fake_log, int); F(long, fake_logged, int, char*, size_t); F(void, fake_kernel, void*, double, Ptr, size_t, int);
 F(void, fake_seen, void*); F(long, fake_records, void); F(long, fake_streamqueries, void); F(long, fake_eventsleft, void); F(long, fake_nocontext, void); F(void, fake_makes, int, long, long);
 F(int, cuInit, unsigned); F(int, cuDevicePrimaryCtxRetain, void**, int); F(int, cuCtxSetCurrent, void*); F(int, cuMemAlloc_v2, Ptr*, size_t); F(int, cuMemFree_v2, Ptr);
 F(int, cuStreamCreate, void**, unsigned); F(int, cuStreamSynchronize, void*); F(int, cuStreamBeginCapture_v2, void*, int); F(int, cuStreamEndCapture, void*, void**);
@@ -285,15 +289,18 @@ static void busy(){
         l.ms = 0;
         const char* const on = "borrow:1";
         usleep(50000);
+        double lateMost = 0;
         for(int k = 0; k < 4; k++){
             // (on stream 0, where cuStreamQuery of a blocking stream says that nothing is there)
             kernelNext(blocks ? nullptr : s, 50);
             l.asked = 0;
             d = read(&l, on, s);
-            const double b = d.number("busy ", 1);
+            // (the read's clock starts at its first look, which comes later than the kernel by some of what went before the question, much on a busy machine)
+            const double b = d.number("busy ", 1), first = 40 - std::max(0.0, d.number("before "));
+            lateMost = std::max(lateMost, 40 - first);
             // (the first beside a kernel makes the stream, the second knows how long that went on, the third is told. With the second stream it is there)
-            check(d.ok && !d.has("(empty)") && (k || blocks ? b > 40 && b < 51 : b < 0), name+"beside a kernel of 50 ms, read "+std::to_string(k)+": "+d.line);
-            if(k > 1) check(d.number("busy ", 0) > 40, name+"told: "+std::to_string(d.number("busy ", 0)));
+            check(d.ok && !d.has("(empty)") && (k || blocks ? b > first && b < 51 : b < 0), name+"beside a kernel of 50 ms, read "+std::to_string(k)+": "+d.line);
+            if(k > 1) check(d.number("busy ", 0) > 40 - lateMost, name+"told: "+std::to_string(d.number("busy ", 0)));
         }
         usleep(60000);
         d = read(&l, on, s);
@@ -628,6 +635,31 @@ static void slowLook(){
         if(slow) check(d.ok && d.number("buffers ") >= 95, "the slow look after the library's own buffers were freed is not counted with the buffers: "+d.line);
     }
     check(took[1] < took[0] + 25, "the slow look after the library's own buffers were freed is in the time taught: "+std::to_string(took[0])+" and "+std::to_string(took[1])+" ms; "+d.line);
+}
+// What is learnt of a read goes to the end of its call: the GPU buffers that only a read without a block makes and gives back count as its time, a block given back
+// as the other's; and the line has the time told of every size, the shortest first
+static void costs(){
+    warm();
+    Lends l;
+    Did d;
+    const auto sum = [&](const bool own){ return d.number("end ") - d.number("buffers ") - d.number("open ") - (own ? d.number("question ") : 0); };
+    // (a read that waited for its storage, as where a busy machine has put pages out to disk, teaches nothing: another one, up to 8 times)
+    const auto least = [&](){ double m = 1e9; for(int k = 0; k < 4; k++){ int again = 0; do d = read(&l, "borrow:2,sayslend:0"); while(d.has("| it waited for its storage |") && ++again < 9); check(d.ok && std::fabs(d.number("learnt ") - sum(true)) < 0.01, "what is learnt is not the call to its end: "+d.line); m = std::min(m, d.number("learnt ")); } return m; };
+    const double base = least();
+    std::vector<double> told;
+    { const size_t at = d.line.find("parts and told:"); std::istringstream in(at == std::string::npos ? "" : d.line.substr(at + 15)); std::string x; while(in >> x) told.push_back(std::atof(x.substr(x.find(':') + 1).c_str())); }
+    check(told.size() > 1 && std::is_sorted(told.begin(), told.end()) && std::fabs(told[0] - d.number("lent ")) < 0.002, "the times told of "+std::to_string(told.size())+" sizes, the shortest first and in the answer: "+d.line);
+    fake_slow(60, 0);
+    const double made = least();
+    fake_slow(0, 60);
+    const double freed = least();
+    fake_slow(0, 0);
+    check(made > base + 50, "buffers of its own that take 60 ms each to make are not learnt: "+std::to_string(base)+" and "+std::to_string(made)+" ms; "+d.line);
+    check(freed > base + 50, "buffers of its own that take 60 ms each to give back are not learnt: "+std::to_string(base)+" and "+std::to_string(freed)+" ms; "+d.line);
+    l.gives = true;
+    l.inBack = []{ std::this_thread::sleep_for(std::chrono::milliseconds(60)); };
+    d = read(&l, "borrow:2,sayslend:1");
+    check(d.ok && l.back_ == 1 && d.number("learnt ") > 60 && d.number("end ") - d.number("took ") > 60 && std::fabs(d.number("learnt ") - sum(false)) < 0.01, "a block whose giving back takes 60 ms is not learnt once: "+d.line);
 }
 // (the system calls that count a thread's waits: seen here on their way)
 static std::atomic<long> looks{0};
@@ -1649,7 +1681,7 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};

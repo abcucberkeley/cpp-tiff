@@ -318,7 +318,11 @@ X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ calls++; 
     modules++; *m = new int; return 0; }
 X R cuModuleUnload(void*){ calls++; note("cuModuleUnload"); return 0; }
 X R cuModuleGetFunction(void** f, void*, const char* n){ calls++; *f = new F{n}; return 0; }
+// (each buffer of 1 MiB or more takes so many ms to make, and each to free)
+static std::atomic<int> makeMs{0}, freeMs{0};
+X void fake_slow(int make, int free){ makeMs = make; freeMs = free; }
 X R cuMemAlloc_v2(P* p, size_t n){ calls++;
+    if(n >= (1u << 20) && makeMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(makeMs));
     if(ended) return ended;
     note("cuMemAlloc", n);
     if(const R u = unsafe()) return u;
@@ -351,6 +355,7 @@ static bool written(const P p, const size_t n){
     return false;
 }
 X R cuMemFree_v2(P p){ calls++;
+    if(freeMs > 0){ bool large; { std::lock_guard<std::mutex> g(M); auto it = mem.find(p); large = it != mem.end() && it->second.n >= (1u << 20); } if(large) std::this_thread::sleep_for(std::chrono::milliseconds(freeMs)); }
     if(ended) return ended;
     note("cuMemFree");
     if(const R u = unsafe()) return u;

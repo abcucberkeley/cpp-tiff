@@ -184,7 +184,8 @@ struct Lending {
     StorageSeen storage;
     int threads = 1;
     Ctx* c = nullptr;
-    // (the time that went into buffers of the library's own, the same whichever way the read goes: not in what is learnt)
+    // (the time that went into what a read makes whichever way it goes, looks at the free memory and pinned buffers among them: not in what is learnt.
+    // The GPU buffers of its parts are not in it: only a read that borrows nothing makes them, and gives them back as it ends, so they are its cost)
     double makingMs = 0;
     int making = 0;
     struct Making {
@@ -192,6 +193,14 @@ struct Lending {
         const std::chrono::steady_clock::time_point from;
         explicit Making(Lending &x) : l(x), from(x.who && !x.making ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point()) { l.making++; }
         ~Making(){ if(!--l.making && l.who) l.makingMs += 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); }
+    };
+    // (the looks at the free memory while a part's GPU buffers are made: they can take tens of ms while other programs start, whichever way it goes)
+    struct Looks {
+        Lending &l;
+        const FreeCount &fc;
+        const double before;
+        Looks(Lending &x, const FreeCount &f) : l(x), fc(f), before(f.lookMs) {}
+        ~Looks(){ if(l.who) l.makingMs += fc.lookMs - before; }
     };
     // (what became of the question. step: how far the read came towards one, in a few words; asked: whether the forecast decided about it, with
     // answer; empty: the caller's stream was seen empty; questionMs: from the look at the strips to the answer)
@@ -226,8 +235,12 @@ struct Lending {
     // (the parts of the read's own way as the forecast was told them, and those that ran)
     uint64_t ownTold = 0, ownRan = 0;
     bool toldCpu = false, ranCpu = false;     // (and whether by the CPU)
-    // (set as the read's work is done: when, and how long the program's work went on)
-    double workMs = -1, busyMs = -1;
+    // (set as the read's work is done: when, and how long the program's work went on. endMs: when the call was, its own GPU buffers or the block given back)
+    double workMs = -1, busyMs = -1, endMs = -1;
+    // (what each size was told to take, fewest parts first, and what had passed before the question: said by say)
+    struct Told { uint64_t parts; double ms; } told[16] = {};
+    int sizes = 0;
+    double beforeMs = 0, learntMs = 0;
     bool asTold = false;                      // (it went the way that the forecast was asked about)
     std::unique_ptr<LenderThread<GpuTiffScratch, insideQuestion>> thread;
     // For tests (CPPTIFF_GPU_TEST_FAIL=heldlocks:0, said by say): the library's locks that the call holds as it calls the lender, tried from a thread of
@@ -250,7 +263,9 @@ struct Lending {
         if(storage.waited()) return "it waited for its storage";
         if(!StorageSeen::counted()) return "waits are not counted here";
         const double open = 1e-6*(double)storage.openNs.load()/std::max(1, threads);
-        const double waited = workMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? cost() : 0) + (went == cpptiff_forecast::Borrow ? who->backMs : 0);
+        // (to the end of the call: one way gives back GPU buffers of its own there, the other the block)
+        const double waited = endMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? cost() : 0);
+        learntMs = waited;
         if(open > 0.25*waited) return "opening its files took too long";
         // (so waited is what the read would have taken without asking, on the clock of the program's work)
         cpptiff_forecast::tell(c->lend.zstd, constants, answer, went, waited, cpptiff_forecast::Busy(empty ? 0 : busyMs));
@@ -267,10 +282,16 @@ struct Lending {
             add(s.spentUs.load()); add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
             for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max<uint64_t>(pauses, y.ms.load());
         }
+        // (every size's time, the shortest first)
+        std::vector<Told> by(told, told + sizes);
+        std::stable_sort(by.begin(), by.end(), [](const Told &x, const Told &y){ return x.ms < y.ms; });
+        std::string all;
+        char one[64];
+        for(const Told &x : by){ std::snprintf(one, sizeof one, " %llu:%.3f", (unsigned long long)x.parts, x.ms); all += one; }
         std::fprintf(stderr, "cpp-tiff lending: %s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | held:%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     "%s | held:%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, parts and told:%s\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
                      answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
-                     c ? c->lend.zstd.reads.load() : 0, (unsigned long long)pauses, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h);
+                     c ? c->lend.zstd.reads.load() : 0, (unsigned long long)pauses, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, all.empty() ? " none" : all.c_str());
     }
 };
 }  // namespace

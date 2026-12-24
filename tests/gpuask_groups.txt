@@ -4,6 +4,7 @@ busy 16
 capture 36
 captured 12
 context 1
+costs 16
 damage 8
 edge 24
 ends 31

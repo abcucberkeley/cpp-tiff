@@ -2943,6 +2943,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t fixed0 = testHookNumber("fixzero", 0), fixed1 = testHookNumber("fixlent", 0);
             if(fixed0) c.lend.zstd.fixTimes((double)fixed0, (double)fixed1);
             q.before = before;
+            l.beforeMs = before;
             ways = waysFor(0, units.size());
             std::vector<S::Offer> offers;
             std::vector<LentWay> kept;
@@ -2952,7 +2953,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 q.lent.batches = &b; q.lent.count = 1; q.lent.inFlight = w.parts > 2 ? 2 : 1;
                 f::Answer x = f::ask(c.lend.zstd, l.constants, q);
                 if(says < 2) x.way = says ? f::Borrow : f::AsWithZero;
-                if(answers.empty()) l.answer = x;
+                if(l.sizes < 16) l.told[l.sizes++] = Lending::Told{w.parts, x.lentMs};
+                // (none taken: the one told to take the least)
+                if(answers.empty() && (l.sizes == 1 || x.way == f::Borrow || x.lentMs < l.answer.lentMs)) l.answer = x;
                 if(x.way != f::Borrow && (!always || (l.atOnce && x.counts && x.lentMs > x.zeroMs))) continue;
                 offers.push_back({w.bytes, 1, std::max(0.0, x.lentMs - before)});
                 answers.push_back(x);
@@ -3235,6 +3238,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // decompressor still needs its reserve free on the device (a reservation of no buffers: see reserveDevice).
         // Throws NoGpuMemory as reservePart; the place taken is then given back by the caller.
         auto partBuffers = [&](Part &p, Slot &sl, const int k){
+            const Lending::Looks looks(lending, fc);
             size_t need[4];
             needsOf(p, sl, need);
             p.lent = lentPart(need);
@@ -3678,7 +3682,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             MakeTurn making;
             const bool stripsFirst = !fromPinned && takeTurn(making, parts[pi], sl);
             if(!stripsFirst && !fromPinned){
-                try{ const Lending::Making m(lending); partBuffers(parts[pi], sl, k); turn.madeRoom(); }
+                try{ partBuffers(parts[pi], sl, k); turn.madeRoom(); }
                 catch(const NoGpuMemory &e){ making.leave(); lent.give((uint64_t)k + 1); turnDelay(turn); again(e, pi, k, true); continue; }
             }
             // (after the reservation: again plans the parts from pi on anew)
@@ -3847,7 +3851,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 try{
                     if(testHook("stripsroom", 0)) throw NoGpuMemory(1, 0);
                     if(testHook("stripsroom", 1)) throw NoGpuMemory((uint64_t)1 << 60, 0);
-                    const Lending::Making m(lending);
                     partBuffers(p, sl, k);
                     turn.madeRoom();
                 }
@@ -4445,6 +4448,7 @@ static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY,
         line.again = lending.used;
     }
     if(lending.who){
+        lending.endMs = 1e3*secondsSince(caller.start);
         const char* const taught = r || failedOnce ? "it failed" : lending.teach();
         // (said once a process: why reads that may borrow go by the forecast's own numbers here for good)
         static std::atomic<bool> told{false};

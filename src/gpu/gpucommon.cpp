@@ -1338,7 +1338,9 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
     // start, see FreeCount: a process's first reads asked here one after another, under this lock)
     // (spare: what must stay free beside them for the other calls, see lentWriteSpare; asked as with extra)
     if(!fc.known || more > fc.bytes || spare || (extra && !(fc.looksAgain && atEase(c, fc, more + extra)))){
+        const auto asked = std::chrono::steady_clock::now();
         const uint64_t f = askFreeMemory(a, c);
+        fc.lookMs += 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - asked).count();
         fc.known = f != 0;
         fc.bytes = f;
         // (a driver that does not say: the allocations decide)
