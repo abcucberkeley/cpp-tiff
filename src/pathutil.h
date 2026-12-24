@@ -10,6 +10,18 @@
 // Python, Java or C++, which pass UTF-8. A path whose bytes are not valid UTF-8 is read in the ANSI code
 // page, as callers that passed such paths before had them read (MATLAB's mxArrayToString, a narrow argv).
 TIFF* tiffOpenPath(const char* path, const char* mode);
+// The mode to open a file with that is only read. On Linux "rm", without libtiff's memory map: a file that another program
+// writes again in place, cut to 0 bytes first, ends a process that touches its map behind the new end (SIGBUS), where read()
+// comes back short and libtiff makes an error of it. macOS sends that signal too, but keeps the map: without it stacks of
+// 10,000 small images and of planar 256 x 256 images took 1.3 times as long with 1 thread and 2-3 times with 10 (M2 Pro).
+// Windows refuses to cut a local file that is mapped: the writer's truncation fails (ERROR_USER_MAPPED_FILE) for as long
+// as a call has the file open. (Whether the server of a network share refuses it too is not known.)
+#if defined(__linux__)
+#define CPPTIFF_READS_WITHOUT_MAP
+static const char* const openToRead = "rm";
+#else
+static const char* const openToRead = "r";
+#endif
 bool folderExistsPath(const char* path);
 int mkdirPath(const char* path);
 

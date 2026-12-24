@@ -13,6 +13,10 @@
 #include "forksafety.h"
 #include "lzwdecode.h"
 #include "pathutil.h"
+#ifdef CPPTIFF_READS_WITHOUT_MAP
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "tiffdirs.h"
 #include "stripdecode.h"
 #include "apiexport.h"
@@ -548,14 +552,11 @@ static uint8_t readTilesInto(TIFF* tif, uint8_t* buffer, int64_t tileBufBytes,
 // map. With every thread mapping the whole file, a read ended with each thread
 // unmapping it; the kernel serializes those unmaps and they stall the other
 // threads' page faults, which cost up to ~0.4 s at the end of a 2 s read.
-// Reading through read() only adds a copy of the compressed strips. macOS
-// measured no difference and Windows is unmeasured, so they keep the mapping.
+// Reading through read() only adds a copy of the compressed strips. On macOS
+// stacks of many small strips took longer that way (see openToRead) and Windows
+// is unmeasured, so they keep the mapping.
 static TIFF* openReaderTiff(const char* fileName){
-#ifdef __linux__
-    return tiffOpenPath(fileName, "rm");
-#else
-    return tiffOpenPath(fileName, "r");
-#endif
+    return tiffOpenPath(fileName, openToRead);
 }
 
 // Place one decoded scanline (row `row` of output slice `slice`) in the output.
@@ -627,7 +628,96 @@ static inline void knowDirectory(TIFF* tif, uint64_t dir, const std::vector<uint
     if(tif && offsets && dir < offsets->size()) _TIFFCheckDirNumberAndOffset(tif, (tdir_t)dir, (*offsets)[dir]);
 }
 
+// Where directory dir (> 0) of the file starts, for a call that does not know it, found by one walk along the links with
+// pread(), whose place every handle is then given: without a memory map libtiff takes two reads and two seeks for each
+// directory, and every handle walked for itself. A read takes one directory, of the last one's size, or 64 KiB once
+// several directories in a row lie close together. Where they lie further apart, but less than 128 KiB, the file system is
+// asked for up to 1 MiB of the way ahead of the reads, each of which would else be a trip to the file server of its own (the
+// map fetched the neighborhood of each directory: without either, a first read took up to 15 times as long as with the map).
+// 0: not found, for whatever reason (a link past the end of the file, back to a directory walked already, or to none):
+// libtiff then walks itself, with its own errors. Not where handles have the map.
+static uint64_t findDirectory(TIFF* tif, const uint64_t dir){
+#ifdef CPPTIFF_READS_WITHOUT_MAP
+    if(dir >= 1048576) return 0;   // (libtiff reads no directory from there on)
+    const int fd = TIFFFileno(tif);
+    const bool big = TIFFIsBigTIFF(tif), swab = TIFFIsByteSwapped(tif);
+    const uint64_t head = big ? 8 : 2, entry = big ? 20 : 12, link = big ? 8 : 4, most = 65536;
+    // (a call of posix_fadvise fetches no more than the file system reads ahead at once, 128 KiB by default: 4 MiB asked for with
+    // one call took first reads up to 8 times as long as with the map again)
+    const uint64_t window = 1 << 20, piece = 1 << 17, far = 1 << 17;
+    std::unique_ptr<uint8_t[]> block(new (std::nothrow) uint8_t[most + 8 + 65535*20 + 8]);
+    if(!block) return 0;
+    uint64_t from = 0, held = 0, size = 512, near = 0;   // (block: held bytes of the file at from; size: the last directory's)
+    // (n bytes of the file at at, read with as many after them as a read takes; nullptr if they are not there)
+    auto bytes = [&](const uint64_t at, const uint64_t n) -> const uint8_t* {
+        if(at > (uint64_t)INT64_MAX - (n + most)) return nullptr;
+        if(at < from || at + n > from + held){
+            const ssize_t got = pread(fd, block.get(), std::max(n, near >= 4 ? most : std::min(size, most)), (off_t)at);
+            from = at;
+            held = got > 0 ? (uint64_t)got : 0;
+            if(held < n) return nullptr;
+        }
+        return block.get() + (at - from);
+    };
+    auto number = [&](const uint8_t* b, const uint64_t n){
+        uint64_t v = 0;
+        for(uint64_t i = 0; i < n; i++) v |= (uint64_t)b[swab ? n - 1 - i : i] << 8*i;
+        return v;
+    };
+    uint64_t apart = far, asked = 0, askedEnd = 0;   // (how far the last link led; the bytes of the file asked for)
+    bool up = true;                                  // (and which way)
+    auto askAhead = [&](const uint64_t at, const uint64_t left){
+        const uint64_t way = std::min(window, left*apart), end = at + size;
+        // (the way up begins one link back: directories swapped in pairs lead back again and again, and are not to begin anew each time)
+        if(at < asked || at > askedEnd){ asked = up ? at - std::min(at, apart) : end; askedEnd = up ? at : end; }
+        const uint64_t ahead = up ? askedEnd - at : at - std::min(at, asked);
+        if(ahead >= std::min(window/2, left*apart)) return;
+        if(up) for(const uint64_t to = at + way + size; askedEnd < to; askedEnd += piece) posix_fadvise(fd, (off_t)askedEnd, (off_t)piece, POSIX_FADV_WILLNEED);
+        else for(const uint64_t to = at - std::min(at, way); asked > to;){
+            const uint64_t from = asked - std::min(asked, piece);
+            posix_fadvise(fd, (off_t)from, (off_t)(asked - from), POSIX_FADV_WILLNEED);
+            asked = from;
+        }
+    };
+    std::vector<uint64_t> walked{TIFFCurrentDirOffset(tif)};
+    bool ascending = true;
+    uint64_t back = 0, mark = 0;   // (links that lead back so far; where the 1st, 2nd, 4th, 8th, ... of them led: links that go round come to it again)
+    for(uint64_t d = 0; d < dir; d++){
+        const uint64_t at = walked.back();
+        if(near < 4 && apart < far) askAhead(at, dir - d);
+        const uint8_t* b = bytes(at, head);
+        const uint64_t entries = b ? number(b, head) : 65536;
+        if(entries > 65535) return 0;
+        size = head + entries*entry + link;
+        if(!(b = bytes(at, size))) return 0;
+        const uint64_t next = number(b + size - link, link);
+        if(!next) return 0;
+        up = next > at;
+        apart = up ? next - at : at - next;
+        if(next > at) near = next - at <= 4096 ? near + 1 : 0;
+        else{
+            near = 0;
+            ascending = false;
+            if(next == mark) return 0;
+            if(!(back & (back + 1))) mark = next;
+            back++;
+        }
+        walked.push_back(next);
+    }
+    const uint64_t found = walked.back();
+    if(!ascending){
+        std::sort(walked.begin(), walked.end());
+        if(std::adjacent_find(walked.begin(), walked.end()) != walked.end()) return 0;
+    }
+    return found;
+#else
+    (void)tif; (void)dir;
+    return 0;
+#endif
+}
+
 static bool setDirectoryWithRetry(TIFF* tif, uint64_t dir, const std::vector<uint64_t>* offsets = nullptr){
+    if(dir > UINT32_MAX) return false;   // (libtiff would take the number's lower 32 bits)
     knowDirectory(tif, dir, offsets);
     for(int attempt = 0; attempt < 3; attempt++)
         if(TIFFSetDirectory(tif, (tdir_t)dir)) return true;
@@ -652,11 +742,40 @@ struct DirPlan {
     uint16_t format;   // the first directory's SampleFormat
 };
 
+// The samples per pixel that the output of a read has, from which every size and place in it is reckoned: those it was sized
+// for, where the caller says so (getTiffInfo's), and otherwise what the first handle of the read finds in the first
+// directory (known: 0 until then). Not each handle's own: the file may be another by the time it opens it, and one of more
+// samples wrote past the output's end. (Their type likewise: a read's wantFormat, 0 where the caller does not say, see otherType.)
+static uint64_t samplesOfOutput(TIFF* tif, std::atomic<uint64_t> &known){
+    uint64_t samples = known;
+    if(samples) return samples;
+    uint16_t spp = 1;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    return known.compare_exchange_strong(samples, spp) ? spp : samples;
+}
+
 // The SampleFormat of a handle's directory (asked of the first, before the handle is moved to another)
 static uint16_t formatOf(TIFF* tif){
     uint16_t format = SAMPLEFORMAT_UINT;
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &format);
     return format;
+}
+
+// The output's types: signed, float from 16 bits up, and unsigned for the rest
+static int typeOf(const uint16_t format, const uint16_t bits){
+    return format == SAMPLEFORMAT_INT ? 1 : format == SAMPLEFORMAT_IEEEFP && bits > 8 ? 2 : 0;
+}
+
+// Whether a handle just opened, on its first directory, has samples of another type than the read is for (want: a SampleFormat,
+// 0 for any), and why (into s): then another file has taken the name since. Between the pages of one file, compareDirectory
+// takes one without the tag as of the first's type; without the tag here, the samples are unsigned
+static bool otherType(TIFF* tif, const uint16_t want, char* s, const size_t n){
+    uint16_t bits = 8;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bits);
+    const uint16_t own = formatOf(tif);
+    if(!want || typeOf(own, bits) == typeOf(want, bits)) return false;
+    snprintf(s, n, "The file has samples of another type (SampleFormat %u) than when its size was read (%u)\n", (unsigned)own, (unsigned)want);
+    return true;
 }
 
 bool imageJStored(TIFF* tif, const char* fileName){
@@ -707,15 +826,13 @@ static bool pixarLogLoses(TIFF* tif){
 }
 
 const char* unreadable(TIFF* tif, uint16_t format, const char* imageJ){
-    // The output's types: signed, float from 16 bits up, and unsigned for the rest
     uint16_t own = format, photometric = PHOTOMETRIC_MINISBLACK;
     if(!TIFFGetField(tif, TIFFTAG_SAMPLEFORMAT, &own) || own == SAMPLEFORMAT_VOID) own = format;
     if(own == SAMPLEFORMAT_COMPLEXINT || own == SAMPLEFORMAT_COMPLEXIEEEFP) return "complex samples (SampleFormat 5 or 6)";
     if(own != format){
         uint16_t bits = 8;
         TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bits);
-        auto kind = [&](uint16_t f){ return f == SAMPLEFORMAT_INT ? 1 : f == SAMPLEFORMAT_IEEEFP && bits > 8 ? 2 : 0; };
-        if(kind(own) != kind(format)) return "samples of another type (SampleFormat) than the first directory's";
+        if(typeOf(own, bits) != typeOf(format, bits)) return "samples of another type (SampleFormat) than the first directory's";
     }
     // (stored in fewer bytes a row than their samples, so that the rest of the output was never written. Without the tag
     // the subsampling is 2 x 2. Separate planes are all of the image's size to libtiff.)
@@ -847,13 +964,14 @@ static int64_t readOwnLayout(TIFF* tif, uint8_t* slice, uint64_t x, uint64_t y, 
 // scanline at a time, each worker taking a block of whole slices. Reports an
 // error if a row still cannot be read rather than leaving it unwritten.
 static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, const SliceOut& out, uint64_t bits, uint64_t startSlice, uint8_t flipXY,
-                                     const std::vector<uint64_t>* offsets){
+                                     const std::vector<uint64_t>* offsets, const uint64_t wantSamples, const uint16_t wantFormat = 0){
     int32_t numWorkers = omp_get_max_threads();
     int32_t batchSize = (z-1)/numWorkers+1;
     uint64_t bytes = bits/8;
 
     int32_t w;
     std::atomic<uint8_t> err{0};
+    std::atomic<uint64_t> outSamples{wantSamples};
     char errString[10000];
     #pragma omp parallel for
     for(w = 0; w < numWorkers; w++){
@@ -871,8 +989,16 @@ static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const c
             }
             continue;
         }
-        uint16_t spp = 1;
-        TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLESPERPIXEL, &spp);
+        char why[160];
+        if(otherType(tif.get(), wantFormat, why, sizeof why)){
+            #pragma omp critical
+            {
+                err = 1;
+                strcpy(errString, why);
+            }
+            continue;
+        }
+        const uint64_t spp = samplesOfOutput(tif.get(), outSamples);
         std::unique_ptr<uint8_t[]> line(new uint8_t[x*spp*bytes]);
         const uint64_t sliceBytes = x*y*spp*bytes;
         // (the first directory's size and pixels; scanlines suit any rows per strip)
@@ -935,15 +1061,15 @@ CPPTIFF_API uint8_t readTiffParallelBak(uint64_t x, uint64_t y, uint64_t z, cons
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr); });
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr, 0); });
         return r;
     }
-    return readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr);
+    return readTiffParallelBakAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, flipXY, nullptr, 0);
 }
 
 // readTiffParallel, given where the directories start when the caller knows (TiffInfo::offsets)
 static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, const SliceOut& out, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY, uint16_t compression,
-                                  const std::vector<uint64_t>* offsets){
+                                  const std::vector<uint64_t>* offsets, const uint64_t wantSamples, const uint16_t wantFormat = 0){
     uint64_t bytes = bits/8;
     // More rows per strip than the image has (2^32 - 1, the TIFF default, is
     // common) is one strip. The buffers below were sized from it, so a flip
@@ -1017,6 +1143,7 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
 
     uint8_t errBak = 0;
     std::atomic<uint8_t> err{0};
+    std::atomic<uint64_t> outSamples{wantSamples};
     char errString[10000];
 #ifdef __linux__
     // Blocks for the work-stealing schedule below: block b covers slices
@@ -1047,11 +1174,18 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
             outCounter++;
         }
 
+        char why[160];
+        if(tif && otherType(tif.get(), wantFormat, why, sizeof why)){
+            #pragma omp critical
+            {
+                err = 1;   // (which ends every reader)
+                strcpy(errString, why);
+            }
+        }
+
         // Samples per pixel (1=grayscale, 3=RGB, 4=RGBA). xs is the interleaved
         // row width in samples; xs==x when grayscale, so those paths are unchanged.
-        uint16_t spp = 1;
-        if(tif) TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLESPERPIXEL, &spp);
-        const uint64_t samples = spp;
+        const uint64_t samples = tif ? samplesOfOutput(tif.get(), outSamples) : 1;
         const uint64_t xs = x * samples;
         const uint64_t sliceBytes = y*xs*bytes;
         // Planar color stores each color as its own image (see readPlanarStrips),
@@ -1137,7 +1271,7 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
             // would read it again. (A TIFFSetDirectory that fails leaves the handle
             // on the directory it could not read, half read: the current directory
             // says nothing then, and the read fails.)
-            if(TIFFCurrentDirectory(tif.get()) != (tdir_t)dir && !setDirectoryWithRetry(tif.get(), (uint64_t)dir, offsets)){
+            if((int64_t)TIFFCurrentDirectory(tif.get()) != dir && !setDirectoryWithRetry(tif.get(), (uint64_t)dir, offsets)){
                 #pragma omp critical
                 {
                     err = 1;
@@ -1363,7 +1497,7 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
         }
     }
     if(err){
-        if(errBak) return readTiffParallelBakAt(x, y, z, fileName, out, bits, startSlice, flipXY, offsets);
+        if(errBak) return readTiffParallelBakAt(x, y, z, fileName, out, bits, startSlice, flipXY, offsets, outSamples, wantFormat);
         else {
 			printf("%s", errString);
 		}
@@ -1380,22 +1514,28 @@ CPPTIFF_API uint8_t readTiffParallel(uint64_t x, uint64_t y, uint64_t z, const c
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr); });
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr, 0); });
         return r;
     }
-    return readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr);
+    return readTiffParallelAt(x, y, z, fileName, SliceOut{tiff, nullptr}, bits, startSlice, stripSize, flipXY, compression, nullptr, 0);
 }
 
 static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint8_t flipXY,
-                                       const std::vector<uint64_t>* offsets){
+                                       const std::vector<uint64_t>* offsets, const uint64_t wantSamples, const uint16_t wantFormat = 0){
     (void)z;   // a single image
     uint64_t bytes = bits/8;
     uint32_t rowsPerStrip = 0;
+    std::atomic<uint64_t> outSamples{wantSamples};
+    uint16_t format0 = SAMPLEFORMAT_UINT;
     {
         TiffPtr probe(openReaderTiff(fileName));
-        uint16_t spp0 = 1;
-        if(probe) TIFFGetFieldDefaulted(probe.get(), TIFFTAG_SAMPLESPERPIXEL, &spp0);
-        const uint16_t format0 = probe ? formatOf(probe.get()) : (uint16_t)SAMPLEFORMAT_UINT;
+        const uint64_t spp0 = probe ? samplesOfOutput(probe.get(), outSamples) : 1;
+        if(probe) format0 = formatOf(probe.get());
+        char other[160];
+        if(probe && otherType(probe.get(), wantFormat, other, sizeof other)){
+            printf("%s", other);
+            return 1;
+        }
         if(probe && setDirectoryWithRetry(probe.get(), startSlice, offsets)){
             // A directory that does not fit the output (the first's size and
             // pixels) fails the read: its scanlines would overflow the line
@@ -1436,6 +1576,15 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
             }
             continue;
         }
+        char why[160];
+        if(otherType(tif.get(), format0, why, sizeof why)){
+            #pragma omp critical
+            {
+                err = 1;
+                strcpy(errString, why);
+            }
+            continue;
+        }
         if(!setDirectoryWithRetry(tif.get(), startSlice, offsets)){
             #pragma omp critical
             {
@@ -1444,8 +1593,18 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
             }
             continue;
         }
-        uint16_t spp = 1;
-        TIFFGetFieldDefaulted(tif.get(), TIFFTAG_SAMPLESPERPIXEL, &spp);
+        // (of this worker's own open: the file may have been written again since the look above, and a scanline is as long as the
+        // file's directory says, not as the caller's buffer)
+        const uint64_t spp = samplesOfOutput(tif.get(), outSamples);
+        const DirPlan own{x, y, bits, spp, 1, 0, 0, false, false, format0};
+        if(compareDirectory(tif.get(), own) == DirFit::none){
+            #pragma omp critical
+            {
+                err = 1;
+                describeMisfit(errString, sizeof errString, tif.get(), startSlice, own);
+            }
+            continue;
+        }
         const uint16_t planes = planesOf(tif.get());
         std::unique_ptr<uint8_t[]> line(new uint8_t[x*spp*bytes]);
         for(uint16_t p = 0; p < planes && !err; p++)
@@ -1473,15 +1632,15 @@ CPPTIFF_API uint8_t readTiffParallel2DBak(uint64_t x, uint64_t y, uint64_t z, co
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr); });
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr, 0); });
         return r;
     }
-    return readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr);
+    return readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, nullptr, 0);
 }
 
 // readTiffParallel2D, given where the directories start when the caller knows (TiffInfo::offsets)
 static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const char* fileName, void* tiff, uint64_t bits, uint64_t startSlice, uint64_t stripSize, uint8_t flipXY,
-                                    const std::vector<uint64_t>* offsets){
+                                    const std::vector<uint64_t>* offsets, const uint64_t wantSamples, const uint16_t wantFormat = 0){
     int32_t numWorkers = omp_get_max_threads();
     uint64_t bytes = bits/8;
 
@@ -1489,22 +1648,28 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     std::atomic<uint8_t> err{0};
     uint8_t errBak = 0;
     char errString[10000];
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif){
         printf("File \"%s\" cannot be opened\n",fileName);
         return 1;
     }
-    uint16_t spp = 1;
-    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
-    const uint64_t samples = spp;          // 1=grayscale, 3=RGB, 4=RGBA (the first directory's, as the output's)
+    if(otherType(tif, wantFormat, errString, sizeof errString)){
+        printf("%s", errString);
+        TIFFClose(tif);
+        return 1;
+    }
+    std::atomic<uint64_t> outSamples{wantSamples};
+    const uint64_t samples = samplesOfOutput(tif, outSamples);   // 1=grayscale, 3=RGB, 4=RGBA (the output's)
     const uint16_t format = formatOf(tif);
     // The directory read, which must fit the output (the first directory's size
     // and pixels), is read by its own layout: the tags below, and the caller's
     // stripSize, were the first directory's, which read another laid out
     // otherwise as garbage (see DirPlan).
+    uint64_t found = 0;   // (where the directory read starts, if the caller did not say)
     if(startSlice){
         knowDirectory(tif, startSlice, offsets);
-        if(!TIFFSetDirectory(tif, (tdir_t)startSlice)){
+        if(!offsets && (found = findDirectory(tif, startSlice))) _TIFFCheckDirNumberAndOffset(tif, (tdir_t)startSlice, found);
+        if(startSlice > UINT32_MAX || !TIFFSetDirectory(tif, (tdir_t)startSlice)){
             printf("File \"%s\": directory %llu cannot be read\n", fileName, (unsigned long long)startSlice);
             TIFFClose(tif);
             return 1;
@@ -1561,6 +1726,8 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     // the rest wait at the end): libgomp ends the threads a smaller team leaves
     // out and starts them again for the next larger one, which made a loop
     // reading two image sizes in turn twice as slow on 48 cores.
+    // (what each worker's own open is held to: this one's, layout and all, as the strips or tiles are handed out by it)
+    const DirPlan plan{x, y, bits, samples, stripSize, tw, tl, tiled, planar, format};
     const uint64_t workItems = tiled ? numTiles : stripsPerDir;
     const uint64_t perWorker = tiled ? (uint64_t)tileBatch : (uint64_t)batchSize;
     const int32_t activeWorkers = (int32_t)std::max<uint64_t>(1, std::min<uint64_t>((uint64_t)numWorkers, (workItems + perWorker - 1) / perWorker));
@@ -1583,6 +1750,8 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
         }
 
         if(!tif) continue;   // err is already set; never hand libtiff a null handle
+        char why[160];
+        const bool other = otherType(tif, format, why, sizeof why);
         // This worker's strips. The flip path decodes runs of them into the
         // buffer and transposes each run at once (see stripsPerTranspose).
         const int64_t sBegin = (int64_t)w*batchSize;
@@ -1591,11 +1760,27 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
         // A fresh handle is already on directory 0, and TIFFSetDirectory would
         // read it again.
         // (one that fails leaves the handle on that directory, half read)
-        if(TIFFCurrentDirectory(tif) != (tdir_t)startSlice && !setDirectoryWithRetry(tif, startSlice, offsets)){
+        if(found) _TIFFCheckDirNumberAndOffset(tif, (tdir_t)startSlice, found);
+        if(other){
+            #pragma omp critical
+            {
+                err = 1;
+                strcpy(errString, why);
+            }
+        }
+        else if(TIFFCurrentDirectory(tif) != (tdir_t)startSlice && !setDirectoryWithRetry(tif, startSlice, offsets)){
             #pragma omp critical
             {
                 err = 1;
                 sprintf(errString,"Thread %d: Directory %lu cannot be read\n",w,(unsigned long)startSlice);
+            }
+        }
+        // (once, before the first strip: the file may have been written again since the open above)
+        else if(compareDirectory(tif, plan) != DirFit::same){
+            #pragma omp critical
+            {
+                err = 1;
+                sprintf(errString,"Thread %d: Directory %lu is not the one it was when the read began: the file was changed\n",w,(unsigned long)startSlice);
             }
         }
         // An uncompressed image reads this worker's strips with one call
@@ -1709,7 +1894,7 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     TIFFClose(tif);
 
     if(err) {
-        if(errBak) return readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, offsets);
+        if(errBak) return readTiffParallel2DBakAt(x, y, z, fileName, tiff, bits, startSlice, flipXY, offsets, samples, format);
         else printf("%s", errString);
     }
 	return err;
@@ -1720,10 +1905,10 @@ CPPTIFF_API uint8_t readTiffParallel2D(uint64_t x, uint64_t y, uint64_t z, const
     // (in a child made by fork(), on the thread that forked: see forksafety.h)
     if(cpptiff_fork::needRegionThread()){
         uint8_t r = 1;
-        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr); });
+        cpptiff_fork::onRegionThread([&]{ r = readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr, 0); });
         return r;
     }
-    return readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr);
+    return readTiffParallel2DAt(x, y, z, fileName, tiff, bits, startSlice, stripSize, flipXY, nullptr, 0);
 }
 
 // Bytes each thread reads at a time from an ImageJ stack, in whole rows. A 40 GB
@@ -1946,12 +2131,12 @@ static uint8_t readTiffParallelInfoAt(const char* fileName, const TiffInfo &info
 	const std::vector<uint64_t>* offsets = info.offsets.size() == info.directories ? &info.offsets : nullptr;
 	uint8_t err = 0;
 	if(imageJIm)    err = readTiffParallelImageJAt(x,y,z,fileName, out, bits, startSlice, flipXY, samples);
-	else if(z <= 1) err = readTiffParallel2DAt(x,y,z,fileName, out.at(0, sliceBytesAll), bits, startSlice, stripSize, flipXY, offsets);
+	else if(z <= 1) err = readTiffParallel2DAt(x,y,z,fileName, out.at(0, sliceBytesAll), bits, startSlice, stripSize, flipXY, offsets, samples, info.sampleFormat);
 	else if(sliceBySlice){
 		for(uint64_t s = 0; s < z && !err; s++)
-			err = readTiffParallel2DAt(x,y,1,fileName, out.at(s, sliceBytesAll), bits, startSlice + s, stripSize, flipXY, offsets);
+			err = readTiffParallel2DAt(x,y,1,fileName, out.at(s, sliceBytesAll), bits, startSlice + s, stripSize, flipXY, offsets, samples, info.sampleFormat);
 	}
-	else            err = readTiffParallelAt(x,y,z,fileName, out, bits, startSlice, stripSize, flipXY, compression, offsets);
+	else            err = readTiffParallelAt(x,y,z,fileName, out, bits, startSlice, stripSize, flipXY, compression, offsets, samples, info.sampleFormat);
 	return err;
 }
 

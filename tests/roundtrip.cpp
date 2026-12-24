@@ -8,6 +8,7 @@
 // Progress is written (flushed) to stderr before each operation so that if a
 // build segfaults, the CTest log shows exactly which step/dtype/compression died.
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <cstdint>
 #include <cstdio>
@@ -18,7 +19,6 @@
 #include <vector>
 #include <omp.h>
 #ifndef _WIN32
-#include <chrono>
 #include <csignal>
 #include <dirent.h>
 #include <pwd.h>
@@ -54,6 +54,37 @@ static FILE* openUtf8(const std::string& path, const char* mode){
     return std::fopen(path.c_str(), mode);
 #endif
 }
+
+// Files that another program replaces while the library reads them (Linux): this program's own open(), which the library
+// calls too, gives for each open of swapName the file that swapPattern says, as if one had been renamed to it just before.
+// (Under labels of their own, since <fcntl.h> may define open as an inline function.)
+#ifdef __linux__
+#include <cstdarg>
+#include <sys/syscall.h>
+static const char* swapName = nullptr;          // (null: every open as asked)
+static std::vector<std::string> swapPattern;    // (the file of each open in turn; the last one's for those after it)
+static std::atomic<int> swapOpens{0};
+static long openFor(const char* path, const int flags, const unsigned mode){
+    if(swapName && !std::strcmp(path, swapName)) path = swapPattern[std::min<size_t>((size_t)swapOpens++, swapPattern.size() - 1)].c_str();
+    return syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+}
+extern "C" int openOfTest(const char* path, int flags, ...) __asm__("open");
+extern "C" int open64OfTest(const char* path, int flags, ...) __asm__("open64");
+extern "C" int openOfTest(const char* path, int flags, ...){
+    va_list a;
+    va_start(a, flags);
+    const unsigned mode = va_arg(a, unsigned);
+    va_end(a);
+    return (int)openFor(path, flags, mode);
+}
+extern "C" int open64OfTest(const char* path, int flags, ...){
+    va_list a;
+    va_start(a, flags);
+    const unsigned mode = va_arg(a, unsigned);
+    va_end(a);
+    return (int)openFor(path, flags | O_LARGEFILE, mode);
+}
+#endif
 
 struct Case { const char* name; uint64_t bits; uint16_t sampleFormat; };
 
@@ -431,7 +462,7 @@ static bool writeLongDeflate(const std::string& path, const uint8_t* data, uint3
 // ---- Stacks of directories unlike each other ------------------------------
 // One directory a slice, each as its MixedDir says (size, pixels, rows per
 // strip or tile size, codec, planar), its data chunky (y, x, c) in host order.
-struct MixedDir { uint32_t x, y, bits, spp, rps, tile; uint16_t comp; bool planar; };
+struct MixedDir { uint32_t x, y, bits, spp, rps, tile; uint16_t comp; bool planar; uint16_t format = 0; };   // (format: 0 for no tag)
 static bool writeMixedTiff(const std::string& path, const std::vector<MixedDir>& dirs, const std::vector<std::vector<uint8_t>>& data){
     TIFF* tif = TIFFOpen(path.c_str(), "w8");
     if(!tif) return false;
@@ -443,6 +474,7 @@ static bool writeMixedTiff(const std::string& path, const std::vector<MixedDir>&
         TIFFSetField(tif, TIFFTAG_IMAGELENGTH, d.y);
         TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)d.bits);
         TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)d.spp);
+        if(d.format) TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, d.format);
         TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, d.spp >= 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK);
         TIFFSetField(tif, TIFFTAG_PLANARCONFIG, d.planar ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
         TIFFSetField(tif, TIFFTAG_COMPRESSION, d.comp);
@@ -474,6 +506,31 @@ static bool writeMixedTiff(const std::string& path, const std::vector<MixedDir>&
     TIFFClose(tif);
     return ok;
 }
+
+#ifdef __linux__
+// Copies the directories of a file of writeMixedTiff's (BigTIFF, little-endian) to places that depend on nothing but their
+// number, past its data, and has the file name those: two files' directories then lie at the same offsets
+static bool moveDirectories(const std::string& path){
+    const uint64_t first = (uint64_t)1 << 18, apart = 1024;
+    FILE* f = std::fopen(path.c_str(), "r+b");
+    if(!f) return false;
+    bool ok = !std::fseek(f, 0, SEEK_END) && (uint64_t)std::ftell(f) <= first;
+    uint64_t link = 8, at = 0;   // (where the offset of the next directory stands)
+    ok = ok && !std::fseek(f, (long)link, SEEK_SET) && std::fread(&at, 8, 1, f) == 1;
+    for(uint64_t k = 0; ok && at; k++){
+        uint64_t entries = 0;
+        ok = !std::fseek(f, (long)at, SEEK_SET) && std::fread(&entries, 8, 1, f) == 1 && 16 + 20*entries <= apart;
+        std::vector<uint8_t> ifd(ok ? 16 + 20*entries : 0);
+        ok = ok && !std::fseek(f, (long)at, SEEK_SET) && std::fread(ifd.data(), 1, ifd.size(), f) == ifd.size();
+        const uint64_t to = first + k*apart;
+        ok = ok && !std::fseek(f, (long)link, SEEK_SET) && std::fwrite(&to, 8, 1, f) == 1;
+        ok = ok && !std::fseek(f, (long)to, SEEK_SET) && std::fwrite(ifd.data(), 1, ifd.size(), f) == ifd.size();
+        if(ok) std::memcpy(&at, &ifd[ifd.size() - 8], 8);
+        link = to + ifd.size() - 8;
+    }
+    return std::fclose(f) == 0 && ok;
+}
+#endif
 
 // Offset and byte count of one strip, for damaging it on purpose. Handles the
 // little-endian classic and BigTIFF files this test writes.
@@ -2313,6 +2370,11 @@ int main(int argc, char** argv){
             {"mx-pieces",        {MixedDir{1024, 1024, 16, 1, 64, 0, COMPRESSION_LZW, false}, MixedDir{1024, 1024, 16, 1, 16, 0, COMPRESSION_LZW, false},
                                   MixedDir{1024, 1024, 16, 1, 64, 0, COMPRESSION_ZSTD, false}}, true},
             {"mx-slice-by-slice",{MixedDir{1024, 1024, 32, 1, 64, 0, COMPRESSION_LZW, false}, MixedDir{1024, 1024, 32, 1, 16, 0, COMPRESSION_LZW, false}}, true},
+            // (a later page without the SampleFormat tag is of the first page's type)
+            {"mx-float-untagged",{with(g16, [](MixedDir& d){ d.format = SAMPLEFORMAT_IEEEFP; }), g16, g16}, true},
+            {"mx-uint-untagged", {with(g16, [](MixedDir& d){ d.format = SAMPLEFORMAT_UINT; }), g16, g16}, true},
+            {"mx-untagged-uint", {g16, with(g16, [](MixedDir& d){ d.format = SAMPLEFORMAT_UINT; }), g16}, true},
+            {"mx-untagged-float",{g16, with(g16, [](MixedDir& d){ d.format = SAMPLEFORMAT_IEEEFP; }), g16}, false},
             {"mx-smaller",       {g16, with(g16, [](MixedDir& d){ d.x = 20; d.y = 12; }), g16}, false},
             {"mx-larger",        {g16, with(g16, [](MixedDir& d){ d.x = 80; d.y = 48; }), g16}, false},
             {"mx-larger-raw",    {with(g16, [](MixedDir& d){ d.comp = COMPRESSION_NONE; d.rps = 4; }),
@@ -3752,6 +3814,302 @@ int main(int argc, char** argv){
         }
         std::remove(path.c_str());
     }
+
+    // ---- A late slice read by a call that is not told where its directory starts (readTiffParallel2D: findDirectory) ----
+    // Classic TIFF and BigTIFF in both byte orders, the directories among the images or together at the front, each slice;
+    // then with the link of the fourth directory leading back to the second, or outside the file: the slices before
+    // it are read, those after it are errors.
+    {
+        const uint32_t n = 24, pages = 40;
+        std::vector<uint16_t> v((size_t)n*n*pages);
+        for(size_t i = 0; i < v.size(); i++) v[i] = (uint16_t)(i*7 + i/(n*n)*911);
+        const std::string path = dir + "/late.tif";
+        for(const char* mode : {"w", "w8", "wb", "w8b", "together"}){
+            bool ok = true;
+            if(!std::strcmp(mode, "together")) ok = writeTiffParallelHelper(path.c_str(), v.data(), 16, "w", n, n, pages, 0, false, "none", 1, 0, 1) == 0;
+            else{
+                TIFF* t = TIFFOpen(path.c_str(), mode);
+                for(uint32_t k = 0; t && k < pages; k++){
+                    TIFFSetField(t, TIFFTAG_IMAGEWIDTH, n); TIFFSetField(t, TIFFTAG_IMAGELENGTH, n); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16); TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1);
+                    TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, 8);
+                    for(uint32_t q = 0; q < n/8; q++){ std::vector<uint16_t> strip(&v[(size_t)n*n*k + q*8*n], &v[(size_t)n*n*k + q*8*n] + 8*n); ok = ok && TIFFWriteEncodedStrip(t, q, strip.data(), n*16) >= 0; }
+                    ok = ok && TIFFWriteDirectory(t);
+                }
+                ok = ok && t;
+                if(t) TIFFClose(t);
+            }
+            // (where the directories start and their links stand)
+            std::vector<uint8_t> file = readFileBytes(path);
+            const bool big = ok && (file[2] == 43 || file[3] == 43), swapped = ok && file[0] == 'M';
+            const int linkBytes = big ? 8 : 4;
+            auto number = [&](uint64_t at, int bytes){ uint64_t r = 0; for(int i = 0; i < bytes; i++) r |= (uint64_t)file.at(at + (swapped ? bytes - 1 - i : i)) << 8*i; return r; };
+            std::vector<uint64_t> starts, links;
+            for(uint64_t at = ok ? number(big ? 8 : 4, linkBytes) : 0; at && starts.size() < pages; at = number(links.back(), linkBytes)){
+                starts.push_back(at);
+                links.push_back(at + (big ? 8 + 20*number(at, 8) : 2 + 12*number(at, 2)));
+            }
+            ok = ok && starts.size() == pages;
+            for(int damage = 0; damage < 3; damage++){
+                total++;
+                std::string wrong;
+                if(ok && damage){
+                    const uint64_t to = damage == 1 ? starts[1] : file.size() + 1000;
+                    std::vector<uint8_t> hurt = file;
+                    for(int i = 0; i < linkBytes; i++) hurt[links[3] + (swapped ? linkBytes - 1 - i : i)] = (uint8_t)(to >> 8*i);
+                    FILE* f = std::fopen(path.c_str(), "wb");
+                    ok = f && std::fwrite(hurt.data(), 1, hurt.size(), f) == hurt.size();
+                    if(f) std::fclose(f);
+                }
+                for(uint32_t k = 0; ok && k < pages; k++){
+                    std::vector<uint16_t> out(n*n, 1);
+                    const uint8_t err = readTiffParallel2D(n, n, 1, path.c_str(), out.data(), 16, k, 8, 0);
+                    if(damage && k > 3 ? !err : err || std::memcmp(out.data(), &v[(size_t)n*n*k], (size_t)n*n*2)) wrong += " " + std::to_string(k);
+                }
+                // (slices far past the end: refused at once, also where the links go round)
+                for(const uint64_t k : {(uint64_t)1000000, (uint64_t)100000000, (uint64_t)1000000000, ((uint64_t)1 << 32) + 2, UINT64_MAX}){
+                    if(!ok || !wrong.empty()) break;
+                    std::vector<uint16_t> out(n*n, 1);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const uint8_t err = readTiffParallel2D(n, n, 1, path.c_str(), out.data(), 16, k, 8, 0);
+                    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    if(!err || s > 1) wrong += " " + std::to_string(k) + " (" + std::to_string(s) + " s)";
+                }
+                // (libtiff's numbers of directories have 32 bits: in every reader, a slice from 2^32 on is an error, not the one of its lower 32)
+                for(const uint64_t k : {(uint64_t)1 << 32, ((uint64_t)1 << 32) + 1}) for(int f = 0; ok && f < 4; f++) for(uint8_t flip = 0; flip < 2; flip++){
+                    std::vector<uint16_t> out(n*n, 1);
+                    const uint8_t err = f == 0 ? readTiffParallel2D(n, n, 1, path.c_str(), out.data(), 16, k, 8, flip) : f == 1 ? readTiffParallel(n, n, 1, path.c_str(), out.data(), 16, k, 8, flip) :
+                                        f == 2 ? readTiffParallel2DBak(n, n, 1, path.c_str(), out.data(), 16, k, flip) : readTiffParallelBak(n, n, 1, path.c_str(), out.data(), 16, k, flip);
+                    if(!err) wrong += " 2^32 + " + std::to_string(k - ((uint64_t)1 << 32)) + " (reader " + std::to_string(f) + ")";
+                }
+                if(!ok || !wrong.empty()) failures++;
+                std::printf("%s  late slice     %s, %s%s%s\n", ok && wrong.empty() ? "PASS" : "FAIL", mode, damage == 0 ? "whole" : damage == 1 ? "a link back" : "a link outside the file", ok ? "" : ": files not written", wrong.empty() ? "" : (", slices wrong:" + wrong).c_str());
+            }
+        }
+        // (links that go round late: the last of 1,500 directories leads back to the 1,001st)
+        for(const char* mode : {"w", "w8"}){
+            const uint32_t count = 1500, m = 16;
+            bool ok = true;
+            std::string wrong;
+            total++;
+            TIFF* t = TIFFOpen(path.c_str(), mode);
+            for(uint32_t k = 0; t && ok && k < count; k++){
+                std::vector<uint16_t> image(m*m, (uint16_t)(k + 2));
+                TIFFSetField(t, TIFFTAG_IMAGEWIDTH, m); TIFFSetField(t, TIFFTAG_IMAGELENGTH, m); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16); TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1);
+                TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, m);
+                ok = TIFFWriteEncodedStrip(t, 0, image.data(), m*m*2) >= 0 && TIFFWriteDirectory(t);
+            }
+            ok = ok && t;
+            if(t) TIFFClose(t);
+            std::vector<uint8_t> file = readFileBytes(path);
+            const bool big = ok && file[2] == 43;
+            const int linkBytes = big ? 8 : 4;
+            auto number = [&](uint64_t at, int bytes){ uint64_t r = 0; for(int i = 0; i < bytes; i++) r |= (uint64_t)file.at(at + i) << 8*i; return r; };
+            std::vector<uint64_t> starts;
+            uint64_t link = 0;
+            for(uint64_t at = ok ? number(big ? 8 : 4, linkBytes) : 0; at && starts.size() < count; at = number(link, linkBytes)){
+                starts.push_back(at);
+                link = at + (big ? 8 + 20*number(at, 8) : 2 + 12*number(at, 2));
+            }
+            ok = ok && starts.size() == count;
+            if(ok){
+                for(int i = 0; i < linkBytes; i++) file[link + i] = (uint8_t)(starts[1000] >> 8*i);
+                FILE* f = std::fopen(path.c_str(), "wb");
+                ok = f && std::fwrite(file.data(), 1, file.size(), f) == file.size();
+                if(f) std::fclose(f);
+            }
+            for(const uint64_t k : {(uint64_t)999, (uint64_t)1000, (uint64_t)1499, (uint64_t)1500, (uint64_t)2600, (uint64_t)1000000, (uint64_t)1000000000}){
+                if(!ok) break;
+                std::vector<uint16_t> out(m*m, 1);
+                const auto t0 = std::chrono::steady_clock::now();
+                const uint8_t err = readTiffParallel2D(m, m, 1, path.c_str(), out.data(), 16, k, m, 0);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if((k < count ? err || out != std::vector<uint16_t>(m*m, (uint16_t)(k + 2)) : !err) || s > 1) wrong += " " + std::to_string(k) + " (" + std::to_string(s) + " s)";
+            }
+            if(!ok || !wrong.empty()) failures++;
+            std::printf("%s  late slice     %s, a link back after 1,500 directories%s%s\n", ok && wrong.empty() ? "PASS" : "FAIL", mode, ok ? "" : ": files not written", wrong.empty() ? "" : (", slices wrong:" + wrong).c_str());
+        }
+        std::remove(path.c_str());
+    }
+
+    // ---- A file replaced by another while it is read (Linux: with this program's own open(), see swapName) ----
+    // Each read opens the file by its name several times: for its size, for its layout, once a thread, and again in the
+    // fallbacks. For each pair of files every pattern of which open finds which is read, so that no luck is needed: the
+    // first opens find D, the first file with two strips damaged, whose read goes to the fallbacks, and the rest the first or the second.
+    // The size read, the read ends in an error or in the pixels of one of the two files that has this size (in slices of
+    // either, where the two are of one size and layout), and writes nothing past the output. Pairs that reach the fallbacks
+    // are read also with their directories at the same offsets in both files: elsewhere, the offsets noted with the size
+    // lead to no directory of the other file, which ends the fallbacks' reads before they compare anything.
+#ifdef __linux__
+    {
+        struct Kind { const char* name; MixedDir d; uint32_t z; };
+        auto lzw = [](uint32_t w, uint32_t h, uint32_t bits, uint32_t spp, uint32_t rps, uint32_t tile, bool planar){
+            return MixedDir{w, h, bits, spp, rps, tile, COMPRESSION_LZW, planar}; };
+        auto raw = [](MixedDir d){ d.comp = COMPRESSION_NONE; return d; };
+        auto tagged = [](MixedDir d, const uint16_t format){ d.format = format; return d; };
+        const MixedDir grey = lzw(70, 48, 16, 1, 8, 0, false);
+        auto typeOf = [](const MixedDir &d){ return d.format ? d.format : (uint16_t)SAMPLEFORMAT_UINT; };
+        struct Pair { const char* what; Kind a, b; int64_t slice; };   // (slice: the one read, -1: all)
+        std::vector<Pair> pairs;
+        for(const uint32_t pages : {1u, 5u}){
+            const char* n = pages == 1 ? "image" : "stack";
+            for(const bool stored : {false, true}){
+                auto c = [&](const MixedDir &d){ return stored ? raw(d) : d; };
+                const Kind a{n, c(grey), pages};
+                pairs.push_back({"wider", a, {n, c(lzw(300, 48, 16, 1, 8, 0, false)), pages}, -1});
+                pairs.push_back({"longer", a, {n, c(lzw(70, 90, 16, 1, 8, 0, false)), pages}, -1});
+                pairs.push_back({"as many pixels, turned", a, {n, c(lzw(48, 70, 16, 1, 8, 0, false)), pages}, -1});
+                pairs.push_back({"more bits", a, {n, c(lzw(70, 48, 32, 1, 8, 0, false)), pages}, -1});
+                const MixedDir d32 = c(lzw(70, 48, 32, 1, 8, 0, false));   // (without the SampleFormat tag: unsigned)
+                pairs.push_back({"floats for untagged", {n, d32, pages}, {n, tagged(d32, SAMPLEFORMAT_IEEEFP), pages}, -1});
+                pairs.push_back({"floats for unsigned", {n, tagged(d32, SAMPLEFORMAT_UINT), pages}, {n, tagged(d32, SAMPLEFORMAT_IEEEFP), pages}, -1});
+                pairs.push_back({"signed for untagged", {n, d32, pages}, {n, tagged(d32, SAMPLEFORMAT_INT), pages}, -1});
+                pairs.push_back({"unsigned, untagged", {n, d32, pages}, {n, tagged(d32, SAMPLEFORMAT_UINT), pages}, -1});
+                pairs.push_back({"RGB", a, {n, c(lzw(70, 48, 16, 3, 8, 0, false)), pages}, -1});
+                pairs.push_back({"planar RGB", a, {n, c(lzw(70, 48, 16, 3, 8, 0, true)), pages}, -1});
+                pairs.push_back({"RGB, chunky and planar", {n, c(lzw(70, 48, 16, 3, 8, 0, false)), pages}, {n, c(lzw(70, 48, 16, 3, 8, 0, true)), pages}, -1});
+                pairs.push_back({"other strips", a, {n, c(lzw(70, 48, 16, 1, 5, 0, false)), pages}, -1});
+                pairs.push_back({"wider, tiled", {n, c(lzw(70, 48, 16, 1, 0, 16, false)), pages}, {n, c(lzw(300, 48, 16, 1, 0, 32, false)), pages}, -1});
+                pairs.push_back({"tiled RGB", a, {n, c(lzw(70, 48, 16, 3, 0, 16, false)), pages}, -1});
+            }
+        }
+        pairs.push_back({"fewer directories", {"stack", grey, 5}, {"stack", grey, 2}, -1});
+        pairs.push_back({"fewer directories", {"slice 3", grey, 5}, {"stack", grey, 2}, 3});
+        pairs.push_back({"a wider file's slice", {"slice 3", grey, 5}, {"stack", lzw(300, 48, 16, 1, 8, 0, false), 5}, 3});
+        const std::string named = dir + "/swapped.tif", file[3] = {dir + "/swap_a.tif", dir + "/swap_b.tif", dir + "/swap_d.tif"};
+        const int prevThreads = omp_get_max_threads();
+        omp_set_num_threads(3);
+        unsigned turn = 0;
+        for(const Pair &pair : pairs) for(const bool back : {false, true}) for(const bool together : {false, true}){
+            const Kind k[2] = {back ? pair.b : pair.a, back ? pair.a : pair.b};
+            const bool damaged = k[0].d.comp == COMPRESSION_LZW && !k[0].d.tile;
+            if(together && !damaged) continue;
+            total++;
+            // the two files, and D: strips 1 and 4 (of slice 0) damaged where the codec notices
+            std::vector<uint8_t> want[2];   // (row-major, all slices)
+            bool ok = true;
+            for(int i = 0; i < 2; i++){
+                const MixedDir &d = k[i].d;
+                const uint64_t bytes = (uint64_t)d.x*d.y*d.spp*(d.bits/8);
+                std::vector<std::vector<uint8_t>> data(k[i].z, std::vector<uint8_t>(bytes));
+                for(uint32_t p = 0; p < k[i].z; p++) for(uint64_t j = 0; j < bytes; j++) data[p][j] = (uint8_t)((j*7 + j/251 + 31*p + 101*i + 1) % 253);
+                ok = ok && writeMixedTiff(file[i], std::vector<MixedDir>(k[i].z, d), data);
+                if(together) ok = ok && moveDirectories(file[i]);
+                for(const auto &page : data) want[i].insert(want[i].end(), page.begin(), page.end());
+            }
+            if(damaged){
+                const std::vector<uint8_t> whole = readFileBytes(file[0]);
+                FILE* f = std::fopen(file[2].c_str(), "wb");
+                ok = f && std::fwrite(whole.data(), 1, whole.size(), f) == whole.size() && ok;
+                if(f) std::fclose(f);
+                for(const uint64_t strip : {1, 4}){
+                    uint64_t at = 0, count = 0;
+                    ok = ok && stripLocation(file[2], pair.slice > 0 && (uint64_t)pair.slice < k[0].z ? (uint64_t)pair.slice : 0, strip, &at, &count);
+                    f = std::fopen(file[2].c_str(), "r+b");
+                    const std::vector<uint8_t> junk(count, 0xFF);
+                    ok = f && !std::fseek(f, (long)at, SEEK_SET) && std::fwrite(junk.data(), 1, junk.size(), f) == junk.size() && ok;
+                    if(f) std::fclose(f);
+                }
+            }
+            const bool alike = k[0].d.x == k[1].d.x && k[0].d.y == k[1].d.y && k[0].d.bits == k[1].d.bits && k[0].d.spp == k[1].d.spp && typeOf(k[0].d) == typeOf(k[1].d);
+            // (files that differ in the tag alone: no read of the two may fail, where the offsets noted with the size suit both)
+            const bool sound = alike && k[0].d.format != k[1].d.format && (together || k[0].z == 1);
+            // one read with the files the pattern names: 0 an error, 1 or 2 the first's or the second's pixels, 3 slices of either, -1 wrong
+            auto readOne = [&](const std::vector<std::string> &pattern, const bool flip){
+                swapPattern = pattern;
+                swapOpens = 0;
+                swapName = named.c_str();
+                TiffInfo info;
+                int got = 0;
+                std::vector<uint64_t> range;
+                if(pair.slice >= 0) range = {(uint64_t)pair.slice, (uint64_t)pair.slice + 1};
+                if(getTiffInfo(named.c_str(), info) == 0 && (range.empty() || range[1] <= info.z)){
+                    const uint64_t slices = range.empty() ? info.z : 1, pixels = info.x*info.y, es = info.bits/8, sliceBytes = pixels*info.samples*es, bytes = slices*sliceBytes;
+                    // (a guard after the output, which an overflow by the samples of RGB fits into; under AddressSanitizer it sees to that)
+#ifdef __SANITIZE_ADDRESS__
+                    const uint64_t guard = 0;
+#else
+                    const uint64_t guard = 4*bytes + 4096;
+#endif
+                    uint8_t* const out = (uint8_t*)std::malloc(bytes + guard);
+                    std::memset(out, 0xA5, bytes + guard);
+                    const bool read = readTiffParallelInfo(named.c_str(), info, (void*)out, flip, range) != nullptr;
+                    bool clean = true;
+                    for(uint64_t j = bytes; j < bytes + guard; j++) clean = clean && out[j] == 0xA5;
+                    if(!clean) got = -1;
+                    else if(read){
+                        std::vector<uint8_t> rows(out, out + bytes);
+                        if(flip) for(uint64_t z1 = 0; z1 < slices; z1++) for(uint64_t c = 0; c < info.samples; c++) for(uint64_t x1 = 0; x1 < info.x; x1++) for(uint64_t y1 = 0; y1 < info.y; y1++)
+                            std::memcpy(&rows[z1*sliceBytes + ((y1*info.x + x1)*info.samples + c)*es], out + z1*sliceBytes + ((c*info.x + x1)*info.y + y1)*es, es);
+                        // (each strip's rows of one file or the other; all of one where their sizes differ)
+                        int from = 0;
+                        for(uint64_t at = 0, step = sliceBytes/info.y; at < bytes && from >= 0; at += step){
+                            int of = 0;
+                            for(int i = 0; i < 2; i++){
+                                const uint64_t skip = pair.slice >= 0 ? (uint64_t)pair.slice*sliceBytes : 0;
+                                if(k[i].d.x == info.x && k[i].d.y == info.y && k[i].d.bits == info.bits && k[i].d.spp == info.samples && typeOf(k[i].d) == info.sampleFormat &&
+                                   skip + at + step <= want[i].size() && !std::memcmp(&rows[at], &want[i][skip + at], step)) of |= 1 << i;
+                            }
+                            from = of == 0 || (!alike && from && !(from & of)) ? -1 : from | of;
+                        }
+                        got = from;
+                    }
+                    std::free(out);
+                }
+                swapName = nullptr;
+                return got;
+            };
+            // (what the library prints is not of interest)
+            std::fflush(stdout);
+            const int saved = dup(1), saved2 = dup(2), null = ::open("/dev/null", O_WRONLY);
+            dup2(null, 1);
+            dup2(null, 2);
+            const int plainFirst = ok ? readOne({file[0]}, false) : -1;
+            const int own = swapOpens;
+            int opens = own;
+            if(ok) readOne({file[1]}, false);
+            opens = std::max<int>(opens, swapOpens);
+            int most = opens, reads = 0, errors = 0, wholes = 0, wrong = 0, refused = 0;   // (refused: errors without the damaged file)
+            bool fell = !damaged;
+            if(damaged){
+                // (more opens than the same file undamaged: the fallback's. Not more than the other file's, which may have more slices and so
+                // more readers: a worker of the fallback that finds another one's error does not open the file any more. So the most of a few reads)
+                most = 0;
+                fell = true;
+                for(int i = 0; i < 5; i++){
+                    readOne({file[2]}, false);
+                    fell = fell && (swapOpens > own || (pair.slice >= 0 && (uint64_t)pair.slice >= k[0].z));
+                    most = std::max<int>(most, swapOpens);
+                }
+            }
+            std::string first;
+            for(int m = 0; ok && m < (damaged ? most : 1); m++)
+                for(uint32_t bits = 0; bits < (1u << ((m ? most : opens) - m)); bits++){
+                    std::vector<std::string> pattern(m, file[2]);
+                    for(int i = 0; i < (m ? most : opens) - m; i++) pattern.push_back(file[bits >> i & 1]);
+                    const int got = readOne(pattern, turn++ % 3 == 0);
+                    reads++;
+                    if(got < 0){
+                        if(!wrong++) for(const std::string &q : pattern) first += q == file[0] ? 'A' : q == file[1] ? 'B' : 'D';
+                    }
+                    else (got ? wholes : errors)++;
+                    refused += !got && !m;
+                }
+            std::fflush(stdout);
+            dup2(saved, 1);
+            dup2(saved2, 2);
+            close(saved);
+            close(saved2);
+            close(null);
+            const bool pass = ok && plainFirst == (pair.slice >= 0 && back && k[0].z <= (uint64_t)pair.slice ? 0 : 1) && fell && !wrong && (errors || alike) && wholes && !(sound && refused);
+            std::printf("%s  %-14s %s, %s (%s%s%s): %d reads of up to %d opens, %d whole, %d errors, %d WRONG%s%s%s\n", pass ? "PASS" : "FAIL", "replaced", k[0].name, pair.what,
+                        k[0].d.comp == COMPRESSION_LZW ? "lzw" : "none", back ? ", the other way round" : "", together ? ", directories together" : "", reads, most, wholes, errors, wrong, wrong ? ", first with the files " : "", first.c_str(),
+                        !ok ? "; files not written" : !fell ? "; the damaged file did not reach the fallback" : sound && refused ? "; a sound read refused" : "");
+            if(!pass) failures++;
+            for(const std::string &q : file) std::remove(q.c_str());
+        }
+        omp_set_num_threads(prevThreads);
+    }
+#endif
 
     std::printf("\n%d/%d round trips passed\n", total - failures, total);
     return failures ? 1 : 0;

@@ -456,17 +456,19 @@ if(BUILD_TESTS)
         set_tests_properties(exitbeside PROPERTIES TIMEOUT 300)
     endif()
     # Linux: ordinary calls throw no exception (tests/nothrow.cpp), and a child forked during a process's first read or write
-    # makes its own (tests/firstfork.cpp). ENABLE_EXPORTS: their functions stand in for libgcc's and the C library's
+    # makes its own (tests/firstfork.cpp); a file cut and written again meanwhile ends no process that reads it, and has none
+    # write past its buffers (tests/rewritten.cpp). ENABLE_EXPORTS: the first two's functions stand in for libgcc's and the C library's
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        foreach(t noThrow firstFork)
+        foreach(t noThrow firstFork rewritten)
             string(TOLOWER ${t} name)
             add_executable(${t}Test ${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}.cpp)
             set_target_properties(${t}Test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON ENABLE_EXPORTS ON)
-            target_include_directories(${t}Test PRIVATE ${SRC_DIR})
+            target_include_directories(${t}Test PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
             target_link_libraries(${t}Test PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
             add_test(NAME ${name} COMMAND ${t}Test ${CMAKE_CURRENT_BINARY_DIR})
             set_tests_properties(${name} PROPERTIES TIMEOUT 300)
         endforeach()
+        set_tests_properties(rewritten PROPERTIES TIMEOUT 400)   # (17 kinds of call of 20 s at most)
     endif()
     # Linux: GPU reads and writes in a child made by fork() (tests/gpufork.cpp): after a parent that never used CUDA
     # they work, after one that did they fail and say why (both skipped without a GPU), and in a child that can start

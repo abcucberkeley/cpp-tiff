@@ -105,16 +105,19 @@ static int noteLostLink(TIFF*, void* linkLost, const char* module, const char*, 
 // fault that also pulls in the ~128 KB read-ahead window around the IFD; on a
 // cold cache that made a 10,000-directory file take ~8 s to count (1.3 GB read
 // for ~0.1 MB of IFDs). On Linux, opening without mmap ("rm") plus a random-
-// access hint reads only the touched pages: ~1.6 s, ~40 MB, warm walks
-// unchanged. Windows and macOS measured slower this way (the extra read() per
-// hop costs more than the mapped fault path there), so they keep the default
-// mmap open. Only the count uses this; the readers keep their mmap handles.
+// access hint reads only the touched pages: ~1.6 s, ~40 MB. A warm walk takes
+// longer this way, two reads and two seeks a directory: along 9,999 links
+// 17-20 ms where one through the map took 4 (Skylake server CPUs), and 9 where
+// it took 3 (Ice Lake). So a slice's read that is not told where its directory
+// starts walks once for all its threads, by pread() (findDirectory). Windows
+// and macOS measured slower without the map, so they keep the default mmap
+// open. (Without the map also as a file may be cut meanwhile: openToRead.)
 // linkLost (see noteLostLink) must outlive the handle.
 static TIFF* openForDirectoryWalk(const char* fileName, bool &linkLost){
     linkLost = false;
     TIFFOpenOptions* options = TIFFOpenOptionsAlloc();
     if(options) TIFFOpenOptionsSetErrorHandlerExtR(options, noteLostLink, &linkLost);
-#ifdef __linux__
+#ifdef CPPTIFF_READS_WITHOUT_MAP
     TIFF* tif = tiffOpenPathExt(fileName, "rm", options);
     if(options) TIFFOpenOptionsFree(options);
     if(!tif) return NULL;
@@ -131,7 +134,7 @@ static TIFF* openForDirectoryWalk(const char* fileName, bool &linkLost){
 
 // The check for if it is an ImageJ image needs to be improved in the future
 CPPTIFF_API uint8_t isImageJIm(const char* fileName){
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif) return 0;
     char* tiffDesc = NULL;
     if(TIFFGetField(tif, TIFFTAG_IMAGEDESCRIPTION, &tiffDesc)){
@@ -153,7 +156,7 @@ CPPTIFF_API uint8_t isImageJIm(const char* fileName){
 }
 
 CPPTIFF_API uint64_t imageJImGetZ(const char* fileName){
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif) return 0;
     char* tiffDesc = NULL;
     if(TIFFGetField(tif, TIFFTAG_IMAGEDESCRIPTION, &tiffDesc)){
@@ -387,7 +390,7 @@ CPPTIFF_API uint64_t* getImageSize(const char* fileName){
 // Returns number of bits the tiff file is.
 CPPTIFF_API uint64_t getDataType(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif){ printf("File \"%s\" cannot be opened\n",fileName); return 0; }
 
     uint64_t bits = 1;
@@ -401,7 +404,7 @@ CPPTIFF_API uint64_t getDataType(const char* fileName){
 // Uses the defaulted getter so files that omit the tag report 1.
 CPPTIFF_API uint64_t getSamplesPerPixel(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif){ printf("File \"%s\" cannot be opened",fileName); return 1; }
 
     uint16_t spp = 1;
@@ -415,7 +418,7 @@ CPPTIFF_API uint64_t getSamplesPerPixel(const char* fileName){
 // Uses the defaulted getter so files that omit the tag report unsigned int.
 CPPTIFF_API uint64_t getSampleFormat(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPath(fileName, openToRead);
     if(!tif){ printf("File \"%s\" cannot be opened",fileName); return 1; }
 
     uint16_t sf = SAMPLEFORMAT_UINT;
