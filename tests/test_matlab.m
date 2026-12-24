@@ -571,6 +571,24 @@ function test_matlab(mexDir)
     end
     fprintf('PASS  slices added to other programs'' files\n');
 
+    % 10c. Files of MATLAB's own Tiff object, whose last strip in a slice has
+    %     fewer rows than the others and is stored with all of theirs
+    lastStrips = {};
+    comp = {'deflate', 8; 'lzw', 5; 'none', 1};
+    for c = 1:size(comp, 1)
+        for rows = [90 41 79 40]
+            f = fullfile(tmp, sprintf('last_%s_%d.tif', comp{c, 1}, rows));
+            data = makeData([rows 50 3], 'uint16');
+            writeTiffObject(f, data, 40, comp{c, 2});
+            tag = sprintf('Tiff object: %s, %d rows', comp{c, 1}, rows);
+            assert(isequal(parallelReadTiff(f), data), '%s: data mismatch', tag);
+            assert(isequal(parallelReadTiff(f, [2 3]), data(:, :, 2:3)), '%s: range', tag);
+            lastStrips(end + 1, :) = {f, data, tag}; %#ok<AGROW>
+            nchecked = nchecked + 1;
+        end
+    end
+    fprintf('PASS  files of MATLAB''s Tiff object\n');
+
     % 11. GPU reads (parallelReadTiffGPU, where it was built, MATLAB has a GPU
     %     it can use and nvCOMP is found): gpuArrays of what parallelReadTiff
     %     reads, for every class and codec, ranges, color and ImageJ stacks in
@@ -615,6 +633,9 @@ function test_matlab(mexDir)
             writeImageJTiff(f, makeData([24 40 5], 'uint16'), bo{1});
             assert(isequal(gather(parallelReadTiffGPU(f)), parallelReadTiff(f)), 'gpu: imagej %s', bo{1});
             assert(isequal(gather(parallelReadTiffGPU(f, [2 3])), parallelReadTiff(f, [2 3])), 'gpu: imagej %s range', bo{1});
+        end
+        for k = 1:size(lastStrips, 1)
+            assert(isequal(gather(parallelReadTiffGPU(lastStrips{k, 1})), lastStrips{k, 2}), 'gpu: %s', lastStrips{k, 3});
         end
         assert(throws(@() parallelReadTiffGPU(f, [1 9])), 'gpu: a range past the end was accepted');
         % (an ImageJ stack claiming 2^40 slices: the reader's error, before a gpuArray of that size is made)
@@ -763,6 +784,20 @@ function test_matlab(mexDir)
     fprintf('MATLAB tests PASSED (%d round trips)\n', nchecked);
 end
 
+
+function writeTiffObject(f, data, rps, comp)
+% data (y, x, z) by MATLAB's Tiff object, which stores all of a strip's rows in
+% every strip
+    t = Tiff(f, 'w');
+    for z = 1:size(data, 3)
+        tags = struct('ImageLength', size(data, 1), 'ImageWidth', size(data, 2), 'BitsPerSample', 16, 'SamplesPerPixel', 1, ...
+                      'RowsPerStrip', rps, 'Compression', comp, 'Photometric', 1, 'PlanarConfiguration', 1);
+        setTag(t, tags);
+        write(t, data(:, :, z));
+        if z < size(data, 3), writeDirectory(t); end
+    end
+    close(t);
+end
 
 function writeImageJTiff(f, arr, byteorder, images)
 %WRITEIMAGEJTIFF Minimal single-IFD ImageJ-format TIFF (test fixture).

@@ -419,6 +419,11 @@ if(BUILD_TESTS)
     target_include_directories(gpuSlotTest PRIVATE ${SRC_DIR})
     target_link_libraries(gpuSlotTest PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
     add_test(NAME gpuslots COMMAND gpuSlotTest)
+    # (the kernels that place a part's strips, compiled for the CPU)
+    add_executable(gpuKernelsTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpukernels.cpp)
+    set_target_properties(gpuKernelsTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(gpuKernelsTest PRIVATE ${SRC_DIR})
+    add_test(NAME gpukernels COMMAND gpuKernelsTest)
     # GPU reads and writes given GPU memory lent for their buffers (GpuTiffScratch: tests/gpulendtest.cpp; Linux with an
     # NVIDIA GPU, skipped elsewhere): the values, what they needed and used, the device's free memory, the slots' buffers
     # left as they were, blocks refused, a timeout, nvCOMP's start beside a block, and warm lent calls making no
@@ -581,6 +586,16 @@ if(BUILD_TESTS)
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpulist)
         add_test(NAME gpulist COMMAND gpuListTest ${CMAKE_CURRENT_BINARY_DIR}/gpulist)
         set_tests_properties(gpulist PROPERTIES ENVIRONMENT
+            "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
+        # (a slice's last strip, stored with its rows or with all the rows of the others)
+        add_executable(gpuStripsTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpustrips.cpp)
+        set_target_properties(gpuStripsTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(gpuStripsTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+        target_link_libraries(gpuStripsTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+        add_dependencies(gpuStripsTest fakeCuda fakeNvcomp6)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpustrips)
+        add_test(NAME gpustrips COMMAND gpuStripsTest ${CMAKE_CURRENT_BINARY_DIR}/gpustrips)
+        set_tests_properties(gpustrips PROPERTIES ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
         add_executable(gpuHeldTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/gpuheld.cpp)
         set_target_properties(gpuHeldTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

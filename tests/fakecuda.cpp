@@ -358,19 +358,31 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
     if(!works && n != "ct_check"){ launches += n.rfind("ct_place_", 0) == 0 && *(uint32_t*)a[1] > 0; return 0; }
     if(n.rfind("ct_place_", 0) == 0){
         launches += *(uint32_t*)a[1] > 0;    // (not the launches over no elements)
+        if(*(P*)a[4] && *(uint32_t*)*(P*)a[4]) return 0;     // (a part whose check failed)
         const bool flip = n[9] == 'f'; const int b = std::atoi(n.c_str() + 10);
         if(b == 8) place<uint8_t>(a, flip); else if(b == 16) place<uint16_t>(a, flip); else if(b == 32) place<uint32_t>(a, flip); else place<uint64_t>(a, flip);
         return 0;
     }
     if(n == "ct_unpredict"){
-        const Unit* us = *(const Unit**)a[0]; const uint32_t* l = *(const uint32_t**)a[1]; const uint32_t c = *(uint32_t*)a[2];
+        const Unit* us = *(const Unit**)a[0]; const uint32_t* l = *(const uint32_t**)a[1]; const uint32_t c = *(P*)a[5] && *(uint32_t*)*(P*)a[5] ? 0 : *(uint32_t*)a[2];
         for(uint32_t i = 0; i < c; i++){ const Unit &u = us[l[i]]; uint8_t* d = dataOf(u, *(P*)a[3], *(P*)a[4]);
             if(u.es == 1) unpred<uint8_t>(u, d); else if(u.es == 2) unpred<uint16_t>(u, d); else if(u.es == 4) unpred<uint32_t>(u, d); else unpred<uint64_t>(u, d); }
         return 0;
     }
+    if(n == "ct_adler"){
+        const uint8_t **in = *(const uint8_t***)a[0], **out = *(const uint8_t***)a[3]; const uint64_t *nin = *(const uint64_t**)a[1], *room = *(const uint64_t**)a[2], *nout = *(const uint64_t**)a[6];
+        for(uint32_t i = 0; i < *(uint32_t*)a[4]; i++){
+            if(nout[i] > room[i]) continue;
+            uint32_t s1 = 1, s2 = 0; const uint8_t* w = in[i] + nin[i];
+            for(uint64_t k = 0; k < nout[i]; ){ for(const uint64_t e = std::min<uint64_t>(nout[i], k + 5552); k < e; k++){ s1 += out[i][k]; s2 += s1; } s1 %= 65521; s2 %= 65521; }
+            if((s2 << 16 | s1) != ((uint32_t)w[0] << 24 | (uint32_t)w[1] << 16 | (uint32_t)w[2] << 8 | w[3])) ++**(uint32_t**)a[5];
+        }
+        return 0;
+    }
     if(n == "ct_check"){
-        const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5];
-        for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++) if(s[i] || g[i] != w[i]){ ++*bad; if(i < *first) *first = i; }
+        // (without work the big copies are not made either, and what least holds is not known)
+        const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5]; const uint64_t* least = *(const uint64_t**)a[6];
+        for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++) if(s[i] || (works && g[i] < least[i]) || g[i] > w[i]){ ++*bad; if(i < *first) *first = i; }
         return 0;
     }
     if(std::getenv("FAKE_LOUD")) std::fprintf(stderr, "stand-in: kernel %s does nothing\n", n.c_str());

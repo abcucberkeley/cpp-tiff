@@ -1417,7 +1417,7 @@ bool kernelsHere(const Api* a, Ctx &c, const CUstream s){
     // (ct_check over no statuses: it reads and writes nothing)
     CUdeviceptr none = 0;
     uint32_t n = 0;
-    void* args[] = {&none, &none, &none, &n, &none, &none};
+    void* args[] = {&none, &none, &none, &n, &none, &none, &none};
     const CUresult r = a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
     if(!r) queuedBeside(s);
     return r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;

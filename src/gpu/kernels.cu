@@ -57,9 +57,10 @@ __device__ __forceinline__ u64 bswap64(u64 v){
 #define NOSWAP(v) (v)
 
 extern "C" __global__ void ct_unpredict(const Unit* __restrict__ units, const u32* __restrict__ list, u32 nlist,
-                                        u8* dec, u8* host){
+                                        u8* dec, u8* host, const u32* bad){
     const u32 i = blockIdx.x;
-    if(i >= nlist) return;
+    // (bad, if not 0: what ct_check counted. Nothing of a part with a bad stream is used)
+    if(i >= nlist || (bad && *bad)) return;
     const Unit u = units[list[i]];
     u8* base = unitData(u, dec, host);
     const u32 spp = u.plane == 0xFFFF ? u.samples : 1;
@@ -80,9 +81,10 @@ extern "C" __global__ void ct_unpredict(const Unit* __restrict__ units, const u3
 // (its predictor already undone does that itself).
 #define RPB 4
 #define PLACEC(NAME, T, SWAP)                                                                          \
-extern "C" __global__ void NAME(const Unit* __restrict__ units, u32 nunits, u8* dec, u8* host){         \
+extern "C" __global__ void NAME(const Unit* __restrict__ units, u32 nunits, u8* dec, u8* host,          \
+                                const u32* bad){                                                       \
     const u32 ui = blockIdx.x;                                                                         \
-    if(ui >= nunits) return;                                                                           \
+    if(ui >= nunits || (bad && *bad)) return;                                                          \
     const Unit u = units[ui];                                                                          \
     const T* src = (const T*)unitData(u, dec, host);                                                   \
     T* out = (T*)u.out;                                                                                \
@@ -118,10 +120,11 @@ PLACEC(ct_place_c64, u64, bswap64)
 // threads.
 #define TILE 32
 #define PLACEF(NAME, T, SWAP)                                                                          \
-extern "C" __global__ void NAME(const Unit* __restrict__ units, u32 nunits, u8* dec, u8* host){         \
+extern "C" __global__ void NAME(const Unit* __restrict__ units, u32 nunits, u8* dec, u8* host,          \
+                                const u32* bad){                                                       \
     __shared__ T tile[TILE][TILE + 1];                                                                 \
     const u32 ui = blockIdx.x;                                                                         \
-    if(ui >= nunits) return;                                                                           \
+    if(ui >= nunits || (bad && *bad)) return;                                                          \
     const Unit u = units[ui];                                                                          \
     const T* src = (const T*)unitData(u, dec, host);                                                   \
     T* out = (T*)u.out;                                                                                \
@@ -157,12 +160,14 @@ PLACEF(ct_place_f16, u16, bswap16)
 PLACEF(ct_place_f32, u32, bswap32)
 PLACEF(ct_place_f64, u64, bswap64)
 
-// Whether every stream nvCOMP decompressed came out whole: counts those whose status is not 0 or whose
-// size differs from the expected one into *bad, and keeps the first such stream's index in *first
+// Whether every stream nvCOMP decompressed came out whole: counts those whose status is not 0, or whose size is below least or above
+// want (the same but for a slice's short last strip, which may be stored with all its rows), into *bad, and keeps the first such
+// stream's index in *first
 extern "C" __global__ void ct_check(const int* __restrict__ status, const u64* __restrict__ got,
-                                    const u64* __restrict__ want, u32 n, u32* bad, u32* first){
+                                    const u64* __restrict__ want, u32 n, u32* bad, u32* first,
+                                    const u64* __restrict__ least){
     for(u32 i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x){
-        if(status[i] != 0 || got[i] != want[i]){
+        if(status[i] != 0 || got[i] < least[i] || got[i] > want[i]){
             atomicAdd(bad, 1u);
             atomicMin(first, i);
         }
@@ -172,16 +177,17 @@ extern "C" __global__ void ct_check(const int* __restrict__ status, const u64* _
 // Adler-32 of each deflate stream's decoded bytes against the one its zlib stream ends with (4 bytes, big-endian, right
 // after the deflate data nvCOMP was given, in the copy of the staging): nvCOMP checks no checksum, so damaged data that
 // still decodes to the right number of bytes read as data where the CPU reader, through zlib, fails. A block of 256
-// threads a stream, each summing every 256th 4-byte word: Adler-32 over N bytes b_i is s1 = 1 + A and s2 = N + N A - C
+// threads a stream (of the got bytes nvCOMP says it made), each summing every 256th 4-byte word: Adler-32 over N bytes b_i is s1 = 1 + A and s2 = N + N A - C
 // (mod 65521), where A is the sum of the bytes and C the sum of i b_i. A stream whose checksum differs counts in bad.
 #define ADLER_MOD 65521ull
 extern "C" __global__ void __launch_bounds__(256) ct_adler(const u64* __restrict__ inPtr, const u64* __restrict__ inBytes,
                                                            const u64* __restrict__ outBytes, const u64* __restrict__ outPtr,
-                                                           u32 n, u32* bad){
+                                                           u32 n, u32* bad, const u64* __restrict__ got){
     __shared__ u64 sa[256], sc[256];
     for(u32 si = blockIdx.x; si < n; si += gridDim.x){
         const u8* out = (const u8*)outPtr[si];
-        const u64 N = outBytes[si], words = N >> 2;
+        const u64 N = got[si], words = N >> 2;
+        if(N > outBytes[si]) continue;           // (ct_check counts it)
         const u32* w = (const u32*)out;          // (nvCOMP's outputs are aligned to 16 bytes)
         u64 a = 0, c = 0;
         u32 k = 0;

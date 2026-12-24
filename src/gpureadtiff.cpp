@@ -65,9 +65,12 @@ bool gpuLzw(){
 
 // A unit as planned: where its stored bytes are in the file, how they are decoded, and where its bytes go
 // in its part's staging (stored ones, or for a unit decoded on the host its decoded ones) and nvCOMP's output
+// (decoded: the bytes it decodes to, or the most, the room nvCOMP is given; least: the bytes of the image's rows in it. The two differ
+// only for a slice's short last strip that nvCOMP decodes: some writers store it with all the rows of the others, and nothing in the
+// file says so)
 struct Planned {
     Unit u;
-    uint64_t at = 0, stored = 0, decoded = 0, dir = 0;
+    uint64_t at = 0, stored = 0, decoded = 0, least = 0, dir = 0;
     uint32_t read = 0, strile = 0;
     How how = Raw;
     bool tiled = false;
@@ -314,7 +317,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
     return s < end && end[-1] != 0;
 }
 
-// Whether a zstd stream is one whole frame that decodes to `want` bytes, as far as its structure
+// Whether a zstd stream is one whole frame that decodes to `least` to `room` bytes (the same but for a short last strip, see
+// Planned), as far as its structure
 // tells: nvCOMP decodes what it is given without checking it, and damaged frames made it read and
 // write outside its buffers (which ends the process's CUDA context) or never finish. Checked: the
 // magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
@@ -326,7 +330,7 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // finds damage the checksum shows (libtiff, cpp-tiff's writer and nvCOMP write frames without one).
 // work: what the frame holds, counted by zstdwork.h's addFrame, for nvCOMP's temporary memory (zstdWorkNeed). A frame it
 // does not understand fails here too: a file with a frame whose need is not known is read on the CPU.
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cpptiff_forecast::Work &work){
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const uint64_t room, cpptiff_forecast::Work &work){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -334,7 +338,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cpptif
     if(did) return false;                                      // (a dictionary)
     if(checksum) return false;                                 // (a content checksum: the CPU checks it)
     uint64_t q = 5;
-    uint64_t window = 0;
+    uint64_t window = 0, said = 0;                             // (said: the content size, if fcsBytes)
     if(!single){
         const uint8_t wd = p[q++];
         const uint64_t e = wd >> 3, m = wd & 7;
@@ -347,12 +351,14 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cpptif
         uint64_t fcs = 0;
         for(int k = 0; k < fcsBytes; k++) fcs |= (uint64_t)p[q+k] << (8*k);
         if(fcsBytes == 2) fcs += 256;
-        if(fcs != want) return false;
+        if(fcs < least || fcs > room) return false;
+        said = fcs;
         if(single) window = fcs;
     }
     q += fcsBytes;
     const uint64_t blockMax = std::min<uint64_t>(window ? window : (uint64_t(1) << 17), uint64_t(1) << 17);
     uint64_t made = 0, upTo = 0;                               // (decoded bytes known, and at most)
+    bool exact = true;                                         // (no compressed block: made is all there is)
     ZstdFrameState st;
     while(true){
         if(q+3 > n) return false;
@@ -373,12 +379,14 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t want, cpptif
             if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st)) return false;
             q += size;
             upTo += blockMax;
+            exact = false;
         }
-        if(made > want) return false;
+        if(made > (fcsBytes ? said : room)) return false;
         if(last) break;
     }
     // (no checksum follows: frames with one were refused above)
-    return q == n && upTo >= want && cpptiff_forecast::addFrame(work, p, (size_t)n, want);
+    if(q != n || upTo < (fcsBytes ? said : least)) return false;
+    return cpptiff_forecast::addFrame(work, p, (size_t)n, fcsBytes ? said : exact ? made : room);
 }
 
 // The version whose line of zstdwork.h's table gives the frames' shares for the nvCOMP loaded; 0 for a build the table was
@@ -508,7 +516,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
                 const uint64_t rows = std::min(blockRows, y - r0);
                 p.u = unitFor(out, k, r0, 0, rows, x, rowElems, x, y, spp, 0xFFFF, es, swap, 1);
                 p.at = data + (rs.start + k)*sliceBytes + r0*rowElems*es;
-                p.stored = p.decoded = rows*rowElems*es;
+                p.stored = p.decoded = p.least = rows*rowElems*es;
                 p.read = ri;
                 p.how = Raw;
                 units.push_back(p);
@@ -578,14 +586,14 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
         for(uint64_t i = 0; i < n; i++){
             Planned p;
             const uint64_t plane = i/perPlane, j = i % perPlane;
-            uint64_t row0, col0, rows, cols, pitch, decoded;
+            uint64_t row0, col0, rows, cols, pitch, decoded, whole;
             if(tiled){
                 row0 = (j/across)*th;
                 col0 = (j % across)*tw;
                 rows = std::min<uint64_t>(th, y - row0);
                 cols = std::min<uint64_t>(tw, x - col0);
                 pitch = (uint64_t)tw*unitSpp;
-                decoded = (uint64_t)th*pitch*es;
+                decoded = whole = (uint64_t)th*pitch*es;
             }
             else{
                 row0 = j*rps;
@@ -594,6 +602,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
                 cols = x;
                 pitch = x*unitSpp;
                 decoded = rows*pitch*es;
+                whole = rps*pitch*es;
                 // (rows of more elements than a unit holds in 32 bits: the CPU reader's)
                 if(pitch > 0xFFFFFFFFull){ bad = 1; break; }
             }
@@ -608,8 +617,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
             // decodes it, so that the claim, which a damaged byte count can make up to the file's size, sizes no part or
             // staging; a valid strip is at most 1.5 times its size and a few bytes: LZW's 12-bit codes of a byte each,
             // zstd's raw blocks (ZSTD_compressBound: 1/256 more and 64 bytes), deflate's stored blocks and fixed codes of
-            // 9 bits (1/8 more))
-            if((how == GpuZstd || how == GpuDeflate || how == GpuLzw) && p.stored > 2*decoded + ((uint64_t)64 << 10)) how = Host;
+            // 9 bits (1/8 more). Of a slice's short last strip, which may be stored with all its rows, the whole strip's size)
+            if((how == GpuZstd || how == GpuDeflate || how == GpuLzw) && p.stored > 2*whole + ((uint64_t)64 << 10)) how = Host;
             if(how == Raw) p.stored = decoded;
             // (stored bytes that are not all in the file, as a damaged or crafted byte count or offset claims: the read
             // goes to the CPU reader, which reports it, before any staging is sized for them)
@@ -618,7 +627,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
             p.u = unitFor(out, (uint64_t)k, row0, col0, rows, cols, pitch, x, y, spp, planar ? (uint16_t)plane : (uint16_t)0xFFFF,
                           es, gpu && byteSwapped, gpu ? pred : PREDICTOR_NONE);
             p.how = how;
-            p.decoded = decoded;
+            p.decoded = how == GpuZstd || how == GpuDeflate ? whole : decoded;
+            p.least = decoded;
             p.read = ri;
             p.dir = dir;
             p.strile = (uint32_t)i;
@@ -716,8 +726,8 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
     off += alignUp((uint64_t)p.nList*4, 64);
     p.arraysAt = off;
     // nvCOMP's arrays, zstd's streams then deflate's, then the LZW kernel's: input pointers, input sizes, output
-    // sizes, output pointers
-    off += 4*8*(uint64_t)(p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind]);
+    // sizes, output pointers, and the bytes of the image's rows
+    off += 5*8*(uint64_t)(p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind]);
     p.staging = off;
     p.decoded = dec;
 }
@@ -1140,8 +1150,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         for(const Planned &q : units){
             if(q.how == Raw) bRaw += q.stored;
             else if(q.how == Host) bHost += q.decoded;
-            else if(q.how == GpuLzw){ bLzw += q.stored; bLzwOut += q.decoded; }
-            else{ bGpu += q.stored; bGpuOut += q.decoded; }
+            else if(q.how == GpuLzw){ bLzw += q.stored; bLzwOut += q.least; }
+            else{ bGpu += q.stored; bGpuOut += q.least; }
         }
         // Every unit from first on whose codec has not started in c (zstd's or deflate's decompressor), or is one of codecs, or is
         // of any (all), decoded on the host, libtiff undoing its predictor and byte order; whether there was one
@@ -1153,8 +1163,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if((q.how == GpuZstd && (zstd || all)) || (q.how == GpuDeflate && (deflate || all)) || (q.how == GpuLzw && all)){
                     // (the profile line's counts follow)
                     (q.how == GpuLzw ? bLzw : bGpu) -= q.stored;
-                    (q.how == GpuLzw ? bLzwOut : bGpuOut) -= q.decoded;
-                    bHost += q.decoded;
+                    (q.how == GpuLzw ? bLzwOut : bGpuOut) -= q.least;
+                    bHost += q.least;
+                    q.decoded = q.least;
                     q.how = Host;
                     changed = true;
                     q.u.swap = 0;
@@ -1181,7 +1192,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(q.how != GpuZstd && q.how != GpuDeflate) continue;
                 const int k = q.how == GpuZstd ? Zstd : Deflate;
                 strips[k] += unused[k];
-                bytes[k] += unused[k] ? q.decoded : 0;
+                bytes[k] += unused[k] ? q.least : 0;
             }
             // (the CPUs its threads can run on: the CPU route has no more. For tests, CPPTIFF_GPU_TEST_FAIL=startworth:0:
             // every read worth it)
@@ -1785,7 +1796,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         uint64_t strips[NKinds] = {0, 0, 0}, bytes[NKinds] = {0, 0, 0};
         if(isShort) for(const Planned &u : units){
             const int kind = u.how == GpuZstd ? Zstd : u.how == GpuDeflate ? Deflate : u.how == GpuLzw ? LzwKind : -1;
-            if(kind >= 0){ strips[kind]++; bytes[kind] += u.decoded; }
+            if(kind >= 0){ strips[kind]++; bytes[kind] += u.least; }
         }
         auto worthIn = [&](const double share, const bool lent = false){
             bool worth = testHook("shortread", 0);
@@ -1887,9 +1898,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     some = false;
                 };
                 for(const Planned &q : units){
-                    if(n && st + q.decoded + 64 > cap) end();
-                    st += q.decoded + 64;
-                    bytes += alignUp(q.decoded, 8);
+                    if(n && st + q.least + 64 > cap) end();
+                    st += q.least + 64;
+                    bytes += alignUp(q.least, 8);
                     n++;
                     some = some || q.how != Raw;
                 }
@@ -2592,7 +2603,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     // buffers, which ends the context, or never finished, in cpp-zarr's tests)
                     if(ok && q.how == GpuZstd) {
                         cpptiff_forecast::Work w;
-                        ok = zstdFrameOk(dst, q.stored, q.decoded, w);
+                        ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w);
                         const uint64_t need = ok && !notKnown ? cpptiff_forecast::workBytes(w, countVersion, 0) : 0;
                         // (0: a need that is not known)
                         ok = need != 0;
@@ -2751,6 +2762,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             uint64_t* inBytes = arr + nCodecStreams;
             uint64_t* outBytes = arr + 2*nCodecStreams;
             uint64_t* outPtr = arr + 3*nCodecStreams;
+            uint64_t* outLeast = arr + 4*nCodecStreams;
             uint32_t esAt[4] = {0, p.esCount[0], p.esCount[0] + p.esCount[1], p.esCount[0] + p.esCount[1] + p.esCount[2]};
             uint32_t esFill[4] = {esAt[0], esAt[1], esAt[2], esAt[3]};
             uint32_t nList = 0, zs = 0, ds = nActive[Zstd], ls = nActive[Zstd] + nActive[Deflate];
@@ -2767,6 +2779,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         inBytes[j] = q.stored - skipHead - skipTail;
                         outBytes[j] = q.decoded;
                         outPtr[j] = pb.p[1] + q.decOff;
+                        outLeast[j] = q.least;
                     }
                 }
                 else u.src = hostBit | q.stage;
@@ -2863,9 +2876,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     if(codec == Deflate){
                         CUdeviceptr ip = arrays + 8*(uint64_t)base, ib = arrays + 8*((uint64_t)nCodecStreams + base);
                         CUdeviceptr ob = arrays + 8*(2*(uint64_t)nCodecStreams + base), op = arrays + 8*(3*(uint64_t)nCodecStreams + base);
-                        CUdeviceptr badp = checkAt;
+                        CUdeviceptr badp = checkAt, got = gotAt + 8*(uint64_t)base;
                         uint32_t nn = n;
-                        void* args[] = {&ip, &ib, &ob, &op, &nn, &badp};
+                        void* args[] = {&ip, &ib, &ob, &op, &nn, &badp, &got};
                         launch(a, c.adler, std::min<uint32_t>(n, 65535), 1, 256, 1, ss, args);
                     }
                     base += n;
@@ -2887,7 +2900,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     CUdeviceptr st = statusAt, got = gotAt, want = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
                     CUdeviceptr badp = checkAt, firstp = checkAt + 4;
                     uint32_t n = nCodecStreams;
-                    void* args[] = {&st, &got, &want, &n, &badp, &firstp};
+                    CUdeviceptr least = want + 8*2*(uint64_t)nCodecStreams;
+                    void* args[] = {&st, &got, &want, &n, &badp, &firstp, &least};
                     launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
                 }
                 // (what the check found, copied to the host here, behind the decompression and before the placing. Keep it here:
@@ -2903,20 +2917,21 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(nCodecStreams) ck(a, a->cuMemcpyDtoHAsync(sl.small, checkAt, 8, ss), "cuMemcpyDtoHAsync");
                 checkOf[k] = nCodecStreams ? checkAt : 0;
                 statusOf[k] = statusAt;
-                CUdeviceptr unitsDev = staged + p.unitsAt, dec = pb.p[1], hostDev = staged;
+                // (nothing of a part whose check failed is placed: its reads are done again on the CPU)
+                CUdeviceptr unitsDev = staged + p.unitsAt, dec = pb.p[1], hostDev = staged, badDev = nCodecStreams ? checkAt : 0;
                 const bool copied = fromPinned && !flipXY && joinedCopies(units, p, rs, copies);
                 if(copied) for(const Placed &q : copies) ck(a, a->cuMemcpyHtoDAsync((CUdeviceptr)q.to, host + q.from, (size_t)q.bytes, ss), "cuMemcpyHtoDAsync");
                 if(fromPinned){ pinnedParts++; copiedParts += copied; if(copied) nCopies += copies.size(); }
                 if(nList && !copied){
                     CUdeviceptr listDev = staged + p.listAt;
-                    void* args[] = {&unitsDev, &listDev, &nList, &dec, &hostDev};
+                    void* args[] = {&unitsDev, &listDev, &nList, &dec, &hostDev, &badDev};
                     launch(a, c.unpredict, nList, 1, 128, 1, ss, args);
                 }
                 for(int e = 0; e < 4; e++){
                     uint32_t n = p.esCount[e];
                     if(!n || copied) continue;
                     CUdeviceptr tab = unitsDev + (uint64_t)esAt[e]*sizeof(Unit);
-                    void* args[] = {&tab, &n, &dec, &hostDev};
+                    void* args[] = {&tab, &n, &dec, &hostDev, &badDev};
                     if(flipXY) launch(a, c.placeF[e], n, std::max<uint32_t>(1, std::min<uint32_t>(p.maxTiles[e], 65535)), 32, 8, ss, args);
                     else launch(a, c.placeC[e], n, std::max<uint32_t>(1, std::min<uint32_t>((p.maxRows[e] + 3)/4, 65535)), 256, 1, ss, args);
                 }

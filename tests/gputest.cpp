@@ -131,6 +131,39 @@ static bool writeStack(const std::string &path, const Spec &s, const std::vector
     return ok;
 }
 
+// A file whose slices have y rows and whose last strips are stored with all their rows: the strips of s's slices, which have only whole
+// strips, put as they are into slices of y rows
+static bool writeStoredWhole(const std::string &path, const Spec &s, const std::vector<uint8_t> &data, const uint64_t y){
+    const std::string all = path+".all.tif";
+    if(!writeStack(all, s, data)) return false;
+    TIFF* const in = TIFFOpen(all.c_str(), "r");
+    TIFF* const out = TIFFOpen(path.c_str(), "w8l");
+    bool ok = in && out;
+    for(uint64_t z = 0; ok && z < s.z; z++){
+        ok = TIFFSetDirectory(in, (tdir_t)z);
+        TIFFSetField(out, TIFFTAG_IMAGEWIDTH, (uint32_t)s.x);
+        TIFFSetField(out, TIFFTAG_IMAGELENGTH, (uint32_t)y);
+        TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, (uint16_t)s.bits);
+        TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)s.spp);
+        TIFFSetField(out, TIFFTAG_SAMPLEFORMAT, s.fmt);
+        TIFFSetField(out, TIFFTAG_COMPRESSION, s.comp);
+        if(s.predictor != PREDICTOR_NONE) TIFFSetField(out, TIFFTAG_PREDICTOR, s.predictor);
+        TIFFSetField(out, TIFFTAG_PHOTOMETRIC, s.spp == 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(out, TIFFTAG_PLANARCONFIG, s.planar ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
+        TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, s.rps);
+        for(uint32_t k = 0; ok && k < TIFFNumberOfStrips(in); k++){
+            std::vector<uint8_t> raw((size_t)TIFFGetStrileByteCount(in, k));
+            ok = TIFFReadRawStrip(in, k, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size() &&
+                 TIFFWriteRawStrip(out, k, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size();
+        }
+        ok = ok && TIFFWriteDirectory(out);
+    }
+    if(in) TIFFClose(in);
+    if(out) TIFFClose(out);
+    std::remove(all.c_str());
+    return ok;
+}
+
 // A stack of directories unlike each other: one slice for each spec, its data from make
 static bool writeMixed(const std::string &path, const std::vector<Spec> &specs, const std::function<std::vector<uint8_t>(const Spec&)> &make){
     TIFF* tif = TIFFOpen(path.c_str(), "w8l");
@@ -1156,6 +1189,26 @@ int main(int argc, char** argv){
         strictAlone(path, true, label);
         std::remove(path.c_str());
     }
+
+    // A slice's short last strip, stored with its rows and with all the rows of the others (some writers do), decoded on the GPU
+    for(const uint16_t comp : {(uint16_t)COMPRESSION_ZSTD, (uint16_t)COMPRESSION_ADOBE_DEFLATE, (uint16_t)COMPRESSION_LZW})
+        for(const uint16_t pred : {(uint16_t)PREDICTOR_NONE, (uint16_t)PREDICTOR_HORIZONTAL})
+            for(const uint64_t rps : {(uint64_t)37, (uint64_t)256, (uint64_t)1024})
+                for(const uint64_t spp : {(uint64_t)1, (uint64_t)3})
+                    for(const uint64_t rows : {(uint64_t)1, rps/3, rps - 1}){
+                        if(rps == 1024 && spp == 3) continue;
+                        const uint64_t y = (rps == 37 ? 4 : 1)*rps + rows;
+                        Spec s{211, y, 4, spp, 16, SAMPLEFORMAT_UINT, comp, pred, (uint32_t)rps, 0, spp == 3 && rps == 37, false};
+                        const std::string label = std::string(comp == COMPRESSION_ZSTD ? "zstd" : comp == COMPRESSION_LZW ? "LZW" : "deflate")+(pred == PREDICTOR_HORIZONTAL ? " predictor" : "")+
+                                                  ", "+std::to_string(spp)+" samples, "+std::to_string(rps)+" rows a strip, a last strip of "+std::to_string(rows)+" rows";
+                        for(const bool whole : {false, true}){
+                            const std::string path = dir + "/gpu_last_" + std::to_string(fileNo++) + ".tif";
+                            if(whole) s.y = (y + rps - 1)/rps*rps;
+                            if(!(whole ? writeStoredWhole(path, s, make(s), y) : writeStack(path, s, make(s)))){ std::printf("FAIL  could not write %s\n", path.c_str()); failures++; continue; }
+                            for(const bool flip : {false, true}) compare({path}, {{}}, flip, label+(whole ? " stored with all its rows" : "")+(flip ? " flip" : ""));
+                            std::remove(path.c_str());
+                        }
+                    }
 
     // zstd strips: a frame whose first block claims more bytes than a block holds (the CPU read fails, and the GPU read
     // goes to it, its frames checked before nvCOMP is given them: on damaged frames nvCOMP wrote outside its buffers or
