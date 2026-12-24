@@ -32,6 +32,8 @@ struct LendKept {
     // (what the last question took, from the look at the strips to the answer, in microseconds: no question where less can be won. Half a
     // millisecond until one was asked)
     std::atomic<uint32_t> questionUs{500};
+    // (of the last question that a lender was asked, what its answer took, in microseconds: see where the offers are made)
+    std::atomic<uint32_t> answerUs{0};
     // The pause after a question in vain: 50 times what it took, see pauseOf, and no less than twice the last one up to 5 s, until a read has borrowed. After the second answer in a
     // row that the program's other threads run (OthersRun) 50 times too, the same each time, so that such questions take 2 % of the time at most; not after the first,
     // since threads that rest at every other read would then be asked about hardly ever. By the allocator that is asked (Lender::kind) and the size of the read, in
@@ -67,7 +69,8 @@ struct LendKept {
     // (whether it was for the program's other threads that the last question of that size was answered with nothing)
     bool forOthers(const uint64_t kind, const double decoded) const { return pauses[kind & 3][sizeOf(decoded)].othersRan.load() > 0; }
     // (ownMs: what was in vain of the read's own work, 50 times that and a minute at most; costMs: all by which the read ends later, the lender's time too, 50 times
-    // that and 5 s at most)
+    // that and 5 s at most. Nothing for a question by which the read ends no later, since the program's own work on the GPU goes on for longer: the next read asks again, and
+    // delays no read by it either. Each such question holds Python's lock for less than that work goes on, once a read; no pause bounds how often)
     static double pauseOf(const double ownMs, const double costMs){ return std::max(std::min((double)longestPauseMs, questionsPaused*ownMs), std::min((double)longestDoubledMs, questionsPaused*costMs)); }
     // (began: when the question did. One that began before the last one in vain was noted counts as the same: it doubles nothing, and only makes the pause longer where
     // what it took itself asks for that)

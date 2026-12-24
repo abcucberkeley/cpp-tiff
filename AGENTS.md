@@ -133,7 +133,7 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 
 ```text
 src/            the library; src/gpu/: GPU code (CUDA driver API, kernels)
-python/         setup.py, pyproject.toml (cibuildwheel), the module cpptiff.cpp, gilrelease.h, lender.h, package, tests
+python/         setup.py, pyproject.toml (cibuildwheel), the module cpptiff.cpp, gilrelease.h, lender.h, threads_at_rest.h, steptimes.h, package, tests
 mexSrc/         MEX sources and compile_<name>.m scripts for the release builds
 tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=ON, see benchmarks/README.md
 ```
@@ -200,7 +200,7 @@ script is run as `PYTHONPATH=python python <script>`; run them again with `CPPTI
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |

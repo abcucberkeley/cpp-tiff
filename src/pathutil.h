@@ -42,7 +42,7 @@ struct ThreadWaits { long sleeps = -1, blocks = 0; };
 ThreadWaits threadWaits();
 // Whether the file lies in a memory folder (tmpfs, as /dev/shm, or ramfs; Linux)
 bool inMemoryFolder(const char* path);
-// While one lives, what opening files with the functions above takes on the thread that made it: the time, and if it counts the waits in it (a network
+// (Linux; elsewhere it stays at 0) While one lives, what opening files with the functions above takes on the thread that made it: the time, and if it counts the waits in it (a network
 // server is asked each time, also for a file in memory). One at a time on a thread
 struct OpenMeter {
     double seconds = 0;

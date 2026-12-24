@@ -45,3 +45,6 @@ unwound 1
 waits 24
 wrapper 9
 band 18
+offered 11
+half 2
+piece 10

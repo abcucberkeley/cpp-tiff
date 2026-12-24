@@ -50,7 +50,7 @@ using namespace ctcuda;
 
 // (the struct as callers built with 1.10.0's header pass it: a later field takes some of reserved, see there)
 static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, lender) == 64 && offsetof(GpuTiffScratch, letGo) == 72 && offsetof(GpuTiffScratch, tellsGivenBack) == 80 && offsetof(GpuTiffScratch, reserved) == 88 &&
-                                    sizeof(GpuTiffScratch::Lender) == GpuTiffScratch::LenderLeast),
+                                    sizeof(GpuTiffScratch::Lender) == 112 && offsetof(GpuTiffScratch::Lender, ending) == GpuTiffScratch::LenderLeast),
               "GpuTiffScratch has changed its size or its layout");
 
 namespace {
@@ -3182,7 +3182,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             l.lookAtLocks("asked", {&shortLook.m});
             const auto t = std::chrono::steady_clock::now();
             const uint64_t got = l.thread->lend(asking.need, pieces);
-            l.who->askMs += 1e3*secondsSince(t);
+            const double answered = 1e3*secondsSince(t);
+            l.who->askMs += answered;
+            c.lend.answerUs.store((uint32_t)std::min(1e9, 1e3*answered));
             if(!got) l.who->state = GpuTiffScratch::Nothing;
             return got;
         };
@@ -3214,7 +3216,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             q.before = asking.before;
             if(asking.zstd) q.work = &ahead.holds;
             f::Answer x = f::ask(c.lend.zstd, l.constants, q);
+            // (from the second part on only the two times decide: what else ask goes by, whether enough was learnt and what a loan may cost, is of a read that begins)
+            if(part && x.counts && x.lentMs > 0 && x.lentMs < x.zeroMs) x.way = f::Borrow;
             if(asking.says < 2) x.way = asking.says ? f::Borrow : f::AsWithZero;
+            l.rest = x;
             // (what is taught is the whole read's time, with the answer that was of the whole read)
             if(!part) l.answer = x;
             // (for tests, CPPTIFF_GPU_TEST_FAIL=partsays:0: what the forecast is told of each part)
@@ -3240,15 +3245,16 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // without it, its bytes read again. The program's work is done)
             q.busyMs = 0;
             const f::Answer now = f::ask(c.lend.zstd, l.constants, q);
-            asking.offer = {bytes, 1, std::max(0.0, share*(now.lentMs - asking.before) - l.readMs)};
+            asking.offer = {bytes, 1, std::max(0.0, share*(now.lentMs - asking.before - 1e-3*c.lend.answerUs.load()) - l.readMs)};
             S::Need &need = asking.need;
-            need.offers = &asking.offer; need.count = 1; need.part = part; need.restReads = 0; need.zeroMs = partly.on ? share*std::max(0.0, now.zeroMs - asking.before) : now.zeroMs;
+            need.offers = &asking.offer; need.count = 1; need.part = part; need.restReads = 0; need.zeroMs = l.always ? 0 : partly.on ? share*std::max(0.0, now.zeroMs - asking.before) : now.zeroMs;
             const uint64_t got = putQuestion();
             if(got){ l.step = "lent"; l.got = true; return got; }
             return inVain("nothing lent", l.refusedBy());
         };
         // A read whose bytes the pinned buffer does not hold at once, or the piece that its lender has, and which goes by the CPU else: cut to parts that
-        // both hold, one at a time, and the lender asked for each when its bytes are read.
+        // both hold, one at a time, and the lender asked for each when its bytes are read. The parts are those that a block is offered for where the lender lends at
+        // once (waysFor), the fewest of at most 64 MiB of the image each
         const uint64_t partlyMost = testHookNumber("partmost", 64) << 20;
         auto cutForParts = [&](const uint64_t piece){
             // (what a caller that passed a scratch is told that the read needs is the uncut parts')
@@ -3257,15 +3263,35 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t need = planNeed;
             trying = onlySized = false;
             counted = blockCounted;
-            parts.clear();
-            cutParts(0, std::min(stagingLimit, partlyMost), std::min(partMax, partlyMost));
-            bool fits = parts.size() > 1;
-            for(size_t i = 0; i < parts.size() && fits; i++){
-                const std::vector<LentWay> w = waysFor(parts[i].begin, parts[i].end, 1);
-                fits = !w.empty() && w[0].bytes <= piece;
+            bool fits = false;
+            for(const LentWay &way : waysFor(0, units.size())){
+                if(way.parts < 2) continue;
+                fits = true;
+                size_t from = 0;
+                for(size_t j = 0; j < way.ends.size() && fits; from = way.ends[j++]){
+                    uint64_t image = 0;
+                    for(size_t i = from; i < way.ends[j]; i++) image += units[i].least;
+                    fits = image <= partlyMost;
+                    if(!fits) break;
+                    const std::vector<LentWay> w = waysFor(from, way.ends[j], 1);
+                    fits = !w.empty() && w[0].bytes <= piece;
+                }
+                if(!fits) continue;
+                parts.clear();
+                from = 0;
+                for(const size_t end : way.ends){
+                    Part p;
+                    p.begin = from;
+                    p.end = from = end;
+                    layOut(units, p, c, packed);
+                    fits = fits && p.staging <= stagingLimit;
+                    parts.push_back(p);
+                }
+                if(fits) break;
             }
             // (else uncut: toPinned gives every strip its place anew)
             if(!fits){ parts = was; planNeed = need; counted = ownCounted; }
+            nParts = parts.size();
             return partly.on = fits;
         };
         auto askForPart = [&](const size_t pi) -> uint64_t {
@@ -3408,7 +3434,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(x.way != f::Borrow && (!always || (l.atOnce && x.counts && x.lentMs > x.zeroMs))) continue;
                 // (for tests: a block of one part is not worth it here, one of more parts is)
                 if(w.parts == 1 && testHook("onepart", 0)) continue;
-                offers.push_back({w.bytes, 1, std::max(0.0, x.lentMs - before)});
+                // (how long the pieces are out: not the asking, which is in the forecast's time (Constants::lentMs) and which a lender that weighs the offer takes off
+                // itself. One that forgets what its answer took, as Python's does after 5 s, leaves it out once)
+                offers.push_back({w.bytes, 1, std::max(0.0, x.lentMs - before - 1e-3*c.lend.answerUs.load())});
                 answers.push_back(x);
                 kept.push_back(std::move(w));
             }
@@ -3431,7 +3459,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             S::Need &need = asking.need;
             std::memset(&need, 0, sizeof need);
             need.size = sizeof need; need.stream = s; need.context = ctx; need.callerContext = caller.facts.context;
-            need.offers = offers.data(); need.count = offers.size(); need.restReads = ways[0].parts; need.zeroMs = l.answer.zeroMs;
+            need.offers = offers.data(); need.count = offers.size(); need.restReads = ways[0].parts; need.zeroMs = l.always ? 0 : l.answer.zeroMs;
             asking.q = q; asking.zstd = zstd; asking.always = always; asking.says = says; asking.before = before;
             l.thread.reset(new LenderThread<S, insideQuestion>(who, [a, ctx]{
                 ck(a, a->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
@@ -3454,7 +3482,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     return no("asks for each part");
                 }
                 if(!got) l.answered = l.refusedBy();
-                if(!got) return no(ahead.tooBig ? "the pinned buffer does not hold its strips" : "nothing lent");
+                if(!got) return no(ahead.tooBig ? "the pinned buffer does not hold its strips" : !byHost || shortNow ? "a piece fits, read first: not cut for it, its own way is by the GPU" :
+                                   "a piece fits, read first: it holds no part of the read");
             }
             if(!got){
                 // (neither the program's threads nor a piece that waits for the strips says that there is no memory. What the question took counts all the same)
@@ -3509,6 +3538,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 p.lentNeed = p.lent.front + p.lent.rest;
                 testFailure("lent", 1);
                 lent.set(piece.base, way.bytes - std::min(way.bytes, testHookNumber("lentless", 0) << 10));
+                // (known here already, so the block goes back at once: a part larger than the block would get no place in it, see takePart)
                 if(!sized || !asRead(p) || lentBlock(&p.lent, 1, true) > lent.room() + 8192){ lent = Lent(); return l.back(S::Unused, S::TooSmall); }
                 inBlock.scratch = scratch; inBlock.fill = fill; inBlock.isShort = isShort; inBlock.allThisWay = allThisWay; inBlock.room = room;
                 inTurn = true;
@@ -3563,6 +3593,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             l.back(S::Used, S::NoReason);
             l.used = borrows = false;
             partly.lent++;
+            l.lentParts++;
             scratch = inBlock.scratch;
             fill = inBlock.fill; isShort = inBlock.isShort; allThisWay = inBlock.allThisWay;
             room = inBlock.room;
@@ -4211,6 +4242,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 }
                 if(!borrows){
                     partly.on = false;
+                    if(partly.lent){
+                        char why[200];
+                        std::snprintf(why, sizeof why, "lent for %zu of %zu parts, then (%s; the rest %.3f ms with 0, %.3f in blocks) ", partly.lent, parts.size(), lending.rest.way == cpptiff_forecast::Borrow ? lending.step : lending.rest.why, lending.rest.zeroMs, lending.rest.lentMs);
+                        lending.half = why;
+                    }
                     counted = ownCounted;
                     ahead = ReadAhead();
                     toPinned(pi, start != 0);
@@ -4746,8 +4782,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             lending.busyMs = lending.empty ? 0 : lending.events.busyMs();
             lending.workMs = 1e3*secondsSince(caller.start);
             lending.asTold = (borrows || partly.on || (!partly.lent && pinnedRoute == lending.answer.zeroOnCpu)) && !hostStart && std::none_of(rs.begin(), rs.end(), [](const ReadState &q){ return q.cpu; });
+            lending.halfLent = !lending.half.empty() && !hostStart && std::none_of(rs.begin(), rs.end(), [](const ReadState &q){ return q.cpu; });
             // (for tests, CPPTIFF_GPU_TEST_FAIL=memory:0: no file lies in a memory folder; memory:1: all do)
-            if(lending.asTold && lending.storage.slept)
+            if((lending.asTold || lending.halfLent) && lending.storage.slept)
                 lending.storage.inMemory = !testHook("memory", 0) && (testHook("memory", 1) || std::all_of(rs.begin(), rs.end(), [](const ReadState &q){ return inMemoryFolder(q.r->fileName.c_str()); }));
         }
 

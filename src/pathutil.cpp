@@ -24,6 +24,7 @@ bool inMemoryFolder(const char* path){
     return false;
 #endif
 }
+#ifdef __linux__
 static thread_local OpenMeter* openMeter = nullptr;
 OpenMeter::OpenMeter(const bool on, const bool counts) : counts(counts), was(openMeter){ if(on) openMeter = this; }
 OpenMeter::~OpenMeter(){ openMeter = was; }
@@ -43,6 +44,12 @@ struct Opening {
     }
 };
 }
+#else
+// (nothing is learnt from reads here, where a thread's waits are not counted, and MinGW's thread_local would be asked for at every open)
+OpenMeter::OpenMeter(bool, const bool counts) : counts(counts), was(nullptr){}
+OpenMeter::~OpenMeter(){}
+namespace { struct Opening { Opening(){} }; }
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

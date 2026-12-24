@@ -490,7 +490,7 @@ struct GpuTiffScratch {
         uint64_t onlyLook;           // 1: answer as if you took, but take nothing, change nothing and promise nothing: nothing is out after
                                      // it, back is not called, no thread of the program is held up, and the question itself is asked anew
         double zeroMs;               // what the read takes with borrowing off, as the library expects, from its beginning to its end; where each
-                                     // part is asked for by itself, the part's share of it. 0: it would fail, or it is not known. For a lender
+                                     // part is asked for by itself, the part's share of it. 0: it would fail, it is not known, or it borrows whatever the time (CPPTIFF_GPU_LEND=1). For a lender
                                      // that holds up the program's other threads while an offer's ms pass: they lose by it once the share of
                                      // a CPU they use is above 1 - ms/zeroMs
     };
@@ -499,7 +499,8 @@ struct GpuTiffScratch {
     // to read from storage; the library then reads the first part and asks once more, or each part in turn, one question for each (see part). lend writes the bytes of the offer that would have fitted
     // into pieces[0], with no address: 0 there, or fewer than the first offer's, and the library neither reads nor asks again. Busy: other work came onto the caller's stream
     // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
-    // Threw: lend or back did not return, see Lender. The library puts off its next question after one in vain, for twice as long each
+    // Threw: lend or back did not return, see Lender. Ending: nor will it, see Lender::ending: the question counts as answered with nothing,
+    // or the pieces as not given back, and the call asks no more. The library puts off its next question after one in vain, for twice as long each
     // time, until a read of that size or a larger one has borrowed: in vain are Nothing and Unused, Busy and TakenBack among them, and a
     // question that only looked and found nothing; not Unread, nor OthersRun, which lend sets as it returns 0 for what the program's other
     // threads do, before it has looked for any memory: they need the time, or that isn't known yet, or it sees too little to gain. From
@@ -507,7 +508,7 @@ struct GpuTiffScratch {
     // only a read that would fail without memory asks all the same.
     // NotAsked with OthersRun or NoRoom: the read was short of memory, but its question was put off, after such an answer or after one in vain
     enum State : uint64_t { NotAsked = 0, Nothing = 1, Unused = 2, Used = 3, Again = 4, MayRun = 5 };
-    enum Reason : uint64_t { NoReason = 0, OtherContext = 1, NotGpuMemory = 2, TooSmall = 3, NoRoom = 4, Capture = 5, SetAside = 6, NoThread = 7, Threw = 8, Off = 9, Unread = 10, Busy = 11, TakenBack = 12, OthersRun = 13 };
+    enum Reason : uint64_t { NoReason = 0, OtherContext = 1, NotGpuMemory = 2, TooSmall = 3, NoRoom = 4, Capture = 5, SetAside = 6, NoThread = 7, Threw = 8, Off = 9, Unread = 10, Busy = 11, TakenBack = 12, OthersRun = 13, Ending = 14 };
     enum Claim : uint64_t { Untouched = 0, InUse = 1, TakenByLender = 2 };
     // When to ask: where borrowing is faster; wherever there is an offer (CPPTIFF_GPU_LEND=1); only where the read would fail without
     enum When : uint64_t { ByForecast = 0, AskAlways = 1, ElseFails = 2 };
@@ -552,8 +553,16 @@ struct GpuTiffScratch {
         // So Unused comes with claim at any of the three. back tries the same exchange first, which stops a thread of its own, and then
         // returns the pieces, unless claim was TakenByLender already: only that means that nothing is left to return
         std::atomic<uint64_t> claim{Untouched};
+        // true once lend and back may never return, as their thread may sleep for good: in Python, once it ends, for a thread that asks for
+        // the GIL (from 3.13.8 on; before, the thread is ended there, which the library sees by itself where that unwinds its stack, as on
+        // Linux with glibc: null then). Null: the library waits for them without a limit. The thread that called the library asks it, every
+        // 20 ms while lend or back runs: without the GIL, so it takes no lock, waits for nothing and calls nothing that does. After a yes
+        // the call goes on without them (reason Ending), and they may still be running when it has returned, or come back later: so whoever
+        // has said yes keeps this struct, and all that arg leads to, for good. They write into this struct only while ending cannot begin
+        // to say yes (in Python: with the GIL held). In size 112
+        bool (*ending)(void* arg) = nullptr;
     };
-    enum : uint64_t { LenderLeast = 104 };   // the size of the first released Lender
+    enum : uint64_t { LenderLeast = 104 };   // the size of Lender without `ending`
     // (it took the first of the places below. null: as without it. See point 15)
     Lender* lender = nullptr;
     // (1: a read passed a block ends with none of the library's GPU buffers held, the idle ones freed if no other call is under way in the

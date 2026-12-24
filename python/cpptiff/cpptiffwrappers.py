@@ -18,7 +18,7 @@ from .cpptiff import CutShortError
 from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image_shape, pybind11_default_threads
 from .cpptiff import TiffInfos, pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
-from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode, pybind11_gpu_relaxed, pybind11_gpu_lender_forked
+from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode, pybind11_gpu_relaxed, pybind11_gpu_forked, pybind11_gpu_audited
 from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back, pybind11_gpu_borrows
 
 # The one clock of everything here that measures or waits. Not time.monotonic(): on Windows that moves on in steps of 15.6 ms before Python 3.13, so that
@@ -1687,7 +1687,7 @@ def _lend_forked():
     # the lines go with _lend_turns and _lend_askers, made anew as a GPU's line is)
     _pools.clear()
     _batches_open.clear()
-    pybind11_gpu_lender_forked()
+    pybind11_gpu_forked()
     del _idle_notes[:]
     _lend_vain.clear()
     _lend_unlent.clear()
@@ -3779,6 +3779,8 @@ def _idle_switch_off(module, device):
                            "idle piece as expected. They go on with the library's own buffers, with the same values. (Said once.)")
 
 
+# (whether a question, or the giving back of a block, took longer than a second: then no read of this process borrows any more)
+_idle_given_up = False
 # (each list of callbacks of torch.cuda._gpu_trace, by that module)
 _idle_traces = {}
 
@@ -3801,6 +3803,8 @@ def _idle_lender(mem, given):
     module = type(mem).__module__.split('.')[0]
     if module not in _IDLE_FROM:
         why = f"memory is borrowed only for outputs of {' and '.join(_IDLE_FROM)}, and this one is {module}'s"
+    elif _idle_given_up or pybind11_gpu_audited():
+        why = 'an earlier one took too long' if _idle_given_up else 'the program has an audit hook'
     elif _idle_shut and (module, _lend_device(mem)) in _idle_shut:
         why = f'borrowing from {_IDLE_NAMES[module]} is off for this process'
     elif _lend_lost or _lend_kept or _sibling_lost(None) or _lend_inside and _lend_nested():
@@ -4058,11 +4062,13 @@ class _Idle:
 # On that thread nothing here asks for threading.current_thread(), logs or imports: all three take locks that the calling thread may
 # hold while it waits, and nothing is written to stderr: what there is to say goes into _idle_notes, for _idle_heard
 @_lend_noted
-def _idle_lend(module, box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller):
+def _idle_lend(module, box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller, still, alone):
     # The first of offers, (bytes, pieces, milliseconds), that an idle piece of the allocator holds: 0, or its number from 1 on and its
     # piece. What is taken is in box from before the allocator is asked
     asked = box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller
     why = _idle_alone(caller)
+    if not why and not alone(None):
+        why = 'another Python interpreter is there'
     if why:
         return _idle_refused(why, *asked)
     block = _Idle(module, stream, context)
@@ -4109,7 +4115,13 @@ _IDLE_LENDERS = {m: (functools.partial(_idle_lend, m), _idle_back, i) for i, m i
 
 def _idle_after(asked, mem):
     # What became of a read's question (asked: PyLender::outcome in lender.h), for the next ones into memory such as mem
-    state, reason, wrong, stuck, unknown = asked[0], asked[1], asked[6] or '', asked[7], asked[8]
+    global _idle_given_up
+    state, reason, wrong, stuck, unknown, late = asked[0], asked[1], asked[6] or '', asked[7], asked[8], asked[10]
+    if late and not _idle_given_up:
+        _idle_given_up = True
+        _idle_notes.append(('cpp-tiff: a GPU read that asked for idle memory waited longer than 1 s for the answer' if late == 1 else
+                            'cpp-tiff: giving back the idle memory that a GPU read had borrowed took longer than 1 s') +
+                           ", probably because code of the program's (a finalizer, a hook) waited for the reading thread. Reads no longer borrow in this process. (Said once.)")
     if state == _IDLE_UNUSED and reason in _IDLE_NO_USE:
         _lend_unlendable.add((_lend_device(mem), type(mem)))
     if unknown or stuck:

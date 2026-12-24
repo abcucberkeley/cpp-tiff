@@ -21,6 +21,8 @@
 //   serve     strips, tiles, planes, a predictor, raw strips beside zstd's, two files, both layouts: every offer served at exactly its bytes, by the parts it
 //             names; no call between lend and back that frees or waits; every part in its place; the block untouched once it is back; then as with 0
 //   costs     what is learnt of a read: its own GPU buffers made and given back, or the block given back; the times told of every size
+//   piece     beside waiting threads a read borrows with each piece with which it does alone
+//   offered   an offer's ms: how long the block is out, without the asking
 //   ends      the ways a read ends, by failures at given places and blocks that will not do: what back is told, how many runs, the values or 0's error
 //   lost, lostused, escaped, escapedearly, unwound, hung   the same, where work may still run or an exception leaves the read
 //   grow      strips that need more of nvCOMP's memory than planned, one that fits nowhere, no memory for the kernels
@@ -174,7 +176,8 @@ struct Lends : S::Lender {
             l.count.push_back(n->count);
             l.rest.push_back(n->restReads);
             if(l.unread && n->restReads){
-                if(l.fits >= 0) p[0].bytes = n->offers[std::min<uint64_t>((uint64_t)l.fits, n->count - 1)].bytes - l.less;
+                // (less than it has: 1 MiB)
+                if(l.fits >= 0){ const uint64_t is = n->offers[std::min<uint64_t>((uint64_t)l.fits, n->count - 1)].bytes; p[0].bytes = is > l.less ? is - l.less : MiB; }
                 l.reason = S::Unread;
                 return 0;
             }
@@ -530,7 +533,7 @@ static void parts(){
             const bool toldCpu = d.has("by the CPU/"), ranCpu = d.has("/CPU, state");
             std::printf("Q %s | free %d hook %d | told %g ran %g | told %s ran %s\n", k.what, (int)freeB, hook, told, ran, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU");
             // (0: it had room for all, or asked nothing)
-            check(ok && (told == 0 || told == ran && toldCpu == ranCpu), std::string("parts, ")+k.what+", "+std::to_string(freeB)+" MiB free: told "+std::to_string((int)told)+", ran "+std::to_string((int)ran)+"; "+err+d.line);
+            check(ok && (told == 0 || (told == ran && toldCpu == ranCpu)), std::string("parts, ")+k.what+", "+std::to_string(freeB)+" MiB free: told "+std::to_string((int)told)+", ran "+std::to_string((int)ran)+"; "+err+d.line);
         }
         for(auto &f : files) unlink(f.c_str());
     }
@@ -724,6 +727,55 @@ static void costs(){
 // (the system calls that count a thread's waits: seen here on their way)
 static std::atomic<long> looks{0};
 extern "C" int getrusage(__rusage_who_t who, struct rusage* const to) noexcept { looks++; return (int)syscall(SYS_getrusage, who, to); }
+// An offer's ms is how long the pieces are out: a loan's asking, which is in the time told, is not in it, as a lender that weighs the offer takes it off itself
+static void offered(){
+    warm();
+    Lends l;
+    double answer = 0;
+    for(int i = 0; i < 4; i++){
+        // (the third is given nothing, after longer than a read takes: the fourth's offers would be told below 0)
+        l.gives = i != 2;
+        l.ms = i == 2 ? 600 : 20;
+        const Did d = read(&l, "borrow:1,sayslend:1");
+        std::map<int, double> told;
+        { const size_t at = d.line.find("parts and told:"); std::istringstream in(at == std::string::npos ? "" : d.line.substr(at + 15)); std::string x; while(in >> x) told[std::atoi(x.c_str())] = std::atof(x.substr(x.find(':') + 1).c_str()); }
+        bool good = d.ok && l.state == (uint64_t)(i == 2 ? S::Nothing : S::Used) && !told.empty() && told.size() == l.offers.size();
+        std::string w;
+        size_t k = 0;
+        for(const auto &x : told) if(k < l.offers.size()){
+            const double is = l.offers[k++].ms, want = std::max(0.0, x.second - d.number("before ") - answer);
+            good = good && std::fabs(is - want) < 0.01 && (i < 3 || is == 0);
+            w += " "+std::to_string(is)+"/"+std::to_string(want);
+        }
+        check(good, "offered, read "+std::to_string(i)+", an asking of "+std::to_string(answer)+" ms before it:"+w+": "+d.line);
+        // (and what is learnt of the loan has it once)
+        if(i != 2) check(l.askMs >= 20 && std::fabs(d.number("learnt ") - (d.number("end ") - d.number("buffers ") - d.number("open "))) < 0.01, "offered: a loan's asking is not learnt with it: "+d.line);
+        answer = l.askMs;
+    }
+    // (the second question's offer goes without the time that the lender took for the first)
+    {
+        Lends one;
+        one.gives = one.unread = true;
+        one.ms = 12;
+        double first = 0;
+        one.twice = [&]{ first = one.askMs; };
+        const Did d = read(&one, "borrow:1,sayslend:1", nullptr, 20*MiB);
+        const double is = one.offers.empty() ? 1e9 : one.offers[0].ms, most = std::max(0.0, d.number("lent ") - d.number("before ") - first);
+        check(d.ok && one.state == (uint64_t)S::Used && one.count.size() == 2 && first >= 12 && is <= most + 0.05, "offered, the second question after an answer of "+std::to_string(first)+" ms: "+std::to_string(is)+" ms, "+std::to_string(most)+" at most; "+d.err+d.line);
+    }
+    // (with CPPTIFF_GPU_LEND=1 a loan is taken whatever its time: no lender is told how long the read takes without it, at neither question. Else it is)
+    for(const bool always : {true, false}) for(const bool unread : {false, true}){
+        if(!always && unread) continue;
+        Lends one;
+        one.gives = true;
+        one.unread = unread;
+        const Did d = read(&one, always ? "borrow:1,sayslend:1" : "borrow:2,sayslend:1", nullptr, unread ? 20*MiB : shortFree);    // (20 MiB: its pinned buffer holds all the strips)
+        bool told = one.zeros.size() == (unread ? 2 : 1);
+        std::string w;
+        for(const double z : one.zeros){ told = told && (always ? z == 0 : z > 0 && std::fabs(z - d.number("zero ")) < 0.01); w += " "+std::to_string(z); }
+        check(d.ok && one.state == (uint64_t)S::Used && told, std::string("offered, ")+(always ? "a loan that is taken whatever its time" : "a loan, told the time without it")+(unread ? ", at the second question" : "")+": without it"+w+"; "+d.err+d.line);
+    }
+}
 static void storage(){
     warm();
     Lends l;
@@ -1615,7 +1667,7 @@ static void unread(){
             l.fits = what == 0 ? -1 : what == 2 ? 1 : 0;
             l.less = what == 1;
             const Did d = reads(&l, what == 3 ? "borrow:2,sayslend:1,onepart:0" : "borrow:2,sayslend:1", f, k, false, s, shortFree);
-            check(d.ok && told(l) == "lend (1/10)" && d.has("nothing lent"), std::string("unread, ")+(what == 3 ? "no offer of one part" : what == 0 ? "no piece told" : what == 1 ? "a piece too small" : "a smaller offer's piece")+": "+told(l)+"; "+d.err+d.line);
+            check(d.ok && told(l) == "lend (1/10)" && d.has(what ? "a piece fits, read first: not cut for it, its own way is by the GPU" : "nothing lent"), std::string("unread, ")+(what == 3 ? "no offer of one part" : what == 0 ? "no piece told" : what == 1 ? "a piece too small" : "a smaller offer's piece")+": "+told(l)+"; "+d.err+d.line);
         }
     }
     // (a no to the second question)
@@ -1704,6 +1756,121 @@ static void unread(){
     }
     unlink(f[0].c_str());
 }
+// A lender whose largest idle piece has so many bytes: beside waiting threads, where it lends only for bytes that are read, a read borrows with each piece
+// with which it does alone, for the same number of parts but that none is of more than 64 MiB
+// A read whose parts ask by themselves and that borrows for the first: the rest asks by its times alone; and one whose lender has nothing for the rest is told as a loan of no known time
+static void half(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], 995)};
+    const char* const hooks = "borrow:2,partmost:16,fixzero:900,fixlent:300";
+    int lent = 0, parted = 0, wrong = 0;
+    double lost = 0, reads_ = 0;
+    std::string why;
+    const auto one = [&](const size_t stopAt, Lends &l){
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.spread = 4*MiB;
+        l.stopAt = stopAt;
+        return reads(&l, hooks, f, k, false, s, 20*MiB);
+    };
+    for(int i = 0; i < 40; i++){
+        Lends l;
+        const Did d = one(~(size_t)0, l);
+        wrong += !d.ok;
+        lent += l.parts.size() > 1 && d.has("lending: lent |");
+        if(d.has("lending: lent for ") && ++parted < 3) why += d.line;
+        lost = d.number("lost ");
+        reads_ = d.number("reads ");
+    }
+    check(!wrong && lent >= 20 && !parted, "half: of 40 reads "+std::to_string(lent)+" borrowed for each part, "+std::to_string(parted)+" for some only, "+std::to_string(wrong)+" wrong; "+why);
+    // (the first after a loan may be due to compare: then no part asks for a block, but it may ask one question first, whose cost its account books. So the account is noted
+    // again after each such read)
+    Lends l;
+    Did d;
+    for(int i = 0; i < 3 && l.parts.empty(); i++){
+        if(i){
+            lost = d.number("lost ");
+            reads_ = d.number("reads ");
+        }
+        d = one(1, l);
+    }
+    check(d.ok && l.parts.size() == 2 && d.has("lending: lent for 1 of ") && d.has(" parts, then (nothing lent; the rest ") && d.has("| taught |") && std::fabs(d.number("lost ") - lost) < 0.002 && d.number("reads ") > reads_,
+          "half: one lent to for its first part: lost "+std::to_string(d.number("lost "))+" for "+std::to_string(lost)+"; "+told(l)+d.err+d.line);
+    for(auto &x : f) unlink(x.c_str());
+}
+static void piece(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const Ptr was = out;
+    fake_free(4096*MiB);
+    if(cuMemAlloc_v2(&out, 256*MiB)){ check(false, "piece: no output"); out = was; return; }
+    struct Piece : Lends {
+        uint64_t has = 0;
+        bool beside = false;
+        int refused = 0;
+        Piece(){
+            arg = static_cast<Lends*>(this);
+            lend = [](void* me, const S::Need* n, S::Piece* p) -> uint64_t {
+                Piece &l = *static_cast<Piece*>((Lends*)me);
+                l.asked++;
+                l.offers.assign(n->offers, n->offers + n->count);
+                uint64_t k = 0;
+                while(k < n->count && n->offers[k].bytes > l.has) k++;
+                if(k == n->count){ l.refused++; return 0; }
+                if(l.beside && n->restReads){ p[0].bytes = l.has; l.reason = S::Unread; return 0; }
+                l.parts.push_back(n->part);
+                l.given = n->offers[k].bytes;
+                p[0].base = (void*)(uintptr_t)block;
+                p[0].bytes = l.given;
+                return k + 1;
+            };
+        }
+    };
+    for(const uint64_t z : {(uint64_t)16, (uint64_t)32, (uint64_t)64, (uint64_t)128, (uint64_t)256}){
+        const std::vector<Kind> k{{16, 0, 1, false, 0, z}};
+        const std::vector<std::string> f{make(k[0], 900 + (int)z)};
+        const Did zero = reads(nullptr, "", f, k, false, s, 20*MiB);
+        Piece all;
+        all.has = blockBytes;
+        const Did whole = reads(&all, "borrow:1", f, k, false, s, 20*MiB);
+        const std::vector<S::Offer> offers = all.offers;
+        check(zero.ok && whole.ok && all.state == (uint64_t)S::Used && offers.size() >= (z >= 32 ? 2 : 1), "piece, "+std::to_string(z)+" MiB with all it needs: "+std::to_string(offers.size())+" offers; "+whole.err+whole.line);
+        int cells = 0, differ = 0, wrong = 0, big = 0;
+        std::string why;
+        for(size_t j = 0; j <= offers.size(); j++){
+            // (each offer's own bytes, and a page less than the last one's: nobody lends)
+            const uint64_t has = j < offers.size() ? offers[j].bytes : offers.back().bytes - 4096;
+            Piece alone, beside;
+            alone.has = beside.has = has;
+            beside.beside = true;
+            const Did a = reads(&alone, "borrow:1", f, k, false, s, 20*MiB), b = reads(&beside, "borrow:1,partsays:0", f, k, false, s, 20*MiB);
+            const bool lent = alone.state == (uint64_t)S::Used, also = beside.state == (uint64_t)S::Used && (beside.parts.size() == 1 || !beside.refused);
+            cells++;
+            wrong += !a.ok || !b.ok;
+            // (the parts' strips of 32 KiB; a piece that holds the whole read may have it in one)
+            size_t at = 0;
+            int parts = 0;
+            while((at = b.line.find("cpp-tiff lending part ", at)) != std::string::npos){
+                size_t part = 0, first = 0, last = 0;
+                if(std::sscanf(b.line.c_str() + at, "cpp-tiff lending part %zu: strips %zu to %zu", &part, &first, &last) != 3 || ((last - first)*32*1024 > 64*MiB && beside.parts.size() > 1)) big++;
+                parts++;
+                at++;
+            }
+            if(lent != also || (lent && parts != (int)beside.parts.size()) || (j == offers.size() && lent)){
+                differ++;
+                if(why.size() < 1500) why += "; a piece of "+std::to_string(has >> 20)+" MiB: alone "+(lent ? "lent" : "not")+", beside "+(also ? "lent" : "not")+" in "+std::to_string(parts)+" parts: "+b.line.substr(0, 500);
+            }
+        }
+        check(cells >= (int)offers.size() + 1 && !differ && !wrong && !big, "piece, "+std::to_string(z)+" MiB: "+std::to_string(cells)+" pieces, "+std::to_string(differ)+" lent otherwise beside threads than alone, "+std::to_string(wrong)+" reads wrong, "+std::to_string(big)+" parts of more than 64 MiB"+why);
+        for(auto &q : f) unlink(q.c_str());
+    }
+    cuMemFree_v2(out);
+    out = was;
+}
 // A lender that says Unread, and a read that is asked for part by part: its bytes in pieces of 16 MiB here, where the piece holds no more than one offer of
 // two parts or the pinned buffer not all of them
 static void apart(){
@@ -1776,7 +1943,7 @@ static void apart(){
     const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
     size_t n = 0;
     // (taught: once, the read whose parts were all borrowed. A no: the rest of the read by its own way, the same way and values as with 0 but in parts with
-    // other borders, since those done stay done; nobody is asked again and, but for a no at the first part, nothing is taught)
+    // other borders, since those done stay done; nobody is asked again. After a no at a later part it is told as a loan of no known time)
     for(int stop = 0; stop < 5; stop++){
         const double was = reads(nullptr, "borrow:2,sayslend:1", f, k, false, s, byCpu).ok ? 0 : -1;
         Lends none;
@@ -1796,7 +1963,7 @@ static void apart(){
         bool shares = d.number(", as with 0 ") > 0 && d.number(", zero ") == d.number(", as with 0 ");
         for(size_t i = 1; i < l.zeros.size(); i++) shares = shares && l.zeros[i] > 0 && l.zeros[i] < 0.6*l.zeros[0];
         check(was == 0 && d.ok && n > 3 && shares && l.parts.size() == (stop ? done + 1 : n) && told(l) == (stop ? each(done, " lend")+" (1/0)" : each(n)) && runsOf(d) == 1 && fake_used() == held && fake_pinnedheld() == pinnedB &&
-              (stop < 2 ? taught && more == 1 : !taught && more == 0 && d.has("another way than told")) && d.has(stop ? "/CPU, state" : "state"),
+              taught && more == 1 && d.has("lending: lent for ") == (stop > 1) && d.has(stop ? "/CPU, state" : "state"),
               std::string("apart, ")+(stop ? "a no at part "+std::to_string(done + 1)+" of "+std::to_string(n) : "every part borrowed")+": "+told(l)+", reads "+std::to_string((int)more)+" more, held "+std::to_string(fake_used())+" for "+std::to_string(held)+", pinned "+
               std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.err+d.line);
     }
@@ -1831,7 +1998,7 @@ static void apart(){
         fake_late(0);
         check(d.ok && told(l) == each(n) && !early && l.untouched(), "apart, copies that run late: "+std::to_string(early)+" blocks back too early; "+told(l)+"; "+d.err+d.line);
     }
-    // (the second part's question finds nothing: what is booked as lost is that question, not those before it, and all are put on one thread)
+    // (the second part's question finds nothing: what is booked as lost is what the read took beyond its way with 0, as for any loan, its two questions among it, once, and at most 3 times that way as told, as the forecast counts one read; and all are put on one thread)
     {
         const Did before = reads(nullptr, on, f, k, false, s, byCpu);
         Lends l0;
@@ -1841,19 +2008,19 @@ static void apart(){
         l.gives = l.unread = true;
         l.fits = 1;
         l.stopAt = 1;
-        l.ms = 40;
+        l.ms = 20;
         const Did d = reads(&l, on, f, k, false, s, byCpu);
         const double lost = d.number("lost ") - was;
-        check(before.ok && d.ok && told(l) == each(1, " lend")+" (1/0)" && l.askers.size() == 1 && lost >= 40 && lost < 76, "apart, a no at the second part: "+std::to_string(lost)+" ms lost, "+std::to_string(l.askers.size())+" threads; "+told(l)+"; "+d.err+d.line);
+        check(before.ok && d.ok && told(l) == each(1, " lend")+" (1/0)" && l.askers.size() == 1 && lost >= 0.99*std::min(d.number("took ") - d.number(", zero "), 3*d.number(", zero ")) && lost <= std::min(d.number("took "), 3.01*d.number(", zero ")), "apart, a no at the second part: "+std::to_string(lost)+" ms lost, "+std::to_string(l.askers.size())+" threads; "+told(l)+"; "+d.err+d.line);
     }
-    // (a piece that holds not even one of the parts: one question, the parts uncut)
+    // (a piece of 1 MiB, which holds none of the parts, however many: one question, the parts uncut)
     {
         Lends l;
         l.gives = l.unread = true;
         l.fits = 1;
-        l.less = 40*MiB;
+        l.less = 4096*MiB;
         const Did d = reads(&l, on, f, k, false, s, byCpu), as0 = reads(nullptr, on, f, k, false, s, byCpu);
-        check(d.ok && as0.ok && told(l) == "lend (1/10)" && d.has("nothing lent") && fake_used() == held && fake_pinnedheld() == pinnedB, "apart, a piece too small for a part: "+told(l)+"; "+d.err+d.line);
+        check(d.ok && as0.ok && told(l) == "lend (1/10)" && d.has("a piece fits, read first: it holds no part of the read") && fake_used() == held && fake_pinnedheld() == pinnedB, "apart, a piece too small for a part: "+told(l)+"; "+d.err+d.line);
     }
     // (a damaged strip in the first part: 0's error, and in the output what 0 leaves there. In the third: 0's error; the parts before it are done, as any
     // read leaves its parts before the one that fails, so the output has nothing but the file's values and what was there before)
@@ -3071,7 +3238,7 @@ int main(int argc, char** argv){
     struct Group { const char* name; void (*run)(); int checks; };
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
-                                 {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 16}, {"unread", unread, 34}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);

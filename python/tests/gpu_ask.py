@@ -31,9 +31,9 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     env.update(CPPTIFF_ASK_CHILD='1', LD_LIBRARY_PATH=folder + ':' + os.environ.get('LD_LIBRARY_PATH', ''), CPPTIFF_GPU_STRICT='0',
                CPPTIFF_NVCOMP_LIBRARY=os.path.join(folder, 'libfakeNvcomp6.so'), OMP_NUM_THREADS='2', CUDA_VISIBLE_DEVICES='', CPPTIFF_GPU_PROFILE='1')
     # (one process a group: what a group switches off stays so)
-    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted'.split()
+    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=4, binding=10, conditions=21, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6)
+    WANT = dict(values=12, loop=4, never=4, binding=11, conditions=21, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -535,7 +535,7 @@ def binding():
     o, calls, kept, error = raw(out, None, None)
     check(o[0] is True and o[4] is None and not calls, f'binding: None for both: {o}, {error}')
     # (one that is none: refused before the library, nothing kept)
-    wrong = [((lambda: 0,), []), ((1, 2, 3, 4, 5), []), (5, []), ((len, len), None), ((len, len), [1]), ((len, len, 4), []), ((len, len, 'x'), [])]
+    wrong = [((lambda: 0,), []), ((1, 2, 3, 4, 5), []), (5, []), ((len, len), None), ((len, len), [1]), ((len, len, 'x'), [])]
     left = []
     for lender, box in wrong:
         mine = Tensor()
@@ -545,6 +545,9 @@ def binding():
         del mine, error
         left[-1] += (gone() is None,)
     check(all(x == (None, {}, [], True, True) for x in left), f'binding: a lender that is none is refused, and no output kept: {left}')
+    # (a kind that the library does not have: nobody lends)
+    o, calls, kept, error = raw(out, (len, len, 4), [])
+    check(o[0] is True and o[4][0] == 0 and not calls, f'binding: a lender of kind 4: {o}, {error}')
     # (a file exchanged for one of fewer slices once the binding has looked at it, by the lender's kind, which is taken after that: the library refuses the
     # read by the output's bytes, nothing written and nobody asked, also where a block was lent before the read)
     class Kind:
@@ -572,13 +575,16 @@ def binding():
     hooks('borrow:1')
     r = read(out)
     check(borrowed(r), f'binding: the read after it borrows: {r[1:]}')
-    # ((-1, bytes): a piece would serve once the read's bytes are there: they are read, and the same lender is asked again. -1 alone: no)
-    for says, times in (((-1, None), 2), (-1, 1), ((-1, 'x'), 1)):
-        heard = []
+    # (-1 once pybind11_gpu_would_serve was told a piece's bytes: it would serve once the read's bytes are there: they are read, and the same lender is asked
+    # again. -1 alone: no, whatever an earlier question said)
+    for says, times in ((True, 2), (-1, 1), ((-1, 'x'), 1)):
+        heard, serve = [], sys.modules['cpptiff.cpptiff'].pybind11_gpu_would_serve
 
         def lend(*a):
             heard.append((len(a[5]), a[7]))
-            return 0 if not a[7] else (-1, a[5][0][0]) if says == (-1, None) else says
+            if says is True and a[7]:
+                serve(a[5][0][0])
+            return 0 if not a[7] else -1 if says is True else says
         o, calls, kept, error = raw(out, (lend, lambda *a: heard.append('back')), [])
         check(o[0] is True and heard[0][0] > 1 and heard[0][1] and heard[1:] == [(1, 0)] * (times - 1) and o[4][:2] == ((1, 0) if times == 2 else (1, 10) if says == -1 else (1, 8)),
               f'binding: the answer {says}: {heard}, {o}, {error}')
@@ -642,12 +648,12 @@ def conditions():
         t, _, libc = threads[0]
         libc.pthread_join(t, None)
     off('a thread that Python did not start', start, stop, where='did not start', asks=False)
-    # (a read on another thread: the binding gives no lender, whatever the wrapper passes)
+    # (a read on another thread: the main one runs beside it, so no allocator is asked)
     got = []
     t = threading.Thread(target=lambda: got.append((read(out), asked())))
     t.start()
     t.join()
-    check(none(got[0][0]) and 'snapshot' not in got[0][1] and 'nothing borrowed' not in got[0][0][2], f'conditions: a read off the main thread asks nobody: {got}')
+    check(none(got[0][0]) and got[0][1] in ([], ['capturing']) and '1 other thread running' in got[0][0][2], f'conditions: a read off the main thread asks no allocator: {got}')
     # (inside an allocator's work)
     noted = []
     wr._lend_noted(lambda: noted.append((read(out), asked())))()
@@ -1803,6 +1809,123 @@ def steady():
     os.environ.pop('CPPTIFF_GPU_LEND', None)
 
 
+def late():
+    # A lender that takes longer than a second: the read goes on without it, right, says so once, and no read of the process asks again; what it took goes back
+    # once it can. The same as it gives the block back. Beside an audit hook nobody is asked
+    for place, what in (('alloc', 'asked for idle memory waited'), ('free', 'giving back the idle memory')):
+        out = begin()
+        sys.modules['cpptiff.cpptiff'].pybind11_gpu_asking(200.0, True)
+        wr._idle_given_up = False
+        go = threading.Event()
+        world.hits[place] = lambda: go.wait(20)
+        t = time.monotonic()
+        r = read(out)
+        took = time.monotonic() - t
+        check(r[0] and not r[1] and 0.2 <= took < 10 and r[2].count(what) == 1 and sys.modules['cpptiff.cpptiff'].pybind11_gpu_asking(200.0, False), f'late: {place}: right, after {took:.2f} s, said once: {r[1:]}')
+        go.set()
+        end = time.monotonic() + 20
+        while cache.used and time.monotonic() < end:
+            time.sleep(0.01)
+        world.hits.clear()
+        two = read(out)
+        seen, why = asked(), wr._idle_lender(out, False)[0].args[0]
+        check(not cache.used and none(two) and seen in ([], ['capturing']) and what not in two[2] and why == 'an earlier one took too long',
+              f'late: {place}: the block back with its allocator, the next read asks nobody: {why}, {seen}, {two[1:]}')
+        sys.modules['cpptiff.cpptiff'].pybind11_gpu_asking(1000.0, True)
+        wr._idle_given_up = False
+    out = begin()
+    r = read(out)
+    check(borrowed(r), f'late: allowed again, a read borrows: {r[1:]}')
+    # (with CPPTIFF_GPU_LEND=1 also a loan that is told to take longer than the read does without it)
+    hooks('borrow:1,sayslend:1,fixzero:300,fixlent:900')
+    r = read(out)
+    check(borrowed(r), f'late: always: a loan told to be slower is taken: {asked()}, {r[1:]}')
+    hooks('borrow:1')
+    # (a child made by fork() while a question is under way: none of it is there, and collection is as the program has it)
+    was, codes = gc.get_threshold()[0], []
+
+    def forks():
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            pid = os.fork()
+        if not pid:
+            os._exit(0 if gc.get_threshold()[0] == was > 0 else 1)
+        codes.append((gc.get_threshold()[0], os.waitpid(pid, 0)[1]))
+    world.hits['alloc'] = forks
+    r = read(out)
+    world.hits.clear()
+    check(borrowed(r) and codes == [(0, 0)], f'late: a child forked during a question has its own threshold: {codes}, {r[1:]}')
+    sys.addaudithook(lambda *a: None)
+    r = read(out)
+    seen, why = asked(), wr._idle_lender(out, False)[0].args[0]
+    check(none(r) and seen in ([], ['capturing']) and why == 'the program has an audit hook', f'late: beside an audit hook nobody is asked: {why}, {seen}, {r[1:]}')
+
+
+def ending():
+    # A daemon thread's read is inside lend, or back, as Python ends: from 3.13.8 on that thread of the library's sleeps for good then, before it is ended. A
+    # call goes on without it (it calls the driver again), a read in a finalizer of the main thread has its turn, its values are right, and the process ends
+    code = r"""
+import sys, os
+sys.argv, __file__ = ['gpu_ask.py'], %r
+exec(compile(open(__file__).read().split('# ---- the ' + 'groups')[0], 'gpu_ask.py', 'exec'))
+out = begin()
+tmp._finalizer.detach()
+os.environ['CPPTIFF_GPU_TIMEOUT'] = '0'
+hooks('borrow:1,sayslend:1')
+own = {}
+exec('import threading, time\nthere, end = threading.Event(), []\ndef f():\n    there.set()\n    while True: time.sleep(.05)', own)
+place, last = %r, Tensor()
+last.data[:] = 0
+box = []
+
+# (the main thread is one beside the read's: that it is there keeps a read of the wrapper's from asking, and is not the matter here)
+wr._idle_alone = lambda caller: None
+# (nor is the second after which a read goes on without its lender)
+from cpptiff.cpptiff import pybind11_gpu_asking
+pybind11_gpu_asking(1e6, False)
+
+def lend(*a, f=own['f'], at=out.at + 0, free=cuda.fake_free, place=place, give=wr._idle_lend, box=box):
+    if place == 'lend':
+        f()
+        return 0
+    return give('torch', *a)
+
+def back(*a, f=own['f'], place=place, give=wr._idle_back):
+    f()
+    give(*a)
+
+class Last:
+    def __init__(self):
+        self.read, self.request, self.data, self.values, self.write, self.free, self.short = wr.pybind11_read_tiff_gpu, request(last), last.data, VALUES, os.write, cuda.fake_free, SHORT
+        self.out, self.calls = last, {}
+        self.sleep, self.driver, self.driver.restype = time.sleep, cuda.fake_drivercalls, ctypes.c_long
+
+    def __del__(self):
+        outcome = [None, 0, 0, False, None]
+        self.calls[id(outcome)] = outcome
+        self.sleep(0.5)
+        went = self.driver()
+        self.free(self.short)
+        self.read(self.request, 'C', 2, 0, (outcome, [self.out], [], self.calls), -1, 0, 0, None, None)
+        self.write(1, b'LAST ' + (b'right' if (self.data == self.values).all() else b'WRONG') + (b', the call went on' if went else b', the call STAYS') + b'\n')
+
+sys.modules['the last'] = Last()
+threading.Thread(target=raw, args=(out, (lend, back), []), daemon=True).start()
+assert own['there'].wait(20)
+time.sleep(0.2)
+cuda.fake_drivercalls()
+"""
+    for place in ('lend', 'back'):
+        t = time.monotonic()
+        try:
+            r = subprocess.run([sys.executable, '-c', code % (HERE, place)], env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=60)
+            # (inside back the read is done: nothing is left that calls the driver)
+            got = r.returncode, ('LAST right, the call went on' if place == 'lend' else 'LAST right') in r.stdout, r.stdout[-200:], r.stderr[-600:]
+        except subprocess.TimeoutExpired as e:
+            got = None, False, 'it did not end', (e.stderr or b'')[-600:]
+        check(got[:2] == (0, True), f'ending: Python ends with a read inside {place}: after {time.monotonic() - t:.1f} s {got}')
+
+
 def later(idle):
     nv = ctypes.CDLL(os.environ['CPPTIFF_NVCOMP_LIBRARY'])
     nv.fake_start.argtypes = cuda.fake_moduletakes.argtypes = [ctypes.c_size_t]
@@ -1900,4 +2023,4 @@ def told():
 
 # ---- the groups
 {'values': values, 'loop': loop, 'never': never, 'binding': binding, 'conditions': conditions, 'errors': errors, 'text': text, 'back': back, 'lost': lost, 'gc': collection,
- 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted}[sys.argv[1]]()
+ 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted, 'late': late, 'ending': ending}[sys.argv[1]]()

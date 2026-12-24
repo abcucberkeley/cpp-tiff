@@ -9,15 +9,23 @@
 #include <pthread.h>
 #include <algorithm>
 #include <atomic>
+#include <memory>
+#include <thread>
 #include <vector>
 #include <new>
 #include <initializer_list>
+#include <string>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <ctime>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 // (the struct with all its places still reserved)
 struct Old { void* base = nullptr; uint64_t bytes = 0; bool keep = false; uint64_t needed = 0, used = 0; bool a = false, b = false, c = false, d = false, e = false, f = false; uint64_t least = 0; double pinning = 0; uint64_t reserved[6] = {}; };
 static_assert(sizeof(Old) == sizeof(GpuTiffScratch), "same size");
 static_assert(offsetof(GpuTiffScratch, lender) == offsetof(Old, reserved), "the first reserved place");
 typedef GpuTiffScratch S;
-static_assert(sizeof(S::Lender) == 104 && S::LenderLeast == 104 && offsetof(S::Lender, when) == 40 && offsetof(S::Lender, state) == 48 && offsetof(S::Lender, claim) == 96, "Lender's layout");
+static_assert(sizeof(S::Lender) == 112 && S::LenderLeast == 104 && offsetof(S::Lender, ending) == 104 && offsetof(S::Lender, when) == 40 && offsetof(S::Lender, state) == 48 && offsetof(S::Lender, claim) == 96, "Lender's layout");
 static bool &insideQuestion(){ static thread_local bool in = false; return in; }
 static_assert(sizeof(S::Need) == 80 && offsetof(S::Need, restReads) == 56 && offsetof(S::Need, onlyLook) == 64 && offsetof(S::Need, zeroMs) == 72, "Need's layout");
 typedef LenderThread<S, insideQuestion> Asker;
@@ -50,7 +58,124 @@ static uint64_t lend(void*, const S::Need* n, S::Piece* p){
 }
 static uint64_t lastReason = 0;
 static void back(void*, uint64_t s, uint64_t why){ backs++; inBack = insideQuestion(); claimSeen = lent ? lent->claim.load() : 0; lastState = s; lastReason = why; inside = cpus(); askers.push_back(std::this_thread::get_id()); if(how == 4) throw 6; if(how == 5) pthread_exit(nullptr); }
+// (a lender whose thread stays in lend (in 0) or in back (1) until go, with an ending that says yes from ends on)
+struct Late { S::Lender l; int in = 0, asked = 0, backs = 0; std::atomic<bool> inside{false}, ends{false}, go{false}; std::atomic<int> never{0}; std::atomic<uint64_t> read{0}; std::atomic<char> used[4096] = {}; };
+static void stay(Late &x){ x.inside = true; while(!x.go.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); for(auto &c : x.used) c++; }
+static uint64_t lateLend(void* a, const S::Need* n, S::Piece* p){ Late &x = *(Late*)a; x.asked++; if(x.in == 0) stay(x); x.read = n->offers[0].bytes + n->count; p[0] = {(void*)64, n->offers[0].bytes}; return n->count; }
+static void lateBack(void* a, uint64_t, uint64_t){ Late &x = *(Late*)a; x.backs++; if(x.in == 1) stay(x); }
+static bool lateEnding(void* a){ Late &x = *(Late*)a; if(!x.ends.load()) return false; x.never++; return true; }
+struct EndsWith { std::atomic<bool> &dead; ~EndsWith(){ dead = true; } };
 #define CHECK(x) do{ if(!(x)){ bad++; std::printf("FAILED line %d: %s\n", __LINE__, #x); } }while(0)
+#if defined(__linux__) && defined(__GLIBC__)
+// The reading thread is cancelled (pthread_cancel, as QThread::terminate does) while a question or the return is out, or between them. It
+// ends, and not before the lender's function has been left; pieces that were lent go back once, with the state that says what the read did
+struct Cut {
+    enum Where { Lends, LendsNothing, Backs, Between, BetweenClaimed, AtTheEnd, LendsAsked, BacksAsked, Off };
+    // (Asked: with an ending, which says no. Off: in lend, in a program that has switched cancelling off for that thread: it stays off, and the read goes on)
+    S::Lender l; Where where = Lends;
+    std::atomic<bool> here{false}, sent{false};
+    std::atomic<int> lends{0}, backs{0}, came{0}, noes{0}, unwound{-1}, closed{0};
+    bool off = true;
+    uint64_t state = 0, why = 0;
+};
+static void cutNap(const int ms){ timespec t{0, ms*1000000L}; nanosleep(&t, nullptr); }
+// (whether the thread that asks can be cancelled now)
+static bool cutOpen(){ int was, now; pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was); pthread_setcancelstate(was, &now); return was == PTHREAD_CANCEL_ENABLE; }
+// (in the lender's function until the reading thread is cancelled, and 30 ms more, in which it would end if it could; 5 s at the most)
+static void cutStay(Cut &x){
+    x.here = true;
+    for(int i = 0; i < 5000 && !(x.sent.load() && (!x.l.ending || x.noes.load())); i++) cutNap(1);
+    cutNap(30);
+}
+static uint64_t cutLend(void* a, const S::Need* n, S::Piece* p){
+    Cut &x = *(Cut*)a; x.lends++; x.closed += !cutOpen();
+    if(x.where == Cut::Lends || x.where == Cut::LendsNothing || x.where == Cut::LendsAsked || x.where == Cut::Off) cutStay(x);
+    x.came++;
+    if(x.where == Cut::LendsNothing) return 0;
+    p[0] = {(void*)64, n->offers[0].bytes};
+    return 1;
+}
+static void cutBack(void* a, uint64_t s, uint64_t why){
+    Cut &x = *(Cut*)a; x.backs++; x.closed += !cutOpen(); x.state = s; x.why = why;
+    if(x.where == Cut::Backs || x.where == Cut::AtTheEnd || x.where == Cut::BacksAsked) cutStay(x);
+    x.came++;
+}
+static bool cutNo(void* a){ ((Cut*)a)->noes++; return false; }
+static void* cutRead(void* a){
+    Cut &x = *(Cut*)a;
+    int was;
+    if(x.where == Cut::Off) pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was);
+    {
+        S::Need n{}; const S::Offer o{4096, 1, 1}; n.offers = &o; n.count = 1; S::Piece p[8];
+        Asker t(x.l, []{});
+        // (goes before the object: how many of the lender's functions had been left as the reading thread began to end)
+        struct First { Cut &x; ~First(){ x.unwound = x.came.load(); } } first{x};
+        const uint64_t got = t.lend(n, p);
+        x.off = !cutOpen();
+        pthread_testcancel();
+        if(got && x.where != Cut::Between) t.claim();
+        // (not ended in a sleep: the thread sanitizer sees none of that thread's locks after that, whoever takes them)
+        if(x.where == Cut::Between || x.where == Cut::BetweenClaimed){ x.here = true; while(!x.sent.load()) std::this_thread::yield(); pthread_testcancel(); }
+        if(got && x.where != Cut::AtTheEnd) t.back(S::Used, S::NoReason);
+        x.off = x.off && !cutOpen();
+        pthread_testcancel();
+    }
+    x.off = x.off && !cutOpen();
+    if(x.where == Cut::Off) pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &was);
+    pthread_testcancel();
+    return nullptr;
+}
+// (what is wrong, or nothing. A thread counts as standing after 20 s)
+static std::string cutOnce(const Cut::Where where){
+    Cut &x = *new Cut;                                      // (a thread that stands may still look at it)
+    x.where = where; x.l.arg = &x; x.l.lend = cutLend; x.l.back = cutBack; if(where == Cut::LendsAsked || where == Cut::BacksAsked) x.l.ending = cutNo;
+    pthread_t r;
+    if(pthread_create(&r, nullptr, cutRead, &x)) return "no thread";
+    for(int i = 0; i < 20000 && !x.here.load(); i++) cutNap(1);
+    pthread_cancel(r);
+    x.sent = true;
+    timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 20;
+    void* end = nullptr;
+    if(pthread_timedjoin_np(r, &end, &until)) return "the reading thread still stands after 20 s";
+    const bool lent = where != Cut::LendsNothing, used = where == Cut::Backs || where == Cut::BacksAsked || where == Cut::Off, claimed = where == Cut::BetweenClaimed || where == Cut::AtTheEnd;
+    const uint64_t state = used ? S::Used : claimed ? S::MayRun : S::Unused, why = used ? S::NoReason : S::Threw;
+    std::string w;
+    if(end != PTHREAD_CANCELED) w += "the cancel had no effect; ";
+    if(x.lends != 1 || x.backs != (lent ? 1 : 0)) w += "asked "+std::to_string(x.lends)+" times, given back "+std::to_string(x.backs)+" times; ";
+    else if(lent && (x.state != state || x.why != why)) w += "given back as "+std::to_string(x.state)+", "+std::to_string(x.why)+", not "+std::to_string(state)+", "+std::to_string(why)+"; ";
+    if(x.unwound != (used ? 2 : 1)) w += "the reading thread began to end with "+std::to_string(x.unwound)+" of the lender's functions left, not "+std::to_string(used ? 2 : 1)+"; ";
+    if(x.closed) w += "the lender's thread cannot be cancelled; ";
+    if(where == Cut::Off && !x.off) w += "cancelling was switched on again; ";
+    if(x.l.ending && !x.noes) w += "ending was not asked; ";
+    delete &x;
+    return w;
+}
+// Each in a process of its own, so that one that stands or dies is a failure here, and the others are still looked at
+static int cutRows(){
+    static const char* const names[] = {"in lend, which lends", "in lend, which lends nothing", "in back", "between lend and back", "between them, after claim", "in the back of the destructor", "in lend, with an ending", "in back, with an ending", "in lend, but switched off"};
+    int bad = 0;
+    for(int i = 0; i < 9; i++){
+        std::fflush(stdout);
+        const pid_t child = fork();
+        if(!child){
+            alarm(120);
+            std::string w;
+            for(int k = 0; k < 5 && w.empty(); k++) w = cutOnce((Cut::Where)i);
+            if(!w.empty()) std::printf("FAILED reading thread cancelled %s: %s\n", names[i], w.c_str());
+            std::fflush(stdout);
+            _exit(w.empty() ? 0 : 1);
+        }
+        int s = 0;
+        const bool ended = child > 0 && waitpid(child, &s, 0) == child;
+        if(!ended || WIFSIGNALED(s)) std::printf("FAILED reading thread cancelled %s: %s %d\n", names[i], ended ? "its process was ended by signal" : "no process", ended ? WTERMSIG(s) : 0);
+        bad += !ended || s != 0;
+    }
+    std::printf("reading thread cancelled: %d of 9 rows ok\n", 9-bad);
+    return bad;
+}
+#else
+static int cutRows(){ return 0; }
+#endif
 int main(){
     // (before any question: the caller's CPUs, which none may change)
     const cpu_set_t own = cpus();
@@ -203,6 +328,63 @@ int main(){
         CHECK(seen == own);
         current() = nullptr;
     }
+    // Lender::ending: a thread that never comes back from lend, or from back, is left behind, once ending says so and only while one of the
+    // two runs; what it still touches lives on, and what it answers later is nobody's
+    for(const int at : {0, 1, 2, 3}){                       // (in lend; in back; in lend, which comes back with pieces; in back, which comes back)
+        Late* const late = new Late;                        // (kept for good, as the wrapper keeps it: freed below, once its thread is known to be gone)
+        late->in = at % 2; late->l.arg = late; late->l.lend = lateLend; late->l.back = lateBack; late->l.ending = lateEnding;
+        std::atomic<bool> dead{false};
+        {
+            S::Need n{}; S::Offer o{4096, 1, 1}; n.offers = &o; n.count = 1; S::Piece p[8];
+            const std::shared_ptr<EndsWith> guard(new EndsWith{dead});   // (freed with the last copy of the library's first step: with what the threads share)
+            Asker t(late->l, [guard]{});
+            std::thread bell([&]{ while(!late->inside.load()) std::this_thread::yield(); std::this_thread::sleep_for(std::chrono::milliseconds(30)); late->ends = true; });
+            const uint64_t got = t.lend(n, p);
+            if(at % 2 == 0){ CHECK(!got && late->l.reason == S::Ending && !p[0].base && !t.claim() && t.back(S::Used, 0)); }
+            else{ CHECK(got == 1 && t.claim() && !t.back(S::Used, 0) && late->l.reason == S::Ending && !t.claim()); }
+            late->l.reason = S::NoReason;
+            CHECK(!t.lend(n, p) && late->l.reason == S::Ending && late->asked == 1);
+            bell.join();
+            // (the read's own question and places are its own again)
+            o.bytes = 7; n.count = 0; p[0].bytes = 5;
+            if(at >= 2){ late->go = true; for(int i = 0; i < 500 && !late->read.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10)); std::this_thread::sleep_for(std::chrono::milliseconds(20)); CHECK(p[0].bytes == 5 && late->read == 4097); }
+        }
+        CHECK((at >= 2 || !dead.load()) && late->never.load() >= 1);     // (still in use by the thread left behind)
+        late->go = true;
+        for(int i = 0; i < 500 && !dead.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(dead.load() && late->read == 4097 && late->backs == at % 2);        // (gone with it; pieces that came too late are not given back)
+        delete late;
+    }
+    {   // ending says yes from the start: a lender that answers within a step is heard, and the library's first step is waited for to its end
+        Late late; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.l.ending = lateEnding; late.in = 9; late.ends = true;
+        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+        { Asker t(late.l, [&]{ std::this_thread::sleep_for(std::chrono::milliseconds(90)); }); CHECK(t.lend(n, p) == 1 && t.claim() && t.back(S::Used, 0) && late.never.load() == 0 && late.backs == 1); }
+    }
+    {   // an answer that comes while ending is asked is taken, though it says yes: the lock is free meanwhile
+        Late late; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.in = 0; late.l.ending = [](void* a){ Late &x = *(Late*)a; x.never++; x.go = true; std::this_thread::sleep_for(std::chrono::milliseconds(200)); return true; };
+        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+        { Asker t(late.l, []{}); CHECK(t.lend(n, p) == 1 && late.l.reason == S::NoReason && p[0].base && t.claim() && t.back(S::Used, 0) && late.never.load() == 1 && late.backs == 1); }
+    }
+    {   // ending throws: as a no, it is asked again; the read is left behind once it says yes
+        Late late; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.in = 0; late.l.ending = [](void* a){ Late &x = *(Late*)a; if(++x.never < 3) throw 7; return true; };
+        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+        { Asker t(late.l, []{}); CHECK(!t.lend(n, p) && late.l.reason == S::Ending && late.never.load() == 3); }
+        late.go = true; for(int i = 0; i < 500 && !late.read.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10)); std::this_thread::sleep_for(std::chrono::milliseconds(20)); CHECK(late.read.load() == 4097);
+    }
+    {   // an answer that names no offer, whose back never comes back: Ending, not Threw; and the places are empty after a question that isn't put
+        Late late; late.l.arg = &late; late.l.lend = [](void* a, const S::Need* n, S::Piece* p){ Late &x = *(Late*)a; x.asked++; p[0] = {(void*)64, 4096}; return n->count + 1; }; late.l.back = lateBack; late.l.ending = lateEnding; late.in = 1; late.ends = true;
+        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+        { Asker t(late.l, []{}); CHECK(!t.lend(n, p) && late.l.reason == S::Ending && late.backs == 1); p[0] = {(void*)64, 4096}; CHECK(!t.lend(n, p) && !p[0].base && !p[0].bytes && late.asked == 1 && late.l.reason == S::Ending); }
+        late.go = true; for(int i = 0; i < 500 && !late.used[4095]; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10)); std::this_thread::sleep_for(std::chrono::milliseconds(20)); CHECK(late.used[4095] == 1);
+    }
+    {   // a lender built before ending was there: its bytes are not looked at
+        Late late; late.l.size = 104; late.l.arg = &late; late.l.lend = lateLend; late.l.back = lateBack; late.l.ending = lateEnding; late.in = 0; late.ends = true;
+        S::Need n{}; n.offers = &one; n.count = 1; S::Piece p[8];
+        std::thread bell([&]{ std::this_thread::sleep_for(std::chrono::milliseconds(80)); late.go = true; });
+        { Asker t(late.l, []{}); CHECK(t.lend(n, p) == 1 && t.back(S::Used, 0) && late.never.load() == 0); }
+        bell.join();
+    }
+    bad += cutRows();
     how = 0;
     std::vector<double> us;
     for(int i = 0; i < 3000; i++){

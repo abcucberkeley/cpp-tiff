@@ -499,6 +499,25 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
     return pybind11::make_tuple(shape, numpyName(tinfo.bits, tinfo.sampleFormat));
 }
 
+// The answer -1 of a lender's lend (lender.h) with how many bytes the piece has that would serve once the strips are read (Unread's pieces[0].bytes, see
+// GpuTiffScratch): lend says so with pybind11_gpu_would_serve before it returns, on the thread that it runs on. 0, as with nothing said: the library
+// neither reads nor asks again. (lender.h, one file with cpp-zarr's, has no such answer. The state of the call is not looked at here: the read
+// may have gone on without this thread, and ended)
+static uint64_t &wouldServe(){ static thread_local uint64_t bytes = 0; return bytes; }
+static void alsoTells(GpuTiffScratch::Lender* l){
+    typedef uint64_t (*Lend)(void*, const GpuTiffScratch::Need*, GpuTiffScratch::Piece*);
+    // (the same function for every read)
+    static std::atomic<Lend> theirs{nullptr};
+    if(!l) return;
+    theirs = l->lend;
+    l->lend = [](void* self, const GpuTiffScratch::Need* need, GpuTiffScratch::Piece* pieces) -> uint64_t {
+        wouldServe() = pieces[0].bytes = 0;
+        const uint64_t k = theirs.load()(self, need, pieces);
+        if(!k && wouldServe()) pieces[0].bytes = wouldServe();
+        return k;
+    };
+}
+
 // Reads into GPU memory: requests of (file name, z range, device pointer, the memory's NumPy type string,
 // its shape), all in order's layout (C: (z, y, x[, c]); F: MATLAB's (y, x[, c], z)), with the GPU work on
 // stream (a CUDA stream handle, 0 for the default stream); each request's memory checked against its
@@ -517,7 +536,11 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     const bool fortran = order == "F";
     std::vector<GpuTiffRead> reads;
     std::vector<uint64_t> outBytes;   // (for a file that is changed before the library looks at it)
-    std::unique_ptr<PyLender<GpuTiffScratch>> who;
+    typedef PyLender<GpuTiffScratch> Lender;
+    std::shared_ptr<Lender> who;
+    // (whatever is thrown once it is made, and where Python ends this thread as it asks for the GIL, too)
+    struct Settled { Lender* of; ~Settled(){ if(of) of->settle(); } } settled{nullptr};
+    uint64_t writes = 0;
     try{
     if(numThreads < 0) throw pybind11::value_error("num_threads must be at least 1");
     if(order != "C" && order != "F") throw pybind11::value_error("order must be 'C' or 'F', not '" + order + "'");
@@ -544,6 +567,9 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         std::vector<uint64_t> cShape = {z, tinfo.y, tinfo.x}, fShape = {tinfo.y, tinfo.x};
         if(tinfo.samples > 1){ cShape.push_back(tinfo.samples); fShape.push_back(tinfo.samples); }
         fShape.push_back(z);
+        uint64_t bytes = tinfo.bits/8;
+        for(const uint64_t n : cShape) bytes *= n;
+        writes += bytes;
         const std::vector<uint64_t> cOne(cShape.begin() + 1, cShape.end()), fOne(fShape.begin(), fShape.end() - 1);
         const std::vector<uint64_t> &shape = std::get<4>(r), &wantShape = fortran ? fShape : cShape, &wantOne = fortran ? fOne : cOne;
         if(shape != wantShape && !(z == 1 && shape == wantOne))
@@ -552,7 +578,11 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         for(const uint64_t n : shape) outBytes.back() *= n;
         reads.push_back(GpuTiffRead{fileName, zRange, (void*)(uintptr_t)std::get<2>(r)});
     }
-    if(!lender.is_none()) who.reset(new PyLender<GpuTiffScratch>(lender, box, book[1], book[2]));
+    if(!lender.is_none()){
+        who = Lender::make(lender, box, book[1], book[2]);
+        settled.of = who.get();
+        who->writes(writes);
+    }
     }
     // (refused before the library runs: nothing queued, nothing to keep)
     CPPTIFF_RETHROW_FORCED_UNWIND
@@ -573,17 +603,24 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     scratch.fillBlock = lend >= 0 && (lend & 32);
     scratch.letGo = lend >= 0 && (lend & 64) ? 1 : 0;
     scratch.lender = who ? who->lender() : nullptr;
+    alsoTells(scratch.lender);
     double shortIn = 0;
     b.started();
     {
         GilReleased release;
         const auto t0 = std::chrono::steady_clock::now();
-        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 || scratch.lender ? &scratch : nullptr, &outBytes); }
+        try{
+            // (gone before release asks for the GIL)
+            struct Returned { Lender* of; ~Returned(){ if(of) Lender::Returned{*of}; } } const returned{who.get()};
+            bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 || scratch.lender ? &scratch : nullptr, &outBytes);
+            if(who) who->over();
+        }
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read; its work may still write into out"; }
         if(scratch.isShort) shortIn = 1e-9 + std::max(0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() - scratch.pinning);
     }
     if(who){
+        settled.of = nullptr;
         who->settle();
         // (no memory for it: the wrapper is told nothing)
         try{ b.asked(who->outcome()); }
@@ -691,7 +728,31 @@ PYBIND11_MODULE(cpptiff, m) {
 	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, pybind11::arg("lender") = pybind11::none(),
 	      pybind11::arg("box") = pybind11::none(), "Read tiff files into GPU memory");
 	LenderPython::get().find();
-	m.def("pybind11_gpu_lender_forked", [](){ LenderPython::get().forked(); }, "In a forked child: no question of the parent's is under way here");
+	m.def("pybind11_gpu_forked", [](){ LenderPython::get().forked(); }, "In a forked child: gc's threshold as the parent had it, if a question was on, and this thread's number (lender.h)");
+	m.def("pybind11_gpu_would_serve", [](const uint64_t bytes){ wouldServe() = bytes; }, pybind11::arg("bytes"),
+	      "By lend before it answers -1: how many bytes a piece has that would serve once the strips are read");
+	m.def("pybind11_gpu_audited", &isAudited, "Whether the program has an audit hook (lender.h)");
+	m.def("pybind11_gpu_asking", [](const double ms, const bool again){
+	          const bool never = PyLender<GpuTiffScratch>::never();
+	          PyLender<GpuTiffScratch>::waitsMs() = ms;
+	          if(again) PyLender<GpuTiffScratch>::never() = false;
+	          return never;
+	      }, "For the tests: how long a read waits for lend and for back, and whether it may ask after one that took longer; whether one did");
+	m.def("pybind11_threads_why_not", [](const int refuses){
+	          if(refuses >= 0) PythonThreads::refuses() = refuses;
+	          const char* const why = AtRest::whyNot();
+	          return std::string(why ? why : "");
+	      }, pybind11::arg("refuses") = -1, "Why the last look did not find the other threads at rest, where it is not that one was just at work "
+	      "(threads_at_rest.h). refuses, for the tests: 1 from now on as where the system does not let a process read its own memory so, 0 not any more");
+	m.def("pybind11_gpu_ends", [](const bool look){
+	          // (the end of another interpreter is not the program's)
+	          return look ? Door::isShut() : PyInterpreterState_Get() != PyInterpreterState_Main() || Door::shuts();
+	      }, pybind11::arg("look") = false, "As Python ends, for atexit: from now on no read borrows. False: a thread of the library's was still on "
+	      "its way to the GIL after 5 s (lender.h). look, for the tests: whether that was called");
+	m.def("pybind11_gpu_clocks", [](const double ms){
+	          Questions::ahead() = Questions::ahead() + ms;
+	          return Questions::readings().load();
+	      }, "For the tests: the clock by which reads look when a question was, moved on by ms; how often the other threads' clocks were read");
 
 	m.def("pybind11_gpu_available", &pybind11_gpu_available, "Whether GPU reads can run here, and if not, why");
 	m.def("pybind11_gpu_nvcomp_version", &pybind11_gpu_nvcomp_version, "The nvCOMP GPU reads and writes use, and if none, why");

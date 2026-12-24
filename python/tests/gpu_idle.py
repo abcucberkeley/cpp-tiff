@@ -993,7 +993,7 @@ class Library:
         # As lender.h and the library: whether the read ran in a block of the lender's
         if sys.is_finalizing() or threading.get_ident() != threading.main_thread().ident:
             return False
-        outs, asked, main, now = keep, [0, 0, 0, 0, 0.0, 0.0, None, False, False], threading.get_ident(), current.context
+        outs, asked, main, now = keep, [0, 0, 0, 0, 0.0, 0.0, None, False, False, False, 0], threading.get_ident(), current.context
         # (the output's: the primary one of its device, where the program did not make another. made: the process's, not a thread's)
         device, made = outs[0].device, current.made
         context = memory.get(reqs[0][2]) or (device.index if hasattr(device, 'index') else device.id) + 1
@@ -1024,7 +1024,7 @@ class Library:
         collects = gc.get_threshold()
         gc.set_threshold(0)
         try:
-            got = on_library_thread(lambda: who[0](box, keep, handle, context, now, tuple((n, 1, 1.0) for n in offers), 0, 1, 0, main))
+            got = on_library_thread(lambda: who[0](box, keep, handle, context, now, tuple((n, 1, 1.0) for n in offers), 0, 1, 0, main, 0, lambda question: True))
             if not got:
                 if box:
                     give(2, 8)
