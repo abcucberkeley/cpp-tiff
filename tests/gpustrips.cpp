@@ -15,7 +15,7 @@
 #include "tiffio.h"
 
 // (whole: a slice's last strip is stored with rps rows; sized: zstd's frames say their size, which libtiff's do not)
-enum Kind { Smooth, Noise, Constant };
+enum Kind { Smooth, Noise, Constant, Dense };
 struct Stack { int compression; uint64_t x, y, z, rps; Kind kind; bool whole = false, sized = false; uint64_t samples = 1; bool planar = false, predicted = false; };
 static int total = 0, failures = 0;
 static void check(const bool ok, const std::string &what, const std::string &err = {}){
@@ -25,7 +25,7 @@ static void check(const bool ok, const std::string &what, const std::string &err
 }
 static std::string nameOf(const Stack &s){
     const char* const codec = s.compression == COMPRESSION_ZSTD ? (s.sized ? "zstd with sizes" : "zstd") : s.compression == COMPRESSION_LZW ? "LZW" : "deflate";
-    const char* const kinds[] = {"smooth", "noise", "constant"};
+    const char* const kinds[] = {"smooth", "noise", "constant", "dear to decode"};
     return std::string(codec)+", "+kinds[s.kind]+", "+std::to_string(s.x)+" x "+std::to_string(s.y)+" x "+std::to_string(s.z)+", "+std::to_string(s.rps)+" rows a strip, "+
            std::to_string(s.samples)+" samples"+(s.planar ? " in planes" : "")+(s.predicted ? ", predictor" : "")+(s.whole ? ", the last strip with all its rows" : "");
 }
@@ -35,7 +35,7 @@ static uint16_t value(const Stack &s, const uint64_t z, const uint64_t y, const 
     if(s.kind == Smooth) return (uint16_t)(i/9 % 700 + y*3 + z*100 + i*i % 7);
     uint64_t v = (i + 1)*0x9E3779B97F4A7C15ull;
     v = (v ^ (v >> 30))*0xBF58476D1CE4E5B9ull;
-    return (uint16_t)(v >> 40);
+    return s.kind == Dense ? (uint16_t)((v >> 40 & 3) ? x % 50 + z : v >> 44 & 255) : (uint16_t)(v >> 40);
 }
 static void tags(TIFF* t, const Stack &s, const uint64_t rows){
     TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)s.x);
@@ -246,6 +246,57 @@ int main(int argc, char** argv){
             check(all && has(line, size == room ? "; 0 read on the CPU" : "; 1 read on the CPU"), nameOf(s)+", a reported size of a whole strip of "+std::to_string(size), err);
         }
         result(-1, -1, 0, 0, 0, 0, -1);
+        std::remove(path.c_str());
+    }
+    gpuReleaseTiffBuffers();
+    unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+    // (slices of a whole strip and one row, whose strips' room is twice the image's rows, 100 MiB, with parts of 64 MiB. Cut by the image's rows, two of
+    // them hold it all, and it goes in one where that has room; else cut by the strips' room, in four. The next read goes in as many, from the buffers
+    // that the first one left)
+    {
+        const auto setFree = (void (*)(uint64_t))dlsym(cu, "fake_free");
+        const auto allocs = (long (*)())dlsym(cu, "fake_allocs");
+        const Stack s{COMPRESSION_ADOBE_DEFLATE, 512, 513, 200, 512, Smooth};
+        const std::string path = dir+"/rows.tif";
+        const uint64_t MiB = 1 << 20, image = s.x*s.y*s.z*2;
+        if(!setFree || !allocs || !writeStack(path, s)) check(false, "could not write "+nameOf(s));
+        else for(const bool room : {true, false}){
+            setFree(6144*MiB);
+            gpuReleaseTiffBuffers();
+            for(const char* const which : {"the first read", "the next read"}){
+                // (free beside the output: at the first read. The next one has what that left)
+                if(which[4] == 'f') setFree(image + (room ? 500 : 340)*MiB);
+                allocs();
+                const bool ok = read({{path, s}}, false, false, true);
+                const long made = allocs() - 1;
+                const size_t in = line.find(" reads in ");
+                const int parts = in == std::string::npos ? 0 : std::atoi(line.c_str() + in + 10);
+                const std::string got = std::to_string(parts)+" parts, "+std::to_string(made)+" buffers made";
+                check(ok && onGpu() && parts == (room ? 1 : 4) && (made > 0) == (which[4] == 'f'), nameOf(s)+(room ? ", room for parts cut by the image's rows, " : ", less room, ")+which+": "+got, err);
+            }
+        }
+        if(setFree) setFree(6144*MiB);
+        std::remove(path.c_str());
+    }
+    // (a zstd file of that kind, 200 MiB of image, whose need of working memory is estimated for each kind of strip. Read with 100 MiB more free than its
+    // buffers take, it goes in one part, though the free memory cuts it into two: by the need of both kinds one has room)
+    {
+        const auto setFree = (void (*)(uint64_t))dlsym(cu, "fake_free");
+        const auto used = (uint64_t (*)())dlsym(cu, "fake_used");
+        const Stack s{COMPRESSION_ZSTD, 512, 513, 400, 512, Dense};
+        const std::string path = dir+"/kinds.tif";
+        const uint64_t MiB = 1 << 20, image = s.x*s.y*s.z*2;
+        uint64_t takes = 0;
+        if(!setFree || !used || !writeStack(path, s)) check(false, "could not write "+nameOf(s));
+        else for(const char* const which : {"room for all", "100 MiB more than its buffers"}){
+            gpuReleaseTiffBuffers();
+            setFree(takes ? image + takes + 100*MiB : 6144*MiB);
+            const uint64_t before = used();
+            const bool ok = read({{path, s}}, false, false, true);
+            if(!takes) takes = used() - before;
+            check(ok && onGpu() && has(line, " reads in 1 parts") && has(line, " counted"), nameOf(s)+", "+which+": "+line, err);
+        }
+        if(setFree) setFree(6144*MiB);
         std::remove(path.c_str());
     }
     outside += strays();
