@@ -632,7 +632,7 @@ static bool onlyWholeSlices(const std::string& f, uint64_t x, uint64_t y, uint64
 }
 // Runs this test as a child writing cutStack's stack to f in mode, killed
 // (SIGKILL) after killAfter seconds unless that is negative; returns the
-// seconds it ran (negative if it could not run, or ran to the end and failed)
+// seconds it ran (negative if it could not run, or ended by itself and failed)
 static double runChild(const char* self, const std::string& f, const char* mode, uint64_t x, uint64_t y, uint64_t z, double killAfter){
     const std::string sx = std::to_string(x), sy = std::to_string(y), sz = std::to_string(z);
     const char* args[] = {self, "--write-child", f.c_str(), mode, sx.c_str(), sy.c_str(), sz.c_str(), NULL};
@@ -646,7 +646,8 @@ static double runChild(const char* self, const std::string& f, const char* mode,
     int status = 0;
     waitpid(pid, &status, 0);
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if(killAfter < 0 && !(WIFEXITED(status) && WEXITSTATUS(status) == 0)) return -1;
+    // (one to be killed can have ended just before, but not have failed or crashed)
+    if(!(WIFEXITED(status) && WEXITSTATUS(status) == 0) && !(killAfter >= 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)) return -1;
     return t;
 }
 #endif
@@ -1706,8 +1707,9 @@ int main(int argc, char** argv){
                     if(!ok) break;
                     step(c.name, how, "killed");
                     std::remove(f.c_str());
-                    runChild(selfPath, f, mode.c_str(), c.x, c.y, c.z, whole*frac);
-                    ok = onlyWholeSlices(f, c.x, c.y, c.z, found, why);
+                    ok = runChild(selfPath, f, mode.c_str(), c.x, c.y, c.z, whole*frac) >= 0;
+                    if(!ok) why = "the child failed or crashed before it was killed";
+                    ok = ok && onlyWholeSlices(f, c.x, c.y, c.z, found, why);
                     if(!ok) why = "killed at " + std::to_string(frac) + ": " + why;
                     seen += " " + std::to_string(found);
                     ok = ok && addTwo("killed at " + std::to_string(frac));

@@ -2268,7 +2268,10 @@ int main(int argc, char** argv){
     // either: no write that made fewer of them than at ease leaves more than 8.6 MiB of the device besides what the driver
     // keeps, where each takes up to 8 (with the spare asked beside them up to 17 stayed free in all, the strips copied back
     // one by one). The driver keeps some of what it says is free, 1.6 MiB in one process and 3.6 in the next, and refuses a
-    // buffer that needs it, so what it keeps here is measured first (7.0 MiB at most were left besides it, in either)
+    // buffer that needs it, so what it keeps here is measured first. What a write leaves is the least free memory seen while it
+    // runs, not the free memory less its buffers' sizes: the driver takes 2 MiB at a time (408 MiB for buffers of 405), and a
+    // buffer freed before the write ends is not among those it reports (414 MiB held, 405 reported). 4 MiB at most were left
+    // besides what the driver keeps
     if(zstdOnGpu){
         NoStrict ns;
         setenv("CPPTIFF_GPU_WRITE_PART_MB", "16", 1);
@@ -2299,7 +2302,16 @@ int main(int argc, char** argv){
                 fill = fillTo((uint64_t)(need + d)*MiB);
                 const uint64_t fA = freeNow();
                 s = scratchOf(0, 0, false);
+                std::atomic<bool> done{false};
+                uint64_t least = fA;
+                std::thread watch([&]{
+                    A->cuCtxSetCurrent(ctx);
+                    for(size_t f = 0, t = 0; !done; std::this_thread::sleep_for(std::chrono::microseconds(200)))
+                        if(!A->cuMemGetInfo(&f, &t)) least = std::min<uint64_t>(least, f);
+                });
                 const uint8_t r = write(wks[0], &s);
+                done = true;
+                watch.join();
                 const bool gpu = !r && has(line.text, "zstd on the GPU"), host = has(line.text, "zstd on the host");
                 const bool strictFail = r && has(err, "CPPTIFF_GPU_STRICT is set") && has(err, "Not enough GPU memory");
                 const bool back = !r && readsBack(pW, false);
@@ -2311,9 +2323,9 @@ int main(int argc, char** argv){
                 const bool ok = (gpu && back && !host) || strictFail;
                 gpus += gpu; fails += strictFail; tight += left;
                 madeMost = std::max(madeMost, made);
-                wide += gpu && made < madeMost - 1 && (double)fA/MiB - made - std::min(kept15, 6.0) > 8.6;
+                wide += gpu && made < madeMost - 1 && (double)least/MiB - std::min(kept15, 6.0) > 8.6;
                 const std::string one = mib(fA) + " free: " + (r ? "failed: " + err.substr(0, 100) : std::string(gpu ? "GPU" : host ? "host" : "?") +
-                                        ", buffers " + std::to_string((long long)made) + " MiB" + (back ? "" : ", THE FILE WRONG"));
+                                        ", buffers " + std::to_string((long long)made) + " MiB, " + mib(least) + " left at least" + (back ? "" : ", THE FILE WRONG"));
                 if(!ok){ bad++; if(first.empty()) first = one; }
                 if(d == 4 || d == -30 || (left && tight == 1) || (strictFail && fails == 1)) said += (said.empty() ? "" : "; ") + one;
             }
@@ -2328,15 +2340,17 @@ int main(int argc, char** argv){
     }
     else note("L15 skipped: zstd strips are not compressed on the GPU here");
 
-    // L17: two zstd writes lent blocks are held under way, each on a stream behind a kernel of one thread (4 s and 14 s, or 8 s
-    // and 26 s with L19's writes, the GPU otherwise free), and the device is filled: three writes with no block, and L19's, are
-    // refused nvCOMP's memory, each leaving an offer. The first of the two ends; then, one at a time and with a block: a
+    // L17: two zstd writes lent blocks are held under way, each on a stream behind a kernel of one thread that runs until the
+    // test lets it end (or for 4 minutes; the GPU otherwise free), and the device is filled: three writes with no block, and L19's,
+    // are refused nvCOMP's memory, each leaving an offer. The first of the two ends; then, one at a time and with a block: a
     // write in C order and one in MATLAB's layout go to the host by offers, one with CPPTIFF_GPU_STRICT=1 stays on the GPU,
     // L19's and one more take the last offers, and the next is on the GPU
     if(zstdOnGpu){
-        static const char* ptx17 = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns){\n"
-            " .reg .u64 %t0, %t1, %d, %n;\n .reg .pred %p;\n ld.param.u64 %n, [ns];\n mov.u64 %t0, %globaltimer;\n"
-            "L: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n ret;\n}\n";
+        // (until the word at stop is set; ns: at most)
+        static const char* ptx17 = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns, .param .u64 stop){\n"
+            " .reg .u64 %t0, %t1, %d, %n, %a;\n .reg .u32 %v;\n .reg .pred %p, %q;\n ld.param.u64 %n, [ns];\n ld.param.u64 %a, [stop];\n mov.u64 %t0, %globaltimer;\n"
+            "L: ld.volatile.global.u32 %v, [%a];\n setp.ne.u32 %q, %v, 0;\n @%q bra E;\n mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n"
+            " setp.lt.u64 %p, %d, %n;\n @%p bra L;\nE: ret;\n}\n";
         CUmodule mod = nullptr;
         CUfunction spin = nullptr;
         ck(A->cuModuleLoadDataEx(&mod, ptx17, 0, nullptr, nullptr), "cuModuleLoadDataEx");
@@ -2367,9 +2381,16 @@ int main(int argc, char** argv){
         std::atomic<bool> ended[2] = {{false}, {false}};
         std::thread held[2];
         const std::string p17[2] = {pW + ".h0.tif", pW + ".h1.tif"};
+        void* pinned = nullptr;
+        ck(A->cuMemHostAlloc(&pinned, 4096, 0), "cuMemHostAlloc");
+        volatile uint32_t* const stop17 = (volatile uint32_t*)pinned;
+        stop17[0] = stop17[1] = 0;
+        // (the held writes wait for as long as the kernels run)
+        setenv("CPPTIFF_GPU_TIMEOUT", "300", 1);
         for(int k = 0; k < 2; k++){
-            unsigned long long ns = k ? (dT ? 26000000000ull : 14000000000ull) : dT ? 8000000000ull : 4000000000ull;
-            void* args[] = {&ns};
+            std::remove(p17[k].c_str());
+            unsigned long long ns = 240000000000ull, at = (unsigned long long)(uintptr_t)(stop17 + k);
+            void* args[] = {&ns, &at};
             ck(A->cuStreamCreate(&st17[k], 1), "cuStreamCreate");
             ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st17[k], args, nullptr), "cuLaunchKernel");
             held[k] = std::thread([&, k]{
@@ -2378,7 +2399,15 @@ int main(int argc, char** argv){
                 ended[k] = true;
             });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        // (each counts among the writes that hold memory, and has its buffers, before its file is made)
+        bool inPlace = true;
+        for(int k = 0; k < 2; k++){
+            const auto t0 = std::chrono::steady_clock::now();
+            while(access(p17[k].c_str(), F_OK) && !ended[k] && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            inPlace = inPlace && !access(p17[k].c_str(), F_OK) && !ended[k];
+        }
+        setenv("CPPTIFF_GPU_TIMEOUT", "30", 1);
         std::vector<CUdeviceptr> fill = fillTo(64*MiB);
         std::string bad;
         auto want = [&](bool ok, const std::string &what){ if(!ok) bad += (bad.empty() ? "" : "; ") + what + ": " + (err.empty() ? line.text.substr(0, 260) : err.substr(0, 200)); };
@@ -2417,7 +2446,8 @@ int main(int argc, char** argv){
             want(!r && has(line.text, "short of GPU memory: zstd strips compressed on the host") && readsBack(pW, k.flip), "a write with no block");
         }
         if(dT) tallWrite(false);
-        const bool both = !ended[0] && !ended[1];
+        const bool both = inPlace && !ended[0] && !ended[1];
+        stop17[0] = 1;
         held[0].join();
         lastLine();
         const uint64_t f0 = freeNow();
@@ -2447,17 +2477,19 @@ int main(int argc, char** argv){
         if(dT)
             check(good19, "L19 strips taller than nvCOMP compresses in one frame (512 rows of 32,800 bytes), compressed on the host, are the CPU writer's: " + said19);
         else note("L19 not run: it needs 5.3 GiB free on the GPU");
+        stop17[1] = 1;
         held[1].join();
         lastLine();
         const bool files = !r17[0] && !r17[1] && readsBack(p17[0], false) && readsBack(p17[1], false);
         unfill(fill);
         for(int k = 0; k < 2; k++){ std::remove(p17[k].c_str()); A->cuMemFree(b17[k]); }
         if(dT) A->cuMemFree(dT);
+        A->cuMemFreeHost(pinned);
         gpuReleaseTiffBuffers();
         check(!n0 && !n1 && bad.empty() && both && during && files && near(f0, f1) && rose == 0,
               "L17 while the GPU is full of zstd writes, one lent a block compresses on the host for each write refused memory before it: " +
               std::to_string(rose) + " allocation control calls, free " + mib(f0) + " before, " + mib(f1) + " after" + (bad.empty() ? "" : "; WRONG: " + bad) +
-              (both && during ? "" : "; the writes held under way ended too soon") + (files ? "" : "; THE WRITES HELD: " + e17[0] + e17[1]));
+              (both && during ? "" : inPlace ? "; the writes held under way ended too soon" : "; the writes to be held were not under way within a minute") + (files ? "" : "; THE WRITES HELD: " + e17[0] + e17[1]));
         (void)mod;
     }
     else note("L17 skipped: zstd strips are not compressed on the GPU here");
@@ -2734,9 +2766,9 @@ int main(int argc, char** argv){
             size_t at = 0;
             for(int i = 0; i < 4; i++){ const size_t e = got.find('|', at); if(e == std::string::npos) break; f.push_back(got.substr(at, e - at)); at = e + 1; }
             f.push_back(at <= got.size() ? got.substr(at) : "");
-            const bool ok = f.size() == 5 && f[0] == "1" && f[1] == "1" && f[2] == "0" && f[3] == f[4] && !f[3].empty();
+            const bool ok = WIFEXITED(status) && !WEXITSTATUS(status) && f.size() == 5 && f[0] == "1" && f[1] == "1" && f[2] == "0" && f[3] == f[4] && !f[3].empty();
             check(ok, "X7 a lent read in a child forked after the parent used CUDA: the error a read without a block has there, needed 0: \"" +
-                  got.substr(0, 300) + "\"");
+                  got.substr(0, 300) + "\", its wait status " + std::to_string(status));
         }
         A->cuMemFree(b);
     }

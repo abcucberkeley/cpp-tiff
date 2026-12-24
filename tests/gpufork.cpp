@@ -93,7 +93,11 @@ int main(int argc, char** argv){
         const pid_t probe = fork();
         if(probe == 0) _exit(gpuReadTiffAvailable(whyNot) ? 0 : 1);
         int pst = 0;
-        if(probe < 0 || waitpid(probe, &pst, 0) != probe || !WIFEXITED(pst) || WEXITSTATUS(pst)){
+        if(probe < 0 || waitpid(probe, &pst, 0) != probe || !WIFEXITED(pst) || WEXITSTATUS(pst) > 1){
+            printf("FAIL GPU fork test %s: the child asked for a GPU ended with wait status %d\n", mode.c_str(), pst);
+            return 1;
+        }
+        if(WEXITSTATUS(pst)){
             printf("GPU fork test %s skipped: no GPU or NVIDIA driver here\n", mode.c_str());
             return 0;
         }

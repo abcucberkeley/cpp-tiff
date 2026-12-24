@@ -37,6 +37,47 @@ def check(cond, msg):
     return cond
 
 
+def run_child(args, expect=0, **kw):
+    """subprocess.run, for every child process of the tests: a child that does not end with exit code expect is a failure, whatever
+    it printed before (a crash as the process exits comes after its result). A test whose child is to end otherwise says so."""
+    import signal
+    import subprocess
+    child = subprocess.run(args, **kw)
+    if child.returncode != expect:
+        try:
+            how = f"signal {signal.Signals(-child.returncode).name}"
+        except ValueError:
+            how = f"exit code {child.returncode}" + (f" ({child.returncode:#x})" if child.returncode > 255 else "")
+        caller = sys._getframe(1)
+        text = child.stderr or ""
+        last = "\n    ".join((text if isinstance(text, str) else text.decode(errors="replace")).strip().splitlines()[-8:])[-1500:]
+        said = f"{caller.f_code.co_name}, line {caller.f_lineno}: a child process ended with {how}, not {expect}; its last lines on stderr:\n    {last or '(none)'}"
+        check(False, said)
+        print("FAIL:", said, flush=True)
+    return child
+
+
+def test_run_child():
+    """run_child itself: children that print their result and then abort, crash in an exit handler, or exit with code 3 are failures,
+    one that exits with the code its test expects is none."""
+    import contextlib
+    import io
+    result = "import atexit, ctypes, os, sys\ntry:\n    import resource\n    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\nexcept ImportError:\n    pass\n" \
+             "print('{}', flush=True)\nprint('last words', file=sys.stderr, flush=True)\n"
+    cases = {"aborts": (result + "os.abort()", 0, True), "exits with code 3": (result + "sys.exit(3)", 0, True),
+             "exits with code 3, as expected": (result + "sys.exit(3)", 3, False), "ends well": (result, 0, False)}
+    if sys.platform != "win32":      # (there ctypes turns the access violation into an exception)
+        cases["crashes in an exit handler"] = (result + "atexit.register(ctypes.string_at, 0)", 0, True)
+    for name, (code, expect, wrong) in cases.items():
+        before, said = len(_failures), io.StringIO()
+        with contextlib.redirect_stdout(said):
+            child = run_child([sys.executable, "-c", code], expect=expect, capture_output=True, text=True, timeout=120)
+        found = _failures[before:]
+        del _failures[before:]
+        check(child.stdout.strip() == "{}" and len(found) == wrong and all("last words" in f for f in found) and ("FAIL:" in said.getvalue()) == wrong,
+              f"run_child, a child that prints its result and {name}: {child.returncode}, {child.stdout!r}, failures {found}")
+
+
 def first_tag(path, tag):
     """First value of a SHORT, LONG or LONG8 tag in the first IFD, or None if
     the file does not have it.
@@ -209,7 +250,7 @@ print("RESULT " + json.dumps(res), flush=True)
         write_imagej_crafted(path, arr, big, images, offset)
         said, res, why = "", None, "timed out"
         try:
-            child = subprocess.run([sys.executable, "-c", code, path, json.dumps(ranges)], capture_output=True,
+            child = run_child([sys.executable, "-c", code, path, json.dumps(ranges)], capture_output=True,
                                    text=True, timeout=300)
             said, why = child.stdout, f"exit {child.returncode}: {(child.stdout + child.stderr)[-300:]}"
             lines = [ln for ln in said.splitlines() if ln.startswith("RESULT ")]
@@ -583,7 +624,7 @@ print(json.dumps(res))
 """
     label = "GPU reads and writes beside CUDA graph captures (torch.cuda.graph, CuPy's begin_capture)"
     try:
-        child = subprocess.run([sys.executable, "-c", code, path, tmp, "1" if have_torch else "0"], capture_output=True, text=True, timeout=900)
+        child = run_child([sys.executable, "-c", code, path, tmp, "1" if have_torch else "0"], capture_output=True, text=True, timeout=900)
         r = json.loads(child.stdout.strip().splitlines()[-1])
     except subprocess.TimeoutExpired as e:
         check(False, f"{label}: the child gave no answer in 900 s: {str(e.stderr or '')[-800:]}")
@@ -641,7 +682,7 @@ def test_gpu_read_streams(tmp, have_torch):
     code = ("import sys; sys.path.insert(0, sys.argv[3]); import test_python as t; "
             "print('RESULT', t._gpu_read_streams_cases(sys.argv[1], sys.argv[2] == '1'))")
     try:
-        child = subprocess.run([sys.executable, "-c", code, tmp, "1" if have_torch else "0", os.path.dirname(os.path.abspath(__file__))],
+        child = run_child([sys.executable, "-c", code, tmp, "1" if have_torch else "0", os.path.dirname(os.path.abspath(__file__))],
                                capture_output=True, text=True, timeout=1200)
     except subprocess.TimeoutExpired as e:
         check(False, f"{label}: the child gave no answer in 1200 s: {str(e.stderr or '')[-800:]}")
@@ -1064,7 +1105,7 @@ res['batch_after_write'] = attempt(lambda o: cpptiff.read_tiff_batch([(path, Non
 print('RESULT', json.dumps(res))
 """
     try:
-        child = subprocess.run([sys.executable, "-c", code_be, pu, os.path.join(tmp, "gpu_streams_be_w.tif")],
+        child = run_child([sys.executable, "-c", code_be, pu, os.path.join(tmp, "gpu_streams_be_w.tif")],
                                capture_output=True, text=True, timeout=600)
         line = [l for l in child.stdout.splitlines() if l.startswith("RESULT ")]
         be = json.loads(line[0][7:]) if line else {}
@@ -1135,7 +1176,7 @@ except Exception as e:
 print('RESULT', bool(np.array_equal(back, want)), r)
 """
     try:
-        child = subprocess.run([sys.executable, "-c", code0, path], capture_output=True, text=True, timeout=600)
+        child = run_child([sys.executable, "-c", code0, path], capture_output=True, text=True, timeout=600)
         line = [l for l in child.stdout.splitlines() if l.startswith("RESULT")]
         ok(line == ["RESULT True GpuError False True"], f"without CuPy and PyTorch, one out read right and a batch of outs on "
                                                          f"two streams refused ({line or child.stderr[-600:]})")
@@ -1183,13 +1224,14 @@ torch.cuda.synchronize()
 print('RESULT', r1, r2, bool(np.array_equal(t2.cpu().numpy(), want)), bool(np.array_equal(t3.cpu().numpy(), want)))
 """
         try:
-            child = subprocess.run([sys.executable, "-c", code, path, str(cycles)], capture_output=True, text=True, timeout=600)
+            child = run_child([sys.executable, "-c", code, path, str(cycles)], capture_output=True, text=True, timeout=600)
             line = [l for l in child.stdout.splitlines() if l.startswith("RESULT")]
             ok(line == ["RESULT True True True True"], f"RACE batch nocupy: a batch given no stream of PyTorch outs on two "
                                                       f"streams, without CuPy ({line or child.stderr[-600:]})")
         except subprocess.TimeoutExpired:
             ok(False, "RACE batch nocupy: a batch given no stream of PyTorch outs on two streams, without CuPy (no answer in 600 s)")
-    return good
+    # (this runs in a child itself, whose failures of run_child nobody else sees)
+    return good and not _failures
 
 
 def test_gpu_cold_reads(tmp, have_torch):
@@ -1285,7 +1327,7 @@ say(calls=calls, slowest=round(slowest, 2), bad=bad)
                     env['CPPTIFF_GPU_LEND'] = value
                 name, child = f"CPPTIFF_GPU_LEND {value or 'unset'}, {n} reads", None
                 try:
-                    child = subprocess.run([sys.executable, '-c', code, folder, str(n), '1' if have_torch else '0'], env=env,
+                    child = run_child([sys.executable, '-c', code, folder, str(n), '1' if have_torch else '0'], env=env,
                                            capture_output=True, text=True, timeout=400)
                     r = json.loads(child.stdout.strip().splitlines()[-1])
                 except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
@@ -1674,7 +1716,7 @@ print(json.dumps(res))
                                                              'PYTORCH_CUDA_ALLOC_CONF')}
     env['CPPTIFF_GPU_LEND'] = '0'
     try:
-        child = subprocess.run([sys.executable, "-c", code, tmp, "1" if have_torch else "0"], env=env, capture_output=True, text=True, timeout=900)
+        child = run_child([sys.executable, "-c", code, tmp, "1" if have_torch else "0"], env=env, capture_output=True, text=True, timeout=900)
         r = json.loads(child.stdout.strip().splitlines()[-1])
     except subprocess.TimeoutExpired as e:
         check(False, f"{label}: the child gave no answer in 900 s: {str(e.stderr or '')[-800:]}")
@@ -2223,7 +2265,7 @@ print(json.dumps(res))
     for part in ('main', 'first'):
         child = None
         try:
-            child = subprocess.run([sys.executable, '-c', code, tmp, part], env=env, capture_output=True, text=True, timeout=1200)
+            child = run_child([sys.executable, '-c', code, tmp, part], env=env, capture_output=True, text=True, timeout=1200)
             got = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label} ({part}): the child failed ({type(e).__name__}): {(child.stderr[-1500:] if child is not None else '')}")
@@ -2334,7 +2376,7 @@ os._exit(0)
                 env['CPPTIFF_GPU_LEND'] = value
             child = None
             try:
-                child = subprocess.run([sys.executable, '-c', code, tmp, lib], env=env, capture_output=True, text=True, timeout=600)
+                child = run_child([sys.executable, '-c', code, tmp, lib], env=env, capture_output=True, text=True, timeout=600)
                 r = json.loads(child.stdout.strip().splitlines()[-1])
             except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
                 check(False, f"{label}, {lib}, {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
@@ -2452,7 +2494,7 @@ say(cached=cached >> 20, left=left >> 20, done=done, refused=refused, reads=sum(
             env['CPPTIFF_GPU_LEND'] = value
         child = None
         try:
-            child = subprocess.run([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=120)
+            child = run_child([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=120)
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
@@ -2721,7 +2763,7 @@ os._exit(0)
     for mode in ('contexts', 'managed', 'refused'):
         child = None
         try:
-            child = subprocess.run([sys.executable, '-c', code, tmp, mode], env=env, capture_output=True, text=True, timeout=600)
+            child = run_child([sys.executable, '-c', code, tmp, mode], env=env, capture_output=True, text=True, timeout=600)
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             r = [[mode, False, f'the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else "")}']]
@@ -2975,7 +3017,7 @@ os._exit(0)
             # programs hold the driver up it may come later, and the child is run again, 3 times in all, but not one that
             # read wrong data, which the checks below are to see)
             for _ in range(3 if mode == 'live25' else 1):
-                child = subprocess.run([sys.executable, '-c', code, tmp, mode] + cached, env=env, capture_output=True, text=True, timeout=600)
+                child = run_child([sys.executable, '-c', code, tmp, mode] + cached, env=env, capture_output=True, text=True, timeout=600)
                 r = json.loads(child.stdout.strip().splitlines()[-1])
                 if r.get('apart', 0) < 1 or any(r.get(k, [''])[0] == 'WRONG' for k in ('first', 'second', 'third')):
                     break
@@ -3144,7 +3186,6 @@ def test_gpu_lend_short(tmp, have_torch):
     CPPTIFF_GPU_LEND=0 is right on the CPU route (its strips decoded on the host), the case a lent read raised the sized error
     in before (its run once more, with no block, still a lending call)."""
     import json
-    import subprocess
     label = "a lent call that cannot be lent what it needs"
     if not have_torch:
         print(f"{label}  skipped (needs PyTorch with CUDA)")
@@ -3230,7 +3271,7 @@ os._exit(0)
                     env.pop('CPPTIFF_GPU_STRICT', None)
                     if lend == '0':
                         env['CPPTIFF_GPU_LEND'] = '0'
-                    r = subprocess.run([sys.executable, cf, tmp, mode, what, str(extra)], capture_output=True, text=True, env=env,
+                    r = run_child([sys.executable, cf, tmp, mode, what, str(extra)], capture_output=True, text=True, env=env,
                                        timeout=600)
                     res = next((json.loads(ln) for ln in r.stdout.splitlines() if ln.startswith('{')), None)
                     prof = ' '.join(ln for ln in r.stderr.splitlines() if ln.startswith(('cpp-tiff GPU', 'cpptiff GPU')))
@@ -4475,7 +4516,7 @@ print(json.dumps(res))
     def child(*args, **env):
         r = None
         try:
-            r = subprocess.run([sys.executable, '-c', code, tmp] + list(args), env=dict(base, **env), capture_output=True, text=True, timeout=900)
+            r = run_child([sys.executable, '-c', code, tmp] + list(args), env=dict(base, **env), capture_output=True, text=True, timeout=900)
             out = json.loads(r.stdout.strip().splitlines()[-1])
             # (CPPTIFF_GPU_PROFILE's lines of the wrapper: calls that waited in its line for GPU memory)
             out['waited'] = r.stderr.count('in line for GPU memory')
@@ -9731,7 +9772,7 @@ print(json.dumps(res))
             script = os.path.join(tmp, 'lend_line.py')
             with open(script, 'w', encoding='utf-8') as f:
                 f.write(code)
-            child = subprocess.run([sys.executable, '-c', "import sys; p = sys.argv.pop(1); "
+            child = run_child([sys.executable, '-c', "import sys; p = sys.argv.pop(1); "
                                     "exec(compile(open(p, encoding='utf-8').read(), p, 'exec'))", script],
                                    env=env, capture_output=True, text=True, timeout=900)
         r = json.loads(child.stdout.strip().splitlines()[-1])
@@ -9903,7 +9944,7 @@ print(json.dumps(res))
             env['CPPTIFF_GPU_LEND'] = value
         child = None
         try:
-            child = subprocess.run([sys.executable, '-bb', '-c', code], env=env, capture_output=True, text=True, timeout=300)
+            child = run_child([sys.executable, '-bb', '-c', code], env=env, capture_output=True, text=True, timeout=300)
             r = json.loads(child.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
@@ -9920,12 +9961,11 @@ print(json.dumps(res))
 
 def test_idle():
     """Reads that borrow idle memory while CPPTIFF_GPU_LEND is not set: gpu_idle.py, in a process of its own (no GPU needed)."""
-    import subprocess
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_idle.py')
-    child = subprocess.run([sys.executable, path], capture_output=True, text=True, timeout=300)
+    child = run_child([sys.executable, path], capture_output=True, text=True, timeout=300)
     bad = [x for x in child.stdout.splitlines() if x.startswith('FAIL')]
-    check(child.returncode == 0, f"idle memory: exit {child.returncode}: {bad[:3] or child.stderr[-800:]}")
-    print(f"idle memory  {'OK' if child.returncode == 0 else 'FAIL'}")
+    check(not bad, f"idle memory: {bad[:3]}")
+    print(f"idle memory  {'OK' if child.returncode == 0 and not bad else 'FAIL'}")
 
 
 def test_gpu_load(tmp, what):
@@ -9935,7 +9975,6 @@ def test_gpu_load(tmp, what):
     them all until the load ends, and here for good: a watchdog then ends the child); the calls that take no lock return
     at once, the others as the load ends. Needs Linux; 'nvcomp' the NVIDIA driver too, 'driver' neither it nor a GPU."""
     import json
-    import subprocess
     code = r'''
 import errno, faulthandler, json, os, sys, threading, time
 from cpptiff import cpptiffwrappers as wr
@@ -10001,7 +10040,7 @@ os._exit(0)
     if what == 'driver':
         env['LD_LIBRARY_PATH'] = os.pathsep.join(p for p in (held, env.get('LD_LIBRARY_PATH')) if p)
     fifo = os.path.join(held, 'libcuda.so.1' if what == 'driver' else 'libnvcomp_fifo.so')
-    r = subprocess.run([sys.executable, '-c', code, fifo, what], env=env, capture_output=True, text=True, timeout=120)
+    r = run_child([sys.executable, '-c', code, fifo, what], env=env, capture_output=True, text=True, timeout=120)
     got = json.loads(r.stdout.splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else None
     called = re.findall(r'^calling (.*)$', r.stderr, re.M)
     if got:
@@ -10625,6 +10664,7 @@ def main():
     # and PyTorch CUDA tensors (out=), in a batch, ImageJ stacks in both byte
     # orders and planar color; outs of the wrong type or shape refused
     test_gpu_driver_once()
+    test_run_child()
     test_gpu_load(tmp, 'driver')
     # (the wrapper's line of GPU calls lent GPU memory, with stand-ins for the allocators and the binding: no GPU needed)
     test_lend_line()
@@ -11305,8 +11345,8 @@ for n in (1, 4, None):
             break
         data += part
     os.close(r)
-    os.waitpid(pid, 0)
-    res[str(n)] = json.loads(data) if data else 'no answer (the child hung or died)'
+    how = os.waitpid(pid, 0)[1]
+    res[str(n)] = f'the child ended with wait status {how}' if how else json.loads(data) if data else 'no answer (the child hung or died)'
 res['after'] = bool(np.array_equal(cpptiff.read_tiff(src, num_threads=4), a))
 print(json.dumps(res))
 """
@@ -11317,7 +11357,7 @@ print(json.dumps(res))
             env["OMP_NUM_THREADS"] = "3"
             env.update(extra)
             try:
-                child = subprocess.run([sys.executable, "-c", code, fork_dir], env=env, capture_output=True, text=True,
+                child = run_child([sys.executable, "-c", code, fork_dir], env=env, capture_output=True, text=True,
                                        timeout=900)
                 return json.loads(child.stdout), child.stdout.strip() or child.stderr.strip()[-300:]
             except (ValueError, subprocess.TimeoutExpired) as e:

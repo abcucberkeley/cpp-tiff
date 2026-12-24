@@ -271,7 +271,7 @@ for nth in (1, 2):
     r = subprocess.run([sys.executable, '-c', LEAK, pl, str(nth)], env=env, capture_output=True, text=True, timeout=600)
     line = [l for l in r.stdout.splitlines() if l.startswith('RSS')]
     if r.returncode or not line:
-        check(False, f"(v) {nth} thread(s): the child failed: {r.stderr[-300:]}")
+        check(False, f"(v) {nth} thread(s): the child failed (exit code {r.returncode}): {r.stderr[-300:]}")
         continue
     r5, r20, right = (int(v) for v in line[0].split()[1:])
     check(r20 - r5 < 256 and right == 1, f"(v) reads decoded on the host from {nth} thread(s), CPPTIFF_GPU_KEEP_MB=64: resident memory "
@@ -623,9 +623,9 @@ if pid == 0:
 os.close(wfd)
 child = os.read(rfd, 200).decode()
 os.close(rfd)
-os.waitpid(pid, 0)
-check(child == '(False, 1, 0)' and wr._gpu_lost_work(0),
-      f"(viii) in a child forked while that work runs: _gpu_lost_work, nothing set aside, the query: {child} ((False, 1, 0)); "
+how = os.waitpid(pid, 0)[1]
+check(child == '(False, 1, 0)' and how == 0 and wr._gpu_lost_work(0),
+      f"(viii) in a child forked while that work runs: _gpu_lost_work, nothing set aside, the query: {child} ((False, 1, 0)), its wait status {how}; "
       f"the parent still says its work may run ({wr._gpu_lost_work(0)})")
 # (the kernel ended: the next read ends the pause and lets them go)
 for o_ in oth:
