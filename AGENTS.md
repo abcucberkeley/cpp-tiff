@@ -214,7 +214,7 @@ Run the GPU rows before a release and after changes to GPU code (`src/gpu*`, `*g
 
 ### CI
 - `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 30 to 60 minutes. Jobs: license
-  copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.12, 3.15, 3.14t, 3.15t), macos-15,
+  copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.12, 3.15, 3.14t, 3.15t), macos-15 (3.12, 3.15),
   windows-2025 (build, build-path and export checks, both suites); C++ and the export check with the release's
   Windows GCC 12.2; MATLAB tests on the three systems. Every job gates; it builds no release.
 

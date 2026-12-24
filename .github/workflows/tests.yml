@@ -30,7 +30,7 @@ jobs:
   cpp-python:
     name: C++ and Python (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +42,7 @@ jobs:
           - { name: Linux Python 3.14t, os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.14t' }
           - { name: Linux Python 3.15t, os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.15t' }
           - { name: macOS,   os: macos-15,     shell: bash,        generator: Unix Makefiles }
+          - { name: macOS Python 3.15, os: macos-15, shell: bash, generator: Unix Makefiles, python: '3.15' }
           - { name: Windows, os: windows-2025, shell: 'msys2 {0}', generator: Ninja }
     defaults:
       run:
@@ -145,6 +146,10 @@ jobs:
           bash .github/scripts/check_module_paths.sh python/setup.py "python/cpptiff/cpptiff$EXT"
           if [ "$RUNNER_OS" = macOS ]; then
             bash .github/scripts/check_exports.sh install/lib/libcppTiff.dylib "python/cpptiff/cpptiff$EXT"
+          fi
+          # (one job is enough for the questions to PyTorch and CuPy, 5 minutes on the C++ tests' stand-in for the driver)
+          if [ "${{ matrix.name }}" = Linux ]; then
+            export CPPTIFF_TEST_STANDINS="$PWD/build/fakecuda"
           fi
           PYTHONPATH=python python python/tests/test_python.py
 
