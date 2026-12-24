@@ -2777,21 +2777,18 @@ print(json.dumps(res))
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({r['free']} MiB free)")
 
 
-def test_gpu_never(tmp, have_torch):
-    """With CPPTIFF_GPU_LEND not set a program goes as with 0, step for step, as the library's switch says that nothing is borrowed: 200 steps
-    made at random (reads into PyTorch tensors and CuPy arrays, some of a file that is not there and some that
-    CPPTIFF_GPU_STRICT=1 makes fail, with the GPU filled down to nothing free and 300 MiB idle in each allocator's cache; writes; releases), by a process for
-    each: the same results, error texts, values, free GPU memory, memory that the allocators hold, host threads, and lines on stderr but for
-    the times, those of CPPTIFF_GPU_PROFILE with the library's pinned bytes among them. And with today's question on
-    (CPPTIFF_GPU_TEST_FAIL=borrow:3) the same program borrows. Needs PyTorch and CuPy and 2.5 GiB free (skipped otherwise)."""
-    import json
-    import subprocess
-    code = r"""
+# (the program of test_gpu_never: <folder> <steps> <seed>)
+NEVER = r"""
 import json, os, random, re, sys, tempfile, time, zlib
 import numpy as np, torch, cupy, cpptiff
 tmp, steps, MiB = sys.argv[1], int(sys.argv[2]), 1 << 20
 free = lambda: torch.cuda.mem_get_info()[0]
-last = [0]
+last, queries = [0], [0]
+def asked(m):
+    # (the free-memory queries of this step, not all so far: one more in one step is that step's only)
+    n = int(m[1]) - queries[0]
+    queries[0] += n
+    return f'{n} free-memory queries'
 def threads():
     # (one that has been joined can still be listed for a moment: one more than after the last step is counted once it has had 0.2 s)
     for k in range(200):
@@ -2810,7 +2807,7 @@ outs = {}
 for z in (8, 100):
     outs[z] = (torch.empty((z, 512, 1024), dtype=torch.int16, device='cuda'), cupy.empty((z, 512, 1024), np.int16))
 filler = runtime.malloc((free() - 1600 * MiB) // (2 * MiB) * 2 * MiB) if free() > 1700 * MiB else 0
-g, hold, log = random.Random(5), 0, []
+g, hold, log = random.Random(int(sys.argv[3])), 0, []
 os.environ['CPPTIFF_GPU_PROFILE'] = '1'
 f = tempfile.TemporaryFile()
 was = os.dup(2)
@@ -2849,42 +2846,88 @@ for i in range(steps):
     said = f.read().decode(errors='replace')
     f.seek(0)
     f.truncate()
-    log.append([i, [os.path.basename(p), cp, cap, strict], got, free(), torch.cuda.memory_reserved(), torch.cuda.memory_allocated(), pool.total_bytes(), pool.used_bytes(),
+    said = re.sub(r'(\d+) free-memory queries so far', asked, said)
+    said = re.sub(r'free memory (\d+) bytes', lambda m: f'free memory {int(m[1]) // (2 * MiB)} blocks', said)
+    log.append([i, [os.path.basename(p), cp, cap, strict], got, free() // (2 * MiB), torch.cuda.memory_reserved(), torch.cuda.memory_allocated(), pool.total_bytes(), pool.used_bytes(),
                 threads(), re.sub(r'[0-9.]+ s\b|, thread \d+', '', said).replace(str(os.getpid()), 'PID')])
+    # (for a second after a call found no room for nvCOMP's start, the next ones do not look again: none begins within it, however slow the machine)
+    if any(w in said + str(got) for w in ("start short of GPU memory", "zstd strips compressed on the host", "too short for nvCOMP's start")):
+        time.sleep(1.1)
 os.dup2(was, 2)
 print(json.dumps({'log': log}), flush=True)
 os._exit(0)
 """
-    label = "with CPPTIFF_GPU_LEND not set as with 0"
-    if not have_torch:
-        print(f"{label}  skipped: no PyTorch")
-        return
-    before, logs = len(_failures), {}
+NEVER_WAYS = (('unset', {}), ('0', {'CPPTIFF_GPU_LEND': '0'}))
+
+
+def never_files(tmp):
     for codec in ('zstd', 'lzw', 'none'):
         for z in (8, 100):
             i = np.arange(z * 512 * 1024, dtype=np.uint64)
             cpptiff.write_tiff(os.path.join(tmp, f'never_{codec}{z}.tif'), ((i // 3 + i % 13) * 2654435761 % 4001).astype(np.int16).reshape(z, 512, 1024), codec)
+
+
+def never_log(tmp, seed, more):
+    """What one child leaves after each step, or {'skip': why} or {'failed': why}."""
+    import json
+    import subprocess
     env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'PYTORCH_CUDA_ALLOC_CONF'}
-    for what, more in (('unset', {}), ('0', {'CPPTIFF_GPU_LEND': '0'}), ('borrow:3', OLD_QUESTION)):
-        child = None
-        try:
-            child = run_child([sys.executable, '-c', code, tmp, '200'], env=dict(env, **more), capture_output=True, text=True, timeout=600)
-            r = json.loads(child.stdout.strip().splitlines()[-1])
-        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
-            check(False, f"{label}, {what}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
-            return
+    child = None
+    try:
+        child = run_child([sys.executable, '-c', NEVER, tmp, '200', str(seed)], env=dict(env, **more), capture_output=True, text=True, timeout=600)
+        return json.loads(child.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+        return {'failed': f"{type(e).__name__}: {(child.stderr[-800:] if child is not None else '')}"}
+
+
+def never_apart(first, second):
+    """Two pairs of logs of equal children: the steps in which each pair agrees, and those of them where the pairs differ."""
+    judged = [i for i in range(min(map(len, first + second))) if first[0][i] == first[1][i] and second[0][i] == second[1][i]]
+    return judged, [i for i in judged if first[0][i] != second[0][i]]
+
+
+def test_gpu_never(tmp, have_torch, seed=5, ways=NEVER_WAYS, borrows=True):
+    """With CPPTIFF_GPU_LEND not set a program goes as with 0, step for step, as the library's switch says that nothing is borrowed: 200 steps
+    made at random (reads into PyTorch tensors and CuPy arrays, some of a file that is not there and some that
+    CPPTIFF_GPU_STRICT=1 makes fail, with the GPU filled down to nothing free and 300 MiB idle in each allocator's cache; writes; releases), by two
+    processes for each: the same results, error texts, values, free GPU memory, memory that the allocators hold, host threads, and lines on stderr but for
+    the times, those of CPPTIFF_GPU_PROFILE with the library's pinned bytes and each step's free-memory queries among them. Two processes that do the same
+    can differ: 64 KiB of the GPU's free memory come and go by themselves, and the library sizes its buffers by what is free. So the free memory is counted
+    in the blocks of 2 MiB that a GPU gives, and a step is compared where the two processes of each way agree: 150 steps at least, or the test fails for that.
+    On a failure all logs go to test_gpu_never.json in the working directory. And with today's question on
+    (CPPTIFF_GPU_TEST_FAIL=borrow:3) the same program borrows. Needs PyTorch and CuPy and 2.5 GiB free (skipped otherwise)."""
+    import json
+    label = f"with CPPTIFF_GPU_LEND not set as with 0{'' if seed == 5 else f', seed {seed}'}"
+    if not have_torch:
+        print(f"{label}  skipped: no PyTorch")
+        return
+    before, logs = len(_failures), {}
+    never_files(tmp)
+    for k, more in [(f'{name} {n}', more) for n in (1, 2) for name, more in ways] + [('borrow:3', OLD_QUESTION)] * borrows:
+        r = never_log(tmp, seed, more)
         if 'skip' in r:
             print(f"{label}  skipped: {r['skip']}")
             return
-        logs[what] = r['log']
-    apart = [(a, b) for a, b in zip(logs['unset'], logs['0']) if a != b]
-    check(len(logs['unset']) == len(logs['0']) == 200 and not apart, f"{label}: {len(apart)} of 200 steps leave something else, the first: {apart[:1]}")
-    short, failed = (sum(w in str(a[k]) for a in logs['0']) for w, k in (('short: yes', 9), ('Error', 2)))
-    borrowed = sum('borrowed: yes' in a[9] for a in logs['borrow:3'])
-    said = sum('borrowed: yes' in a[9] for a in logs['unset'] + logs['0'])
+        check('failed' not in r, f"{label}, {k}: the child failed ({r.get('failed')})")
+        if 'failed' in r:
+            return
+        logs[k] = r['log']
+    a, b = ([logs[f'{name} {n}'] for n in (1, 2)] for name, _ in ways)
+    judged, apart = never_apart(a, b)
+    check(all(len(x) == 200 for x in logs.values()), f"{label}: {[len(x) for x in logs.values()]} steps, not 200 each")
+    check(not apart, f"{label}: {len(apart)} of {len(judged)} steps compared leave something else, the first: {[(a[0][i], b[0][i]) for i in apart[:1]]}")
+    check(len(judged) >= 150, f"{label}: only {len(judged)} of 200 steps could be compared: in the others two processes that do the same differ")
+    short, failed = (sum(w in str(x[k]) for x in b[0]) for w, k in (('short: yes', 9), ('Error', 2)))
+    borrowed = sum('borrowed: yes' in x[9] for x in logs.get('borrow:3', []))
+    said = sum('borrowed: yes' in x[9] for x in a[0] + a[1] + b[0] + b[1])
     check(not said, f"{label}: {said} reads say that they borrowed")
-    check(short >= 20 and failed >= 5 and borrowed >= 3, f"{label}: the program shows too little: {short} reads short, {failed} failed, {borrowed} borrow with today's question on")
-    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} (200 steps, {short} reads short of memory, {failed} failed; {borrowed} borrow with today's question on)")
+    check(not borrows or (short >= 20 and failed >= 5 and borrowed >= 3), f"{label}: the program shows too little: {short} reads short, {failed} failed, {borrowed} borrow with today's question on")
+    if len(_failures) != before:
+        path = os.path.abspath('test_gpu_never.json')
+        with open(path, 'w') as f:
+            json.dump(logs, f)
+        print(f"  the logs of its {len(logs)} processes: {path}")
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({len(judged)} of 200 steps compared, {short} reads short of memory, {failed} failed; {borrowed} borrow with today's question on)")
 
 
 def test_gpu_lending_contexts(tmp, have_torch):
