@@ -66,7 +66,7 @@ The defaults, without the environment variables:
 | Write, zstd on the GPU | 6 strips for each multiprocessor, between 256 MB and 2 GB | at most a 24th of the free memory, but not below 16 MB |
 | Other writes | 256 MB | at most a 24th of the free memory, but not below 16 MB |
 
-A read of compressed strips keeps the bigger parts on a full GPU in two cases: where the buffers from an earlier read still hold them, and where they fit and take at most 8 MB more than two smaller parts at a time.
+A read of compressed strips keeps the bigger parts on a full GPU in two cases: where the buffers from an earlier read still hold them, and where they fit and take at most 8 MB more than two smaller parts at a time. The first part of a read is read and uploaded with no other work beside it, so a first part that is most of the file is slower. So a read of deflate or LZW strips that would go in one part or two goes in two halves where an eighth of the memory left beside its own buffers is less than its biggest part. That asks for at most 8 MB more GPU memory, and each buffer is then made in whole pages of 2 MiB. Each half must decode 64 MiB and hold 4 strips for each multiprocessor. Two parts of which the second decodes 64 MiB or more stay as they are, and in a later read so do three or more that the buffers held take, each with 4 strips for each multiprocessor. With more memory free the parts stay as they are too, unless the buffers of earlier reads take the two halves and not the bigger part.
 
 nvCOMP works on a part's strips side by side, so it needs many of them at once. `CPPTIFF_GPU_PART_MAX_MB` and `CPPTIFF_GPU_WRITE_PART_MB` set the size instead; `0` means 1 MB, not "no limit". A call short of GPU memory makes its parts smaller still (below).
 

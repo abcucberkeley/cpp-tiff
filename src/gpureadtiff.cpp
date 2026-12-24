@@ -1908,6 +1908,30 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         auto cutByFree = [&](){
             return !scratch && !limitSet && codecUnits && parts.size() > 1 && partMax < limitFor(c.memTotal.load());
         };
+        // (check asked of the parts of at most most bytes, at most atMost of them, cut and measured only: see plentyMayDo)
+        auto ifCut = [&](const uint64_t most, const uint64_t stagingMost, const size_t atMost, const std::function<bool()> &check){
+            std::vector<Part> q;
+            cutInto(q, 0, stagingMost, most);
+            if(q.size() > atMost) return false;
+            for(Part &p : q){
+                for(size_t i = p.begin; i < p.end; i++){
+                    const Planned &u = units[i];
+                    const int codec = u.how == GpuZstd ? Zstd : u.how == GpuDeflate ? Deflate : u.how == GpuLzw ? LzwKind : -1;
+                    p.staging += codec < 0 ? u.decoded : u.stored;
+                    if(codec < 0) continue;
+                    p.decoded += u.decoded + (codec == LzwKind ? 0 : markBytes);
+                    p.nGpu[codec]++;
+                    p.maxChunk[codec] = std::max(p.maxChunk[codec], u.decoded);
+                    p.total[codec] += u.decoded;
+                    if(codec == Zstd && u.least < u.decoded){ p.cutRoom += u.decoded; p.cutOver += u.decoded - u.least; }
+                }
+                if(p.nGpu[Zstd] + p.nGpu[Deflate]){ p.endMark = p.decoded/16*16 + endGap; p.decoded = p.endMark + markBytes; }
+            }
+            parts.swap(q);
+            const bool may = check();
+            parts.swap(q);
+            return may;
+        };
         // (whether the parts of plenty may do, by the check given, which looks at parts: asked of them cut and measured only, not laid out, in place of the
         // plan's, which stay as they are. Measured, they stage and decode no more than laid out, so what fails then would fail with the plan too. A
         // plan goes over all the strips several times: one in vain and the old one again took 0.55 ms of a read of 32,768 strips in 10 ms.
@@ -1916,31 +1940,53 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t most = limitFor(c.memTotal.load()), stagingMost = stagingFor(most);
             const uint64_t cut = std::min(most, stagingMost), less = unitMost + 64*(units.size() + 1);
             if(std::min(codecBytes, cut > less ? cut - less : 0) > slots[0]->compBytes + slots[0]->decBytes + room) return false;
-            std::vector<Part> q;
-            cutInto(q, 0, stagingMost, most);
-            if(q.size() >= parts.size()) return false;
-            for(Part &p : q)
-                for(size_t i = p.begin; i < p.end; i++){
-                    const Planned &u = units[i];
-                    const int codec = u.how == GpuZstd ? Zstd : u.how == GpuDeflate ? Deflate : u.how == GpuLzw ? LzwKind : -1;
-                    p.staging += codec < 0 ? u.decoded : u.stored;
-                    if(codec < 0) continue;
-                    p.decoded += u.decoded;
-                    p.nGpu[codec]++;
-                    p.maxChunk[codec] = std::max(p.maxChunk[codec], u.decoded);
-                    p.total[codec] += u.decoded;
-                    if(codec == Zstd && u.least < u.decoded){ p.cutRoom += u.decoded; p.cutOver += u.decoded - u.least; }
-                }
-            parts.swap(q);
-            const bool may = check();
-            parts.swap(q);
-            return may;
+            return ifCut(most, stagingMost, parts.size() - 1, check);
         };
+        // (whether every part fits the buffers of its slot as they are)
+        auto allFit = [&](){
+            for(size_t pi = 0; pi < parts.size(); pi++) if(!fitsSlot(parts[pi], *slots[pi % 2])) return false;
+            return true;
+        };
+        // (halves: two even parts in place of one or two uneven ones, where an eighth of the free memory left beside the read's own buffers is less than its
+        // biggest part, so that the next read of the same files would be cut. That one took the first one's parts again, from its buffers, and with one part, or
+        // one and a scrap, nothing runs beside the first part's reading and upload. Two halves take at most 8 MiB more memory. Each holds the least of its codec and 4 strips for each
+        // multiprocessor at least. With more memory free than that every read stays as it was, but for a later one that finds buffers held, of whatever reads,
+        // that take its halves and not its one part: it takes them, in place of making bigger ones. halfMost: half of what is staged or decoded, with the 64 bytes that cutInto counts for each strip,
+        // and the strip that is cut at. LZW reads with room whose parts have a limit of their own do not come here)
+        bool mayHalve = !scratch && !limitSet && !byRows && codecUnits >= 8*(uint64_t)std::max(1, c.sms);
+        uint64_t stagedAll = 0, decodedAll = 0;
+        if(mayHalve) for(const Planned &q : units){
+            const int codec = q.how == GpuZstd ? Zstd : q.how == GpuDeflate ? Deflate : q.how == GpuLzw ? LzwKind : -1;
+            stagedAll += (codec < 0 ? q.decoded : q.stored) + 64;
+            if(codec < 0) continue;
+            decodedAll += q.decoded + 64;
+            mayHalve = mayHalve && halfLeast[codec] && codecBytes >= 2*halfLeast[codec];
+        }
+        const uint64_t halfMost = (std::max(stagedAll, decodedAll) + 1)/2 + unitMost + 64;
+        mayHalve = mayHalve && halfMost <= limitFor(c.memTotal.load());
+        if(mayHalve){
+            std::vector<Part> q;
+            const uint64_t most = limitFor(c.memTotal.load());
+            cutInto(q, 0, stagingFor(most), most);
+            uint64_t rest = 0;
+            if(q.size() == 2) for(size_t i = q[1].begin; i < q[1].end; i++) if(units[i].how != Raw && units[i].how != Host) rest += units[i].decoded;
+            mayHalve = q.size() == 1 || (q.size() == 2 && rest < halfRest);
+        }
+        // (a later read: the halves where the buffers held take them and not the parts of plenty. Three parts or more that fill the GPU by themselves, see
+        // readPartLimit, and fit the buffers stay: of deflate, 3 of 87 MiB took less time than 2 of 128)
+        bool halved = false;
+        if(!cold && mayHalve && partMax != halfMost && slots[0]->decBytes + slots[1]->decBytes >= codecBytes && !(cutByFree() ? parts.size() > 2 && partMax*codecUnits >= 4*(uint64_t)std::max(1, c.sms)*codecBytes && allFit() : allFit()) &&
+           ifCut(halfMost, stagingFor(halfMost), 2, allFit)){
+            const uint64_t was = plannedFor;
+            plan(8*halfMost);
+            halved = parts.size() == 2 && allFit();
+            if(!halved) plan(was);
+        }
         // (parts cut so though the slots' buffers, from a read before, hold those of plenty: those then, if every one of them fits its slot's
         // GPU buffers as they are now. No GPU memory is asked for, made or freed for it. Cut, such reads let a bigger buffer go for two small ones,
         // for good. The pinned buffers are not looked at, on purpose: one that was let go is made again, as in any read whose GPU buffers fit;
         // with parts as cut for want of it the read came to the same one part, and asked for the free memory once more)
-        if(!cold && cutByFree() && slots[0]->decBytes >= partMax){
+        if(!halved && !cold && cutByFree() && slots[0]->decBytes >= partMax){
             const uint64_t was = plannedFor;
             const size_t n = parts.size();
             auto fit = [&](){
@@ -1955,10 +2001,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         // (cut by the image's rows but too big for the slots' buffers: as cut by the room where those fit, for which nothing is made or let go)
         if(!cold && byRows){
-            auto allFit = [&](){
-                for(size_t pi = 0; pi < parts.size(); pi++) if(!fitsSlot(parts[pi], *slots[pi % 2])) return false;
-                return true;
-            };
             if(!allFit()){
                 byRows = false;
                 plan(plannedFor);
@@ -2061,6 +2103,26 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(!taken) plan(was);
             }
             if(!taken) room = asCut;
+        }
+        // (a first read in halves, see above: where an eighth of what its buffers leave free is less than its biggest part. Two halves are up to four buffers
+        // more, each of whole pages)
+        if(cold && mayHalve && freeUsed && askedNow && !room.held && parts.size() <= 2 && takes(room) + start <= freeUsed){
+            // (the biggest part as cutInto counts it, without the end mark and the room before it: with them a whole part of plenty would be above its own limit)
+            uint64_t biggest = 0;
+            for(const Part &p : parts){
+                uint64_t all = 0;
+                for(size_t i = p.begin; i < p.end; i++) if(units[i].how != Raw && units[i].how != Host) all += units[i].decoded + 64;
+                biggest = std::max(biggest, all);
+            }
+            // (nothing left is 1: 0 is a figure not known)
+            const uint64_t left = std::max<uint64_t>(1, freeUsed - std::min(freeUsed, room.grown));
+            if(biggest > halfMost && limitFor(left) < biggest){
+                const uint64_t was = plannedFor;
+                const Room before = room;
+                plan(8*halfMost);
+                room = roomFor();
+                if(parts.size() != 2 || room.want > before.want + roomSpare || takes(room) + start > freeUsed){ plan(was); room = before; }
+            }
         }
         const bool isShort = freeUsed && takes(room) + start > freeUsed;
         // (room for the parts, but not for the quarter that buffers made at ease have beyond them: made of the bytes asked then. The first part's
