@@ -15,6 +15,8 @@
 //   none      no question: a cold file, a read with room, a pause, a lender's own read
 //   context   a thread with no current context: every event is destroyed, with one
 // and of a read in the block that it was lent:
+//   pauses    how long the pauses after questions in vain are, by what they are kept, and what ends them
+//   counted   what a question took is in the account, whatever came of it; which answers are followed by a pause
 //   serve     strips, tiles, planes, a predictor, raw strips beside zstd's, two files, both layouts: every offer served at exactly its bytes, by the parts it
 //             names; no call between lend and back that frees or waits; every part in its place; the block untouched once it is back; then as with 0
 //   costs     what is learnt of a read: its own GPU buffers made and given back, or the block given back; the times told of every size
@@ -53,6 +55,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <omp.h>
+#include "gpu/lendkept.h"
 #include "gpureadtiff.h"
 #include "gpuwritetiff.h"
 #include "tiffio.h"
@@ -158,14 +161,18 @@ struct Did { bool ok = false; std::string err, line; double ms = 0;
     std::string state() const { const size_t at = line.find("state "); return at == std::string::npos ? "" : line.substr(at, 22); }
 };
 static int errTo = -1;
+static double pausedMs = 0;    // (the longest pause after a question in vain, as the last read that was written says)
 static std::string errPath;
 static std::string said(){
     static long at = 0;
     std::fflush(stderr);
     std::string t;
     if(FILE* f = std::fopen(errPath.c_str(), "r")){ std::fseek(f, at, SEEK_SET); char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, f))) t.append(b, n); at += (long)t.size(); std::fclose(f); }
+    const size_t p = t.rfind(", pause ");
+    if(p != std::string::npos) pausedMs = std::atof(t.c_str() + p + 8);
     return t;
 }
+static void afterPause(){ usleep((useconds_t)(1000*(20 + std::max(700., pausedMs)))); }
 static bool right(const Ptr at){ return !std::memcmp((const void*)(uintptr_t)at, values.data(), values.size()*2); }
 // (a kernel of the program's of ms on stream s, begun right before the next read's call)
 static void* kernelOn = nullptr;
@@ -208,7 +215,7 @@ static void nothing(){
     check(a.ok && b.ok && differ(again, none).empty(), "nothing: the same read twice makes the same calls: "+differ(again, none));
     for(const char* sw : {"borrow:1", "borrow:2,sayslend:1"}){
         Lends l;
-        usleep(700000);    // (past the pause after a question in vain)
+        afterPause();
         const Calls c = logged(&l, sw, a);
         check(a.ok && l.asked == 1 && l.state == S::Nothing && differ(c, none) == "1 cuEventCreate", std::string("nothing, ")+sw+": asked "+std::to_string(l.asked)+" times, state "+std::to_string(l.state)+", more: "+differ(c, none)+"; "+a.err+a.line);
         std::string o;
@@ -220,7 +227,7 @@ static void nothing(){
     const Calls c = logged(&l, "borrow:2,sayslend:0", a);
     check(a.ok && !l.asked && l.state == S::NotAsked && differ(c, none).empty() && a.has("as with 0"), "nothing: a forecast that says no: nobody asked, more: "+differ(c, none)+"; "+a.line);
     l.gives = true;
-    usleep(700000);
+    afterPause();
     const Calls g = logged(&l, "borrow:2,sayslend:1", a);
     check(a.ok && l.asked == l.back_ && l.asked == 1, "nothing: a lender that gives: asked "+std::to_string(l.asked)+", given back "+std::to_string(l.back_)+", state "+std::to_string(l.state)+"; "+a.line);
 }
@@ -253,11 +260,11 @@ static void refused(){
     fake_makes(2, 0, 1);
     kernelNext(s, 60);
     d = read(&l, "borrow:2,sayslend:1", s);
-    check(d.ok && !l.asked && !d.has("pause 0"), "refused: the stream, beside a kernel: "+d.line);
-    usleep(1000*(long)d.number("pause "));
+    check(d.ok && !l.asked && d.number("pause ") > 0, "refused: the stream, beside a kernel: "+d.line);
+    usleep(1000 + (long)(1000*d.number("pause ")));
     d = read(&l, "borrow:2,sayslend:1", s);
     check(d.ok && l.asked == 1 && d.has("(empty)"), "refused: a question on an empty stream all the same: "+d.line);
-    usleep(1000*(long)d.number("pause "));
+    usleep(1000 + (long)(1000*d.number("pause ")));
     kernelNext(s, 60);
     fake_log(1);
     d = read(&l, "borrow:2,sayslend:1", s);
@@ -578,7 +585,7 @@ static void shortLast(){
         }
         if(t) TIFFClose(t);
         for(const bool cold : {false, true}){
-            usleep(700000);
+            afterPause();
             Lends l;
             const Did d = read(&l, cold ? "borrow:2,sayslend:1,countcold:2" : "borrow:2,sayslend:1", nullptr, shortFree, 2, f.c_str());
             check(ok && d.ok && l.asked == !cold && d.has("not in memory, or not understood") == cold,
@@ -787,6 +794,8 @@ static void none(){
     check(d.ok && !l.asked && d.has("not short") && d.has("looks 0, questions 0"), "none: a read with room: "+d.line);
     read(nullptr, "");
     int asked = 0;
+    // (a question of 1 ms: pauses of 50, 100, 200, 400 and 800)
+    l.ms = 1;
     const auto t = Clock::now();
     std::vector<double> at;
     while(since(t) < 1500){ l.asked = 0; d = read(&l, yes); if(l.asked) at.push_back(since(t)); asked += l.asked; if(!l.asked && !d.has("a pause")) check(false, "none: not in a pause: "+d.line); if(!l.asked && !d.has("looks 0")) check(false, "none: a look in a pause: "+d.line); }
@@ -807,6 +816,278 @@ static void none(){
     };
     d = read(&deep, "borrow:1");
     check(d.ok && deep.asked == 1 && innerAsked == 0 && d.line.find("cpp-tiff lending:") == d.line.rfind("cpp-tiff lending:"), "none: a read made by a lender in its question: "+std::to_string(inner)+", asked "+std::to_string(innerAsked));
+}
+// The pauses, as the context keeps them: how long, by what they are kept, and what ends them
+static void pauses(){
+    typedef ctcuda::LendKept K;
+    const double small = 30e6, same = 33e6, large = 90e6;
+    const auto left = [](const K &k, const uint64_t kind, const double n){ return 1e-6*(double)(k.pauses[kind][K::sizeOf(n)].until.load() - K::now()); };
+    K k;
+    std::string w;
+    bool right = K::sizeOf(small) == K::sizeOf(same) && K::sizeOf(small) < K::sizeOf(large) && K::sizeOf(0) == 0 && K::sizeOf(1e300) == K::sizes - 1 && !k.paused(0, large);
+    for(const double ms : {50., 100., 200., 400., 800., 1600., 3200., 5000., 5000.}){
+        k.inVain(0, large, 1, 1, K::now());
+        const double is = left(k, 0, large);
+        w += " "+std::to_string((int)std::lround(is));
+        right = right && is <= ms && is > ms - 5;
+    }
+    check(right, "pauses: after questions in vain of 1 ms:"+w);
+    check(k.paused(0, large) && !k.paused(1, large) && !k.paused(0, small), "pauses: of that allocator and that size alone");
+    k.inVain(0, small, 40, 40, K::now());
+    const double first = left(k, 0, small);
+    check(first <= 2000 && first > 1995 && k.paused(0, same), "pauses: after a question in vain of 40 ms: "+std::to_string(first));
+    k.borrowed(0, same);
+    check(!k.paused(0, small) && k.paused(0, large), "pauses: a loan ends those of its size, not of a larger one");
+    k.inVain(0, small, 1, 1, K::now());
+    const double anew = left(k, 0, small);
+    k.inVain(1, large, 1, 1, K::now());
+    k.borrowed(0, large);
+    check(anew <= 50 && anew > 45 && !k.paused(0, small) && !k.paused(0, large) && k.paused(1, large), "pauses: a loan ends those of smaller sizes too, that allocator's, and the next begins anew: "+std::to_string(anew));
+    // (the program's other threads run)
+    K o;
+    o.othersRun(0, large, 1, 1);
+    const bool once = o.paused(0, large);
+    w.clear();
+    right = !once;
+    for(int i = 0; i < 4; i++){
+        o.othersRun(0, large, 1, 1);
+        const double is = left(o, 0, large);
+        w += " "+std::to_string((int)std::lround(is));
+        right = right && is <= 50 && is > 45;
+    }
+    check(right, "pauses: that other threads run: none after the first answer, then"+w);
+    std::string anewBy;
+    for(int how = 0; how < 3; how++){
+        K a;
+        a.othersRun(0, large, 1, 1);
+        if(how == 0) a.borrowed(0, large);
+        else if(how == 1) a.otherAnswer(0, large);
+        else{ a.inVain(0, large, 1e-6, 1e-6, K::now()); usleep(100); }
+        a.othersRun(0, large, 1, 1);
+        anewBy += a.paused(0, large) ? " no" : " yes";
+    }
+    check(anewBy == " yes yes yes", "pauses: a loan, Unread, a question in vain: the count of those answers begins anew:"+anewBy);
+    K b;
+    b.inVain(0, large, 100, 100, K::now());
+    b.othersRun(0, large, 1, 1);
+    b.othersRun(0, large, 1, 1);
+    check(left(b, 0, large) > 4990, "pauses: a longer one stays");
+    // (a long question in vain: 50 times that, not 5 s; the next one's doubling stays under 5 s)
+    {
+        K l;
+        l.inVain(0, large, 1000, 1000, K::now());
+        const double lasts = left(l, 0, large);
+        l.inVain(0, large, 1, 1, K::now());
+        const double next = left(l, 0, large);
+        l.inVain(2, large, 2000, 2000, K::now());
+        const double most = left(l, 2, large);
+        l.othersRun(1, large, 1000, 1000);
+        l.othersRun(1, large, 1000, 1000);
+        const double others = left(l, 1, large);
+        l.othersRun(3, large, 2000, 2000);
+        l.othersRun(3, large, 2000, 2000);
+        const double othersMost = left(l, 3, large);
+        check(lasts > 49990 && lasts <= 50000 && next > 4990 && next <= 5000 && others > 49990 && others <= 50000 && most > 59990 && most <= 60000 && othersMost > 59990 && othersMost <= 60000, "pauses: after a question of 1 s and one of 2 s (a minute at most) "+std::to_string(most)+" and, other threads running, "+std::to_string(othersMost)+" ms; of 1 s, a short one behind it, one of 1 s that found other threads running: "+std::to_string(lasts)+", "+std::to_string(next)+", "+std::to_string(others)+" ms");
+    }
+    // (eight questions that fail at once are one in vain: the pause of the longest, not doubled seven times; the next one doubles it. And a wait that was the lender's: 5 s at most)
+    {
+        K m;
+        const int64_t began = K::now();
+        m.inVain(0, large, 4, 4, began);
+        const double one = left(m, 0, large);
+        for(int i = 0; i < 6; i++) m.inVain(0, large, 1, 1, began);
+        const double seven = left(m, 0, large);
+        m.inVain(0, large, 10, 10, began);
+        const double longer = left(m, 0, large);
+        m.inVain(0, large, 1, 1, K::now());
+        const double doubled = left(m, 0, large);
+        m.inVain(1, large, 1, 3000, K::now());
+        const double waited = left(m, 1, large);
+        m.inVain(2, large, 200, 3000, K::now());
+        const double both = left(m, 2, large);
+        check(one > 190 && one <= 200 && seven > 180 && seven <= 200 && longer > 490 && longer <= 500 && doubled > 990 && doubled <= 1000 && waited > 4990 && waited <= 5000 && both > 9990 && both <= 10000,
+              "pauses: a question of 4 ms, six of 1 ms and one of 10 ms that began with it, the next one; one whose lender took 3 s, one of 200 ms of its own beside that: "+
+              std::to_string(one)+", "+std::to_string(seven)+", "+std::to_string(longer)+", "+std::to_string(doubled)+"; "+std::to_string(waited)+", "+std::to_string(both)+" ms");
+    }
+    // (large reads lent to again and again, small ones asking in vain between them: the first loan ends their pause, and they go on doubling)
+    {
+        K s;
+        int64_t mine = 0;
+        int asked = 0;
+        const int64_t from = K::now();
+        while(K::now() - from < (int64_t)600e6){
+            s.borrowed(0, large);
+            if(s.mayAsk(0, small, mine)){ asked++; s.settled(0, small, mine); s.inVain(0, small, 1, 1, K::now()); }
+            usleep(500);
+        }
+        // (50 ms, ended; 100, 200 and 400 ms)
+        const bool few = asked >= 3 && asked <= 4;
+        const double last = 1e-3*s.pauses[0][K::sizeOf(small)].us.load();
+        s.borrowed(0, small);
+        const bool ends = s.mayAsk(0, small, mine);
+        s.inVain(0, small, 1, 1, K::now());
+        const double anew = left(s, 0, small);
+        s.borrowed(0, large);
+        check(few && last >= 200 && ends && anew > 45 && anew <= 50 && s.mayAsk(0, small, mine), "pauses: small reads nobody lends to beside large ones that are lent to: "+std::to_string(asked)+" questions in 0.6 s, the last pause "+std::to_string(last)+" ms, after a loan of their own "+std::to_string(anew));
+    }
+    // (as one ends, one read of eight that come at once asks; then none until its answer is there, or for as long again)
+    {
+        K e;
+        const auto ask = [&](std::vector<int64_t> &mine){
+            std::atomic<int> ready{0}, may{0};
+            std::vector<std::thread> all;
+            mine.assign(8, 0);
+            for(int i = 0; i < 8; i++) all.emplace_back([&, i]{ ready++; while(ready < 8){} may += e.mayAsk(0, large, mine[i]); });
+            for(std::thread &t : all) t.join();
+            return (int)may;
+        };
+        std::vector<int64_t> mine, none;
+        const auto over = [&]{ while(left(e, 0, large) > 0) usleep(1000); };
+        std::string got = std::to_string(ask(none));
+        e.inVain(0, large, 40, 40, K::now());
+        got += " "+std::to_string(ask(none));
+        over();
+        got += " "+std::to_string(ask(mine));
+        const double held = left(e, 0, large);
+        got += " "+std::to_string(ask(none));
+        for(int64_t &m : mine) e.settled(0, large, m);
+        got += " "+std::to_string(ask(mine));
+        over();
+        got += " "+std::to_string(ask(mine));
+        e.borrowed(0, large);
+        got += " "+std::to_string(ask(none));
+        check(got == "8 0 1 0 1 1 8" && held > 1000 && held <= 2000, "pauses: reads of eight at once that ask, before one, in it, as it ends, before the answer, after it, with no answer in as long again, after a loan: "+got+", held for "+std::to_string(held)+" ms");
+        // (after the program's other threads ran, too)
+        for(ctcuda::LendKept::Pause &p : e.pauses[0]) p.lasted.store(0);
+        e.othersRun(0, large, 40, 40);
+        e.othersRun(0, large, 40, 40);
+        over();
+        got = std::to_string(ask(mine));
+        got += " "+std::to_string(ask(none));
+        const double again = left(e, 0, large);
+        // (an answer that comes late, another read asking by then, does not end that one's turn)
+        int64_t late = 1;
+        e.settled(0, large, late);
+        check(got == "1 0" && again > 1000 && again <= 2000 && left(e, 0, large) > 0 && !late, "pauses: the same after the program's other threads ran: "+got+", held for "+std::to_string(again)+" ms");
+    }
+}
+// The library's questions: which are followed by a pause, and that what each took is in the account of what borrowing may cost, whatever came of it
+static void counted(){
+    warm(nullptr);
+    for(const int how : {0, 1, 2}){
+        const std::string name = std::string("counted, ")+(how == 0 ? "nothing lent: " : how == 1 ? "the program's threads: " : "a block in host memory: ");
+        Lends l;
+        l.ms = 8;
+        l.gives = how == 2;
+        l.bad = how == 2 ? 2 : 0;
+        if(how == 1) l.inside = [&l]{ l.reason = S::OthersRun; };
+        const Did a = read(&l, "borrow:1");
+        const Did b = read(&l, "borrow:1");
+        const double more = b.number("lost ") - a.number("lost "), took = b.number("question "), pause = b.number("pause ") - a.number("pause ");
+        // (all of the question, the block's way back too)
+        check(a.ok && b.ok && l.asked == 2 && more >= 8 + l.backMs && std::fabs(more - took) < 0.5, name+"booked "+std::to_string(more)+" ms of "+std::to_string(took)+": "+b.line);
+        check(how == 1 ? pause == 0 : pause > 0, name+"the pause grown by "+std::to_string(pause)+" ms");
+    }
+    // (the end of the lender's thread belongs to the question: here one with 30 ms to tidy up)
+    {
+        Lends l;
+        l.inside = []{ struct Tidies { ~Tidies(){ usleep(30000); } }; static thread_local std::unique_ptr<Tidies> slow; if(!slow) slow.reset(new Tidies); };
+        const Did a = read(&l, "borrow:1");
+        const Did b = read(&l, "borrow:1");
+        const double more = b.number("lost ") - a.number("lost ");
+        check(a.ok && b.ok && l.asked == 2 && more >= 30 && b.number("pause ") >= 1500, "counted, the end of the lender's thread: booked "+std::to_string(more)+" ms: "+b.line);
+    }
+    // (a read that fails with a block that it has not used yet: made again without one, and the question was in vain)
+    {
+        Lends l;
+        l.ms = 8;
+        l.gives = true;
+        const Did a = read(&l, "borrow:1");
+        const Did b = read(&l, "borrow:1,lent:0");
+        const double more = b.number("lost ") - a.number("lost ");
+        check(a.ok && b.ok && l.asked == 2 && l.state == S::Unused && more >= 8 && b.number("pause ") >= 400, "counted, a failure before the block is used: booked "+std::to_string(more)+" ms, state "+std::to_string(l.state)+": "+b.line);
+    }
+    // (a pause without end, for tests)
+    {
+        Lends l;
+        l.gives = true;
+        // (a loan first: no pause of the context's own is left)
+        const Did loan = read(&l, "borrow:1");
+        l.asked = 0;
+        const Did a = read(&l, "borrow:2,sayslend:1,paused:0");
+        check(loan.ok && loan.number("pause ") == 0 && a.ok && l.asked == 0 && a.has("a pause") && l.state == S::NotAsked && l.reason == S::NoRoom, "counted, a pause that never ends: "+a.line);
+    }
+    // (asked by the forecast's leave: a read whose pause is not over does not ask)
+    for(const bool other : {false, true}){
+        {
+            Lends gives;
+            gives.gives = true;
+            const Did d = read(&gives, "borrow:1");
+            check(d.ok && gives.state == S::Used && d.number("pause ") == 0, "counted: a loan ends the pauses: "+d.line);
+        }
+        Lends l;
+        l.ms = 20;
+        uint64_t why = S::OthersRun;
+        l.inside = [&]{ l.reason = why; };
+        std::string w;
+        for(int i = 0; i < 4; i++){
+            const int was = l.asked;
+            if(other) why = i == 1 ? S::Unread : S::OthersRun;
+            const Did d = read(&l, "borrow:2,sayslend:1");
+            w += l.asked > was ? " asked" : d.has("a pause") && l.state == S::NotAsked && l.reason == S::OthersRun ? " paused" : " neither";
+        }
+        check(w == (other ? " asked asked asked asked" : " asked asked paused paused"), std::string("counted: other threads run")+(other ? ", another answer the second time:" : ":")+w);
+    }
+    // (a pause is over, and the read that may ask then does not, the forecast against it: the next one may, at once)
+    {
+        Lends gives;
+        gives.gives = true;
+        read(&gives, "borrow:1");
+        Lends l;
+        l.ms = 4;
+        const Did a = read(&l, "borrow:2,sayslend:1");
+        usleep((useconds_t)(1e3*a.number("pause ")) + 5000);
+        const Did b = read(&l, "borrow:2,sayslend:0");
+        const int was = l.asked;
+        const Did d = read(&l, "borrow:2,sayslend:1");
+        check(a.ok && b.ok && d.ok && a.number("pause ") >= 200 && was == 1 && !b.has("a pause") && l.asked == 2, "counted: the read after one that did not ask as the pause ended: asked "+std::to_string(l.asked)+": "+b.line+d.line);
+    }
+    // (the lender of CPPTIFF_GPU_LEND=1 waits as well, but not for a read that would fail without memory)
+    {
+        Lends gives;
+        gives.gives = true;
+        read(&gives, "borrow:1");
+        Lends l;
+        l.when = S::AskAlways;
+        l.ms = 20;
+        std::string w;
+        for(int i = 0; i < 3; i++){
+            const int was = l.asked;
+            const Did d = read(&l, "borrow:2,sayslend:1");
+            w += !d.ok ? " failed" : l.asked > was ? " asked" : d.has("a pause") && l.state == S::NotAsked && l.reason == S::NoRoom ? " paused" : " neither";
+        }
+        check(w == " asked paused paused", "counted: a lender to be asked always, after a question in vain:"+w);
+        setenv("CPPTIFF_GPU_STRICT", "1", 1);
+        l.gives = true;
+        const Did d = read(&l, "borrow:2,sayslend:1,paused:0", nullptr, MiB);
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
+        check(d.ok && l.asked == 2 && l.state == S::Used, "counted: in a pause, a read that would fail without memory asks: asked "+std::to_string(l.asked)+", state "+std::to_string(l.state)+": "+d.err+d.line);
+    }
+    // (what a lender is told of a read whose question was put off, and of one with room)
+    Lends l;
+    l.ms = 20;
+    l.gives = true;
+    Did d = read(&l, "borrow:1");    // (a loan: no pause is left)
+    l.gives = false;
+    l.asked = 0;
+    d = read(&l, "borrow:2,sayslend:1");
+    const bool first = l.asked == 1 && l.state == S::Nothing && l.reason == S::NoReason;
+    d = read(&l, "borrow:2,sayslend:1");
+    check(first && d.ok && l.asked == 1 && d.has("a pause") && l.state == S::NotAsked && l.reason == S::NoRoom, "counted: put off after a question in vain: state "+std::to_string(l.state)+", reason "+std::to_string(l.reason)+": "+d.line);
+    l.reason = S::NoRoom;
+    d = read(&l, "borrow:2,sayslend:1", nullptr, 4096*MiB);
+    gpuReleaseTiffBuffers();
+    check(d.ok && l.asked == 1 && d.has("not short") && l.state == S::NotAsked && l.reason == S::NoReason, "counted: a read with room: state "+std::to_string(l.state)+", reason "+std::to_string(l.reason)+": "+d.line);
 }
 // A file exchanged for a larger or a smaller one between the caller's look, which made the output, and the library's: the read ends in an error with nothing
 // written, neither into the output nor into memory lent for it, before the read or at its question, and no block stays out; the read after it is right
@@ -1273,7 +1554,7 @@ static void inside(){
             otherAsked = w.asked;
         });
         fake_free(1*MiB);
-        usleep(700000);
+        afterPause();
         setenv("CPPTIFF_GPU_STRICT", "0", 1);
         fake_free(shortFree);
         deep("lend");
@@ -1681,7 +1962,7 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};

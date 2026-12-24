@@ -32,21 +32,82 @@ struct LendKept {
     // (what the last question took, from the look at the strips to the answer, in microseconds: no question where less can be won. Half a
     // millisecond until one was asked)
     std::atomic<uint32_t> questionUs{500};
-    // The pause after a question in vain, twice as long each time until a read has borrowed: by the allocator that is asked (Lender::kind) and
-    // the size of the read
-    enum { firstPauseMs = 10, longestPauseMs = 10000 };
-    struct Pause { std::atomic<int64_t> until{0}; std::atomic<uint32_t> ms{0}; };
-    Pause pauses[4][4];
+    // The pause after a question in vain: 50 times what it took, see pauseOf, and no less than twice the last one up to 5 s, until a read has borrowed. After the second answer in a
+    // row that the program's other threads run (OthersRun) 50 times too, the same each time, so that such questions take 2 % of the time at most; not after the first,
+    // since threads that rest at every other read would then be asked about hardly ever. By the allocator that is asked (Lender::kind) and the size of the read, in
+    // powers of two. A loan ends the pauses of its own size, which then begin anew, and those
+    // of all smaller ones, which go on doubling; those once: where the next question of that size is in vain too, only a loan of its own ends them. Else a small read
+    // that nobody lends to would ask after each loan to a large one. A loan says nothing of a larger block.
+    // As a pause ends one read asks, and the others go on without until it has its answer (mayAsk, settled), for as long again as the pause was at most
+    enum { sizes = 48, longestPauseMs = 60000, longestDoubledMs = 5000, questionsPaused = 50 };
+    struct Pause { std::atomic<int64_t> until{0}, lasted{0}, noted{0}; std::atomic<uint32_t> us{0}, othersRan{0}, above{0}; };
+    enum : uint32_t { EndedFromAbove = 1, InVainSince = 2 };
+    Pause pauses[4][sizes];
     static int64_t now(){ return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    static int sizeOf(const double decoded){ return decoded <= 25e6 ? 0 : decoded <= 100e6 ? 1 : decoded <= 400e6 ? 2 : 3; }
+    static int sizeOf(const double decoded){ return decoded >= 1 ? std::min(std::ilogb(decoded), sizes - 1) : 0; }
     bool paused(const uint64_t kind, const double decoded) const { return now() < pauses[kind & 3][sizeOf(decoded)].until.load(); }
-    void inVain(const uint64_t kind, const double decoded){
+    // Whether a read of that size may ask now. mine: not 0 where a pause has just ended and this is the read that asks: settled takes it once the answer is there
+    bool mayAsk(const uint64_t kind, const double decoded, int64_t &mine){
         Pause &p = pauses[kind & 3][sizeOf(decoded)];
-        const uint32_t was = p.ms.load(), ms = !was ? (uint32_t)firstPauseMs : was >= longestPauseMs/2 ? (uint32_t)longestPauseMs : 2*was;
-        p.ms.store(ms);
-        p.until.store(now() + (int64_t)ms*1000000);
+        int64_t until = p.until.load();
+        mine = 0;
+        if(!until) return true;
+        const int64_t t = now();
+        if(t < until) return false;
+        const int64_t held = t + std::max<int64_t>(p.lasted.load(), 1);
+        if(!p.until.compare_exchange_strong(until, held)) return false;
+        mine = held;
+        return true;
     }
-    void borrowed(const uint64_t kind){ for(Pause &p : pauses[kind & 3]){ p.ms.store(0); p.until.store(0); } }
+    // (before the answer is booked, and where the read did not ask after all: the next read may)
+    void settled(const uint64_t kind, const double decoded, int64_t &mine){
+        if(mine) pauses[kind & 3][sizeOf(decoded)].until.compare_exchange_strong(mine, now());
+        mine = 0;
+    }
+    // (whether it was for the program's other threads that the last question of that size was answered with nothing)
+    bool forOthers(const uint64_t kind, const double decoded) const { return pauses[kind & 3][sizeOf(decoded)].othersRan.load() > 0; }
+    // (ownMs: what was in vain of the read's own work, 50 times that and a minute at most; costMs: all by which the read ends later, the lender's time too, 50 times
+    // that and 5 s at most)
+    static double pauseOf(const double ownMs, const double costMs){ return std::max(std::min((double)longestPauseMs, questionsPaused*ownMs), std::min((double)longestDoubledMs, questionsPaused*costMs)); }
+    // (began: when the question did. One that began before the last one in vain was noted counts as the same: it doubles nothing, and only makes the pause longer where
+    // what it took itself asks for that)
+    void inVain(const uint64_t kind, const double decoded, const double ownMs, const double costMs, const int64_t began){
+        Pause &p = pauses[kind & 3][sizeOf(decoded)];
+        const int64_t t = now();
+        int64_t last = p.noted.load();
+        const bool same = began < last || !p.noted.compare_exchange_strong(last, t);
+        const double ms = std::max(same ? 0 : std::min((double)longestDoubledMs, 2e-3*p.us.load()), pauseOf(ownMs, costMs));
+        if(same && t + (int64_t)(1e6*ms) <= p.until.load()) return;
+        uint32_t above = EndedFromAbove;
+        p.above.compare_exchange_strong(above, InVainSince);
+        p.othersRan.store(0);
+        p.us.store((uint32_t)(1e3*ms));
+        p.lasted.store((int64_t)(1e6*ms));
+        p.until.store(t + (int64_t)(1e6*ms));
+    }
+    void othersRun(const uint64_t kind, const double decoded, const double ownMs, const double costMs){
+        Pause &p = pauses[kind & 3][sizeOf(decoded)];
+        if(p.othersRan.fetch_add(1) == 0) return;
+        const int64_t t = now(), lasts = (int64_t)(1e6*pauseOf(ownMs, costMs));
+        if(t + lasts <= p.until.load()) return;
+        p.lasted.store(lasts);
+        p.until.store(t + lasts);
+    }
+    // (Unread: a piece would serve)
+    void otherAnswer(const uint64_t kind, const double decoded){ pauses[kind & 3][sizeOf(decoded)].othersRan.store(0); }
+    void borrowed(const uint64_t kind, const double decoded){
+        for(int i = 0; i <= sizeOf(decoded); i++){
+            Pause &p = pauses[kind & 3][i];
+            p.othersRan.store(0);
+            if(i == sizeOf(decoded)){
+                p.us.store(0);
+                p.above.store(0);
+            }
+            else if(p.above.load() == InVainSince) continue;
+            else if(p.us.load()) p.above.store(EndedFromAbove);
+            p.until.store(0);
+        }
+    }
 };
 
 }  // namespace ctcuda

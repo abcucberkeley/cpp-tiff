@@ -1467,7 +1467,7 @@ void testFailure(const char* where, uint64_t n);
 // "trees:0", every zstd frame refused whose Huffman trees are followed to the end;
 // "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0", ":1" or ":2", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp; "halfcpus:<n>", as if its
 // threads could run on n CPUs, for the halves of a zstd read: mayHalve there;
-// "lendsays:0", "sayslend:0" or ":1", "fixzero:<ms>", "fixlent:<ms>", "sleepcount:0", "readin:0", "memory:0" or ":1", "nap:<us>" and "slowread:<ms>", for a read that may ask its lender:
+// "lendsays:0", "sayslend:0" or ":1", "fixzero:<ms>", "fixlent:<ms>", "sleepcount:0", "readin:0", "memory:0" or ":1", "nap:<us>", "slowread:<ms>" and "paused:0", for a read that may ask its lender:
 // askToLend in gpureadtiff.cpp and lendask.h)
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is

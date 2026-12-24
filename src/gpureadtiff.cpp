@@ -1226,7 +1226,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     if((lends == BorrowAlways || lends == BorrowForecast) && !lending.second && !block && lenderOf(scratch) && !insideQuestion()){
         lending.who = scratch->lender;
         lending.atOnce = scratch->lender->when == GpuTiffScratch::AskAlways;
-        lending.always = lends == BorrowAlways || lending.atOnce;
+        lending.noPause = lends == BorrowAlways;
+        lending.always = lending.noPause || lending.atOnce;
         lending.storage.start();
     }
     GpuTiffScratch* const tell = scratch && scratch->askShort && borrowSwitch() == BorrowOldQuestion ? scratch : nullptr;
@@ -2867,7 +2868,16 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!zstd && !always) return no("not a kind that borrows");
             if(who.when == S::ElseFails && !fails) return no("it works without");
             l.decoded = decodedAll;
-            if(!always && !fails && c.lend.paused(who.kind, decodedAll)) return no("a pause");
+            // (for tests, CPPTIFF_GPU_TEST_FAIL=paused:0: a pause that never ends)
+            if(!l.noPause && !fails && (!c.lend.mayAsk(who.kind, decodedAll, l.asksForAll) || testHook("paused", 0))){
+                // (for a lender that must know of each read that is short, asked or not: by the CPU time of the program's other threads from one to the next)
+                who.reason = c.lend.forOthers(who.kind, decodedAll) ? S::OthersRun : S::NoRoom;
+                return no("a pause");
+            }
+            // (all from here on is done only by a read that asks, see Lending::askedAll)
+            const auto from = std::chrono::steady_clock::now();
+            l.from = from;
+            l.asking = true;
             // The way it goes if nothing is lent, as chosen below: by the CPU, or in parts of what has room, two at a time where they are big enough
             namespace f = cpptiff_forecast;
             const int cpus = std::min(threads, omp_get_num_procs());
@@ -2900,7 +2910,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             f::Plan atBest;
             atBest.batches = &wholeBatch; atBest.count = 1;
             if(!always && !fails && f::mostGainMs(l.constants, (double)storedAll, decodedAll, (double)codecUnits, cpus, byHost, q.own, atBest) < 1e-3*c.lend.questionUs.load()) return no("little to win");
-            const auto from = std::chrono::steady_clock::now();
             const double before = 1e3*secondsSince(caller.start) - l.makingMs - 1e-6*(double)l.storage.openNs.load()/threads;
             struct Asking {
                 Lending &l; Ctx &c; const std::chrono::steady_clock::time_point from;
@@ -2930,7 +2939,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(c.lend.making.compare_exchange_strong(making, true)){
                     CUstream made = nullptr;
                     if(!c.lend.askStream.load()){
-                        if(a->cuStreamCreate(&made, 1 /* CU_STREAM_NON_BLOCKING */)) c.lend.inVain(who.kind, decodedAll);
+                        l.tookMs = 1e3*secondsSince(from);
+                        if(a->cuStreamCreate(&made, 1 /* CU_STREAM_NON_BLOCKING */)) c.lend.inVain(who.kind, decodedAll, l.cost(), l.cost(), std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
                         else c.lend.askStream.store(made);
                     }
                     c.lend.making.store(false);
@@ -2993,12 +3003,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             who.askMs += 1e3*secondsSince(t);
             if(!got){
                 who.state = S::Nothing;
-                // (neither the program's threads nor a piece that waits for the strips says that there is no memory)
-                if(who.reason != S::Unread && who.reason != S::OthersRun){
-                    c.lend.inVain(who.kind, decodedAll);
-                    l.tookMs = 1e3*secondsSince(from);
-                    if(l.asked) f::foundNothing(c.lend.zstd, l.cost());
-                }
+                // (neither the program's threads nor a piece that waits for the strips says that there is no memory. What the question took counts all the same)
+                l.answered = who.reason == S::OthersRun ? Lending::OthersRan : who.reason == S::Unread ? Lending::Unread : Lending::NoBlock;
                 return no("nothing lent");
             }
             l.answer = answers[(size_t)got - 1];
@@ -3072,6 +3078,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             testFailure("lent", 2);
         };
         if(lending.who && ((isShort && !wholeByCount) || shortNow)){
+            struct AskedAll { Lending &l; ~AskedAll(){ l.askedAll(); } } askedAll{lending};
             if(shortNow) ownNeed = planLent();
             if(const uint64_t got = lending.second ? 0 : askToLend()) useBlock(got);
             // (as though it had not asked: the pinned buffers that its own way makes are others)

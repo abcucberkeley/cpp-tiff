@@ -491,9 +491,12 @@ struct GpuTiffScratch {
     // to read from storage; the library then reads the first part and asks once more. Busy: other work came onto the caller's stream
     // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
     // Threw: lend or back did not return, see Lender. The library puts off its next question after one in vain, for twice as long each
-    // time, until a read has borrowed: in vain are Nothing and Unused, Busy and TakenBack among them, and a question that only looked and
-    // found nothing; not Unread, nor OthersRun, which lend sets as it returns 0 for what the program's other threads do, before it has
-    // looked for any memory
+    // time, until a read of that size or a larger one has borrowed: in vain are Nothing and Unused, Busy and TakenBack among them, and a
+    // question that only looked and found nothing; not Unread, nor OthersRun, which lend sets as it returns 0 for what the program's other
+    // threads do, before it has looked for any memory: they need the time, or that isn't known yet, or it sees too little to gain. From
+    // the second OthersRun in a row on the library waits too, the same each time. It waits whatever the lender's when is (AskAlways too);
+    // only a read that would fail without memory asks all the same.
+    // NotAsked with OthersRun or NoRoom: the read was short of memory, but its question was put off, after such an answer or after one in vain
     enum State : uint64_t { NotAsked = 0, Nothing = 1, Unused = 2, Used = 3, Again = 4, MayRun = 5 };
     enum Reason : uint64_t { NoReason = 0, OtherContext = 1, NotGpuMemory = 2, TooSmall = 3, NoRoom = 4, Capture = 5, SetAside = 6, NoThread = 7, Threw = 8, Off = 9, Unread = 10, Busy = 11, TakenBack = 12, OthersRun = 13 };
     enum Claim : uint64_t { Untouched = 0, InUse = 1, TakenByLender = 2 };

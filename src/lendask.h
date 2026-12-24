@@ -156,8 +156,9 @@ struct AfterBack {
 // What a read with a lender does and notes, from its entry on: made in readRun, outside the read itself
 struct Lending {
     GpuTiffScratch::Lender* who = nullptr;    // (null: the read asks nobody)
-    // (always: wherever there is an offer, whatever the forecast says and however long ago the last question in vain was)
-    bool always = false;
+    // (always: wherever there is an offer, whatever the forecast says. noPause: however long ago the last question in vain was, for tests, borrow:1; a
+    // lender of CPPTIFF_GPU_LEND=1 waits as any other: a program whose allocator has nothing idle would else pay for the question at each short read)
+    bool always = false, noPause = false;
     // (atOnce: the lender of CPPTIFF_GPU_LEND=1, asked by any read that is short. second: this is the call's second run, after one that failed in
     // a block: it asks nobody, and goes by the first one's events on the caller's stream)
     bool atOnce = false, second = false;
@@ -166,6 +167,10 @@ struct Lending {
     bool given = false, used = false, mayRun = false, gaveBack = false;
     double decoded = 0;
     bool out() const { return given && !gaveBack; }
+    // (not 0: a pause has ended and this is the one read that asks, see LendKept::mayAsk. Let go also where the read fails)
+    int64_t asksForAll = 0;
+    void answerIsThere(){ if(asksForAll) c->lend.settled(who->kind, decoded, asksForAll); }
+    ~Lending(){ answerIsThere(); }
     // The block given back, once, on whichever way the read ends
     void back(const uint64_t state, const uint64_t reason){
         if(!out()) return;
@@ -175,10 +180,41 @@ struct Lending {
         who->state = state;
         who->reason = reason;
         thread->back(state, reason);
-        who->backMs += 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        const double took = 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+        who->backMs += took;
         if(!c) return;
-        if(state == GpuTiffScratch::Used) c->lend.borrowed(who->kind);
-        else c->lend.inVain(who->kind, decoded);
+        if(state == GpuTiffScratch::Used){ answerIsThere(); c->lend.borrowed(who->kind, decoded); }
+        else{
+            answered = NoBlock;
+            // (a block given back after the question, unused all the same)
+            got = false;
+            if(!asking){ tookMs += took; bookVain(); }
+        }
+    }
+    // The question, from where a read whose question is put off goes its own way (asking, from from on) to where this one does (asked no more): all that
+    // it did only because it asked, also the end of the lender's thread and, where a block was too small, its own parts laid out anew. In vain: that
+    // is what the pause goes by, and it is in the account of what borrowing may cost, see foundNothing
+    enum Vain { NotVain, NoBlock, OthersRan, Unread };
+    Vain answered = NotVain;
+    bool asking = false;
+    std::chrono::steady_clock::time_point from;
+    void askedAll(){
+        if(!asking) return;
+        asking = false;
+        if(out()) return;
+        thread.reset();
+        questionMs = 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        tookMs = questionMs;
+        if(answered != NotVain) bookVain();
+    }
+    void bookVain(){
+        answerIsThere();
+        const double ms = costMs = cost();
+        if(answered == OthersRan) c->lend.othersRun(who->kind, decoded, ownCost(), ms);
+        else if(answered == Unread) c->lend.otherAnswer(who->kind, decoded);
+        else c->lend.inVain(who->kind, decoded, ownCost(), ms, std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
+        if(asked) cpptiff_forecast::foundNothing(c->lend.zstd, ms);
+        answered = NotVain;
     }
     CallerEvents events;
     StorageSeen storage;
@@ -203,7 +239,8 @@ struct Lending {
         ~Looks(){ if(l.who) l.makingMs += fc.lookMs - before; }
     };
     // (what became of the question. step: how far the read came towards one, in a few words; asked: whether the forecast decided about it, with
-    // answer; empty: the caller's stream was seen empty; questionMs: from the look at the strips to the answer)
+    // answer; empty: the caller's stream was seen empty; questionMs: what the question took, see askedAll; of a read that
+    // borrows, up to the answer)
     const char* step = "not short";
     bool asked = false, empty = false, vain = false;
     cpptiff_forecast::Answer answer;
@@ -231,6 +268,9 @@ struct Lending {
         const double host = got ? answer.hostLentMs : !answer.zeroOnCpu ? answer.hostZeroMs : answer.hostZeroMs > 0 ? answer.times*answer.hostZeroMs : 1e9, ends = workEnds(), ready = askedAt + host;
         return std::max(0.0, std::max(ends, ready + tookMs) - std::max(ends, ready));
     }
+    // Of it, at most, what the library did itself: without the lender's time. Both are what the pause goes by
+    double ownCost() const { return std::min(cost(), std::max(0.0, tookMs - notOwn())); }
+    double notOwn() const { return who->askMs + who->backMs; }
     int runs = 0, looks = 0, questions = 0, offers = 0;
     // (the parts of the read's own way as the forecast was told them, and those that ran)
     uint64_t ownTold = 0, ownRan = 0;
@@ -273,14 +313,16 @@ struct Lending {
     }
     // For tests (CPPTIFF_GPU_TEST_FAIL=lendsays:0): a line of all this on stderr as the call ends, with a number made of what the context learnt
     void say(const char* const taught) const {
-        uint64_t h = 1469598103934665603ull, pauses = 0;
+        uint64_t h = 1469598103934665603ull;
+        double pauses = 0, lost = 0;
         if(c){
             const auto add = [&](const uint64_t v){ h = (h ^ v)*1099511628211ull; };
             const cpptiff_forecast::State &s = c->lend.zstd;
             for(const auto &x : s.learnt) for(const auto &y : x) add(y.load());
             for(const auto &x : s.seen) add(x.load());
             add(s.spentUs.load()); add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
-            for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max<uint64_t>(pauses, y.ms.load());
+            for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max(pauses, 1e-3*y.us.load());
+            lost = 1e-3*(double)c->lend.zstd.lostUs.load();
         }
         // (every size's time, the shortest first)
         std::vector<Told> by(told, told + sizes);
@@ -289,9 +331,9 @@ struct Lending {
         char one[64];
         for(const Told &x : by){ std::snprintf(one, sizeof one, " %llu:%.3f", (unsigned long long)x.parts, x.ms); all += one; }
         std::fprintf(stderr, "cpp-tiff lending: %s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | held:%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, parts and told:%s\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, parts and told:%s\n", step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
                      answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
-                     c ? c->lend.zstd.reads.load() : 0, (unsigned long long)pauses, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, all.empty() ? " none" : all.c_str());
+                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, all.empty() ? " none" : all.c_str());
     }
 };
 }  // namespace
