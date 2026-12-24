@@ -165,6 +165,11 @@ int main(int argc, char** argv){
                 check(read({one, two}, true), how+"sound files after it ", err);
                 decodes();
             }
+            // (zstd's Huffman trees are followed to the end for a read that borrows, and only there: such parts refused, for tests)
+            setenv("CPPTIFF_GPU_TEST_FAIL", "trees:0", 1);
+            const bool stays = read({one}, true);
+            check(stays == !(lend && compression == COMPRESSION_ZSTD) && (stays || has(err, onCpu)), how+"the trees followed for a read that borrows only ", err);
+            unsetenv("CPPTIFF_GPU_TEST_FAIL");
             const long inPart = small ? 15 : 32;     // (the strips of the first part)
             struct Case { long which; size_t at, n, size; int status; long from; };
             int number = 0;

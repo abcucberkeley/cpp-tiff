@@ -18,6 +18,7 @@
 // child made by fork() nor the process itself waits in exit() for a read that waits.
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -32,6 +33,8 @@
 #include <thread>
 #include <vector>
 #include "gpu/gpucommon.h"
+#define ZSTDCHECK_NAMESPACE cpptiff_zstdcheck
+#include "gpu/zstdcheck.h"
 #if !defined(_WIN32)
 #include <csignal>
 #include <sys/wait.h>
@@ -160,6 +163,35 @@ int main(int argc, char** argv){
     // and no driver call made (no driver table is loaded in this test; the slow path's count stays 0)
     check(setAsideOn(nullptr, 0) == 0 && setAsideOn(nullptr, 3) == 0 && setAsideOnSlowQueries() == 0,
           "Q0 nothing set aside: 0 from the counts alone (" + std::to_string(setAsideOnSlowQueries()) + " queries past them)");
+    {
+        // (zstdcheck.h: trees that zstd wrote, each whole, then cut short at every length and with an empty last byte. The bytes in memory of
+        // their own size, so that a sanitizer sees a read past them)
+        const std::vector<std::vector<uint8_t>> trees = {
+            {0xE0, 0xE9, 0x00, 0x20, 0x00, 0x28, 0xA8, 0x33, 0x05}, {0xE0, 0x69, 0x0C, 0xD0, 0xA1, 0x43, 0x17, 0x0C, 0x1D, 0x3A, 0x34, 0x4E, 0x01},
+            {0xD0, 0x67, 0x0D, 0x94, 0x5C, 0x97, 0xEB, 0x72, 0xB9, 0x2E, 0xD7, 0xE5, 0x72, 0x9D, 0x80, 0x0E, 0xA7}, {0x50, 0xEB, 0x01, 0x64, 0x40, 0x74, 0xAA, 0x24},
+            {0xE0, 0x0F, 0x80, 0x18, 0x29}, {0x10, 0x50, 0xDD, 0x18, 0xEB, 0x45, 0x10, 0x72, 0xD5, 0x78, 0xE2, 0x86, 0xDA, 0x73, 0x0A},
+            {0x80, 0x90, 0xB6, 0x35, 0x94, 0x26, 0xD1, 0x37, 0x53, 0xFD, 0x27, 0xA1, 0x54, 0xFF, 0x49, 0x28, 0xD5, 0x7F, 0x12, 0x4A, 0xF5, 0x9F, 0x84, 0xD2,
+             0x13, 0x15, 0x71, 0x13, 0xFA, 0x37, 0xCF, 0x37, 0xFF, 0xE8, 0xB4, 0x02, 0x4C, 0xF1, 0x5E, 0x45, 0xF3, 0x8D, 0x37, 0x3A, 0xAD, 0x00, 0x53, 0xBC,
+             0x57, 0xD1, 0x7C, 0xE3, 0x8D, 0x67, 0x01, 0xDA, 0xC8, 0x8E, 0x26, 0x70, 0x82, 0x37, 0x1A, 0x01, 0xD0, 0x46, 0x76, 0x34, 0xC1, 0x6C, 0xC6, 0x70}};
+        bool whole = true, noEnd = true;
+        int cut = 0, changed = 0;
+        for(const auto &t : trees){
+            const auto takes = [&](const size_t n){ std::unique_ptr<uint8_t[]> x(new uint8_t[n]); std::copy(t.begin(), t.begin() + n, x.get()); return cpptiff_zstdcheck::fseWeightsOk(x.get(), n); };
+            whole = whole && takes(t.size());
+            for(size_t n = 1; n < t.size(); n++) cut += takes(n);
+            std::vector<uint8_t> z = t;
+            z.back() = 0;
+            noEnd = noEnd && !cpptiff_zstdcheck::fseWeightsOk(z.data(), z.size());
+        }
+        // (and the longest with each byte changed to every other value: as many taken as by a walk written after the RFC, one weight at a time)
+        for(size_t i = 0; i < trees.back().size(); i++) for(int b = 1; b < 256; b++){
+            std::vector<uint8_t> z = trees.back();
+            z[i] = (uint8_t)(z[i] ^ b);
+            changed += cpptiff_zstdcheck::fseWeightsOk(z.data(), z.size());
+        }
+        check(whole && noEnd && !cpptiff_zstdcheck::fseWeightsOk(nullptr, 0) && cut == 10 && changed == 961,
+              "zstd's Huffman trees taken, those without an end mark not (" + std::to_string(cut) + " cut short taken, " + std::to_string(changed) + " with a byte changed)");
+    }
     Api fake{};
     fake.cuStreamQuery = query;
     {

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,8 @@
 #endif
 #define ZSTDWORK_NAMESPACE cpptiff_forecast
 #include "gpu/zstdwork.h"
+#define ZSTDCHECK_NAMESPACE cpptiff_zstdcheck
+#include "gpu/zstdcheck.h"
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop
 #endif
@@ -220,7 +223,7 @@ struct ZstdFrameState { bool huffman = false, seqTables = false; };
 // section (the header, a Huffman tree description that zstd accepts, the streams' sizes and end
 // marks) and its sequences section (their number, a mode and table description for each kind of
 // symbol, the bitstream's end mark), within the block, and no more output than a block holds.
-bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, ZstdFrameState &st){
+bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, ZstdFrameState &st, const bool trees){
     const uint8_t* const end = b+size;
     // ---- literals
     const int ltype = b[0] & 3, sf = (b[0] >> 2) & 3;
@@ -251,7 +254,7 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
             const uint8_t h = l[0];
             if(h < 128){
                 uint64_t used = 0;
-                if(h == 0 || 1+(uint64_t)h > comp || !fseTableOk(l+1, h, 6, 255, used)) return false;
+                if(h == 0 || 1+(uint64_t)h > comp || !(trees ? cpptiff_zstdcheck::fseWeightsOk(l+1, h) : fseTableOk(l+1, h, 6, 255, used))) return false;
                 tree = 1+(uint64_t)h;
             }
             else{
@@ -337,7 +340,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // finds damage the checksum shows (libtiff, cpp-tiff's writer and nvCOMP write frames without one).
 // work: what the frame holds, counted by zstdwork.h's addFrame, for nvCOMP's temporary memory (zstdWorkNeed). A frame it
 // does not understand fails here too: a file with a frame whose need is not known is read on the CPU.
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const uint64_t room, cpptiff_forecast::Work &work){
+// trees: whether its Huffman trees of coded weights are followed to the end too (zstdcheck.h), not only their tables' descriptions
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const uint64_t room, cpptiff_forecast::Work &work, const bool trees){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -383,7 +387,7 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const
             q += 1; made += size; upTo += size;
         }
         else{                                                  // compressed
-            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st)) return false;
+            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st, trees)) return false;
             q += size;
             upTo += blockMax;
             exact = false;
@@ -2939,6 +2943,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)(last - first)/(4*(int64_t)threads));
             const uint32_t countVersion = zstdCountVersion(a);
             const bool notKnown = testHook("nvcount", 1);
+            // (zstd's frames checked more fully, see zstdFrameOk, for a part in lent memory, or that may go there where its strips are read
+            // before its buffers are made; not for one in the read's own: 0.6 us a tree, 8 KiB strips read in 1.1 to 1.2 times the time)
+            const bool trees = stripsFirst ? lent.has() : !fromPinned && bufs[k].from == 1;
+            const bool noTree = trees && testHook("trees", 0);
             #pragma omp parallel for num_threads(threads) schedule(dynamic, run)
             for(int64_t ti = (int64_t)first; ti < (int64_t)last; ti++){
                 Planned &q = units[tasks[(size_t)ti].first];
@@ -2966,7 +2974,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     // nvCOMP does not check its input, so frames are checked first)
                     if(ok && q.how == GpuZstd) {
                         cpptiff_forecast::Work w;
-                        ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w);
+                        ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w, trees) && !noTree;
                         const uint64_t need = ok && !notKnown ? cpptiff_forecast::workBytes(w, countVersion, 0) : 0;
                         // (0: a need that is not known)
                         ok = need != 0;

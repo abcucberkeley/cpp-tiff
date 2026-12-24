@@ -1360,6 +1360,7 @@ void testFailure(const char* where, uint64_t n);
 // a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0;
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
 // "nvcount:1", every zstd frame taken for one whose need is not known;
+// "trees:0", every zstd frame refused whose Huffman trees are followed to the end;
 // "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp)
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is

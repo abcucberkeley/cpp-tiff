@@ -450,7 +450,7 @@ A call's GPU work runs on the library's own streams. On your stream it queues on
 
 ## Damaged files
 
-- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. A file with a frame whose need of memory cpp-tiff cannot tell is read on the CPU too. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop.
+- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. A file with a frame whose need of memory cpp-tiff cannot tell is read on the CPU too. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop. For a read that borrows GPU memory the check also follows each Huffman tree to its end.
 - **deflate:** each strip's Adler-32 checksum is checked on the GPU, since nvCOMP checks none.
 - **nvCOMP's output is checked before it is used:** for zstd and deflate strips the library checks each strip's status, size and output. If a check fails, every file of the call is read again on the CPU. If the CPU cannot read a file either, the error says that the file is damaged and that a new process should be started. The same advice comes with "The GPU decoder failed on ...".
 - **`CPPTIFF_GPU_TIMEOUT` and nvCOMP:** the time limit cannot end a read whose nvCOMP work is the process's first and does not come back, which a damaged file can cause. After a read that the limit ended, the process may not end by itself either. SIGTERM ends it in both cases.
