@@ -421,6 +421,7 @@ A call's GPU work runs on the library's own streams. On your stream it queues on
 - **`__cuda_array_interface__`** may name a stream: 1 (the legacy default stream), 2 (the thread's default stream) or a stream's handle. Without one the legacy default stream is used. Anything but None or a positive integer raises `cpptiff.GpuError`.
 - **A batch without `stream=`** runs on its first out's stream, after the work queued on the other outs' streams. It waits for them on the GPU with events, not on the CPU. Outs of other libraries on different streams need CuPy or PyTorch for this.
 - **A write whose data is copied first** makes the copy on the current stream of the data's library. The stream given waits for it on the GPU.
+- **CuPy's `MemoryAsyncPool`, and `gpu=True` with `stream=` as a handle or a PyTorch stream:** let go of the array only when that stream's work is done, or pass a CuPy stream. CuPy frees such an array on the current stream, so a new array could get its memory while the stream still writes to it.
 
 ## Damaged files
 

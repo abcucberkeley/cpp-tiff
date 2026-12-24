@@ -25,6 +25,9 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The checks without a GPU:
 10 as Python ends, in processes of their own (gpu_idle.py end ...): a read in an exit function borrows as before; one in a finalizer
    that Python's last garbage collection runs, when other threads no longer go on, borrows nothing, and with CPPTIFF_GPU_LEND=1
    waits for no other thread's call; every such process ends by itself, with exit code 0
+11 CuPy's current stream on every device, and its current device, are after a call what they were, however the program chose them: a
+   short read, borrowing or not, a new array made on a stream given (gpu=True, stream=), an allocator that fails, Ctrl+C at every
+   step. CuPy's stand-in keeps them as CuPy's source does
 In 2 to 9 the PyTorch model also has idle memory of another stream, GPU and pool, and memory still in use by one, all larger than
 what the reads may borrow."""
 import _thread
@@ -44,6 +47,7 @@ import sys
 import threading
 import time
 import types
+import warnings
 import weakref
 
 K, M = 1024, 1024 * 1024
@@ -496,21 +500,91 @@ class Chunk:
         self.mem, self.ptr = PooledMemory(A, a), a
 
 
+class Current(threading.local):
+    # (a thread's current device and, for each of two devices, its current stream and those of the "with" blocks around it, as CuPy
+    # keeps them: use() sets the current one alone, and the end of a "with" makes the stream current that the "with" around it entered,
+    # or the default one)
+    def __init__(self):
+        self.device, self.streams, self.stacks, self.entered = 0, [Stream.null] * 2, [[Stream.null], [Stream.null]], []
+
+    def state(self):
+        return self.device, *map(id, self.streams), *([*map(id, k)] for k in self.stacks), *self.entered
+
+
 class Stream:
-    ptr, null, ptds = 0, Anything(), Anything()
+    # (device: the one it was made on; -1: used on whichever is current)
+    null = ptds = None
+
+    def __init__(self, ptr=0, device=-1):
+        self.ptr, self.device_id = ptr, device
+
+    @classmethod
+    def from_external(cls, s):
+        return cls(s.__cuda_stream__()[1])
+
+    def on(self):
+        if self.device_id not in (-1, current.device):
+            raise RuntimeError(f'The device that the stream is created on ({self.device_id}) does not match with the current device ({current.device})')
+        return current.device
+
+    def use(self):
+        current.streams[self.on()] = self
+        return self
+
+    def __enter__(self):
+        d = self.on()
+        current.stacks[d].append(self)
+        current.entered.append(d)
+        current.streams[d] = self
+        return self
+
+    def __exit__(self, *a):
+        d = current.entered.pop()
+        current.stacks[d].pop()
+        current.streams[d] = current.stacks[d][-1]
 
     def is_capturing(self):
-        return world.capturing == 0
+        return world.capturing == self.ptr
 
 
-class CupyDevice(Anything):
-    id = 0
+class ExternalStream(Stream):
+    # (deprecated from CuPy 14 on)
+    def __init__(self, ptr=0, device=-1):
+        warnings.warn('ExternalStream is deprecated', DeprecationWarning, stacklevel=2)
+        Stream.__init__(self, ptr, device)
+
+
+class CupyDevice:
+    made_current = 0
+
+    def __init__(self, d=None):
+        self.id, self.before = current.device if d is None else int(d), []
+
+    def __int__(self):
+        return self.id
+
+    def use(self):
+        # (cudaSetDevice, also where the device is current: it would take a context of the program's own away)
+        CupyDevice.made_current += 1
+        current.device = self.id
+        return self
+
+    def __enter__(self):
+        self.before.append(current.device)
+        return self.use()
+
+    def __exit__(self, *a):
+        current.device = self.before.pop()
+
+
+Stream.null, Stream.ptds = Stream(0), Stream(2)
+current = Current()
 
 
 pool = MemoryPool(None)
 cupy = types.ModuleType('cupy')
 cupy.cuda = types.SimpleNamespace(
-    Device=CupyDevice, MemoryPool=MemoryPool, MemoryHook=MemoryHook, Stream=Stream, get_current_stream=Stream,
+    Device=CupyDevice, MemoryPool=MemoryPool, MemoryHook=MemoryHook, Stream=Stream, ExternalStream=ExternalStream, get_current_stream=lambda: current.streams[current.device],
     get_allocator=lambda: pool.malloc, alloc=lambda n: pool.malloc(n),
     memory_hook=types.SimpleNamespace(get_memory_hooks=lambda: MemoryHook.active),
     runtime=types.SimpleNamespace(streamIsCapturing=lambda h: int(world.capturing == h)))
@@ -522,7 +596,7 @@ sys.modules['cupy.cuda.memory'].PooledMemory = PooledMemory
 
 class Array:
     __module__ = 'cupy'
-    device = CupyDevice()
+    device = CupyDevice(0)
     __cuda_array_interface__ = {'data': (1 << 30, False), 'shape': (1, 8, 8), 'typestr': '|u1', 'version': 3, 'strides': None}
 
 
@@ -1419,7 +1493,9 @@ def interrupted(k, out, pieces, fail, value):
     idle(A, *pieces)
     if value:
         lib = wr.pybind11_read_tiff_gpu = Lent(dev, 600 * M)
-    lib.fail, n, came, keep, before = fail, 0, [], None, A.state()[1:]
+    # (CuPy's current stream as use() sets it)
+    mine = Stream(77, 0).use()
+    lib.fail, n, came, keep, before = fail, 0, [], None, (A.state()[1:], current.state())
 
     def prof(frame, event, arg):
         nonlocal n
@@ -1442,7 +1518,8 @@ def interrupted(k, out, pieces, fail, value):
         sys.getprofile, sys.unraisablehook = seen, hook
     # (without the GIL, an object let go on another thread ends at this one's next call)
     time.sleep(0)
-    fine = gc.isenabled() and not world.relaxed and (value or A.state()[1:] == before)
+    fine = gc.isenabled() and not world.relaxed and (value or A.state()[1:] == before[0]) and current.state() == before[1] and current.streams[0] is mine
+    Stream.null.use()
     gc.enable()
     del world.relaxed[:]
     MemoryHook.active.clear()
@@ -1453,6 +1530,163 @@ def interrupted(k, out, pieces, fail, value):
 interrupted_cases = [('a block of the whole need', (1024 * M,), None, None), ('the size searched for', (520 * M, 300 * M), None, None),
                      ('a block of no use', (1024 * M,), 'GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free, for its smallest part)', None),
                      ('CPPTIFF_GPU_LEND=1', (1024 * M,), None, '1')]
+
+
+# 7: the same where no thread can be started as the read ends, so that what it leaves is put in order on the program's own thread, and where
+# the read's work may still run: also at each instruction there. No block is out but one that such work may use, collections are on, the
+# GPU is paused, the output is kept once and entered for release once; and all of it goes once that work has ended
+LOST = 'GPU: the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (1 s); its work may still write into out'
+
+
+class Ends(Library):
+    # (how the read's calls end, by lend: with an error, or 'unknown', an interrupt before the outcome is stored; reached: such a call was made)
+    ends, reached = {}, False
+
+    def __call__(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
+        end = self.ends.get(lend)
+        if lend == 36 or end:
+            wr.pybind11_on_new_thread = no_thread
+        if not end:
+            return super().__call__(reqs, order, threads, handle, book, lend, ptr, nbytes)
+        self.calls.append((lend, nbytes))
+        self.reached = 'room' not in end
+        if end == 'unknown':
+            # (the call's entry stays, which holds the output)
+            book[0][0] = False
+            raise KeyboardInterrupt('at work')
+        book[3].pop(id(book[0]), None)
+        book[0][:] = [end, 0, 0, False]
+        if self.reached:
+            book[2].extend(book[1])
+        raise RuntimeError(end)
+
+
+def no_thread(f):
+    raise RuntimeError('Resource temporarily unavailable')
+
+
+def ended(k, out, pieces, ends, failed, each):
+    # (one read with an interrupt at its k-th point, or as each at the k-th instruction of its end: where, and what is not as it should be)
+    dev, A, _ = new((1088 if pieces else 64) * M, 600 * M)
+    idle(A, *pieces)
+    dev.free = (30 if failed else 64) * M
+    lib = wr.pybind11_read_tiff_gpu = Ends(dev, 600 * M)
+    lib.ends, lib.set_aside = ends, 1
+    wr.pybind11_gpu_set_aside_on = lambda device: lib.set_aside
+    wr._lend_env()
+    if failed:
+        # (a read that failed in the pause after a look in vain, and asks again)
+        wr._idle_next[0], wr._idle_lend = clock.now + 9, 0
+    n, came = 0, []
+
+    def hit(name, what):
+        nonlocal n
+        n += 1
+        if n == k:
+            came.append((name, what))
+            raise KeyboardInterrupt(f'point {k}')
+
+    def prof(frame, event, arg):
+        if not came and event not in ('c_call', 'c_exception') and frame.f_code.co_filename == wr.__file__:
+            hit(frame.f_code.co_name, event if event != 'c_return' else getattr(arg, '__name__', ''))
+
+    def step(frame, event, arg):
+        if came or frame.f_code.co_filename != wr.__file__ or frame.f_code.co_name not in ('over', 'finish', '_lend_kept_memory', 'give', 'put_back', '_lend_lose_mem', '_kept_forget'):
+            return None
+        frame.f_trace_opcodes = True
+        if event == 'opcode':
+            hit(frame.f_code.co_name, frame.f_lineno)
+        return step
+    seen, hook, keep = (sys.getprofile, sys.gettrace), sys.unraisablehook, None
+    sys.getprofile = sys.gettrace = lambda: None
+    sys.unraisablehook = lambda u: None
+    (sys.settrace if each else sys.setprofile)(step if each else prof)
+    try:
+        wr._read_gpu([('a.tif', [], out)], 'C', 1, None)
+    except (RuntimeError, KeyboardInterrupt) as e:
+        keep = e
+    finally:
+        sys.settrace(None)
+        sys.setprofile(None)
+        (sys.getprofile, sys.gettrace), sys.unraisablehook, wr.pybind11_on_new_thread = seen, hook, start
+    time.sleep(0)
+    said, block, wrong = 'unknown' not in ends.values(), int(lib.reached and 36 in ends), []
+    got = len(A.used), gc.isenabled(), bool(wr._lend_lost_on(0)), sum(x is out for x in wr._kept_after_lost_work) or sum(x is out for _, c in wr._in_gpu_calls.values() for x in c), sum(e[3] is out for e in wr._lend_kept), len(wr._lend_kept)
+    want = block, True, lib.reached, int(lib.reached), int(lib.reached and said), (1 + block) * (lib.reached and said)
+    # (an interrupt as the binding is called: the wrapper keeps the output, as it cannot tell whether the call began)
+    if got != want and not (not lib.reached and came and came[0][0] == '<lambda>' and got == (0, True, False, 1, 0, 0)):
+        wrong.append(('blocks out, collections on, GPU paused, output kept, entered, all entered', got, want))
+    gc.enable()
+    del world.relaxed[:], keep
+    MemoryHook.active.clear()
+    wr._in_gpu_calls.clear()
+    if lib.reached and said:
+        # (the work has ended: the next read there asks)
+        lib.ends, lib.set_aside, wr._idle_next[0], lib.own, dev.free = {}, 0, 0.0, 0, 64 * M
+        read(out)
+        wr.pybind11_on_new_thread = start
+        got = len(A.used), len(wr._lend_kept), len(wr._lend_lost), sum(x is not None for x in wr._kept_after_lost_work)
+        if any(got):
+            wrong.append(('blocks out, entered, paused, kept once the work has ended', got))
+    return came, lib.reached or bool(came), wrong
+
+
+loaded = sys.modules.get('cupy')
+for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
+    sys.modules['cupy'] = cupy
+    # (Python 3.12 tells a process's first trace function of no instructions)
+    ended(0, out, (1024 * M,), {}, False, True)
+    for what, pieces, ends, failed in (('a borrowed block', (1024 * M,), {}, False), ('a block of no use', (1024 * M,), {36: 'GPU: Not enough GPU memory for this read (9 MiB more needed, no room)'}, False),
+                                       ('a borrowed block, its work may still run', (1024 * M,), {36: LOST}, False), ('a borrowed block, its outcome not known', (1024 * M,), {36: 'unknown'}, False),
+                                       ('nothing borrowed, its work may still run', (), {-1: LOST}, False), ('nothing borrowed, its outcome not known', (), {-1: 'unknown'}, False),
+                                       ('a read that failed and asked again, its work may still run', (1024 * M,), {16: LOST}, True)):
+        wrong, points = [], [0, 0]
+        for each in (False, True):
+            for k in range(1, 2000):
+                came, _, no = ended(k, out, pieces, ends, failed, each)
+                wrong += [(*(came[0] if came else ('no interrupt', k)), *x) for x in no]
+                if not came:
+                    break
+                points[each] = k
+        check(not wrong and points[0] > 30 and points[1] > 30, f'7 {name}, no thread can be started, {what}: Ctrl+C at each of {points[0]} points and {points[1]} instructions of its end: '
+              f'not as it should be after {len(wrong)} {wrong[:3]}')
+# 7: a call that timed out on GPU 1: reads borrow nothing on GPU 0 either, until its work has ended and one more call has run on GPU 1
+TensorThere = type('Tensor', (Tensor,), dict(device=types.SimpleNamespace(index=1), __module__='torch'))
+ArrayThere = type('Array', (Array,), dict(device=CupyDevice(1), __module__='cupy'))
+
+
+for name, here, there in (('PyTorch', Tensor(), TensorThere()), ('CuPy', Array(), ArrayThere())):
+    got = {}
+    for called in (True, False):
+        dev, A, lib = new(1088 * M, 600 * M)
+        idle(A, 1024 * M)
+        # (GPU 1: its own memory, with room for the read)
+        far = Ends(Device(1024 * M, 700), 600 * M)
+        far.ends, far.set_aside = {16: LOST}, 1
+        wr.pybind11_read_tiff_gpu = lambda reqs, order, threads, handle, book, *a: (far if book[1][0] is there else lib)(reqs, order, threads, handle, book, *a)
+        wr.pybind11_read_tiff_gpu.calls, wr.pybind11_read_tiff_gpu.out = [], []
+        wr.pybind11_gpu_set_aside_on = lambda device: far.set_aside if device == 1 else 0
+
+        def short():
+            # (a short read on GPU 0: how its calls went)
+            wr._idle_next[0], lib.own, dev.free = 0.0, 0, 64 * M
+            del lib.calls[:]
+            error = read(here)[1]
+            return [c[0] for c in lib.calls], error
+        said = [short(), read(there)[1], short()]
+        wr.pybind11_on_new_thread = start
+        far.ends, far.set_aside = {}, 0
+        # (the work has ended, which no call has asked yet)
+        said.append(short())
+        if called:
+            said.append(read(there)[1])
+        got[called] = [*said, short(), len(A.used)]
+    lost, borrows, none = 'GpuError: ' + LOST, ([16, 36], ''), ([16, -1], '')
+    check(got == {True: [borrows, lost, none, none, '', borrows, 0], False: [borrows, lost, none, none, none, 0]},
+          f'7 {name}, a call timed out on GPU 1: reads on GPU 0 before it, after it, after its work has ended, and with one more call on GPU 1: {got[True]}; without that call: {got[False]}')
+
+if loaded is None:
+    del sys.modules['cupy']
 
 
 # 7: Ctrl+C exactly as _Lend.leave is entered, so that nothing of it runs: with CPPTIFF_GPU_LEND=1 the call's entry stays among those
@@ -1947,6 +2181,155 @@ class Model:
         self.step()
         calls, error = read(Tensor() if self.name == 'PyTorch' else Array())
         return any(c[0] == 36 for c in calls), bool(error)
+
+
+# 11: CuPy's current stream and device as the program chose them, on two devices, the output on either
+class There(Array):
+    __module__ = 'cupy'
+    device = CupyDevice(1)
+
+
+def chosen(device, *how):
+    # (on each device its own streams: used, entered, or used inside an entered one; then device made current. What undoes it)
+    undo = []
+    for d in (1, 0):
+        CupyDevice(d).use()
+        for i, (kind, s) in enumerate(how):
+            s = s if s is not None else Stream(100 * (d + 1) + i, d)
+            kept.append(s)
+            if kind == 'use':
+                s.use()
+            else:
+                s.__enter__()
+                undo.append(s)
+    CupyDevice(device).use()
+
+    def back():
+        for s in reversed(undo):
+            s.__exit__()
+        for d in (1, 0):
+            CupyDevice(d).use()
+            Stream.null.use()
+    return back
+
+
+def refuses(n):
+    raise OutOfMemory('the allocator failed')
+
+
+def at_each_step(f):
+    # (f() with Ctrl+C before each instruction of the wrapper's own functions in turn, until it runs to its end: how many, and those
+    # after which the streams or the device are not what they were)
+    was, wrong = current.state(), []
+    for k in range(5000):
+        left, came = k, None
+
+        def step(frame, event, arg):
+            nonlocal left, came
+            if frame.f_code.co_filename != wr.__file__:
+                return None
+            frame.f_trace_opcodes = True
+            if event == 'opcode' and came is None:
+                if left == 0:
+                    came = frame.f_code.co_name, frame.f_lineno
+                    raise KeyboardInterrupt('step')
+                left -= 1
+            return step
+        sys.settrace(step)
+        try:
+            f()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.settrace(None)
+        if current.state() != was:
+            wrong.append(came or ('at its end', 0))
+        if came is None:
+            return k, wrong
+
+
+sys.modules['cupy'], kept, made_on, made_with = cupy, [], [], []
+cupy.empty = lambda shape, dtype=None, order='C': (made_on.append((current.device, current.streams[current.device].ptr)), made_with.append(weakref.ref(current.streams[current.device]))) and 'array'
+for what, how in (('no stream chosen', ()), ('s.use()', [('use', None)]), ('with s:', [('with', None)]), ('with s: t.use()', [('with', None), ('use', None)]),
+                  ('s.use(); with t:', [('use', None), ('with', None)]), ('with s: with t:', [('with', None)] * 2), ('Stream.null.use()', [('use', Stream.null)]),
+                  ('Stream.ptds.use()', [('use', Stream.ptds)]), ('with Stream.ptds:', [('with', Stream.ptds)]), ('with s: Stream.null.use()', [('with', None), ('use', Stream.null)])):
+    wrong, borrowed, steps = [], 0, 0
+    for device in (0, 1):
+        for out in (Array(), There()):
+            for value, pieces in ((None, (1024 * M,)), (None, (520 * M, 300 * M)), (None, ()), ('1', (1024 * M,)), ('0', (1024 * M,))):
+                A, lib = (lent(value, 0) if value == '1' else new(64 * M + sum(pieces), 600 * M, value)[1:])
+                if value != '1':
+                    idle(A, *pieces)
+                back = chosen(device, *how)
+                was = current.state()
+                got = read(out)
+                borrowed += any(n for _, n in got[0])
+                if current.state() != was or got[1] or A.used:
+                    wrong.append((device, out.device.id, value, pieces, got))
+                back()
+        for stream in (None, 0, 2, 77, Stream(78, device), types.SimpleNamespace(cuda_stream=79)):
+            back = chosen(device, *how)
+            was, own = current.state(), current.streams[device].ptr
+            del made_on[:]
+            CupyDevice.made_current = 0
+            with warnings.catch_warnings():
+                warnings.simplefilter('error')
+                try:
+                    wr._cupy_empty_on(cupy, stream, (1,), 'u1', 'C')
+                except Warning as e:
+                    wrong.append((device, 'a new array', stream, repr(e)))
+            if (stream == 77 or hasattr(stream, 'cuda_stream')) and made_with[-1]() is not None:
+                # (CuPy's MemoryAsync frees on that object while it lives, and the program's stream may be gone by then)
+                wrong.append((device, 'a new array', stream, "the object made for the stream's handle is kept"))
+            if CupyDevice.made_current:
+                wrong.append((device, 'a new array', stream, 'the current device made current again'))
+            want = own if stream is None else stream if isinstance(stream, int) else getattr(stream, 'cuda_stream', None) or stream.ptr
+            if current.state() != was or made_on != [(device, want)]:
+                wrong.append((device, 'a new array', stream, made_on[:]))
+            back()
+        # (an allocator that fails, and Ctrl+C at every step)
+        A, lib = new(1088 * M, 600 * M)[1:]
+        idle(A, 1024 * M)
+        whole, whole_empty, back = cupy.cuda.alloc, cupy.empty, chosen(device, *how)
+        was = current.state()
+        for there in (0, 1):
+            cupy.cuda.alloc, CupyDevice.made_current = refuses, 0
+            try:
+                wr._lend_alloc('cupy', 64 * M, there, 77)
+                wrong.append('no error')
+            except OutOfMemory:
+                pass
+            cupy.cuda.alloc = whole
+            if there == device and CupyDevice.made_current:
+                wrong.append((device, 'a block', 'the current device made current again'))
+            if current.state() != was:
+                wrong.append((device, there, 'after an error of the allocator'))
+        cupy.empty = lambda *a, **k: refuses(1)
+        try:
+            wr._cupy_empty_on(cupy, 77, (1,), 'u1', 'C')
+        except OutOfMemory:
+            pass
+        cupy.empty = whole_empty
+        if current.state() != was:
+            wrong.append((device, 'a new array, after an error of the allocator'))
+
+        def borrow():
+            grant = []
+            try:
+                wr._lend_alloc('cupy', 64 * M, 1 - device, 77, grant)
+            finally:
+                for held in grant:
+                    held.mem.free()
+        for f in (borrow, lambda: wr._cupy_empty_on(cupy, 77, (1,), 'u1', 'C')):
+            k, at = at_each_step(f)
+            steps += k
+            wrong += [(device, 'Ctrl+C', *x) for x in at]
+        if A.used:
+            wrong.append('blocks out')
+        back()
+    check(not wrong and borrowed == 12 and steps > 200, f"11 CuPy, {what}: its current streams and device after reads ({borrowed} borrowed), new arrays, errors and Ctrl+C at "
+          f"{steps} steps: {'as before' if not wrong else f'CHANGED in {len(wrong)}: {wrong[:4]}'}")
+del cupy.empty
 
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 300

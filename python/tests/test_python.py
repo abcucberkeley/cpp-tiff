@@ -3305,6 +3305,194 @@ os._exit(0)
                                           for k, v in got.items()))
 
 
+def test_gpu_current_stream(tmp, have_torch):
+    """CuPy's current stream and device, and PyTorch's, are after a GPU call what they were, however the program chose them: short
+    reads that borrow from CuPy's pool and that do not, new arrays, with stream= too, writes, and an allocator that fails, with
+    CPPTIFF_GPU_LEND not set, 1 and 0. (Once a "with stream:" in the wrapper left the default stream current after use(), with
+    CuPy up to 14.2: the program's next work went there, not behind what it had queued.) A child process for each value, 5
+    to 30 s, most of it the driver's giving out the GPU's memory; needs CuPy and 2 GiB free (skipped otherwise); the calls for the
+    second GPU's arrays only where there is one."""
+    import json
+    import subprocess
+    code = r"""
+import contextlib, json, os, sys, tempfile, warnings
+import numpy as np, cupy as cp, cpptiff
+tmp, have_torch, MiB, cuda = sys.argv[1], sys.argv[2] == '1', 1 << 20, cp.cuda
+free = lambda: cuda.Device().mem_info[0]
+if free() < 2 << 30:
+    print(json.dumps({'skip': f'{free() >> 20} MiB of GPU memory free, 2048 needed'}))
+    sys.exit()
+if have_torch:
+    import torch
+    torch.cuda.set_stream(torch.cuda.Stream())
+i = np.arange(16 * 1024 * 1024, dtype=np.uint64)
+x = (((i // 3 + i % 13) * 2654435761 & 0xffffffff) >> 20).astype(np.uint16).reshape(16, 1024, 1024)
+p, w = os.path.join(tmp, 'current.tif'), os.path.join(tmp, 'current_w.tif')
+cpptiff.write_tiff(p, x, 'lzw')
+gpus = range(min(2, cuda.runtime.getDeviceCount()))
+def state():
+    here = cuda.Device()
+    got = [here.id]
+    for d in gpus:
+        cuda.Device(d).use()
+        got.append(cuda.get_current_stream())
+    here.use()
+    return got + ([torch.cuda.current_device()] + [torch.cuda.current_stream(d) for d in gpus] if have_torch else [])
+def same(a, b):
+    # (CuPy's streams: the same objects)
+    return all(s is t if isinstance(s, (cuda.Stream, cuda.ExternalStream)) else s == t for s, t in zip(a, b))
+outs = []
+for d in gpus:
+    with cuda.Device(d):
+        outs.append(cp.empty(x.shape, np.uint16))
+other = cuda.Stream(non_blocking=True)
+cpptiff.read_tiff(p, out=outs[0])
+cpptiff.write_tiff(w, outs[0], 'lzw')
+pool = cp.get_default_memory_pool()
+def scene(short, idle):
+    # (the first GPU full but for 24 MiB, with idle MiB in the pool for the current stream)
+    if short:
+        cpptiff.gpu_release_buffers()
+    pool.free_all_blocks()
+    if idle:
+        block = cp.empty(idle * MiB, np.uint8)
+    held = cuda.runtime.malloc((free() // MiB - 24) // 2 * 2 * MiB) if short else 0
+    if idle:
+        del block
+    return held
+def refuse(n):
+    raise cuda.memory.OutOfMemoryError(n, 0, 0)
+def call(what):
+    if what == 'an allocator that fails':
+        was = cuda.get_allocator()
+        cuda.set_allocator(refuse)
+        try:
+            cpptiff.read_tiff(p, gpu=True, stream=other)
+        except cpptiff.GpuError:
+            return True
+        finally:
+            cuda.set_allocator(was)
+        return False
+    if what == 'write':
+        cpptiff.write_tiff(w, outs[0], 'lzw')
+        return bool((cpptiff.read_tiff(w) == x).all())
+    out = outs[-1] if what == "the second GPU's array" else outs[0]
+    if what.startswith('gpu=True'):
+        with warnings.catch_warnings():
+            # (CuPy 14 warns of its ExternalStream)
+            warnings.simplefilter('error')
+            out = cpptiff.read_tiff(p, gpu=True, stream=other.ptr if 'handle' in what else other if 'stream=' in what else None)
+    else:
+        cpptiff.read_tiff(p, out=out, stream=other if 'stream=' in what else None)
+    return bool((out.get() == x).all())
+res = {'cupy': cp.__version__, 'gpus': len(gpus), 'borrowed': 0, 'changed': [], 'wrong': [], 'calls': 0}
+default = [cuda.Stream.null, cuda.Stream.ptds]
+@contextlib.contextmanager
+def chosen(how):
+    # (what is entered here is left as the calls are done; use() is undone by the next one's)
+    streams = [cuda.Stream(non_blocking=True) for _ in range(2)]
+    if how == 'none':
+        yield
+    elif how == 's.use()':
+        streams[0].use()
+        yield
+    elif how == 'with s:':
+        with streams[0]:
+            yield
+    elif how == 'with s: t.use()':
+        with streams[0]:
+            streams[1].use()
+            yield
+    elif how == 's.use(); with t:':
+        streams[0].use()
+        with streams[1]:
+            yield
+    else:
+        default[how == 'Stream.ptds.use()'].use()
+        yield
+for how in sys.argv[3:]:
+    with chosen(how):
+        for what, short, idle in (('short', True, 256), ('short, stream=', True, 256), ('short, nothing idle', True, 0), ('with room', False, 0), ('gpu=True', False, 0),
+                                  ('gpu=True, stream=', False, 0), ('gpu=True, stream=a handle', False, 0), ('write', False, 0), ('write', True, 256), ('an allocator that fails', False, 0)) + (
+                                  (("the second GPU's array", False, 0),) if len(gpus) > 1 else ()):
+            before = state()
+            if idle and 'stream=' in what:
+                # (the pool keeps what is idle by stream; not by "with other:" here, which would change the stream itself)
+                other.use()
+                held = scene(short, idle)
+                before[1].use()
+            else:
+                held = scene(short, idle)
+            if not same(before, state()):
+                res['wrong'].append([how, what, 'the test itself changed the stream'])
+            with tempfile.TemporaryFile() as f:
+                os.environ['CPPTIFF_GPU_PROFILE'] = '1'
+                was = os.dup(2)
+                os.dup2(f.fileno(), 2)
+                try:
+                    right = call(what)
+                finally:
+                    os.dup2(was, 2)
+                    os.close(was)
+                    if held:
+                        cuda.runtime.free(held)
+                f.seek(0)
+                said = f.read().decode(errors='replace')
+            res['calls'] += 1
+            # (with CPPTIFF_GPU_LEND not set, and with 1)
+            res['borrowed'] += what.startswith('short') and ('MiB that CuPy held idle' in said or '| lent ' in said)
+            after = state()
+            if not same(before, after):
+                res['changed'].append([how, what, repr(before), repr(after)])
+                # (for the next one)
+                before[1].use()
+            if not right:
+                res['wrong'].append([how, what, said[-300:]])
+# An array made on a stream given by its handle, by CuPy's stream-ordered pool, which goes after that stream: CuPy frees it on the
+# object that the wrapper made for the handle, if there still is one, and so on a stream that is gone (the process crashed)
+cuda.Stream.null.use()
+cuda.set_allocator(cuda.MemoryAsyncPool().malloc)
+for _ in range(4):
+    s = cuda.Stream(non_blocking=True)
+    out = cpptiff.read_tiff(p, gpu=True, stream=s.ptr)
+    if not (out.get() == x).all():
+        res['wrong'].append("an array that outlives its stream")
+    s.synchronize()
+    del s
+    del out
+print(json.dumps(res))
+"""
+    label = "the program's current CuPy stream and device after GPU calls"
+    before, seen, calls = len(_failures), '', 0
+    try:
+        import cupy                                     # noqa: F401
+    except ImportError:
+        print(f"{label}  skipped: no CuPy")
+        return
+    some = ('none', 's.use()', 'with s: t.use()')
+    for value, ptds, hows in ((None, '', some + ('with s:', 's.use(); with t:', 'Stream.null.use()', 'Stream.ptds.use()')), ('1', '', some), ('0', '', some), (None, '1', some)):
+        child, r = None, {}
+        name = f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}{', CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1' if ptds else ''}"
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **({'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM': '1'} if ptds else {}))
+        try:
+            child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch)), *hows], env=env, capture_output=True, text=True, timeout=300)
+            check(child.returncode == 0, f"{name}: the child ended with {child.returncode}: {child.stderr[-800:]}")
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            check(False, f"{name}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+            return
+        if 'skip' in r:
+            print(f"{label}  skipped: {r['skip']}")
+            return
+        check(not r['changed'], f"{name}, CuPy {r['cupy']}: CHANGED by {len(r['changed'])} of {r['calls']} calls: {r['changed'][:3]}")
+        check(not r['wrong'], f"{name}: WRONG {r['wrong'][:3]}")
+        check(r['borrowed'] >= len(hows) if value != '0' else not r['borrowed'], f"{name}: {r['borrowed']} reads borrowed, so that the case shows nothing")
+        calls += r['calls']
+        seen = f"CuPy {r['cupy']}, {r['gpus']} GPU(s), {calls} calls"
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({seen})")
+
+
 def test_gpu_lending_pressure(tmp, have_torch):
     """GPU reads lent GPU memory when the GPU is short of it (child processes; CuPy fills the device with raw allocations;
     a 64 MiB zstd stack of 64 slices of 512 x 1024, reads of 32 slices from a random start): 8 threads, 6 reads each into
@@ -10289,6 +10477,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         test_gpu_nvcomp_start(tmp, torch is not None)
         test_gpu_cold_reads(tmp, torch is not None)
         test_gpu_lend_short(tmp, torch is not None)
+        test_gpu_current_stream(tmp, torch is not None)
         test_gpu_lending_pressure(tmp, torch is not None)
     else:
         # (nothing kept: freeing is nothing)

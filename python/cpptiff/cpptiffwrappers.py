@@ -1003,19 +1003,23 @@ def _lend_check(mem, device):
         return False
 
 
-def _lend_kept_memory(keep):
+def _lend_kept_memory(keep, once=None):
     # The outs or data (and the wrapper's copies) of a call whose error says its work may still run, kept by the binding:
     # those of PyTorch or CuPy entered for release as the blocks are, let go rather than freed once the library finds
     # that work ended (_lend_check), in whatever CUDA context it ran; memory known only by its interface stays kept for
-    # the life of the process (never raises)
+    # the life of the process. once[0] is taken away in the same step of C as the entries are added, so that a caller that an
+    # interrupt has call this again never enters them twice: the second would take out the keep of another call that lost work
+    # on the same memory (never raises)
     try:
+        entries = []
         for obj in keep:
-            if type(obj).__module__.split('.')[0] not in ('torch', 'cupy') or not any(k is obj for k in _kept_after_lost_work):
+            if type(obj).__module__.split('.')[0] not in ('torch', 'cupy') or not any(k is obj for k in list(_kept_after_lost_work)):
                 continue
             d = _lend_device(obj)
             if d is None:
                 continue
-            _lend_kept.append((next(_lend_gen), d, None, obj))
+            entries.append((next(_lend_gen), d, None, obj))
+        _lend_kept.extend(itertools.chain(entries, filter(None, map((once or [None]).__setitem__, (0,), (None,)))))
     except Exception:
         pass
 
@@ -1090,6 +1094,16 @@ class _CudaStreamHandle:
         return (0, self.h)
 
 
+def _cupy_external_stream(cupy, h):
+    # A new CuPy stream object for handle h. (For a new array not one that is kept, as _lend_cupy_stream's: CuPy's MemoryAsync has a
+    # weak reference to the stream and frees on it while the object lives, else on the current stream. An array that outlives the
+    # program's stream would be freed on a destroyed handle)
+    from_external = getattr(cupy.cuda.Stream, 'from_external', None)
+    if from_external is not None:
+        return from_external(_CudaStreamHandle(h))
+    return cupy.cuda.ExternalStream(h)
+
+
 def _lend_cupy_stream(cupy, h, device):
     # A CuPy stream for handle h on device, on which CuPy's pool hands out and takes back the block
     if h in (0, 1):
@@ -1101,10 +1115,44 @@ def _lend_cupy_stream(cupy, h, device):
     if s is None:
         if len(_lend_cupy_streams) > 64:
             _lend_cupy_streams.clear()
-        from_external = getattr(cupy.cuda.Stream, 'from_external', None)
-        s = from_external(_CudaStreamHandle(h)) if from_external is not None else cupy.cuda.ExternalStream(h)
-        _lend_cupy_streams[key] = s
+        s = _lend_cupy_streams[key] = _cupy_external_stream(cupy, h)
     return s
+
+
+def _cupy_on(cupy, device, on, f):
+    # f(), with CuPy's stream on current on device (None: the current one), and the thread's current stream there and its current
+    # device afterwards what they were, whatever f raised and wherever Ctrl+C came. Not "with on:": as that ends, CuPy makes the
+    # stream of the program's innermost "with" current, or the default one, and not what use() had set (seen with CuPy 14.2, and so in
+    # the source from 11 on; 14.3 puts back what was current). Not "with device:" either: an interrupt between its entry and its block
+    # would leave it entered. No device is made current that is so already: cudaSetDevice would put the device's primary context in
+    # the place of one that the program made and has current
+    here = cupy.cuda.Device()
+    there = here if device is None else cupy.cuda.Device(device)
+    other, stream, done = there.id != here.id, None, False
+
+    def back():
+        # (CuPy has a current stream for each device, set and asked for with that device current)
+        nonlocal done
+        if not done:
+            if stream is not None:
+                if other:
+                    there.use()
+                stream.use()
+            if other:
+                here.use()
+            done = True
+    # (back() twice: an interrupt that keeps the first from its end does not keep the second from it)
+    try:
+        try:
+            if other:
+                there.use()
+            stream = cupy.cuda.get_current_stream()
+            on.use()
+            return f()
+        finally:
+            back()
+    finally:
+        back()
 
 
 class _TorchBlock:
@@ -1150,8 +1198,7 @@ def _lend_alloc(m, n, device, stream, grant=None):
             grant.append(int(torch.cuda.caching_allocator_alloc(n, device, stream)))
         return _TorchBlock(grant), grant[0]
     import cupy
-    with cupy.cuda.Device(device), _lend_cupy_stream(cupy, stream, device):
-        grant.extend(map(cupy.cuda.alloc, (n,)))
+    _cupy_on(cupy, device, _lend_cupy_stream(cupy, stream, device), lambda: grant.extend(map(cupy.cuda.alloc, (n,))))
     return grant[0], int(grant[0].ptr)
 
 
@@ -3122,9 +3169,8 @@ def _cupy_empty_on(cupy, stream, shape, dtype, order):
         on = stream
     else:
         h = _stream_handle(stream)
-        on = cupy.cuda.Stream.null if h in (0, 1) else cupy.cuda.Stream.ptds if h == 2 else cupy.cuda.ExternalStream(h)
-    with on:
-        return cupy.empty(shape, dtype=dtype, order=order)
+        on = cupy.cuda.Stream.null if h in (0, 1) else cupy.cuda.Stream.ptds if h == 2 else _cupy_external_stream(cupy, h)
+    return _cupy_on(cupy, None, on, lambda: cupy.empty(shape, dtype=dtype, order=order))
 
 
 # ---- A read with too little GPU memory borrows what PyTorch or CuPy has idle (CPPTIFF_GPU_LEND not set)
@@ -3493,24 +3539,36 @@ def _idle_read(run, outs, handle, short):
     # want of GPU memory (short None: asked now): in a borrowed block, else with the library's own buffers, as with
     # CPPTIFF_GPU_LEND=0. run: see _gpu_bound. Raises the library's own error as a RuntimeError
     global _idle_lend
-    last, block, got, failed, lent, said, collects, begun = [None], None, None, short is None, [], '', False, []
+    last, block, got, failed, lent, said, collects, begun, once = [None], None, None, short is None, [], '', False, [], [True]
 
     def finish():
         try:
             begun.append(True)
             if _outcome_lost(last[0]):
                 _lend_lose_mem(outs[0])
-                if _outcome_said(last[0]):
-                    _lend_kept_memory(outs)
+                if once[0] and _outcome_said(last[0]):
+                    _lend_kept_memory(outs, once)
         finally:
             try:
-                # (an exception that the program keeps holds this list)
-                del lent[:]
+                # (an exception that the program keeps holds this list. So does the call's entry, which is there still if an interrupt
+                # came as _gpu_call_ended began: then it is what keeps the output, which the call's work may still write to)
+                if id(last[0]) not in _in_gpu_calls:
+                    del lent[:]
                 if block is not None:
                     block.give(_outcome_lost(last[0]), _outcome_said(last[0]))
             finally:
                 if collects:
                     gc.enable()
+
+    def over():
+        if block is not None and (block.held is not None or block.grant):
+            try:
+                return pybind11_on_new_thread(finish)
+            except Exception:
+                # (no thread could be started)
+                if begun:
+                    raise
+        finish()
     try:
         if short is None:
             short = _gpu_bound(run, outs, 16, 0, 0, last)
@@ -3561,17 +3619,11 @@ def _idle_read(run, outs, handle, short):
         # comes there: Python runs signal handlers as a call returns, at a jump back and as a function starts, in older versions also
         # before other instructions, but not before a try)
         try:
-            if block is not None and (block.held is not None or block.grant):
-                pybind11_on_new_thread(finish)
-            else:
-                finish()
-        except BaseException as e:
-            if begun:
-                raise
-            # (an interrupt before it began, or no thread could be started)
+            over()
+        except BaseException:
+            # (an interrupt in it: what is left to do is done now)
             finish()
-            if not isinstance(e, Exception):
-                raise
+            raise
         if said:
             _idle_say(said)
 
