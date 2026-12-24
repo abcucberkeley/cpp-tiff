@@ -3,11 +3,14 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #if defined(__linux__) && defined(__GLIBCXX__)
 #include <cxxabi.h>
+#include <unistd.h>
 #endif
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -30,14 +33,55 @@
 #include "helperfunctions.h"
 #include "gpureadtiff.h"
 #include "gpuwritetiff.h"
+// (GilReleased, in place of pybind11::gil_scoped_release everywhere here: with that, a daemon thread in a call as Python ended
+// ended the process)
+#define GILRELEASE_NAMESPACE cpptiff_gil
+#include "gilrelease.h"
+using cpptiff_gil::GilReleased;
 
-// The NumPy data type of a file's samples: bits and sample format (2 signed
-// integers, 3 floats, otherwise unsigned integers). 16-bit floats are float16:
-// they were read back as uint16.
-static pybind11::dtype numpyDtype(const uint64_t bits, const uint64_t fmt){
-    const std::string kind = fmt == 3 && bits >= 16 ? "float" : fmt == 2 ? "int" : "uint";
-    return pybind11::dtype(kind + std::to_string(bits));
+// Rethrows glibc's forced unwinding (pthread_cancel, pthread_exit) ahead of a catch(...), which must not swallow it
+#if defined(__linux__) && defined(__GLIBCXX__)
+#define CPPTIFF_RETHROW_FORCED_UNWIND catch(abi::__forced_unwind&){ throw; }
+#else
+#define CPPTIFF_RETHROW_FORCED_UNWIND
+#endif
+
+static bool pythonIsEnding(){
+#if PY_VERSION_HEX >= 0x030D0000
+    return Py_IsFinalizing();
+#else
+    return _Py_IsFinalizing();
+#endif
 }
+
+// Runs f, which runs Python code: that lets go of the GIL now and then and takes it back. Where Python ends the thread as it asks
+// (see gilrelease.h), the unwinding stops here and the thread sleeps, as GilReleased's do: going on, it would give back
+// references without the GIL. (Not called from inside a handler, see gilrelease.h; f holds no Python object of its own as it
+// calls into Python: the unwinding comes to that before it comes here)
+template<class F> static void orSleepAsPythonEnds(const F &f){
+#if defined(__linux__) && defined(__GLIBCXX__)
+    try{ f(); }
+    catch(abi::__forced_unwind&){ for(;;) pause(); }
+#else
+    f();
+#endif
+}
+
+// A data type's text, such as uint16 (NumPy 2 makes it with Python code)
+static std::string dtypeText(const pybind11::dtype &dt){
+    PyObject* text = nullptr;
+    orSleepAsPythonEnds([&]{ text = PyObject_Str(dt.ptr()); });
+    if(!text) throw pybind11::error_already_set();
+    return pybind11::reinterpret_steal<pybind11::str>(text).cast<std::string>();
+}
+
+// The NumPy data type of a file's samples, its name and itself: bits and sample
+// format (2 signed integers, 3 floats, otherwise unsigned integers). 16-bit
+// floats are float16: they were read back as uint16.
+static std::string numpyName(const uint64_t bits, const uint64_t fmt){
+    return (fmt == 3 && bits >= 16 ? "float" : fmt == 2 ? "int" : "uint") + std::to_string(bits);
+}
+static pybind11::dtype numpyDtype(const uint64_t bits, const uint64_t fmt){ return pybind11::dtype(numpyName(bits, fmt)); }
 
 // A NumPy array over the reader's buffer, which it frees. Row-major data, (z, y,
 // x[, c]), is shaped (x, y, z[, c]) for the wrapper to transpose; MATLAB's
@@ -99,7 +143,7 @@ static PyObject* cutShortError = nullptr;
 static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool whole, TiffInfos &infos){
     uint8_t bad = 0;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         bad = infos.get(fileName, tinfo);
     }
     if(bad == 1) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
@@ -197,13 +241,6 @@ struct GpuBook {
     }
 };
 
-// Rethrows glibc's forced unwinding (pthread_cancel, pthread_exit) ahead of a catch(...), which must not swallow it
-#if defined(__linux__) && defined(__GLIBCXX__)
-#define CPPTIFF_RETHROW_FORCED_UNWIND catch(abi::__forced_unwind&){ throw; }
-#else
-#define CPPTIFF_RETHROW_FORCED_UNWIND
-#endif
-
 static std::string shapeText(const std::vector<uint64_t>& shape){
     std::string text;
     for(size_t d = 0; d < shape.size(); d++) text += (d ? ", " : "") + std::to_string(shape[d]);
@@ -267,7 +304,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
     auto raiseReadError = [&]{
         std::string why;
         {
-            pybind11::gil_scoped_release release;
+            GilReleased release;
             readTiffRefusal(fileName.c_str(), tinfo, why, zRange);
         }
         raiseRuntimeError(why.empty() ? readError : "Failed to read \"" + fileName + "\": " + why);
@@ -282,8 +319,8 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
         if(!pybind11::isinstance<pybind11::array>(out)) throw pybind11::type_error("out must be a NumPy array");
         pybind11::array a = out.cast<pybind11::array>();
         if(!a.dtype().equal(dt)){
-            throw pybind11::value_error("out has data type " + pybind11::str(a.dtype()).cast<std::string>() +
-                                        ", not the file's " + pybind11::str(dt).cast<std::string>());
+            throw pybind11::value_error("out has data type " + dtypeText(a.dtype()) +
+                                        ", not the file's " + dtypeText(dt));
         }
         // Both layouts' shapes, without and with the z axis of a single slice
         std::vector<uint64_t> cShape = {z, y, x}, fShape = {y, x};
@@ -312,7 +349,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
         void* ptr = a.mutable_data();
         void* data = NULL;
         {
-            pybind11::gil_scoped_release release;
+            GilReleased release;
             data = readTiffParallelInfo(fileName.c_str(), tinfo, ptr, fortran ? 1 : 0, zRange);
         }
         if(!data) raiseReadError();
@@ -321,7 +358,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
 
     void* data = NULL;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         data = readTiffParallelInfo(fileName.c_str(), tinfo, NULL, fortran ? 1 : 0, zRange);
     }
     if(!data) raiseReadError();
@@ -346,7 +383,7 @@ void pybind11_write_tiff(const std::string &fileName, const pybind11::array &dat
     else if (kind == 'f') sampleFormat = 3;
     if ((kind != 'u' && kind != 'i' && kind != 'f') || (dtype != 8 && dtype != 16 && dtype != 32 && dtype != 64) ||
         (kind == 'f' && dtype == 8))
-        throw pybind11::type_error("data type " + pybind11::str(data.dtype()).cast<std::string>() + " cannot be written: "
+        throw pybind11::type_error("data type " + dtypeText(data.dtype()) + " cannot be written: "
                                    "use integers of 8, 16, 32 or 64 bits, or floats of 16, 32 or 64 bits");
     // The bytes are written as they are, so data in the other byte order was
     // written with every value wrong (write_tiff converts it).
@@ -385,7 +422,7 @@ void pybind11_write_tiff(const std::string &fileName, const pybind11::array &dat
     // why a write failed; without this check Python never heard about it.
     uint8_t err = 0;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         err = writeTiffParallelHelper(fileName.c_str(), info.ptr, dtype, "w", dims[0], dims[1], dims[2], 0, transpose, compression, sampleFormat, tile, dims[3]);
     }
     if(err) raiseRuntimeError("Failed to write \"" + fileName + "\"");
@@ -463,7 +500,7 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
         shape.insert(shape.end(), {tinfo.y, tinfo.x});
         if(tinfo.samples > 1) shape.push_back(tinfo.samples);
     }
-    return pybind11::make_tuple(shape, pybind11::str(numpyDtype(tinfo.bits, tinfo.sampleFormat)));
+    return pybind11::make_tuple(shape, numpyName(tinfo.bits, tinfo.sampleFormat));
 }
 
 // Reads into GPU memory: requests of (file name, z range, device pointer, the memory's NumPy type string,
@@ -532,7 +569,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     double shortIn = 0;
     b.started();
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         const auto t0 = std::chrono::steady_clock::now();
         try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr); }
         CPPTIFF_RETHROW_FORCED_UNWIND
@@ -577,7 +614,7 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
     scratch.nothingCached = lend >= 0 && (lend & 4);
     b.started();
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         try{
             bad = gpuWriteTiff(fileName.c_str(), (const void*)(uintptr_t)ptr, x, y, z, bytes*8, samples, sampleFormat, compression, "w",
                                fortran, tile, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr);
@@ -592,7 +629,7 @@ pybind11::tuple pybind11_gpu_available(){
     std::string why;
     bool ok;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         ok = gpuReadTiffAvailable(why);
     }
     return pybind11::make_tuple(ok, why);
@@ -602,7 +639,7 @@ pybind11::tuple pybind11_gpu_nvcomp_version(){
     std::string version, why;
     bool ok;
     {
-        pybind11::gil_scoped_release release;
+        GilReleased release;
         ok = gpuTiffNvcompVersion(version, why);
     }
     if(ok) return pybind11::make_tuple(version, std::string());
@@ -611,6 +648,8 @@ pybind11::tuple pybind11_gpu_nvcomp_version(){
 
 PYBIND11_MODULE(cpptiff, m) {
 	pybind11::module::import("numpy");
+	// (pybind11 looks up NumPy's functions at their first use, with its own gil_scoped_release: here, not in a thread's first call)
+	pybind11::dtype::of<uint16_t>();
 
     m.doc() = "cpp-tiff python bindings";
 
@@ -645,18 +684,18 @@ PYBIND11_MODULE(cpptiff, m) {
 
 	// (the GIL released: another thread's read may be loading nvCOMP meanwhile, for seconds from slow storage, and the
 	// library's lock is held for all of it)
-	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, pybind11::call_guard<pybind11::gil_scoped_release>(),
+	m.def("pybind11_gpu_set_nvcomp", &gpuReadTiffSetNvcompLibrary, pybind11::call_guard<GilReleased>(),
 	      "Where to load nvCOMP from, before the first GPU read");
 	m.def("pybind11_gpu_set_aside_on", [](int device){
-		pybind11::gil_scoped_release release;
+		GilReleased release;
 		return gpuTiffSetAsideOn(device);
 	}, pybind11::arg("device"), "Whether timed-out GPU work may still run on that device: 1, 0, or -1 (cannot tell)");
 	m.def("pybind11_gpu_nothing_set_aside", &gpuTiffNothingSetAside,
 	      "1 when no timed-out GPU work is set aside or marked anywhere in the process (two atomic loads), else 0");
-	m.def("pybind11_gpu_gave_back", &gpuTiffGaveBack, pybind11::arg("device"), pybind11::call_guard<pybind11::gil_scoped_release>(),
+	m.def("pybind11_gpu_gave_back", &gpuTiffGaveBack, pybind11::arg("device"), pybind11::call_guard<GilReleased>(),
 	      "An allocator gave GPU memory it cached on that device back to it: see gpuTiffGaveBack");
 	m.def("pybind11_gpu_release_buffers", [](){
-	          pybind11::gil_scoped_release release;
+	          GilReleased release;
 	          gpuReleaseTiffBuffers();
 	      }, "Free the GPU and pinned host memory GPU reads and writes keep for the next call");
 
@@ -668,7 +707,7 @@ PYBIND11_MODULE(cpptiff, m) {
 	const auto relax = []() -> int {
 		static std::atomic<bool> called{false};
 		if(called.load()) return gpuTiffRelaxCaptureMode();
-		pybind11::gil_scoped_release release;
+		GilReleased release;
 		const int mode = gpuTiffRelaxCaptureMode();
 		called = true;
 		return mode;
@@ -682,27 +721,57 @@ PYBIND11_MODULE(cpptiff, m) {
 	// (both in one step of the interpreter: an interrupt as the mode is relaxed, or before it is set back, cannot leave it relaxed)
 	m.def("pybind11_gpu_relaxed", [relax](const pybind11::function &f) -> pybind11::object {
 		struct Back{ const int mode; ~Back(){ gpuTiffRestoreCaptureMode(mode); } } back{relax()};
-		return f();
+		PyObject* got = nullptr;
+		orSleepAsPythonEnds([&]{ got = PyObject_CallObject(f.ptr(), nullptr); });
+		if(!got) throw pybind11::error_already_set();
+		return pybind11::reinterpret_steal<pybind11::object>(got);
 	}, pybind11::arg("f"), "Call f() with the calling thread's CUDA stream capture mode relaxed, and set it back: returns what it returned, or raises");
 
 	// (no signal handler of Python runs before it returns. As Python ends, in the finalizers that its last garbage collection
-	// runs, a thread that asks for the GIL is ended there (up to 3.12) or waits for it for good (3.13): none is started then)
+	// runs, a thread that asks for the GIL is ended there (before 3.13.8) or waits for it for good (newer): none is started then)
 	m.def("pybind11_on_new_thread", [](const pybind11::function &f){
-#if PY_VERSION_HEX >= 0x030D0000
-		const bool ending = Py_IsFinalizing();
-#else
-		const bool ending = _Py_IsFinalizing();
-#endif
-		if(ending) throw std::runtime_error("no new thread: Python is ending");
+		if(pythonIsEnding()) throw std::runtime_error("no new thread: Python is ending");
 		pybind11::object got;
 		std::exception_ptr error;
-		{
-			pybind11::gil_scoped_release release;
-			std::thread([&]{
-				try{ pybind11::gil_scoped_acquire gil; got = f(); }
+		PyInterpreterState* const interpreter = PyInterpreterState_Get();
+		std::mutex m;
+		std::condition_variable cv;
+		bool known = false;
+		std::thread thread([&]{
+			// (as Python ends, 3.14 and newer stop the threads known to it by then. One that came later could run on into an
+			// interpreter that is gone, which crashes or aborts: so this one is made known while the caller still holds the GIL,
+			// without which Python cannot end. Where it goes no further, the caller sleeps as it asks for the GIL again)
+			PyThreadState* const own = pythonIsEnding() ? nullptr : PyThreadState_New(interpreter);
+			{
+				std::lock_guard<std::mutex> g(m);
+				known = true;
+				cv.notify_one();
+			}
+			if(!own) return;
+			orSleepAsPythonEnds([&]{
+				PyEval_AcquireThread(own);
+				try{
+					PyObject* const o = PyObject_CallObject(f.ptr(), nullptr);
+					if(!o) throw pybind11::error_already_set();
+					got = pybind11::reinterpret_steal<pybind11::object>(o);
+				}
 				CPPTIFF_RETHROW_FORCED_UNWIND
 				catch(...){ error = std::current_exception(); }
-			}).join();
+				PyThreadState_Clear(own);
+				PyThreadState_DeleteCurrent();
+			});
+		});
+		{
+			// (0.1 s at most: with tracemalloc on, PyThreadState_New asks for the GIL, and without a GIL it may stop the other
+			// threads, this one too. Once that ran out, 1 ms, until a wait ends in time again: with tracemalloc on, a thread
+			// started as Python ends can still come too late)
+			static std::atomic<int> longest{100};
+			std::unique_lock<std::mutex> g(m);
+			longest = cv.wait_for(g, std::chrono::milliseconds(longest.load()), [&]{ return known; }) ? 100 : 1;
+		}
+		{
+			GilReleased release;
+			thread.join();
 		}
 		if(error) std::rethrow_exception(error);
 		if(!got) throw std::runtime_error("the new thread was ended before it could run");

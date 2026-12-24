@@ -133,7 +133,7 @@ By default every call uses all CPUs (or OMP_NUM_THREADS). num_threads sets the t
 
 **Free-threaded Python** (3.14t, 3.15t): importing cpptiff turns the GIL on again, and Python says so in a RuntimeWarning, unless you start it with `PYTHON_GIL=0` or `-X gil=0`. With the GIL off, cpp-tiff is tested only in part.
 
-**Before the program ends,** join the threads that read or write. If a daemon thread is still in a call then, Python before 3.13.8 can abort, and with any version a write can crash or leave an unfinished file.
+**Before the program ends,** join the threads that read or write. A call that a daemon thread is still in is cut off as the process ends, and a write then leaves an unfinished file. A GPU call that is still in nvCOMP then can crash.
 ````
 import numpy as np
 import cpptiff
@@ -345,6 +345,7 @@ gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, an
 - **Building** needs nothing more. The library loads the NVIDIA driver when a GPU read or write first needs it, and nvCOMP (version 5 or 6) when one first has zstd or deflate strips to decompress or zstd strips to compress. It builds and runs without either; without nvCOMP those are done on the CPU.
 - **nvCOMP:** `pip install "nvidia-libnvcomp-cu12>=5,<7"`, or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file.
 - **GPU memory:** the library keeps its GPU buffers for the next call, and gpuReleaseTiffBuffers() frees them. A program whose own allocator caches GPU memory can lend a call some of it instead (GpuTiffScratch, gpureadtiff.h).
+- **Before the program ends:** A C or C++ program should end or join its threads that read or write GPU memory before main returns: nvCOMP can't be used any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them before the program ends.
 - **Bindings** whose own GPU calls belong to a read or write set the calling thread's CUDA stream capture mode to relaxed around them with gpuTiffRelaxCaptureMode() and set it back with gpuTiffRestoreCaptureMode(), as the Python wrapper does.
 - **In a child made by fork()** a stream given as CU_STREAM_PER_THREAD (2) is waited for before the call, which runs on another thread. The call then orders its work after the legacy default stream.
 

@@ -10271,6 +10271,162 @@ def test_gpu_driver_once():
           f"no driver: the device of interface-only memory 200 times: {kinds[:3]}, {unreachable} objects for the collector")
 
 
+# A program that ends (exit code 7) while two daemon threads make one of the binding's calls again and again: arguments the folder, the
+# call, the seconds from the threads' first calls to the end of the main thread, and the seconds Python then takes to end, in which
+# those calls return. The GPU calls go to the binding, which lets go of the GIL also where there is no GPU and they fail. 'write_first'
+# and 'relaxed_first' are each process's first call: pybind11 looks up NumPy's functions at a first one, and only the first relaxed
+# call lets go of the GIL.
+END_CODE = r"""
+import atexit, os, sys, threading, time
+# (for one call, as Python's own functions at its end have run, of which this is the last as the first one registered: the main
+# thread waits for the GIL there, gets it as the call lets go of it, and Python ends)
+once, ending_now, calling = sys.argv[2].endswith('_first'), [], []
+def at_end():
+    ending_now.append(1)
+    while not calling:
+        time.sleep(0)
+if once:
+    sys.setswitchinterval(5)
+    atexit.register(at_end)
+import numpy as np
+import cpptiff
+from cpptiff import cpptiffwrappers as w
+d, what, wait, ending = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+src, a = os.path.join(d, 'end.tif'), np.arange(4*64*64, dtype=np.uint16).reshape(4, 64, 64)
+def book():
+    return [None], [], [], {}
+def own(n):
+    return os.path.join(d, f'end_{what}_{os.getpid()}_{n}.tif')
+def refused(*fs, text='data type', kinds=(ValueError, TypeError)):
+    for f in fs:
+        try:
+            f()
+        except kinds as e:
+            if text not in str(e): raise
+        else:
+            raise RuntimeError('not refused')
+calls = {
+    'read': lambda n: cpptiff.read_tiff(src, num_threads=1),
+    'read_threads': lambda n: cpptiff.read_tiff(src, num_threads=3),
+    'read_out': lambda n: cpptiff.read_tiff(src, out=np.empty_like(a), num_threads=1),
+    'read_batch': lambda n: cpptiff.read_tiff_batch([src]*3, num_threads=2),
+    'write': lambda n: cpptiff.write_tiff(own(n), a, num_threads=1),
+    'write_first': lambda n: cpptiff.write_tiff(own(n), a, num_threads=1),
+    'refused': lambda n: refused(lambda: w.pybind11_read_tiff(src, [], 1, np.empty(a.shape, np.float32)), lambda: w.pybind11_write_tiff(own(n), a.astype(bool).T, False, 'lzw')),
+    'damaged': lambda n: refused(lambda: cpptiff.read_tiff(os.path.join(d, 'end_damaged.tif'), num_threads=1), text='Failed to read', kinds=RuntimeError),
+    'shape': lambda n: cpptiff.get_image_shape(src),
+    'read_shape': lambda n: w.pybind11_read_shape(src, [], 'C', w.TiffInfos()),
+    'gpu_read': lambda n: w.pybind11_read_tiff_gpu([(src, [], 0, '<u2', a.shape)], 'C', 1, 0, book()),
+    'gpu_write': lambda n: w.pybind11_write_tiff_gpu(own(n), 0, '<u2', 64, 64, 4, 1, 'lzw', False, 0, 1, 0, book()),
+    'gpu_available': lambda n: cpptiff.gpu_available(),
+    'gpu_nvcomp_version': lambda n: cpptiff.gpu_nvcomp_version(),
+    'gpu_release': lambda n: cpptiff.gpu_release_buffers(),
+    'gpu_set_nvcomp': lambda n: w.pybind11_gpu_set_nvcomp(''),
+    'gpu_set_aside_on': lambda n: w.pybind11_gpu_set_aside_on(0),
+    'gpu_gave_back': lambda n: w.pybind11_gpu_gave_back(0),
+    'relaxed': lambda n: w.pybind11_gpu_relaxed(lambda: sum(range(3000))),
+    'relaxed_first': lambda n: w.pybind11_gpu_relaxed(lambda: 1),
+    'new_thread': lambda n: w.pybind11_on_new_thread(lambda: 1),
+    'new_thread_busy': lambda n: w.pybind11_on_new_thread(lambda: sum(i for i in range(300000))),
+}
+if what == 'names':
+    print(*calls)
+    sys.exit(0)
+class Slow:
+    def __del__(self, sleep=time.sleep, ending=ending):
+        if ending: sleep(ending)
+# (in a module of its own: what a daemon thread runs keeps this one's dictionary, and what is in it, until the process is gone)
+sys.modules['end_slow'] = type(sys)('end_slow')
+sys.modules['end_slow'].slow = Slow()
+begun = threading.Barrier(3)
+def again(n, call=calls[what]):
+    first = True
+    if once:
+        begun.wait()
+        while not ending_now or n:
+            time.sleep(0.0001)
+        calling.append(1)
+        call(n)
+        time.sleep(60)
+    while True:
+        try:
+            call(n)
+        except (RuntimeError, ValueError) as e:
+            if 'shutdown' in str(e):            # (read_batch's pool takes no more work once the main thread has ended)
+                return
+            if not what.startswith('gpu'):      # (no GPU)
+                raise
+            # (two threads whose calls fail at once can pass the GIL to and fro, the main thread never getting it: on macOS for up to 40 s)
+            time.sleep(0.0002)
+        if first:
+            begun.wait()
+            first = False
+for n in range(2):
+    threading.Thread(target=again, args=(n,), daemon=True).start()
+begun.wait(60)
+time.sleep(wait)
+sys.exit(7)
+"""
+
+
+def test_end_beside_calls(tmp):
+    """Programs that end while daemon threads (a loader's often are) make a call, one for every call of the binding that lets go of the
+    GIL, end with their own exit code and nothing on stderr. Python before 3.13.8 ends such a thread as it asks for the GIL again,
+    which in the binding's C++ code ended the process (SIGABRT)."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    cpptiff.write_tiff(os.path.join(tmp, "end.tif"), np.arange(4*64*64, dtype=np.uint16).reshape(4, 64, 64))
+    # (sound directories, and a first slice with 64 bytes that are no LZW data: an eighth into a file of four slices, those
+    # lie in its strips with the directories in front, as on Linux, and behind each slice, as on macOS)
+    damaged = os.path.join(tmp, "end_damaged.tif")
+    cpptiff.write_tiff(damaged, np.arange(4*64*64, dtype=np.uint16).reshape(4, 64, 64), "lzw")
+    size = os.path.getsize(damaged)
+    with open(damaged, "r+b") as f:
+        f.seek(size//8)
+        f.write(b"\xff"*64)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="2")
+    # (-W: what a free-threaded Python says of a module that turns the GIL on)
+    program = [sys.executable, "-W", "ignore:The global interpreter lock:RuntimeWarning", "-c", END_CODE, tmp]
+    names = run_child(program + ["names", "0", "0"], env=env, capture_output=True, text=True, timeout=120).stdout.split()
+    check(len(names) == 22, f"programs that end beside calls: {names}")
+
+    def one(case):
+        what, wait, ending = case
+        try:
+            child = subprocess.run(program + [what, str(wait), str(ending)], env=env, capture_output=True, text=True, timeout=120)
+            return case, child.returncode, child.stderr.strip()[-300:]
+        except subprocess.TimeoutExpired:
+            return case, "no end within 120 s", ""
+
+    with ThreadPoolExecutor(4) as pool:
+        for (what, wait, ending), code, said in pool.map(one, [(n, *t) for n in names for t in
+                                                               (((0, 0.1),)*8 if n.endswith("_first") else ((0, 0.1), (0.004, 0.1), (0.002, 0)))]):
+            # (libtiff says on stderr what is wrong with a damaged file)
+            check(code == 7 and (not said or what == "damaged" and "terminate" not in said), f"a program that ends {wait} s after threads began {what}, in {ending} s: {code}, not 7 ({said})")
+    # A call on a new thread with tracemalloc on, where the thread needs the GIL to start
+    call = "import sys; from cpptiff import cpptiffwrappers as w; sys.exit(sum(w.pybind11_on_new_thread(lambda: 1) for _ in range(5)))"
+    try:
+        code = subprocess.run(program[:3] + ["-X", "tracemalloc", "-c", call], env=env, timeout=120).returncode
+    except subprocess.TimeoutExpired:
+        code = "no end within 120 s"
+    check(code == 5, f"calls on new threads with tracemalloc on: {code}, not 5")
+    # Such a thread leaves no thread state of Python's behind
+    import ctypes
+    from cpptiff import cpptiffwrappers as w
+    main, head, following = (getattr(ctypes.pythonapi, f) for f in ("PyInterpreterState_Main", "PyInterpreterState_ThreadHead", "PyThreadState_Next"))
+    main.restype = head.restype = following.restype = ctypes.c_void_p
+
+    def states():
+        n, state = 0, head(ctypes.c_void_p(main()))
+        while state:
+            n, state = n + 1, following(ctypes.c_void_p(state))
+        return n
+    before = states()
+    for _ in range(100):
+        w.pybind11_on_new_thread(lambda: 1)
+    check(states() < before + 50, f"100 calls on new threads: {before} thread states before, {states()} after")
+
+
 def main():
     rng = np.random.default_rng(1234567)
     tmp = tempfile.mkdtemp()
@@ -10885,6 +11041,10 @@ def main():
     test_gpu_load(tmp, 'driver')
     # (the wrapper's line of GPU calls lent GPU memory, with stand-ins for the allocators and the binding: no GPU needed)
     test_lend_line()
+    if sys.platform != "win32":
+        test_end_beside_calls(tmp)
+    else:
+        print("Programs that end beside calls skipped: Windows ends the other threads first")
     test_lend_default()
     test_idle()
     gpu_ok, gpu_why = cpptiff.gpu_available()

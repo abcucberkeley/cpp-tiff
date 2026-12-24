@@ -107,6 +107,7 @@ ext_modules = [
         library_dirs=['build/install/lib64','build/install/lib'],
         libraries=['cppTiff'],
         sources=["cpptiff.cpp"],
+        depends=["gilrelease.h"],
         # The module's static C++ runtime stays private to it. On macOS the module exports its entry point alone:
         # the loader merges the exported weak definitions of one name across every image a process loads, so that
         # next to another GCC-built Python module (cpp-zarr's 1.7.3 wheel), whichever of the two was loaded second

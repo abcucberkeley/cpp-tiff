@@ -134,7 +134,7 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 
 ```text
 src/            the library; src/gpu/: GPU code (CUDA driver API, kernels)
-python/         setup.py, pyproject.toml (cibuildwheel), the pybind11 module cpptiff.cpp, package, tests
+python/         setup.py, pyproject.toml (cibuildwheel), the module cpptiff.cpp, gilrelease.h, package, tests
 mexSrc/         MEX sources and compile_<name>.m scripts for the release builds
 tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=ON, see benchmarks/README.md
 ```
