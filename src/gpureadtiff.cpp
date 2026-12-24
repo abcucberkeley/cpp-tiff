@@ -25,7 +25,10 @@
 #include "forksafety.h"
 #include "gpu/cudaapi.h"
 #include "gpu/gpucommon.h"
-// (hidden, as cudaapi.h's: the library would export its inline functions and tables)
+// (hidden, as cudaapi.h's: the library would export their inline functions and tables; the standard headers that lender_form.h needs
+// stand above that)
+#include <condition_variable>
+#include <mutex>
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility push(hidden)
 #endif
@@ -33,6 +36,7 @@
 #include "gpu/zstdwork.h"
 #define ZSTDCHECK_NAMESPACE cpptiff_zstdcheck
 #include "gpu/zstdcheck.h"
+#include "gpu/lender_form.h"
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop
 #endif
@@ -41,7 +45,8 @@
 using namespace ctcuda;
 
 // (the struct as callers built with 1.10.0's header pass it: a later field takes some of reserved, see there)
-static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, reserved) == 64),
+static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, lender) == 64 && offsetof(GpuTiffScratch, reserved) == 72 &&
+                                    sizeof(GpuTiffScratch::Lender) == GpuTiffScratch::LenderLeast),
               "GpuTiffScratch has changed its size or its layout");
 
 namespace {
@@ -55,6 +60,13 @@ struct Unit {
 };
 static_assert(sizeof(Unit) == 64, "a unit is 64 bytes, as the kernels have it");
 const uint64_t hostBit = 1ull << 63;
+
+// The lender passed with a read, null where there is none that this library knows how to ask (GpuTiffScratch's point 15): one of a smaller
+// size, without both functions, or of a kind that is none of the four, is not written to
+GpuTiffScratch::Lender* lenderOf(const GpuTiffScratch* s){
+    GpuTiffScratch::Lender* const l = s ? s->lender : nullptr;
+    return l && l->size >= GpuTiffScratch::LenderLeast && l->lend && l->back && l->kind <= 3 ? l : nullptr;
+}
 
 // How a unit's stored bytes become its decoded ones: as they are, by nvCOMP, by the GPU's LZW decoder (kernels.cu's
 // ct_lzw), or on the host
@@ -947,27 +959,6 @@ bool zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, co
 // The temporary memory given to nvCOMP for zstd strips counted to take so much together
 uint64_t countGiven(const uint64_t counted){ return alignUp(counted + 64, 4096); }
 
-// CPPTIFF_GPU_PROFILE: said once a call on stderr, whatever became of it, as the call ends: whether the read was short of GPU memory (what its parts
-// would take of it by the size nvCOMP names, what by the count of its strips where they were planned by that, and what was free), whether it used memory
-// lent to it, the parts sent, and the thread
-struct ReadLine {
-    bool on = false, asked = false, isShort = false, counted = false, borrowed = false;
-    uint64_t wants = 0, countWants = 0, freeB = 0, batches = 0;
-    ~ReadLine(){
-        if(!on) return;
-#ifdef __linux__
-        const long long thread = (long long)syscall(SYS_gettid);
-#else
-        const long long thread = (long long)(std::hash<std::thread::id>()(std::this_thread::get_id()) >> 1);
-#endif
-        char why[128] = "not asked", also[40] = "";
-        if(counted) std::snprintf(also, sizeof also, "%llu counted, ", (unsigned long long)(countWants >> 20));
-        if(asked) std::snprintf(why, sizeof why, "wants %llu MiB, %s%llu MiB free", (unsigned long long)(wants >> 20), also, (unsigned long long)(freeB >> 20));
-        std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %lld\n", isShort ? "yes" : "no", why, borrowed ? "yes" : "no",
-                     (unsigned long long)batches, thread);
-    }
-};
-
 }  // namespace
 
 CPPTIFF_API bool gpuReadTiffAvailable(std::string &why){
@@ -1081,10 +1072,25 @@ CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const boo
 namespace { struct ToldShort { const Ctx* c; const void* out; uint64_t planB, freeB, keep; bool decodes; }; }
 static thread_local ToldShort toldShort = {nullptr, nullptr, 0, 0, 0, false};
 
-// (the read itself; gpuReadTiff, below, marks its context "cannot tell" where it must, see CallMark)
+namespace {
+// What only the thread that called gpuReadTiff can say, noted there once, before anything else, and handed on with the call: in a child made
+// by fork() the read runs on another thread. context: noted for a read with a lender
+struct Caller { CallerFacts facts; uint64_t thread = 0; std::chrono::steady_clock::time_point start; };
+// What readRun says of a call once, as it ends, whatever became of it: with CPPTIFF_GPU_PROFILE on stderr (printLine), and to its lender. Whether
+// the read was short of GPU memory (asked: whether that was looked at; wants: what its parts would take by the size nvCOMP names, countWants: by the
+// count of its strips where they were planned by that, and what was free), whether it had GPU work queued in memory lent to it (borrowed), the parts
+// of its own plan, those whose GPU work was begun, and those sent whole (batches). handed: the whole call went to another thread, whose readRun says it
+struct ReadLine {
+    bool asked = false, isShort = false, counted = false, borrowed = false, handed = false;
+    uint64_t wants = 0, countWants = 0, freeB = 0, ownParts = 0, begun = 0, batches = 0;
+};
+}
+static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                       std::string &errString, GpuTiffScratch* scratch, const Caller &caller);
+
+// (the read itself; readRun, below, marks its context "cannot tell" where it must, see CallMark)
 static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
-                        std::string &errString, GpuTiffScratch* scratch, CallMark &mk){
-    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = scratch->isShort = false; scratch->pinning = 0; }
+                        std::string &errString, GpuTiffScratch* scratch, CallMark &mk, const Caller &caller, ReadLine &line){
     // (in a child made by fork(), on the thread that forked: the host's parallel regions, of threads threads, run
     // on the child's thread for parallel regions, see forksafety.h; a failure to start that thread is the call's)
     if(cpptiff_fork::needRegionThreadFor(threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads()))){
@@ -1095,7 +1101,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         try{
             void* const s = streamForHandOff(stream, "read");
             std::string why;
-            if(!cpptiff_fork::onRegionThread([&]{ began = true; r = gpuReadTiff(reads, flipXY, s, threadsGiven, errString, scratch); }, &why)){
+            // (with the facts noted on the thread that called: this one's CUDA context and number are not the program's)
+            if(!cpptiff_fork::onRegionThread([&]{ began = line.handed = true; r = readRun(reads, flipXY, s, threadsGiven, errString, scratch, caller); }, &why)){
                 errString = "GPU read: "+why;
                 return 1;
             }
@@ -1125,10 +1132,19 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     TIFFSetWarningHandler(DummyHandler);
     errString.clear();
     if(reads.empty()) return 0;
+    // (for tests: what the caller's thread noted, whatever thread this is)
+    if(testHook("callerfacts", 0)){
+        errString = "the caller's context "+std::to_string((unsigned long long)(uintptr_t)caller.facts.context)+", thread "+std::to_string(caller.thread);
+        return 1;
+    }
     // (a caller that only asks to be told where the read is short: a read with no scratch from here on, see GpuTiffScratch's
-    // point 13)
-    GpuTiffScratch* const tell = scratch && scratch->askShort ? scratch : nullptr;
-    if(tell) scratch = nullptr;
+    // point 13; so too where the library's switch says that nothing is told, and with a lender that is not to be asked always or that
+    // this library cannot ask, point 15:
+    // with a scratch that has no block it would go as one of CPPTIFF_GPU_LEND=1's, keep no buffers, never go through pinned memory
+    // and could fail where the read with no scratch works)
+    const bool block = scratch && scratch->base && scratch->bytes;
+    GpuTiffScratch* const tell = scratch && scratch->askShort && borrowSwitch() == BorrowOldQuestion ? scratch : nullptr;
+    if(scratch && (scratch->askShort || (!block && scratch->lender && !(lenderOf(scratch) && scratch->lender->when == GpuTiffScratch::AskAlways)))) scratch = nullptr;
     const bool fill = scratch && scratch->fillBlock && !scratch->keep && scratch->base && scratch->bytes;
     // (one in a block leaves it for the read after it, as it may find no room there)
     const ToldShort told = tell || reads[0].out != toldShort.out ? ToldShort() : toldShort;
@@ -1139,9 +1155,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         errString = gpuText("GPU reads cannot run here: "+why);
         return 1;
     }
-    // (before all else that the call makes, so that it is said behind the frees at the call's end)
-    ReadLine line;
-    line.on = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
     // (under way until its end: counted in the process from here (releaseBuffers), and in its context once that is
     // known (inFlight.enter, below), until it leaves the counts in the frees at its end, after them or as it keeps its
     // buffers (see freeOrKeep, RoomTurn), or else as it returns)
@@ -1155,14 +1168,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
-    const bool profile = line.on;
+    const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
     // (CPPTIFF_GPU_STRICT=1: a read whose zstd or deflate strips would be decoded on the host for want of nvCOMP (not
     // found, refused, turned off, lacking that codec's decompression, or not running on this GPU or driver) fails instead; every other route to the CPU stays. CPPTIFF_GPU_TEST_NO_CPU=1, for
     // the tests only: a read that would be read on the CPU fails instead, so that a GPU path that does not work cannot
     // pass for one that does)
     const bool strict = std::getenv("CPPTIFF_GPU_STRICT") && std::atoi(std::getenv("CPPTIFF_GPU_STRICT")) == 1;
     const bool noCpu = std::getenv("CPPTIFF_GPU_TEST_NO_CPU") && std::atoi(std::getenv("CPPTIFF_GPU_TEST_NO_CPU")) == 1;
-    const auto tStart = std::chrono::steady_clock::now();
     double tInfo = 0, tPlan = 0, tFill = 0, tWait = 0, tCpu = 0;
     uint64_t bRaw = 0, bGpu = 0, bGpuOut = 0, bHost = 0, bLzw = 0, bLzwOut = 0, nCpu = 0;
     size_t nParts = 0;
@@ -1217,9 +1229,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     mine[0].from = mine[1].from = 2;
     uint64_t planNeed = 0, ownMade = 0, slotsHold = 0;
     struct Report {
-        GpuTiffScratch* s; const Lent &l; const uint64_t &plan; const bool &startShort; ReadLine &line;
-        ~Report(){ line.borrowed = l.used > 0; if(s){ s->needed = std::max(plan, l.needed); s->used = l.used; s->startShort = startShort; } }
-    } report{scratch, lent, planNeed, startShortAny, line};
+        GpuTiffScratch* s; const Lent &l; const uint64_t &plan; const bool &startShort;
+        ~Report(){ if(s){ s->needed = std::max(plan, l.needed); s->used = l.used; s->startShort = startShort; } }
+    } report{scratch, lent, planNeed, startShortAny};
     try{
         // Every read's output in one context, the one the GPU work runs in
         for(const auto &r : reads) requireGpuMemory(a, r.out, "\""+r.fileName+"\": its output");
@@ -2095,6 +2107,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             line.wants += more[0] + more[1];
         }
         line.freeB = freeUsed;
+        line.ownParts = parts.size();
         const uint64_t has = freeUsed + room.held, avail = has > start ? has - start : 0;
         // (the least a read short of GPU memory cuts its parts to: 8 MiB, or a quarter of its limit when that is less)
         const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partMax/4));
@@ -2142,6 +2155,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 plan(plannedFor);
                 room = roomFor();
                 line.countWants = room.want;
+                line.ownParts = parts.size();
                 roomShare = roomFor1();
                 share = shareOf(roomShare);
                 ownWorth = ownWorth || worthIn(0.5*share);
@@ -2530,7 +2544,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         };
         // (before the first of a part's work on slot k's stream: behind the caller's work before the read. Not sooner, so that
         // the looks at the kernels' memory before it run at once, and a read that fails with nothing queued waits for none)
+        // (and the part, the partNow-th from 1, is one of those begun)
+        uint64_t partNow = 0;
         auto behindCaller = [&](const int k){
+            line.begun = std::max(line.begun, partNow);
             if(!queuedOn[k]) ck(a, a->cuStreamWaitEvent(slots[k]->stream, callerDone, 0), "cuStreamWaitEvent");
             queuedOn[k] = true;
         };
@@ -2539,6 +2556,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             piecesCopied();
             behindCaller(k);
             piecesIn = k;
+            line.borrowed = line.borrowed || bufs[k].from == 1;
             ck(a, a->cuMemcpyHtoDAsync(to, from, n, slots[k]->stream), "cuMemcpyHtoDAsync");
             ck(a, a->cuEventRecord(window->copied, slots[k]->stream), "cuEventRecord");
             if(!allOfIt) nextHalf = 1 - nextHalf;
@@ -2846,6 +2864,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
 
         half = window ? window->hostBytes/2/64*64 : 0;
         for(size_t pi = 0; pi < parts.size(); ){
+            partNow = pi + 1;
             const int k = tight ? one : (int)(pi % 2);
             checkSlot(k);
             Slot &sl = *slots[k];
@@ -3239,6 +3258,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 // (where the kernels read the tables and the strips the CPU decoded: their copy on the GPU, or the pinned buffer itself,
                 // whose address the GPU shares, for a part with no GPU memory)
                 const CUdeviceptr staged = fromPinned ? (CUdeviceptr)(uintptr_t)host : pb.p[0];
+                line.borrowed = line.borrowed || (!fromPinned && pb.from == 1);
                 if(!fromPinned && !inPieces) ck(a, a->cuMemcpyHtoDAsync(pb.p[0], host, p.staging, ss), "cuMemcpyHtoDAsync");
                 const CUdeviceptr checkAt = pb.p[2], gotAt = pb.p[2] + 64, statusAt = gotAt + alignUp((uint64_t)nCodecStreams*8, 64);
                 if(!fromPinned) ckKernel(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
@@ -3445,7 +3465,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         if(!endFile.empty())
             throw GpuFail("The GPU decoder failed on \""+endFile+"\""+(rs.size() > 1 ? " or another file of this call. " : ". ")+startAnewText);
         tCpu = secondsSince(t0);
-        tAll = secondsSince(tStart);
+        tAll = secondsSince(caller.start);
         // (what its slots hold, for CPPTIFF_GPU_PROFILE's lent part: before they are given back)
         if(scratch && profile)
             for(const Slot* sl : slots) slotsHold += sl->compBytes + sl->decBytes + sl->workBytes + sl->tempBytes;
@@ -3525,23 +3545,62 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     return 1;
 }
 
-CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
-                    std::string &errString, GpuTiffScratch* scratch){
+// CPPTIFF_GPU_PROFILE's second line: once a call, whatever became of it, behind the frees at its end, with the number of the thread that called
+static void printLine(const ReadLine &l, const size_t reads, const Caller &caller){
+    const char* const e = std::getenv("CPPTIFF_GPU_PROFILE");
+    if(!e || !*e || !reads || l.handed) return;
+    char why[128] = "not asked", also[40] = "";
+    if(l.counted) std::snprintf(also, sizeof also, "%llu counted, ", (unsigned long long)(l.countWants >> 20));
+    if(l.asked) std::snprintf(why, sizeof why, "wants %llu MiB, %s%llu MiB free", (unsigned long long)(l.wants >> 20), also, (unsigned long long)(l.freeB >> 20));
+    std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %llu\n", l.isShort ? "yes" : "no", why, l.borrowed ? "yes" : "no",
+                 (unsigned long long)l.batches, (unsigned long long)caller.thread);
+}
+
+// A call with what its caller's thread noted (gpuReadTiff), on that thread or on the one it is handed to in a child made by fork()
+static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                       std::string &errString, GpuTiffScratch* scratch, const Caller &caller){
     // (the test hooks read once for the call, see HookScope)
     const HookScope hookScope;
     // (one limit for all its waits for other calls, see WaitScope)
     const WaitScope waitScope;
     CallMark mk;
+    ReadLine line;
+    if(scratch){ scratch->needed = 0; scratch->used = 0; scratch->least = 0; scratch->startShort = scratch->isShort = false; scratch->pinning = 0; }
+    GpuTiffScratch::Lender* const lender = lenderOf(scratch);
+    if(lender){
+        lender->state = GpuTiffScratch::NotAsked;
+        lender->reason = borrowSwitch() == BorrowOldQuestion ? GpuTiffScratch::NoReason : GpuTiffScratch::Off;
+        lender->ownBatches = lender->batches = 0;
+        lender->askMs = lender->backMs = 0;
+    }
     uint8_t r = 1;
     try{
-        r = readBody(reads, flipXY, stream, threadsGiven, errString, scratch, mk);
+        r = readBody(reads, flipXY, stream, threadsGiven, errString, scratch, mk, caller, line);
         // (for tests, CPPTIFF_GPU_TEST_FAIL=escape:0: an exception out of the read once its context is known)
         if(mk.ctx && testHook("escape", 0)) throw std::runtime_error("a failure for tests (CPPTIFF_GPU_TEST_FAIL=escape:0)");
     }
     catch(...){
         markEscaped(mk);
+        printLine(line, reads.size(), caller);
         throw;
     }
     markUntold(mk, r, errString);
+    if(lender && !line.handed){ lender->ownBatches = line.ownParts; lender->batches = line.begun; }
+    printLine(line, reads.size(), caller);
     return r;
+}
+
+CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
+                    std::string &errString, GpuTiffScratch* scratch){
+    Caller caller;
+    caller.start = std::chrono::steady_clock::now();
+    caller.thread = threadNumber();
+    // (the context only for a read with a lender: asking for it needs the driver, which such a read loads anyway)
+    if(lenderOf(scratch) && !reads.empty()) caller.facts = CallerFacts::here([]() -> void* {
+        const Api* a = apiLoadedHere();
+        if(!a) a = api(nullptr);
+        CUcontext c = nullptr;
+        return a && !a->cuCtxGetCurrent(&c) ? (void*)c : nullptr;
+    });
+    return readRun(reads, flipXY, stream, threadsGiven, errString, scratch, caller);
 }

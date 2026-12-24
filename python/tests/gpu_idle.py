@@ -302,6 +302,8 @@ def real(name, n):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+# (the library's switch, which as shipped says that nothing is borrowed, at the question tested here)
+os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'borrow:3'
 if sys.argv[1:2] == ['real']:
     sys.exit(not real(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 300))
 

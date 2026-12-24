@@ -32,6 +32,7 @@
 #include <omp.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "oldquestion.h"
 #include "gpu/gpucommon.h"
 #include "parallelwritetiff.h"
 #include "helperfunctions.h"
@@ -47,8 +48,9 @@ static void check(const bool ok, const std::string &what){
 }
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
+    hooks("");
     // (LZW reads ask for a block as zstd's do: what is tried here with one is the same for both. P3 in gpuparts.cpp: that they never do otherwise)
-    setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
+    hooks("lzwborrows:0");
     void* lib = dlopen("libcuda.so.1", RTLD_NOW);
     auto fn = [&](const char* n){ return lib ? dlsym(lib, n) : nullptr; };
     const auto setFree = (void(*)(uint64_t))fn("fake_free");
@@ -77,7 +79,7 @@ int main(int argc, char** argv){
         alloc(&out, v.size()*2);
         auto read = [&](const std::string &p, const uint64_t n, GpuTiffScratch* s){
             std::memset((void*)out, 1, v.size()*2);
-            return gpuReadTiff({GpuTiffRead{p, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), n);
+            return askedRead({GpuTiffRead{p, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), n);
         };
         const uint64_t all = v.size()*2;
         if(codec[0] == 'z' && !flip){
@@ -191,14 +193,14 @@ int main(int argc, char** argv){
             const uint64_t quarter = s.used + s.used/4;
             uint64_t none[2] = {0, 0};
             for(const int hook : {0, 1}){
-                setenv("CPPTIFF_GPU_TEST_FAIL", hook ? "shortread:1,lzwborrows:0" : "shortread:0,lzwborrows:0", 1);
+                hooks(hook ? "shortread:1,lzwborrows:0" : "shortread:0,lzwborrows:0");
                 GpuTiffScratch t;
                 t.askShort = true;
                 const bool done = read(path, all, &t);
                 none[hook] = done && !t.isShort ? 1 : t.least;
                 gpuReleaseTiffBuffers();
             }
-            setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
+            hooks("lzwborrows:0");
             const bool byCpu = codec[0] == 'z';
             check(none[0] >= quarter && none[1] == (flip && !byCpu ? none[0] : 1) && (byCpu ? s.least >= none[0] && s.least < s.needed : s.least == none[0]) && (f < 60 || none[0] == quarter),
                   "L1 " + name + ", " + std::to_string(f) + " MiB free: a block is worth lending from " + mb(s.least) + " MiB (a quarter more than it has: " + mb(quarter) +
@@ -270,7 +272,7 @@ int main(int argc, char** argv){
                 GpuTiffScratch t;
                 t.askShort = true;
                 std::memset((void*)out, 1, all);
-                const bool done = gpuReadTiff({GpuTiffRead{path, {0, some}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, &t) == 0;
+                const bool done = askedRead({GpuTiffRead{path, {0, some}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, &t) == 0;
                 check(part < 1 ? done && !t.isShort && !std::memcmp((void*)out, v.data(), some*x*y*2) : !done && t.isShort && t.least == t.needed,
                       "L2 " + name + ", " + std::to_string(some) + " slices, " + mb(6*MiB) + " MiB free: " + (done ? "read, no block worth lending" : "a block worth lending from " + mb(t.least) + " of " + mb(t.needed) + " MiB") + (e.empty() ? "" : ": " + e.substr(0, 100)));
                 gpuReleaseTiffBuffers();
@@ -355,16 +357,16 @@ int main(int argc, char** argv){
         alloc(&out, v.size()*2);
         auto read = [&](GpuTiffScratch* s){
             std::memset((void*)out, 1, v.size()*2);
-            return gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
+            return askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
         };
         const bool ease_ = read(nullptr);
         gpuReleaseTiffBuffers();
         setFree(16*MiB);
-        setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+        hooks(hook);
         GpuTiffScratch t;
         t.askShort = true;
         const bool done = read(&t);
-        setenv("CPPTIFF_GPU_TEST_FAIL", "lzwborrows:0", 1);
+        hooks("lzwborrows:0");
         check(wrote && ease_ && (hook[0] ? !done && t.isShort : done && !t.isShort), std::string("L3 deflate") + (flip ? ", MATLAB layout" : "") + (hook[0] ? ", every part taken as worth it" : "") + ", 16 MiB free: " +
               (t.isShort ? "a block worth lending from " + mb(t.least) + " MiB" : done ? "read, no block worth lending" : "WRONG: " + e.substr(0, 160)));
         gpuReleaseTiffBuffers();
@@ -381,15 +383,16 @@ int main(int argc, char** argv){
         setFree(ease);
         Ptr out = 0;
         alloc(&out, v.size()*2);
-        const uint8_t whole = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
+        const uint8_t whole = askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
         const std::string said = e;
-        const uint8_t one = gpuReadTiff({GpuTiffRead{path, {3, 4}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
-        const bool rest = !gpuReadTiff({GpuTiffRead{path, {4, 7}, (void*)(uintptr_t)out}}, false, nullptr, 2, e) && !std::memcmp((void*)out, v.data() + x*y*4, x*y*3*2);
+        const uint8_t one = askedRead({GpuTiffRead{path, {3, 4}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
+        const bool rest = !askedRead({GpuTiffRead{path, {4, 7}, (void*)(uintptr_t)out}}, false, nullptr, 2, e) && !std::memcmp((void*)out, v.data() + x*y*4, x*y*3*2);
         check(made && whole && one && rest && said.find("Directory 3 holds") != std::string::npos,
               "U  " + name + ": " + (whole ? said.substr(0, 300) : "READ") + (one ? "" : ", that slice READ") + (rest ? "" : ", the others FAILED: " + e.substr(0, 200)));
         release(out);
         unlink(path.c_str());
     }
+    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d of %d GPU borrowing checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

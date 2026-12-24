@@ -37,7 +37,7 @@ static unsigned long long nextId = 1;
 static uint64_t total = 8ull << 30, outside = 0, small = 0, big = 0, peak = 0;
 // (so many buffers of 1 MiB or more made, and none after them; -1: no such limit)
 static long allowed = -1;
-static std::atomic<long> launches{0}, copies{0}, refused{0}, allocs{0}, queries{0}, frees{0}, resets{0};
+static std::atomic<long> launches{0}, copies{0}, refused{0}, allocs{0}, queries{0}, frees{0}, resets{0}, calls{0};
 static std::atomic<bool> hangs{false}, works{true};
 static uint64_t used(){ const uint64_t pg = 2u << 20; return big + (small + pg - 1)/pg*pg + tables*pg; }
 static int ctxObj; static thread_local void* cur = nullptr;
@@ -58,6 +58,8 @@ X uint64_t fake_peak(){ std::lock_guard<std::mutex> g(M); return peak; }
 X long fake_launches(){ return launches; }
 X long fake_refused(){ return refused.exchange(0); }
 X long fake_allocs(){ return allocs.exchange(0); }
+// (the calls of the driver, of every kind, since the last look)
+X long fake_calls(){ return calls.exchange(0); }
 X long fake_queries(){ return queries.exchange(0); }
 // (buffers of 1 MiB or more freed since last read)
 X long fake_frees(){ return frees.exchange(0); }
@@ -135,10 +137,10 @@ X int fake_works(){ return works; }
 static std::atomic<long> endsAfter{-1};
 static std::atomic<int> endsWith{0}, ended{0};
 X void fake_ended(long after, int code){ ended = 0; endsWith = code; endsAfter = code ? after : -1; if(code && !after) ended = code; }
-X R cuInit(unsigned){ return 0; }
-X R cuDriverGetVersion(int* v){ *v = 12080; return 0; }
-X R cuGetErrorString(R r, const char** s){ *s = r == 2 ? "out of memory" : "a stand-in's error"; return 0; }
-X R cuPointerGetAttribute(void* d, int a, P p){
+X R cuInit(unsigned){ calls++; return 0; }
+X R cuDriverGetVersion(int* v){ calls++; *v = 12080; return 0; }
+X R cuGetErrorString(R r, const char** s){ calls++; *s = r == 2 ? "out of memory" : "a stand-in's error"; return 0; }
+X R cuPointerGetAttribute(void* d, int a, P p){ calls++;
     std::lock_guard<std::mutex> g(M);
     auto it = mem.upper_bound(p);
     if(it == mem.begin()) return 1;
@@ -148,24 +150,24 @@ X R cuPointerGetAttribute(void* d, int a, P p){
     else if(a == 9) *(int*)d = 0; else return 1;
     return 0;
 }
-X R cuCtxGetCurrent(void** c){ *c = cur; return 0; }
-X R cuCtxSetCurrent(void* c){ cur = c; return 0; }
-X R cuDeviceGet(int* d, int){ *d = 0; return 0; }
-X R cuDeviceGetCount(int* n){ *n = 1; return 0; }
-X R cuDevicePrimaryCtxRetain(void** c, int){ *c = &ctxObj; return 0; }
+X R cuCtxGetCurrent(void** c){ calls++; *c = cur; return 0; }
+X R cuCtxSetCurrent(void* c){ calls++; cur = c; return 0; }
+X R cuDeviceGet(int* d, int){ calls++; *d = 0; return 0; }
+X R cuDeviceGetCount(int* n){ calls++; *n = 1; return 0; }
+X R cuDevicePrimaryCtxRetain(void** c, int){ calls++; *c = &ctxObj; return 0; }
 static thread_local void* st[64]; static thread_local int sp = 0;
-X R cuCtxPushCurrent_v2(void* c){ st[sp++] = cur; cur = c; return 0; }
-X R cuCtxPopCurrent_v2(void** c){ if(c) *c = cur; cur = st[--sp]; return 0; }
-X R cuCtxGetDevice(int* d){ *d = 0; return 0; }
-X R cuDeviceGetAttribute(int* v, int a, int){ *v = a == 75 ? 8 : a == 76 ? 0 : a == 16 ? 80 : 1; return 0; }
+X R cuCtxPushCurrent_v2(void* c){ calls++; st[sp++] = cur; cur = c; return 0; }
+X R cuCtxPopCurrent_v2(void** c){ calls++; if(c) *c = cur; cur = st[--sp]; return 0; }
+X R cuCtxGetDevice(int* d){ calls++; *d = 0; return 0; }
+X R cuDeviceGetAttribute(int* v, int a, int){ calls++; *v = a == 75 ? 8 : a == 76 ? 0 : a == 16 ? 80 : 1; return 0; }
 struct F { std::string n; long born = resets; };
 // (modules loaded since last read)
 static std::atomic<long> modules{0};
 X long fake_modules(){ return modules.exchange(0); }
-X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ if(ended) return ended; behind(); modules++; *m = new int; return 0; }
-X R cuModuleUnload(void*){ return 0; }
-X R cuModuleGetFunction(void** f, void*, const char* n){ *f = new F{n}; return 0; }
-X R cuMemAlloc_v2(P* p, size_t n){
+X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ calls++; if(ended) return ended; behind(); modules++; *m = new int; return 0; }
+X R cuModuleUnload(void*){ calls++; return 0; }
+X R cuModuleGetFunction(void** f, void*, const char* n){ calls++; *f = new F{n}; return 0; }
+X R cuMemAlloc_v2(P* p, size_t n){ calls++;
     if(ended) return ended;
     std::lock_guard<std::mutex> g(M);
     if(!n) return 1;
@@ -195,7 +197,7 @@ static bool written(const P p, const size_t n){
     for(const Stream* s : waiting) for(size_t i = s->done; i < s->copies.size(); i++) if(s->copies[i].to < p + n && s->copies[i].to + s->copies[i].n > p) return true;
     return false;
 }
-X R cuMemFree_v2(P p){
+X R cuMemFree_v2(P p){ calls++;
     if(ended) return ended;
     behind();
     { std::lock_guard<std::mutex> g(M); auto it = mem.find(p); if(it != mem.end() && written(p, it->second.n)) inUse++; }
@@ -212,8 +214,8 @@ X R cuMemFree_v2(P p){
     std::free((void*)p);
     return 0;
 }
-X R cuMemGetInfo_v2(size_t* f, size_t* t){ if(ended) return ended; queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
-X R cuMemGetAddressRange_v2(P* b, size_t* n, P p){ std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(p); if(it == mem.begin()) return 1; --it; if(b) *b = it->first; if(n) *n = it->second.n; return 0; }
+X R cuMemGetInfo_v2(size_t* f, size_t* t){ calls++; if(ended) return ended; queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
+X R cuMemGetAddressRange_v2(P* b, size_t* n, P p){ calls++; std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(p); if(it == mem.begin()) return 1; --it; if(b) *b = it->first; if(n) *n = it->second.n; return 0; }
 // (pinned buffers of more than n bytes refused from now on; ~0: none)
 static std::atomic<uint64_t> pinnedMost{~0ull};
 X void fake_pinned(uint64_t n){ pinnedMost = n; }
@@ -229,7 +231,7 @@ X uint64_t fake_pinnedsize(int i){ std::lock_guard<std::mutex> g(M); for(auto &p
 X uint64_t fake_intables(){ std::lock_guard<std::mutex> g(M); return tables*(2u << 20); }
 // (the most pinned memory that such pages held at once: they are never given back)
 X uint64_t fake_mappedmost(){ std::lock_guard<std::mutex> g(M); return mappedMost; }
-X R cuMemHostAlloc(void** p, size_t n, unsigned){
+X R cuMemHostAlloc(void** p, size_t n, unsigned){ calls++;
     if(ended) return ended;
     const long k = pinnedAsked++;
     driverCalls++;
@@ -249,7 +251,7 @@ X R cuMemHostAlloc(void** p, size_t n, unsigned){
 static std::atomic<long> hostFrees{0};
 // (pinned buffers freed since last read)
 X long fake_hostfrees(){ return hostFrees.exchange(0); }
-X R cuMemFreeHost(void* p){
+X R cuMemFreeHost(void* p){ calls++;
     if(ended) return ended;
     behind();
     driverCalls++;
@@ -274,14 +276,14 @@ X void fake_split(P p, size_t n){
     else{ const auto next = mem.find(p + a.n); a.n += next->second.n; mem.erase(next); }
 }
 // (without work only the tables, the small copies)
-X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; copies++; queue(q);
+X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; copies++; queue(q);
     if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return 0; }
     if(works || n < 1u << 20) std::memcpy((void*)d, s, n);
     return 0;
 }
-X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
-X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
-X R cuStreamSynchronize(void* s){
+X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+X R cuStreamSynchronize(void* s){ calls++;
     if(ended) return ended;
     if(gone(s)) return 400;
     driverCalls++;
@@ -289,14 +291,14 @@ X R cuStreamSynchronize(void* s){
     while(only && s && busy(((Stream*)s)->work)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return 0;
 }
-X R cuStreamQuery(void* s){ if(ended) return ended; if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
-X R cuStreamCreate(void** s, unsigned){ if(ended) return ended; *s = new Stream; return 0; }
+X R cuStreamQuery(void* s){ calls++; if(ended) return ended; if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
+X R cuStreamCreate(void** s, unsigned){ calls++; if(ended) return ended; *s = new Stream; return 0; }
 typedef Stream E;    // (work: that before it on its stream)
-X R cuStreamWaitEvent(void* s, void* e, unsigned){ if(ended) return ended; if(gone(s) || gone(e)) return 400; endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
-X R cuEventCreate(void** e, unsigned){ if(ended) return ended; *e = new E; return 0; }
-X R cuEventRecord(void* e, void* s){ if(ended) return ended; if(gone(s) || gone(e)) return 400; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
-X R cuEventSynchronize(void* e){ if(ended) return ended; endsBefore(e); return 0; }
-X R cuEventQuery(void* e){
+X R cuStreamWaitEvent(void* s, void* e, unsigned){ calls++; if(ended) return ended; if(gone(s) || gone(e)) return 400; endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
+X R cuEventCreate(void** e, unsigned){ calls++; if(ended) return ended; *e = new E; return 0; }
+X R cuEventRecord(void* e, void* s){ calls++; if(ended) return ended; if(gone(s) || gone(e)) return 400; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
+X R cuEventSynchronize(void* e){ calls++; if(ended) return ended; endsBefore(e); return 0; }
+X R cuEventQuery(void* e){ calls++;
     if(ended) return ended;
     hold();
     if(gone(e)) return 400;
@@ -309,8 +311,8 @@ X R cuEventQuery(void* e){
     endsBefore(e);
     return busy(q->work) ? 600 : 0;
 }
-X R cuEventDestroy_v2(void*){ return 0; }
-X R cuEventElapsedTime(float* f, void*, void*){ *f = 0; return 0; }
+X R cuEventDestroy_v2(void*){ calls++; return 0; }
+X R cuEventElapsedTime(float* f, void*, void*){ calls++; *f = 0; return 0; }
 struct Unit { uint64_t src, out; uint32_t slice, row0, col0, rows, cols, pitch, x, y; uint16_t samples, plane; uint8_t es, swap, predictor, pad[9]; };
 static uint8_t* dataOf(const Unit &u, P dec, P host){ return (uint8_t*)((u.src >> 63) ? host + (u.src & ~(1ull << 63)) : dec + u.src); }
 template<class T> static T sw(T v){ T r; for(size_t i = 0; i < sizeof(T); i++) ((uint8_t*)&r)[i] = ((uint8_t*)&v)[sizeof(T) - 1 - i]; return r; }
@@ -385,7 +387,7 @@ static bool mark(uint8_t* p, const uint64_t ka, const uint64_t kb, const uint32_
     if(write) std::memcpy(p, m, 16);
     return !std::memcmp(p, m, 16);
 }
-X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){
+X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){ calls++;
     if(ended) return ended;
     if(endsAfter > 0 && --endsAfter == 0){ ended = endsWith.load(); return 0; }
     if(gone(q) || ((F*)f)->born != resets) return 400;

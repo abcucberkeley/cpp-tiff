@@ -58,6 +58,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "oldquestion.h"
 #include "gpu/gpucommon.h"
 #include "parallelwritetiff.h"
 #include "helperfunctions.h"
@@ -90,6 +91,7 @@ static void endless(int){
 int main(int argc, char** argv){
     // (gpuPartsTest <folder> fine: P11 at every step of the free memory. Else at every eighth, and at every one between two whose reads go other ways)
     const std::string dir = argc > 1 ? argv[1] : ".";
+    hooks("");
     const bool fine = argc > 2 && !std::strcmp(argv[2], "fine"), keep0 = argc > 2 && !std::strcmp(argv[2], "keep0");
     // (a read that goes on without end fails the test: 10 minutes for each check, set anew by the one before)
     std::signal(SIGALRM, endless);
@@ -206,7 +208,7 @@ int main(int argc, char** argv){
         // (a minute for a read, which takes less than a second)
         std::snprintf(reading, sizeof reading, ": a read of %llu MiB with %llu MiB free", (unsigned long long)(at >> 20), (unsigned long long)mb);
         alarm(60);
-        const std::string text = printed([&]{ w.ok = gpuReadTiff(reads, false, nullptr, threads, e, s) == 0; });
+        const std::string text = printed([&]{ w.ok = askedRead(reads, false, nullptr, threads, e, s) == 0; });
         alarm(600);
         reading[0] = 0;
         unsetenv("CPPTIFF_GPU_PROFILE");
@@ -288,7 +290,7 @@ int main(int argc, char** argv){
         auto once = [&]{
             std::memset((void*)out, 1, v.size()*2);
             e.clear();
-            return gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 1, e) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
+            return askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 1, e) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
         };
         setFree(ease);
         once();
@@ -336,7 +338,7 @@ int main(int argc, char** argv){
         shown("P1 zstd, a thread, 1280 streams, parts with", seen, twos && ones && fewest >= 9 && fewest <= 14);
         seen.clear();
         // (LZW as zstd, but for the last cases of P3, where it borrows nothing: its parts in a block that a caller hands over must be right all the same)
-        auto lzwAsZstd = [&](const bool on){ setenv("CPPTIFF_GPU_TEST_FAIL", on ? "lzwborrows:0" : "", 1); };
+        auto lzwAsZstd = [&](const bool on){ hooks(on ? "lzwborrows:0" : ""); };
         lzwAsZstd(true);
         once({&lzw}, out, 6000, 2);
         uint64_t needs[2] = {0, 0};
@@ -565,9 +567,9 @@ int main(int argc, char** argv){
             reset();
             output(out, 128*MiB);
             last(5440*1024);
-            setenv("CPPTIFF_GPU_TEST_FAIL", "nvstart:0,startlost:0", 1);
+            hooks("nvstart:0,startlost:0");
             const Went w = once({&wide}, out, mb, 2);
-            setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+            hooks("");
             last(0);
             gpu += !w.cpu;
             // (the page of the library's smallest buffers stays)
@@ -659,9 +661,9 @@ int main(int argc, char** argv){
                 auto lacks = [&]{
                     GpuTiffScratch asks;
                     asks.askShort = true;
-                    setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0,lzwborrows:0", 1);
+                    hooks("shortread:0,lzwborrows:0");
                     once({q.file}, out, mb, 1, &asks);
-                    setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+                    hooks("");
                     return asks.isShort;
                 };
                 const bool near = w.two && !s.one && lacks();
@@ -763,9 +765,9 @@ int main(int argc, char** argv){
         for(besides = need > 2*MiB ? need - 2*MiB : 0; need && besides <= need + need/2; besides += MiB/4){
             GpuTiffScratch asks;
             asks.askShort = true;
-            setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0,lzwborrows:0", 1);
+            hooks("shortread:0,lzwborrows:0");
             once({&eight}, out, 0, 1, &asks);
-            setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+            hooks("");
             const Went w = once({&eight}, out, 0, 1);
             // (at need itself the few KiB of its smallest buffer, which share a page that is there, count as lacking: in one part all the same, but not kept)
             const bool fits = w.parts == 1 && !w.cpu && !w.one && !w.two && !w.refused && (w.kept || besides == need);
@@ -1010,6 +1012,7 @@ int main(int argc, char** argv){
         for(const Rows* r : {&small, &f, &flat}) unlink(r->path.c_str());
     }
     check(!early, "P8 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");
+    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

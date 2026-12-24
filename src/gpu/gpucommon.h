@@ -1368,6 +1368,14 @@ void testFailure(const char* where, uint64_t n);
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is
 uint64_t testHookNumber(const char* where, uint64_t dflt);
+// The library's switch for reads that borrow GPU memory from their caller (GpuTiffScratch's points 13 and 15): never, as shipped. For tests,
+// CPPTIFF_GPU_TEST_FAIL=borrow:<n>: 1 always, 2 by the forecast (as never yet: nothing asks), 3 the question of point 13
+enum Borrow { BorrowNever = 0, BorrowAlways = 1, BorrowForecast = 2, BorrowOldQuestion = 3 };
+int borrowSwitch();
+// Whether this thread is one that a read asks its caller on, and is in the caller's lend or back now (lender_form.h; nothing reads it yet)
+bool &insideQuestion();
+// The number the system gives the calling thread (Linux: gettid's)
+uint64_t threadNumber();
 // Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
 // context of the device marked so, or a query failed). Two atomic loads when nothing is set aside or marked anywhere;
 // else, under the contexts' lock, each context of the device with a slot set aside is checked valid (else marked stale
@@ -1396,6 +1404,7 @@ uint64_t setAsideOnSlowQueries();
 // CPPTIFF_GPU_TEST_FAIL read once for a GPU read or write call: made at the call's start, on its thread, testHook and
 // testFailure there read the copy it holds and never the environment (a hook asked on another thread, with no such
 // scope, reads the environment). Tests that set the variable between calls are seen by the next call
+// (made in the read's inner function, on the thread that runs it: a forked child's on the thread its call is handed to)
 struct HookScope {
     std::string hooks;
     const std::string* prev;

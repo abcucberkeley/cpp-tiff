@@ -694,6 +694,20 @@ PYBIND11_MODULE(cpptiff, m) {
 	      "1 when no timed-out GPU work is set aside or marked anywhere in the process (two atomic loads), else 0");
 	m.def("pybind11_gpu_gave_back", &gpuTiffGaveBack, pybind11::arg("device"), pybind11::call_guard<GilReleased>(),
 	      "An allocator gave GPU memory it cached on that device back to it: see gpuTiffGaveBack");
+	// (the library's own word, from a read of no files, which touches no GPU and no driver: GpuTiffScratch's point 15)
+	m.def("pybind11_gpu_borrows", [](){
+	          // (one that counts as a lender: without both functions it would go as none, and be left unwritten; reason is then what
+	          // the library says, and Off where it says nothing)
+	          GpuTiffScratch::Lender lender;
+	          lender.lend = [](void*, const GpuTiffScratch::Need*, GpuTiffScratch::Piece*) -> uint64_t { return 0; };
+	          lender.back = [](void*, uint64_t, uint64_t){};
+	          lender.reason = GpuTiffScratch::Off;
+	          GpuTiffScratch scratch;
+	          scratch.lender = &lender;
+	          std::string err;
+	          gpuReadTiff({}, false, nullptr, 1, err, &scratch);
+	          return lender.reason != GpuTiffScratch::Off;
+	      }, "Whether the library tells a read that asks (lend 16) that it is short of GPU memory");
 	m.def("pybind11_gpu_release_buffers", [](){
 	          GilReleased release;
 	          gpuReleaseTiffBuffers();

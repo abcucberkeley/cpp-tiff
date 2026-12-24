@@ -39,6 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "oldquestion.h"
 #include "gpu/gpucommon.h"
 #include "gpuwritetiff.h"
 #include "parallelwritetiff.h"
@@ -93,7 +94,7 @@ int main(int argc, char** argv){
     // (LZW reads ask for a block as zstd's do, but in every third of the programs of H3, where they borrow nothing, as without the hook: what a block
     // must leave behind is the same for both)
     bool lzwBorrows = true;
-    auto lzwAsZstd = [&](const bool on){ lzwBorrows = on; setenv("CPPTIFF_GPU_TEST_FAIL", on ? "lzwborrows:0" : "", 1); };
+    auto lzwAsZstd = [&](const bool on){ lzwBorrows = on; hooks(on ? "lzwborrows:0" : ""); };
     lzwAsZstd(true);
     void* lib = dlopen("libcuda.so.1", RTLD_NOW);
     const char* const nv = std::getenv("CPPTIFF_NVCOMP_LIBRARY");
@@ -191,8 +192,8 @@ int main(int argc, char** argv){
             if(q.b >= 0) reads.push_back(GpuTiffRead{files[q.b].path, {}, (void*)(uintptr_t)(out + most*MiB)});
             if(values) for(const int i : {q.a, q.b}) if(i >= 0) std::memset((void*)(uintptr_t)(out + (i == q.a ? 0 : most*MiB)), 1, files[i].z*MiB);
             if(values && q.a == q.b) std::memset((void*)(uintptr_t)(out + most*MiB), 1, files[q.b].z*MiB);
-            if(q.last == 1) setenv("CPPTIFF_GPU_TEST_FAIL", lzwBorrows ? "shortread:3,lzwborrows:0" : "shortread:3", 1);
-            auto read = [&](GpuTiffScratch* s){ return gpuReadTiff(reads, false, nullptr, q.threads, r.error, s) == 0; };
+            if(q.last == 1) hooks(lzwBorrows ? "shortread:3,lzwborrows:0" : "shortread:3");
+            auto read = [&](GpuTiffScratch* s){ return askedRead(reads, false, nullptr, q.threads, r.error, s) == 0; };
             GpuTiffScratch asks, fills;
             asks.askShort = true;
             const std::vector<uint64_t> was = buffers();
@@ -210,7 +211,7 @@ int main(int argc, char** argv){
                 // (no room for its smallest part in the block either: once more with none, as the wrapper does)
                 if(!r.ok && r.borrowed && r.error.find("Not enough GPU memory") != std::string::npos) r.ok = read(nullptr);
             }
-            if(q.last == 1) setenv("CPPTIFF_GPU_TEST_FAIL", lzwBorrows ? "lzwborrows:0" : "", 1);
+            if(q.last == 1) hooks(lzwBorrows ? "lzwborrows:0" : "");
             if(values && r.ok && (std::memcmp((void*)(uintptr_t)out, v.data(), files[q.a].z*MiB) ||
                                   (q.b >= 0 && std::memcmp((void*)(uintptr_t)(out + most*MiB), v.data(), files[q.b].z*MiB)))){ r.ok = false; r.error = "wrong values"; }
             if(q.kind == 'h'){
@@ -468,7 +469,7 @@ int main(int argc, char** argv){
         asks.askShort = true;
         std::string e;
         setFree(MiB);
-        gpuReadTiff({GpuTiffRead{files[i].path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e, &asks);
+        askedRead({GpuTiffRead{files[i].path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e, &asks);
         needs.push_back(asks.isShort ? asks.needed : files[i].z*MiB);
     }
     const bool refused = argc == 3 && !std::strcmp(argv[2], "refused");
@@ -632,6 +633,7 @@ int main(int argc, char** argv){
         check(!bad && borrowed > programs/20, "H7 "+std::to_string(programs)+" programs with a read whose pinned buffers are refused, the first, the second, both, all or one that grows, "+std::to_string(borrowed)+" of "+std::to_string(steps)+" reads borrowed, "+std::to_string(failed)+" without borrowing failed: "+
               (bad ? std::to_string(bad)+" with a difference"+shown : "right, and as much held and pinned as by those that do not ask"));
         for(const File &f : files) std::remove(f.path.c_str());
+        check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
         std::printf("%d checks, %d failed\n", total_, failures);
         return failures != 0;
     }
@@ -704,6 +706,7 @@ int main(int argc, char** argv){
     for(const File &f : files) std::remove(f.path.c_str());
     std::remove((dir+"/w.tif").c_str());
     std::remove((dir+"/said.txt").c_str());
+    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d checks, %d failed\n", total_, failures);
     return failures != 0;
 }

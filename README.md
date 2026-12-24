@@ -228,7 +228,7 @@ If home folders are on network storage, set `CUDA_CACHE_PATH` to a folder on a l
 [docs/gpu-memory.md](docs/gpu-memory.md) has the details: how parts are sized, who waits for whom and how long, what nvCOMP's start needs, the error texts, and the measurements.
 
 #### Borrow GPU memory from PyTorch or CuPy
-An allocator is the part of PyTorch or CuPy that hands out GPU memory; it caches freed memory for the next request. `CPPTIFF_GPU_LEND`, read at the process's first GPU read or write, says whether calls borrow from that cache:
+An allocator is the part of PyTorch or CuPy that hands out GPU memory; it caches freed memory for the next request. `CPPTIFF_GPU_LEND`, read at the process's first GPU read or write, says whether calls borrow from that cache. **For now the library's own switch for the first case below is off: with the variable not set nothing is borrowed, as with `0`.**
 
 - **Not set:** calls use the library's own buffers and keep them for the next call, as through 1.9.1. Only a Python read that the GPU has too little free memory for borrows, and only memory that is already idle in the cache, for the length of the call. Such a read keeps no GPU buffers, whether it borrowed or not, so your program finds as much memory free after it as with `0`, but for [a few cases](docs/gpu-memory.md#when-your-program-can-have-less-memory-than-with-0). Reads of LZW or deflate files never borrow, and those of zstd files only where it makes them faster. If `CPPTIFF_GPU_KEEP_MB` is set, reads borrow only with `CPPTIFF_GPU_LEND=1`.
 - **`1`:** reads and writes borrow whenever they can (see below).
@@ -245,7 +245,7 @@ An allocator is the part of PyTorch or CuPy that hands out GPU memory; it caches
 
 As with any request to the pool, free no array that work on another stream or in another context still uses (PyTorch: `record_stream`): the pool counts its memory as free at once, and a read may borrow it.
 
-`CPPTIFF_GPU_PROFILE=1` prints what a read short of memory borrowed, or why it borrowed nothing. It prints neither for a read that [more memory would not make faster](docs/gpu-memory.md#idle-memory-for-a-read-that-is-short). `torch.cuda.max_memory_allocated()` counts what a read borrowed.
+`CPPTIFF_GPU_PROFILE=1` prints for each read whether it was short of GPU memory and whether its GPU work used borrowed memory. `torch.cuda.max_memory_allocated()` counts what a read borrowed.
 
 The library's own buffers are made in whatever GPU memory is free at that moment: a program that gives its cache back between its steps (`torch.cuda.empty_cache()`) while other threads read or write can find that memory taken at its next step, as through 1.9.1.
 
@@ -268,7 +268,7 @@ A call on the stream that is being captured raises GpuError. Inside `torch.cuda.
 #### Upgrading from 1.9.1
 With no variable set, GPU reads and writes use the library's own buffers and keep them between calls, as before. What changes:
 
-- **A Python read with too little free GPU memory** borrows memory that PyTorch or CuPy hold idle if that makes it faster (never for LZW or deflate), where nothing else in the program can need it meanwhile (see above). `CPPTIFF_GPU_LEND=0` turns that off.
+- **A Python read with too little free GPU memory** borrows memory that PyTorch or CuPy hold idle if that makes it faster (never for LZW or deflate), where nothing else in the program can need it meanwhile (see above). `CPPTIFF_GPU_LEND=0` turns that off. (Off for now while the variable is not set, see above.)
 - **Short of GPU memory,** a call goes on in smaller parts, and a read on the CPU if need be, where it failed at once. Such a read keeps no GPU buffers. If a write still fails, the text of the GpuError is new: "Not enough GPU memory for this write (...)".
 - **Without room for nvCOMP to start,** zstd and deflate are done on the CPU, with a line on stderr, where the call failed or went to the CPU without saying so. `CPPTIFF_GPU_STRICT=1`, which made calls fail only where nvCOMP was missing, now makes these fail too.
 - **After a timeout,** calls on the process's other GPUs go on, where all GPU calls failed.
@@ -289,7 +289,7 @@ Environment variables. Set them before the process's first GPU call, `gpu_nvcomp
 | `CPPTIFF_GPU_PART_MAX_MB` | The most a read sends to the GPU at once, at least 1. Default: 256 to 1024, less on a full GPU |
 | `CPPTIFF_GPU_WRITE_PART_MB` | The most a write takes from the GPU at once, at least 1. Default: 256, for zstd up to 2048, less on a full GPU |
 | `CPPTIFF_GPU_KEEP_MB` | Limits the pinned host memory kept by reads that decompress on the CPU. Default: 1024, or an eighth of the memory if that is less. If it is set, reads borrow only with `CPPTIFF_GPU_LEND=1` |
-| `CPPTIFF_GPU_LEND` | Not set: only a read short of GPU memory borrows, from what PyTorch or CuPy hold idle, but not of LZW or deflate files, and none if `CPPTIFF_GPU_KEEP_MB` is set; `1`: calls borrow whenever they can; `0`: never (see above) |
+| `CPPTIFF_GPU_LEND` | Not set: for now as `0`; once switched on in the library, only a read short of GPU memory borrows, from what PyTorch or CuPy hold idle, but not of LZW or deflate files, and none if `CPPTIFF_GPU_KEEP_MB` is set; `1`: calls borrow whenever they can; `0`: never (see above) |
 | `CPPTIFF_GPU_PROFILE` | `1`, or any other value: print on stderr where each call's time went, how big its parts were, and whether a read was short of GPU memory |
 
 #### Processes made by fork()

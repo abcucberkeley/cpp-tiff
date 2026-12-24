@@ -59,6 +59,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "oldquestion.h"
 #include "gpuwritetiff.h"
 #include "parallelwritetiff.h"
 #include "helperfunctions.h"
@@ -79,6 +80,7 @@ static void endless(int){
 }
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".", part = argc > 2 ? argv[2] : "";
+    hooks("");
     // (a read that goes on without end fails the test: 10 minutes for each check, set anew by the one before)
     std::signal(SIGALRM, endless);
     alarm(600);
@@ -121,11 +123,11 @@ int main(int argc, char** argv){
     };
     auto read = [&](const File &f, const Ptr out, std::string &err, const int threads = 2){
         std::memset((void*)out, 1, f.v.size()*2);
-        return gpuReadTiff({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, f.flip, nullptr, threads, err) == 0 && !std::memcmp((void*)out, f.v.data(), f.v.size()*2);
+        return askedRead({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, f.flip, nullptr, threads, err) == 0 && !std::memcmp((void*)out, f.v.data(), f.v.size()*2);
     };
     // (who decodes the parts of a short read: "shortread:0" the GPU where any has room, "shortread:1" the CPUs, "" as it is chosen)
     // (and lzwborrows:0 always, so that LZW reads ask for a block too: most of what is tried here with one is the same for every kind of strips)
-    auto who = [&](const std::string &hook){ setenv("CPPTIFF_GPU_TEST_FAIL", ((hook.empty() ? "" : hook + ",") + "lzwborrows:0").c_str(), 1); };
+    auto who = [&](const std::string &hook){ hooks(((hook.empty() ? "" : hook + ",") + "lzwborrows:0")); };
     who("");
     // (what f's stderr says)
     auto printed = [&](auto f){
@@ -183,7 +185,7 @@ int main(int argc, char** argv){
         }
         std::memset((void*)out, 1, at);
         e.clear();
-        if(gpuReadTiff(reads, flip, nullptr, 2, e, s)) return false;
+        if(askedRead(reads, flip, nullptr, 2, e, s)) return false;
         at = 0;
         for(const Strips* f : files) for(const auto &q : f->v){
             const size_t w = 8192, h = q.size()/w;
@@ -299,6 +301,7 @@ int main(int argc, char** argv){
         }
         for(const Strips* q : {&f, &g, &h}) unlink(q->path.c_str());
         for(const Strips* q : files) unlink(q->path.c_str());
+        check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
         std::printf("%d of %d GPU shortage checks passed\n", total_ - failures, total_);
         return failures ? 1 : 0;
     }
@@ -460,7 +463,7 @@ int main(int argc, char** argv){
         std::fflush(stderr);
         const int was = dup(2), to = open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
         dup2(to, 2);
-        const bool right = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e) == 0 && !std::memcmp((void*)out, v.data(), v.size());
+        const bool right = askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e) == 0 && !std::memcmp((void*)out, v.data(), v.size());
         const long buffers = made();
         std::fflush(stderr);
         dup2(was, 2);
@@ -490,7 +493,7 @@ int main(int argc, char** argv){
         output(out, v.size()*2);
         auto read = [&]{
             std::memset((void*)out, 1, v.size()*2);
-            return gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
+            return askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
         };
         // (LZW's parts are the GPU's to decode, whatever their layout)
         const bool copied = (kind == 0 && codec[0] != 'l') || (kind == 1 && codec[0] == 'z');
@@ -594,7 +597,7 @@ int main(int argc, char** argv){
                     s.bytes = 64*MiB;
                     s.nothingCached = s.fillBlock = true;
                     std::memset((void*)out, 0xA5, all);
-                    const bool ok = gpuReadTiff(reads, flip, nullptr, 2, e, way[0] == 'i' ? &s : nullptr) == 0;
+                    const bool ok = askedRead(reads, flip, nullptr, 2, e, way[0] == 'i' ? &s : nullptr) == 0;
                     const size_t bad = (size_t)(std::mismatch(want.begin(), want.end(), (const uint8_t*)out).first - want.begin());
                     if(!ok || bad < all) wrong += std::string(" ") + way + ": " + (ok ? "byte " + std::to_string(bad) + " of " + std::to_string(all) + (want[bad] == 0xA5 ? " (between the outputs?)" : "") : e.substr(0, 120));
                 }
@@ -654,7 +657,7 @@ int main(int argc, char** argv){
             e.clear();
             bool ok = false;
             setenv("CPPTIFF_GPU_PROFILE", "1", 1);
-            const std::string text = printed([&]{ ok = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e) == 0; });
+            const std::string text = printed([&]{ ok = askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e) == 0; });
             unsetenv("CPPTIFF_GPU_PROFILE");
             pinnedRefuse(0, 0);
             pinned(~0ull);
@@ -702,7 +705,7 @@ int main(int argc, char** argv){
         auto read = [&](GpuTiffScratch* s){
             std::memset((void*)out, 1, v.size()*2);
             e.clear();
-            return gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
+            return askedRead({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, flip, nullptr, 2, e, s) == 0 && !std::memcmp((void*)out, v.data(), v.size()*2);
         };
         // (nvCOMP started, so that every read may borrow. No read made again on the CPU: strips overwritten on their way to the GPU fail their
         // check there, and would be read again, right)
@@ -872,7 +875,7 @@ int main(int argc, char** argv){
                 GpuTiffScratch asks;
                 asks.askShort = true;
                 const auto t0 = std::chrono::steady_clock::now();
-                const bool read = !gpuReadTiff({GpuTiffRead{q->path, {}, (void*)(uintptr_t)out}}, flip, callers, 2, e, &asks);
+                const bool read = !askedRead({GpuTiffRead{q->path, {}, (void*)(uintptr_t)out}}, flip, callers, 2, e, &asks);
                 const bool waited = gone;
                 seen += (seen.empty() ? "" : ", ") + std::to_string((int)(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()*1e3));
                 back = true;
@@ -908,7 +911,7 @@ int main(int argc, char** argv){
                 wipe(out, 1, 16, callers);
                 std::atomic<bool> gone{false};
                 std::thread t([&]{ std::this_thread::sleep_for(std::chrono::duration<double>(took[0] + 2)); gone = true; hang(0); });
-                behind = !gpuReadTiff({GpuTiffRead{pieces.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e, &fills) && gone;
+                behind = !askedRead({GpuTiffRead{pieces.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e, &fills) && gone;
                 t.join();
                 only(nullptr);
                 continue;
@@ -949,7 +952,7 @@ int main(int argc, char** argv){
         std::thread t([&]{
             setCtx(ctx);
             holdOn(1);
-            right = !gpuReadTiff({GpuTiffRead{other.path, {}, (void*)(uintptr_t)outOther}}, false, nullptr, 2, theirs) && !std::memcmp((void*)outOther, other.v[0].data(), other.v[0].size());
+            right = !askedRead({GpuTiffRead{other.path, {}, (void*)(uintptr_t)outOther}}, false, nullptr, 2, theirs) && !std::memcmp((void*)outOther, other.v[0].data(), other.v[0].size());
         });
         for(int i = 0; i < 60000 && !isHeld(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const bool beside = isHeld();
@@ -1063,7 +1066,7 @@ int main(int argc, char** argv){
             std::atomic<bool> gone{false};
             std::thread t([&]{ std::this_thread::sleep_for(std::chrono::seconds(2)); gone = true; hang(0); });
             const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = writes ? write("zstd", callers) : gpuReadTiff(reads, false, callers, 2, e) == 0;
+            const bool ok = writes ? write("zstd", callers) : askedRead(reads, false, callers, 2, e) == 0;
             const bool waited = gone;
             const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             t.join();
@@ -1123,7 +1126,7 @@ int main(int argc, char** argv){
             std::atomic<bool> back{false};
             std::thread t([&]{ for(int i = 0; i < 200 && !back; i++) std::this_thread::sleep_for(std::chrono::milliseconds(50)); hang(0); });
             const auto t0 = std::chrono::steady_clock::now();
-            const bool strict = writes ? write("none", callers) : !gpuReadTiff({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e);
+            const bool strict = writes ? write("none", callers) : !askedRead({GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}}, false, callers, 2, e);
             const double took = since(t0);
             const std::string text = e;
             const int aside = gpuTiffSetAsideOn(0);
@@ -1247,6 +1250,7 @@ int main(int argc, char** argv){
     }
     const long early = earlyAll + freedInUse();
     check(!early, "R14 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");
+    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d of %d GPU shortage checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

@@ -29,6 +29,8 @@ DTYPES = [np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32,
 COMPRESSIONS = ["none", "lzw", "zstd"]
 
 _failures = []
+# (what a process gets whose reads are to borrow with CPPTIFF_GPU_LEND not set: the library's switch, as it is shipped, says never)
+OLD_QUESTION = {'CPPTIFF_GPU_TEST_FAIL': 'borrow:3'}
 
 
 def check(cond, msg):
@@ -1427,7 +1429,7 @@ say(calls=calls, slowest=round(slowest, 2), bad=bad)
             cpptiff.write_tiff(os.path.join(folder, f"cold_{i}.tif"), x, ("zstd", "lzw", "none")[i // 2 % 3])
         for value in (None, '1'):
             for n in (8, 16):
-                env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT')}
+                env = dict({k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT')}, **OLD_QUESTION)
                 if value is not None:
                     env['CPPTIFF_GPU_LEND'] = value
                 name, child = f"CPPTIFF_GPU_LEND {value or 'unset'}, {n} reads", None
@@ -1709,7 +1711,7 @@ def cache(outs, make, empty, name):
             o[...] = 0
             # (a block taken as worth borrowing however many CPUs there are: GpuTiffScratch's point 13)
             if value is None:
-                os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0'
+                os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0,borrow:3'
             try:
                 _, text = told(lambda: cpptiff.read_tiff(src, out=o, order=order))
                 right = bool(np.array_equal(host(o), ref))
@@ -2532,7 +2534,7 @@ os._exit(0)
     before = len(_failures)
     for lib in (('torch', 'cupy') if have_torch else ('cupy',)):
         for value in (None, '0', '1'):
-            env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'PYTORCH_CUDA_ALLOC_CONF')}
+            env = dict({k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'PYTORCH_CUDA_ALLOC_CONF')}, **OLD_QUESTION)
             if value is not None:
                 env['CPPTIFF_GPU_LEND'] = value
             child = None
@@ -2650,7 +2652,7 @@ say(cached=cached >> 20, left=left >> 20, done=done, refused=refused, reads=sum(
         return
     before, said = len(_failures), []
     for value in (None, '1'):
-        env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'PYTORCH_CUDA_ALLOC_CONF')}
+        env = dict({k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'PYTORCH_CUDA_ALLOC_CONF')}, **OLD_QUESTION)
         if value is not None:
             env['CPPTIFF_GPU_LEND'] = value
         child = None
@@ -2723,7 +2725,7 @@ hold = torch.empty((free() // MiB - 24) // 2 * 2 * MiB, dtype=torch.uint8, devic
 del block
 res = {'free': free() >> 20}
 # (the GPU decodes the read's strips, however many CPUs there are, and borrows for LZW as for zstd: this needs no nvCOMP then)
-os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0,lzwborrows:0'
+os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'shortread:0,lzwborrows:0,borrow:3'
 for name, call in (('read', read), ('write', write)):
     # (once with nothing ahead: what a first call makes may wait for the GPU by itself)
     a.copy_(want)
@@ -2759,6 +2761,7 @@ print(json.dumps(res))
         return
     before, child, r = len(_failures), None, {}
     env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'PYTORCH_CUDA_ALLOC_CONF'}
+    env.update(OLD_QUESTION)
     try:
         child = run_child([sys.executable, '-c', code, tmp], env=env, capture_output=True, text=True, timeout=120)
         r = json.loads(child.stdout.strip().splitlines()[-1])
@@ -2772,6 +2775,116 @@ print(json.dumps(res))
     check(r['read']['pieces'], f"{label}: the read did not go in pieces, so that the case shows nothing: {r}")
     check(not r['read']['wrong'] and not r['write']['wrong'], f"{label}: WRONG values: {r}")
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({r['free']} MiB free)")
+
+
+def test_gpu_never(tmp, have_torch):
+    """With CPPTIFF_GPU_LEND not set a program goes as with 0, step for step, as the library's switch says that nothing is borrowed: 200 steps
+    made at random (reads into PyTorch tensors and CuPy arrays, some of a file that is not there and some that
+    CPPTIFF_GPU_STRICT=1 makes fail, with the GPU filled down to nothing free and 300 MiB idle in each allocator's cache; writes; releases), by a process for
+    each: the same results, error texts, values, free GPU memory, memory that the allocators hold, host threads, and lines on stderr but for
+    the times, those of CPPTIFF_GPU_PROFILE with the library's pinned bytes among them. And with today's question on
+    (CPPTIFF_GPU_TEST_FAIL=borrow:3) the same program borrows. Needs PyTorch and CuPy and 2.5 GiB free (skipped otherwise)."""
+    import json
+    import subprocess
+    code = r"""
+import json, os, random, re, sys, tempfile, time, zlib
+import numpy as np, torch, cupy, cpptiff
+tmp, steps, MiB = sys.argv[1], int(sys.argv[2]), 1 << 20
+free = lambda: torch.cuda.mem_get_info()[0]
+last = [0]
+def threads():
+    # (one that has been joined can still be listed for a moment: one more than after the last step is counted once it has had 0.2 s)
+    for k in range(200):
+        n = len(os.listdir('/proc/self/task'))
+        if n <= last[0]:
+            break
+        time.sleep(0.001)
+    last[0] = n
+    return n
+if free() < 2560 * MiB:
+    print(json.dumps({'skip': f'{free() >> 20} MiB of GPU memory free, 2560 needed'}))
+    sys.exit()
+runtime, pool = cupy.cuda.runtime, cupy.get_default_memory_pool()
+files = [(os.path.join(tmp, f'never_{codec}{z}.tif'), z) for codec in ('zstd', 'lzw', 'none') for z in (8, 100)]
+outs = {}
+for z in (8, 100):
+    outs[z] = (torch.empty((z, 512, 1024), dtype=torch.int16, device='cuda'), cupy.empty((z, 512, 1024), np.int16))
+filler = runtime.malloc((free() - 1600 * MiB) // (2 * MiB) * 2 * MiB) if free() > 1700 * MiB else 0
+g, hold, log = random.Random(5), 0, []
+os.environ['CPPTIFF_GPU_PROFILE'] = '1'
+f = tempfile.TemporaryFile()
+was = os.dup(2)
+os.dup2(f.fileno(), 2)
+for i in range(steps):
+    cap, new, kind, strict, (p, z), cp, gone = (g.choice((0, 2, 8, 20, 40, 90, 200, 900)), g.random() < 0.7, g.random(), g.random() < 0.2, g.choice(files), g.random() < 0.5,
+                                                g.random() < 0.05)
+    if new:
+        if hold:
+            runtime.free(hold)
+        hold = 0
+        # (what each allocator then has idle)
+        a, b = torch.empty(300 * MiB, dtype=torch.uint8, device='cuda'), cupy.empty(300 * MiB, np.uint8)
+        del a, b
+        n = (free() - cap * MiB) // (2 * MiB) * 2 * MiB
+        if n > 0:
+            try:
+                hold = runtime.malloc(n)
+            except Exception:
+                hold = 0
+    os.environ['CPPTIFF_GPU_STRICT'] = '1' if strict else '0'
+    out = outs[z][cp]
+    got = 'right'
+    try:
+        if kind < 0.05:
+            cpptiff.gpu_release_buffers()
+        elif kind < 0.1:
+            cpptiff.write_tiff(os.path.join(tmp, f'never_w_{os.getpid()}.tif'), outs[8][cp], g.choice(('none', 'zstd')))
+        else:
+            out[...] = 1
+            cpptiff.read_tiff(p + ('x' if gone else ''), out=out, num_threads=2)
+            got = zlib.crc32((cupy.asnumpy(out) if cp else out.cpu().numpy()).tobytes())
+    except Exception as e:
+        got = f'{type(e).__name__}: {e}'.replace(str(os.getpid()), 'PID')
+    f.seek(0)
+    said = f.read().decode(errors='replace')
+    f.seek(0)
+    f.truncate()
+    log.append([i, [os.path.basename(p), cp, cap, strict], got, free(), torch.cuda.memory_reserved(), torch.cuda.memory_allocated(), pool.total_bytes(), pool.used_bytes(),
+                threads(), re.sub(r'[0-9.]+ s\b|, thread \d+', '', said).replace(str(os.getpid()), 'PID')])
+os.dup2(was, 2)
+print(json.dumps({'log': log}), flush=True)
+os._exit(0)
+"""
+    label = "with CPPTIFF_GPU_LEND not set as with 0"
+    if not have_torch:
+        print(f"{label}  skipped: no PyTorch")
+        return
+    before, logs = len(_failures), {}
+    for codec in ('zstd', 'lzw', 'none'):
+        for z in (8, 100):
+            i = np.arange(z * 512 * 1024, dtype=np.uint64)
+            cpptiff.write_tiff(os.path.join(tmp, f'never_{codec}{z}.tif'), ((i // 3 + i % 13) * 2654435761 % 4001).astype(np.int16).reshape(z, 512, 1024), codec)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'PYTORCH_CUDA_ALLOC_CONF'}
+    for what, more in (('unset', {}), ('0', {'CPPTIFF_GPU_LEND': '0'}), ('borrow:3', OLD_QUESTION)):
+        child = None
+        try:
+            child = run_child([sys.executable, '-c', code, tmp, '200'], env=dict(env, **more), capture_output=True, text=True, timeout=600)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            check(False, f"{label}, {what}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+            return
+        if 'skip' in r:
+            print(f"{label}  skipped: {r['skip']}")
+            return
+        logs[what] = r['log']
+    apart = [(a, b) for a, b in zip(logs['unset'], logs['0']) if a != b]
+    check(len(logs['unset']) == len(logs['0']) == 200 and not apart, f"{label}: {len(apart)} of 200 steps leave something else, the first: {apart[:1]}")
+    short, failed = (sum(w in str(a[k]) for a in logs['0']) for w, k in (('short: yes', 9), ('Error', 2)))
+    borrowed = sum('borrowed: yes' in a[9] for a in logs['borrow:3'])
+    said = sum('borrowed: yes' in a[9] for a in logs['unset'] + logs['0'])
+    check(not said, f"{label}: {said} reads say that they borrowed")
+    check(short >= 20 and failed >= 5 and borrowed >= 3, f"{label}: the program shows too little: {short} reads short, {failed} failed, {borrowed} borrow with today's question on")
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} (200 steps, {short} reads short of memory, {failed} failed; {borrowed} borrow with today's question on)")
 
 
 def test_gpu_lending_contexts(tmp, have_torch):
@@ -3681,7 +3794,7 @@ print(json.dumps(res))
         name = f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}{', CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1' if ptds else ''}{'' if lzw else ', LZW as it is'}"
         env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
         env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **({'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM': '1'} if ptds else {}),
-                   **({'CPPTIFF_GPU_TEST_FAIL': 'shortread:0,lzwborrows:0'} if lzw else {}))
+                   **({'CPPTIFF_GPU_TEST_FAIL': 'shortread:0,lzwborrows:0,borrow:3'} if lzw else OLD_QUESTION))
         try:
             child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch)), *hows], env=env, capture_output=True, text=True, timeout=300)
             check(child.returncode == 0, f"{name}: the child ended with {child.returncode}: {child.stderr[-800:]}")
@@ -3905,7 +4018,7 @@ print(f"{'right' if (b.cpu().numpy() == x).all() else 'WRONG'}, {torch.cuda.curr
     for value in (None, '1', '0'):
         child, name = None, f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}"
         env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
-        env.update({'CPPTIFF_GPU_LEND': value} if value else {})
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **OLD_QUESTION)
         try:
             child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch))], env=env, capture_output=True, text=True, timeout=300)
             r = json.loads(child.stdout.strip().splitlines()[-1])
@@ -4144,7 +4257,7 @@ print(json.dumps({'bad': bad, 'calls': calls, 'asked': asked, 'per_thread': per_
     before, calls, r = len(_failures), 0, {}
     for value, context in ((None, 'primary'), (None, 'own'), ('1', 'primary'), ('1', 'own')):
         child, env = None, {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_')}
-        env.update({'CPPTIFF_GPU_LEND': value} if value else {})
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **OLD_QUESTION)
         name = f"{label}, {context} context, CPPTIFF_GPU_LEND {value or 'not set'}"
         try:
             child = subprocess.run([sys.executable, '-c', code, tmp, context], env=env, capture_output=True, text=True, timeout=300)
@@ -9950,8 +10063,9 @@ def test_lend_default():
     """Lending is off unless CPPTIFF_GPU_LEND is 1, and what the error of a call short of GPU memory then says, with stand-ins
     for the binding, PyTorch and CuPy (no GPU needed), a child process for each value: 0, "false", "off", "01" and "1 " lend
     nothing (the binding called with no scratch, lend -1, and neither allocator asked anything), for reads and writes of
-    PyTorch's and CuPy's memory and of others'; so do unset and empty, but that reads ask the library to say where they are
-    short (lend 16; what such a read then borrows: test_idle); 1 takes such a call to the lending path; the value is read
+    PyTorch's and CuPy's memory and of others'; so do unset and empty, call for call, but where the library's switch is set to
+    today's question (CPPTIFF_GPU_TEST_FAIL=borrow:3): there reads ask it to say where they are short (lend 16; what such a read
+    then borrows: test_idle); 1 takes such a call to the lending path; the value is read
     once a process.
     With lending off, "Not enough GPU memory" for the call's own buffers ends with the fixed hint at CPPTIFF_GPU_LEND=1 where
     PyTorch or CuPy is loaded, for any memory. It stays as the library made it for nvCOMP's start, a setup, pinned memory and
@@ -10099,8 +10213,10 @@ print(json.dumps(res))
 """
     label = "lending off by default"
     before = len(_failures)
-    for value in (None, '', '0', 'false', 'off', '01', '1 ', '1'):
-        env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_STRICT')}
+    for value, hook in [(v, h) for h in ('', 'borrow:1', 'borrow:2', 'borrow:3') for v in ((None, '', '0', 'false', 'off', '01', '1 ', '1') if h in ('', 'borrow:3') else (None,))]:
+        env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_STRICT', 'CPPTIFF_GPU_TEST_FAIL', 'CPPTIFF_GPU_KEEP_MB')}
+        if hook:
+            env['CPPTIFF_GPU_TEST_FAIL'] = hook
         if value is not None:
             env['CPPTIFF_GPU_LEND'] = value
         child = None
@@ -10111,12 +10227,12 @@ print(json.dumps(res))
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
             continue
         want = lambda k: (['lends', [], []] if value == '1' else
-                          ['worked', [[16 if not value and ' read' in k else -1, False]], []])
+                          ['worked', [[16 if not value and hook == 'borrow:3' and ' read' in k else -1, False]], []])
         bad = {k: v for k, v in r['route'].items() if v != want(k)}
-        check(len(r['route']) == 12 and not bad, f"{label}: CPPTIFF_GPU_LEND {value!r}: not {want('')}, reads {want('Tensor read')}: {bad}")
+        check(len(r['route']) == 12 and not bad, f"{label}: CPPTIFF_GPU_LEND {value!r}, {hook}: not {want('')}, reads {want('Tensor read')}: {bad}")
         wrong = [s for s in r['said'] if not s[1]]
         check(len(r['said']) == (0 if value == '1' else 50) and not wrong,
-              f"{label}: CPPTIFF_GPU_LEND {value!r}: what the error says: {len(wrong)} of {len(r['said'])} wrong: {wrong[:3]}")
+              f"{label}: CPPTIFF_GPU_LEND {value!r}, {hook}: what the error says: {len(wrong)} of {len(r['said'])} wrong: {wrong[:3]}")
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'}")
 
 
@@ -11695,6 +11811,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         test_gpu_lend_default(tmp, torch is not None)
         test_gpu_lend_step(tmp, torch is not None)
         test_gpu_behind_caller(tmp, torch is not None)
+        test_gpu_never(tmp, torch is not None)
         test_gpu_lending(tmp, torch is not None)
         test_gpu_lending_contexts(tmp, torch is not None)
         test_gpu_nvcomp_start(tmp, torch is not None)

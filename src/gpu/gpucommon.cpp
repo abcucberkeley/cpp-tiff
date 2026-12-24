@@ -20,6 +20,7 @@
 #endif
 #if defined(__linux__)
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(_WIN32)
@@ -2189,6 +2190,31 @@ uint64_t testHookNumber(const char* where, const uint64_t dflt){
     for(const char* q = e && *e ? e : nullptr; q; q = std::strchr(q, ',') ? std::strchr(q, ',') + 1 : nullptr)
         if(!std::strncmp(q, where, k) && q[k] == ':') return std::strtoull(q + k + 1, nullptr, 10);
     return dflt;
+}
+
+int borrowSwitch(){
+    for(const int n : {BorrowAlways, BorrowForecast, BorrowOldQuestion}) if(testHook("borrow", n)) return n;
+    return BorrowNever;
+}
+
+bool &insideQuestion(){
+    static thread_local bool inside = false;
+    return inside;
+}
+
+uint64_t threadNumber(){
+#if defined(_WIN32)
+    return GetCurrentThreadId();
+#elif defined(__APPLE__)
+    uint64_t n = 0;
+    pthread_threadid_np(nullptr, &n);
+    return n;
+#elif defined(__linux__)
+    // (gettid() came with glibc 2.30; the wheels are built for 2.28)
+    return (uint64_t)syscall(SYS_gettid);
+#else
+    return 0;
+#endif
 }
 
 void testFailure(const char* where, uint64_t n){

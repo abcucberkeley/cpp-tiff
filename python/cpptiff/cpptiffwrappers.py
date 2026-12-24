@@ -18,7 +18,7 @@ from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image
 from .cpptiff import TiffInfos, pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
 from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode, pybind11_gpu_relaxed, pybind11_on_new_thread
-from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back
+from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back, pybind11_gpu_borrows
 
 # The item of a GPU call's outcome (see _gpu_bound) that says whether nvCOMP's start was short of GPU memory, or, of a read asked to
 # say where it is short, the seconds until it said so
@@ -153,7 +153,8 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
 
     GPU memory the read needs beside out: the library's own buffers, kept for the
     next call (gpu_release_buffers() frees them). With CPPTIFF_GPU_LEND not set, a
-    read that the GPU has too little free memory for can borrow memory that PyTorch
+    read that the GPU has too little free memory for can borrow (once the library's
+    switch for it is on: for now it borrows nothing, as with 0) memory that PyTorch
     (out a tensor) or CuPy (a CuPy array) holds idle, if nothing else in the
     program can ask for it meanwhile; it gives that back as it ends. Such a read
     keeps no GPU buffers, whether it borrowed or not. With 1 every read may borrow
@@ -1031,10 +1032,11 @@ def _lend_nested():
 
 def _lend_env():
     # (1: lending as described above; not set, or empty: only what _idle_read borrows; anything else, as 0: none. Not set, but
-    # CPPTIFF_GPU_KEEP_MB is: as 0, so that what a program set by hand is all that decides over the library's memory)
+    # CPPTIFF_GPU_KEEP_MB is: as 0, so that what a program set by hand is all that decides over the library's memory; as 0 too while the
+    # library's own switch says never, as it is shipped: tests set CPPTIFF_GPU_TEST_FAIL=borrow:3)
     global _lend_off, _idle_on, _idle_told, _idle_lend
     how = os.environ.get('CPPTIFF_GPU_LEND') or ('0' if os.environ.get('CPPTIFF_GPU_KEEP_MB') else '')
-    _idle_on, _idle_told = not how, bool(os.environ.get('CPPTIFF_GPU_PROFILE'))
+    _idle_on, _idle_told = not how and pybind11_gpu_borrows(), bool(os.environ.get('CPPTIFF_GPU_PROFILE'))
     _idle_lend = 16 if _idle_on else -1
     _idle_next.clear()
     _idle_times.clear()

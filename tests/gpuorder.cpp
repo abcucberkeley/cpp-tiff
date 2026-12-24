@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "oldquestion.h"
 #include "gpuwritetiff.h"
 #include "tiffio.h"
 typedef unsigned long long Ptr;
@@ -33,6 +34,7 @@ static void endless(int){
 }
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
+    hooks("");
     std::signal(SIGALRM, endless);
     alarm(300);
     void* lib = dlopen("libcuda.so.1", RTLD_NOW);
@@ -142,7 +144,7 @@ int main(int argc, char** argv){
     };
     auto said = [&](const char* what){ check(wrong.empty() && most, std::string(what) + (most ? "" : ": NOTHING QUEUED") + (wrong.empty() ? "" : ". WRONG:" + wrong)); wrong.clear(); most = 0; };
     auto read = [&](const std::vector<GpuTiffRead> &reads, const bool flip, GpuTiffScratch* s) -> std::string {
-        if(gpuReadTiff(reads, flip, callers, 2, e, s)) return "an error: " + e;
+        if(askedRead(reads, flip, callers, 2, e, s)) return "an error: " + e;
         const std::vector<uint16_t> &want = flip ? flipped : v;
         uint64_t at = 0;
         for(const GpuTiffRead &r : reads){
@@ -160,13 +162,13 @@ int main(int argc, char** argv){
             const std::vector<GpuTiffRead> r = whole(tile ? tiles[k] : strips[k]);
             GpuTiffScratch s;
             setFree(ease);
-            if(gpuReadTiff(r, flip, callers, 2, e)) wrong += " a first read: " + e.substr(0, 200) + ";";
+            if(askedRead(r, flip, callers, 2, e)) wrong += " a first read: " + e.substr(0, 200) + ";";
             gpuReleaseTiffBuffers();
             if(mb) setFree(mb*MiB);
             if(lent == 1){
                 GpuTiffScratch asks;
                 asks.askShort = true;
-                if(!gpuReadTiff(r, flip, callers, 2, e, &asks) || !asks.isShort) continue;
+                if(!askedRead(r, flip, callers, 2, e, &asks) || !asks.isShort) continue;
                 s.bytes = std::min<uint64_t>(256*MiB, asks.needed);
                 s.nothingCached = s.fillBlock = true;
             }
@@ -184,12 +186,12 @@ int main(int argc, char** argv){
     unsetenv("CPPTIFF_GPU_PART_MAX_MB");
     for(const uint64_t mb : {20, 60}) each(mb, 0);
     said("O3 a read short of memory: in small parts, or decoded by the CPU and copied");
-    setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0,lzwborrows:0", 1);
+    hooks("shortread:0,lzwborrows:0");
     for(const uint64_t mb : {20, 60}) each(mb, 0);
     said("O4 one whose small parts the GPU decodes");
     for(const uint64_t mb : {6, 20, 60}) each(mb, 1);
     said("O5 a read in a block, its strips in pieces through a small pinned buffer");
-    unsetenv("CPPTIFF_GPU_TEST_FAIL");
+    hooks("");
     each(0, 2);
     said("O6 a read in memory that is lent always");
     each(0, 0, true);
@@ -239,7 +241,7 @@ int main(int argc, char** argv){
     for(const bool write : {false, true}){
         auto call = [&](void* s, const bool flip){
             e.clear();
-            return write ? gpuWriteTiff(written.c_str(), (void*)(uintptr_t)out, x, y, z, 16, 1, 1, "none", "w", flip, 0, s, 2, e) : gpuReadTiff(whole(strips[1]), flip, s, 2, e);
+            return write ? gpuWriteTiff(written.c_str(), (void*)(uintptr_t)out, x, y, z, 16, 1, 1, "none", "w", flip, 0, s, 2, e) : askedRead(whole(strips[1]), flip, s, 2, e);
         };
         setFree(ease);
         gpuReleaseTiffBuffers();
@@ -275,6 +277,7 @@ int main(int argc, char** argv){
     setFree(ease);
     release(block);
     release(out);
+    check(toldShort > 0, "reads were told that they are short of memory: " + std::to_string(toldShort.load()));
     std::printf("%d of %d GPU order checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

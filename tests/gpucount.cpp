@@ -506,8 +506,10 @@ int main(int argc, char** argv){
     for(const double mb : {220.0, 60.0}){
         GpuTiffScratch ask, other;
         ask.askShort = other.askShort = true;
+        // (the library's switch, which as shipped says that no read is told, at that question)
+        hook("borrow:3");
         const Went w = read({&cam}, out, mb, 1, &ask);
-        hook("nvcount:0");
+        hook("nvcount:0,borrow:3");
         const Went o = read({&cam}, out, mb, 1, &other);
         hook("");
         if(mb > 100) check(fine(w) && !ask.isShort && w.way == "whole" && fine(o), "C8 asks to be told, 220 MiB free: not told," + shown(w) + "; the other build:" + shown(o));

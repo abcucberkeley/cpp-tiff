@@ -6,7 +6,7 @@ This page gives the exact behavior of cpp-tiff's GPU reads and writes: GPU memor
 
 By default a call takes only GPU memory that is free on the device, and keeps it for the next call:
 
-- **What it leaves alone:** memory that PyTorch or CuPy hold, in use or cached. The one exception gives it back: a read that finds too little free memory may use an idle piece of that cache until it returns (after a timeout, until a later cpp-tiff call finds that its GPU work has ended), where nothing else in your program can ask for it meanwhile ([details](#idle-memory-for-a-read-that-is-short)). `CPPTIFF_GPU_LEND=0` turns that off.
+- **What it leaves alone:** memory that PyTorch or CuPy hold, in use or cached. The one exception gives it back: a read that finds too little free memory may use an idle piece of that cache until it returns (after a timeout, until a later cpp-tiff call finds that its GPU work has ended), where nothing else in your program can ask for it meanwhile ([details](#idle-memory-for-a-read-that-is-short)). `CPPTIFF_GPU_LEND=0` turns that off, and for now the library does so by itself.
 - **What it keeps:** its working buffers, for example 1.5 GiB after a read of a 256 MiB zstd stack ([more figures](#buffers-the-library-keeps)). Your program has that much less until `cpptiff.gpu_release_buffers()` frees them. Each process has buffers of its own.
 - **What stays taken until the process ends:** the memory of its setup (about 4 MiB were enough) and of [nvCOMP's start](#nvcomps-start) (2 MiB for each codec; for reading zstd 38 MiB on a TITAN V and 50 MiB on an A100), once for each process and GPU. The process's CUDA context comes on top, but it is not cpp-tiff's: PyTorch or CuPy make it with the array you pass, or that `gpu=True` returns.
 - **When the GPU is nearly full:** a read works in smaller parts or on the CPU, with the same values, and then keeps no GPU buffers. A write works in smaller parts too; if even the smallest has no room, a zstd write compresses on the CPU, and any other raises `GpuError` ([details](#when-the-gpu-is-short-of-memory)).
@@ -74,7 +74,7 @@ A read that decompresses strips on the CPU also limits the pinned memory of a pa
 
 `CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how often it planned its parts, and how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
 
-Each read prints a second, short line when it ends, also when it failed or went to the CPU: `cpptiff GPU memory: short: yes (wants 1225 MiB, 361 counted, 400 MiB free), borrowed: no, batches: 4, thread 4242`. It says whether the read was short of GPU memory, whether it used [borrowed memory](#borrowing-from-pytorch-or-cupy), and how many parts it sent. "wants" goes by the memory that nvCOMP asks for. "counted" is there only for a read [planned by the count](#zstd-reads-planned-by-the-count). A read that did not have to ask the driver says `short: no (not asked)`. The numbers above are an example.
+Each read prints a second, short line when it ends, also when it failed or went to the CPU: `cpptiff GPU memory: short: yes (wants 1225 MiB, 361 counted, 400 MiB free), borrowed: no, batches: 4, thread 4242`. It says whether the read was short of GPU memory, whether its GPU work used [borrowed memory](#borrowing-from-pytorch-or-cupy), how many parts it sent, and which thread made the call. "wants" goes by the memory that nvCOMP asks for. "counted" is there only for a read [planned by the count](#zstd-reads-planned-by-the-count). `short: no (not asked)` means that nothing was compared: the kept buffers were enough, the call lent the read memory (`CPPTIFF_GPU_LEND=1`), the CPU read the file, or the read failed before that. The numbers above are an example.
 
 ## When the driver is asked
 
@@ -116,7 +116,7 @@ A call whose next part has no room does the following, in this order:
 5. Any other write, and with `CPPTIFF_GPU_STRICT=1` every read and write, waits for the other GPU reads and writes on that GPU to end, and tries once more. All such waits of a call share one time limit, `CPPTIFF_GPU_TIMEOUT` or its default; with `0` they have none.
 6. It fails with "Not enough GPU memory".
 
-The values and the files are the same, more slowly. The line of `CPPTIFF_GPU_PROFILE` then ends with "| short of GPU memory: ...".
+The values and the files are the same, more slowly. The line of `CPPTIFF_GPU_PROFILE` then has "| short of GPU memory: ...".
 
 A read usually finds out before its first part that its parts do not fit. If the GPU decompresses its strips, it then makes them just small enough for two to fit, so that one is read and copied while the GPU works on the other. These parts go through the one pinned buffer that a read with one part at a time uses.
 
@@ -307,7 +307,7 @@ The read frees bigger buffers as it ends, if no other GPU call is under way on t
 
 ## Idle memory for a read that is short
 
-This section is about `CPPTIFF_GPU_LEND` not set. The [README](../README.md#borrow-gpu-memory-from-pytorch-or-cupy) says which reads may borrow.
+This section is about `CPPTIFF_GPU_LEND` not set. **For now this borrowing is switched off in the library, and nothing below happens: such a read goes as with `0`.** The [README](../README.md#borrow-gpu-memory-from-pytorch-or-cupy) says which reads may borrow.
 
 - **When:** the parts the read would use do not fit in the free memory. The library finds this out before it makes or queues anything. A read with room goes on at once.
 - **How much:** the whole need, or what the largest idle piece holds, in steps of 2 MiB; the parts are then sized to fill it. A piece below 16 MiB, or less than a quarter bigger than what the read could have by itself, is left alone. So is one too small for the GPU to be faster than your CPUs, for a zstd read that would go to the CPU otherwise: each of its two parts there must hold at least 110 strips for each CPU, counted as [above](#reads-without-room). One that cannot hold the read's smallest part, 8 MB of its data, is left alone too. If the parts have too few even with the whole need, nothing is borrowed.
