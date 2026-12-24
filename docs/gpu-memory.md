@@ -66,11 +66,13 @@ The defaults, without the environment variables:
 | Write, zstd on the GPU | 6 strips for each multiprocessor, between 256 MB and 2 GB | at most a 24th of the free memory, but not below 16 MB |
 | Other writes | 256 MB | at most a 24th of the free memory, but not below 16 MB |
 
+A read of compressed strips keeps the bigger parts on a full GPU in two cases: where the buffers from an earlier read still hold them, and where they fit and take at most 8 MB more than two smaller parts at a time.
+
 nvCOMP works on a part's strips side by side, so it needs many of them at once. `CPPTIFF_GPU_PART_MAX_MB` and `CPPTIFF_GPU_WRITE_PART_MB` set the size instead; `0` means 1 MB, not "no limit". A call short of GPU memory makes its parts smaller still (below).
 
 A read that decompresses strips on the CPU also limits the pinned memory of a part, see "Pinned memory" below.
 
-`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
+`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how often it planned its parts, and how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
 
 ## When the driver is asked
 
