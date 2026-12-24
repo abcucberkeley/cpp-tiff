@@ -1731,11 +1731,14 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     const uint64_t workItems = tiled ? numTiles : stripsPerDir;
     const uint64_t perWorker = tiled ? (uint64_t)tileBatch : (uint64_t)batchSize;
     const int32_t activeWorkers = (int32_t)std::max<uint64_t>(1, std::min<uint64_t>((uint64_t)numWorkers, (workItems + perWorker - 1) / perWorker));
+    // The first worker, which runs on this thread, reads through the handle opened above, already on the directory: another
+    // open cost as much as the rest of a small image's read.
+    TIFF* const firstHandle = tif;
     #pragma omp parallel for num_threads(numWorkers) schedule(static, 1)
     for(w = 0; w < activeWorkers; w++){
 
         uint8_t outCounter = 0;
-        TIFF* tif = openReaderTiff(fileName);
+        TIFF* tif = w ? openReaderTiff(fileName) : firstHandle;
         while(!tif){
             tif = openReaderTiff(fileName);
             if(outCounter == 3){
@@ -1750,8 +1753,8 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
         }
 
         if(!tif) continue;   // err is already set; never hand libtiff a null handle
-        char why[160];
-        const bool other = otherType(tif, format, why, sizeof why);
+        char why[160];   // (the first worker's handle, the call's own, was looked at where it was opened, and may be on another directory by now)
+        const bool other = w && otherType(tif, format, why, sizeof why);
         // This worker's strips. The flip path decodes runs of them into the
         // buffer and transposes each run at once (see stripsPerTranspose).
         const int64_t sBegin = (int64_t)w*batchSize;
@@ -1760,7 +1763,7 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
         // A fresh handle is already on directory 0, and TIFFSetDirectory would
         // read it again.
         // (one that fails leaves the handle on that directory, half read)
-        if(found) _TIFFCheckDirNumberAndOffset(tif, (tdir_t)startSlice, found);
+        if(w && found) _TIFFCheckDirNumberAndOffset(tif, (tdir_t)startSlice, found);
         if(other){
             #pragma omp critical
             {
@@ -1886,11 +1889,9 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
             }
         }
         free(buffer);
-        TIFFClose(tif);
+        if(w) TIFFClose(tif);
     }
-    // Close the outer handle as well. It was only needed for the tag reads
-    // above (each worker opens its own), and leaving it open leaked a handle
-    // per 2D read -- harmless on Linux but it keeps the file locked on Windows.
+    // (the first worker's handle too: left open, it leaked with each 2D read and kept the file locked on Windows)
     TIFFClose(tif);
 
     if(err) {
