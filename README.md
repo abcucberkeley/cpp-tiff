@@ -210,12 +210,14 @@ An allocator is the part of PyTorch or CuPy that hands out GPU memory; it caches
 
 **With the variable not set,** a read into a PyTorch tensor or CuPy array borrows only where none of your program's code can run, and ask for GPU memory, before the borrowed memory is back:
 
-- **Who borrows:** a program that reads on its main thread with no other Python thread running, such as a training loop that reads between its steps. The threads of tqdm's and TensorBoard's own don't count.
+- **Who borrows:** a program that reads on its main thread with no other Python thread running, such as a training loop that reads between its steps. The threads of tqdm's and TensorBoard's own don't count, nor do those that `read_tiff_batch` keeps, unless a batch was interrupted.
 - **Who doesn't:** Jupyter and IPython (they run threads of their own), a `DataLoader` with workers, reads from threads of its own, a Qt interface, gevent or eventlet, or signal handlers of its own. Those can switch it on with `=1` if they ask for no GPU memory while a read runs and leave some of it free. Reads inside `backward()` or under a debugger or a Python profiler don't borrow either, nor does any read with `CPPTIFF_GPU_PART_MAX_MB` set.
 - **`DataLoader`:** one with workers runs a thread for each of them in your process, with `pin_memory` or without, so reads beside it never borrow by themselves.
 - **What cannot be seen:** threads that C++ code starts, while they run no Python code (`torch.jit.fork`, `torch.distributed.rpc`, a C library's callback threads); a thread started with the raw `_thread` module just before the read (`threading.Thread` is seen); and code run by audit hooks, by a C library through `Py_AddPendingCall`, or by `sys.remote_exec`. A C library's thread that sleeps in C and calls back into Python during the read isn't seen. Set `CPPTIFF_GPU_LEND=0` if any of these allocates through PyTorch or CuPy.
 - **On free-threaded Python with the GIL off** (3.14t), one more case: if a C library's own thread is running a Python function at the moment a read looks for idle memory, the objects given to that function, such as a tensor, can be freed a little later than otherwise, by 1.5 milliseconds at most in our test.
 - **After a timeout:** memory that a read borrowed stays taken until a later cpp-tiff call finds that the read's GPU work has ended. Reads on that GPU don't borrow again in that process.
+
+As with any request to the pool, free no array that work on another stream or in another context still uses (PyTorch: `record_stream`): the pool counts its memory as free at once, and a read may borrow it.
 
 `CPPTIFF_GPU_PROFILE=1` prints what a read short of memory borrowed, or why it borrowed nothing. It prints neither for a read that [more memory would not make faster](docs/gpu-memory.md#idle-memory-for-a-read-that-is-short). `torch.cuda.max_memory_allocated()` counts what a read borrowed.
 

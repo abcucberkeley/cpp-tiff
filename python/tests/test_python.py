@@ -3311,7 +3311,8 @@ def test_gpu_current_stream(tmp, have_torch):
     CPPTIFF_GPU_LEND not set, 1 and 0. (Once a "with stream:" in the wrapper left the default stream current after use(), with
     CuPy up to 14.2: the program's next work went there, not behind what it had queued.) A child process for each value, 5
     to 30 s, most of it the driver's giving out the GPU's memory; needs CuPy and 2 GiB free (skipped otherwise); the calls for the
-    second GPU's arrays only where there is one."""
+    second GPU's arrays only where there is one. The files are LZW, whose reads borrow nothing with CPPTIFF_GPU_LEND not set, as one
+    of the processes checks; the others have them borrow as zstd's do (CPPTIFF_GPU_TEST_FAIL=lzwborrows:0)."""
     import json
     import subprocess
     code = r"""
@@ -3363,6 +3364,8 @@ def scene(short, idle):
 def refuse(n):
     raise cuda.memory.OutOfMemoryError(n, 0, 0)
 def call(what):
+    # (no pause left by a look in vain before, such as those on a stream of the program's own)
+    cpptiff.cpptiffwrappers._idle_next.clear()
     if what == 'an allocator that fails':
         was = cuda.get_allocator()
         cuda.set_allocator(refuse)
@@ -3470,11 +3473,13 @@ print(json.dumps(res))
         print(f"{label}  skipped: no CuPy")
         return
     some = ('none', 's.use()', 'with s: t.use()')
-    for value, ptds, hows in ((None, '', some + ('with s:', 's.use(); with t:', 'Stream.null.use()', 'Stream.ptds.use()')), ('1', '', some), ('0', '', some), (None, '1', some)):
+    for value, ptds, hows, lzw in ((None, '', some + ('with s:', 's.use(); with t:', 'Stream.null.use()', 'Stream.ptds.use()'), True), ('1', '', some, True), ('0', '', some, True),
+                                   (None, '1', some, True), (None, '', some[:1], False)):
         child, r = None, {}
-        name = f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}{', CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1' if ptds else ''}"
+        name = f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}{', CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1' if ptds else ''}{'' if lzw else ', LZW as it is'}"
         env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
-        env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **({'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM': '1'} if ptds else {}))
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **({'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM': '1'} if ptds else {}),
+                   **({'CPPTIFF_GPU_TEST_FAIL': 'shortread:0,lzwborrows:0'} if lzw else {}))
         try:
             child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch)), *hows], env=env, capture_output=True, text=True, timeout=300)
             check(child.returncode == 0, f"{name}: the child ended with {child.returncode}: {child.stderr[-800:]}")
@@ -3487,10 +3492,703 @@ print(json.dumps(res))
             return
         check(not r['changed'], f"{name}, CuPy {r['cupy']}: CHANGED by {len(r['changed'])} of {r['calls']} calls: {r['changed'][:3]}")
         check(not r['wrong'], f"{name}: WRONG {r['wrong'][:3]}")
-        check(r['borrowed'] >= len(hows) if value != '0' else not r['borrowed'], f"{name}: {r['borrowed']} reads borrowed, so that the case shows nothing")
+        # (not set: from CuPy only on its default streams, which one of the two short reads with memory idle is on; 1: on the others too)
+        least = 0 if value == '0' or not lzw else len(hows) if value else sum(how in ('none', 'Stream.null.use()', 'Stream.ptds.use()') for how in hows)
+        check(r['borrowed'] == least or value == '1' and r['borrowed'] > least, f"{name}: {r['borrowed']} reads borrowed, {least} expected")
         calls += r['calls']
         seen = f"CuPy {r['cupy']}, {r['gpus']} GPU(s), {calls} calls"
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({seen})")
+
+
+def test_gpu_own_context(tmp, have_torch):
+    """A program that has a CUDA context of its own (cuCtxCreate) current: reads into and writes from a CuPy array of that context, and
+    gpu=True, with CuPy's default stream, with a stream of that context current, and with it as stream=, and a read short of GPU
+    memory, give the right values, and the context stays current. gpu=True with a stream of the GPU's primary context there, given or
+    current, makes its array in that one. (Calls that make the device current although it is so already
+    put its primary context there: gpu=True's array was then made in that one, and the read on the program's stream failed with
+    "cuEventRecord: invalid resource handle".) The same into and from PyTorch tensors of that context, and with data on a second GPU,
+    where a thread that has no context has none afterwards. A child process for each of
+    CPPTIFF_GPU_LEND not set, 1 and 0, a few seconds each; needs CuPy and 2 GiB free (skipped otherwise)."""
+    import json
+    import subprocess
+    code = r"""
+import ctypes, json, os, sys, threading
+import numpy as np, cupy as cp, cpptiff
+tmp, have_torch = sys.argv[1], sys.argv[2] == '1'
+cu, V, U, Z = ctypes.CDLL('nvcuda.dll' if sys.platform == 'win32' else 'libcuda.so.1'), ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t
+def ok(r):
+    assert r == 0, r
+def current():
+    c = V()
+    ok(cu.cuCtxGetCurrent(ctypes.byref(c)))
+    return c.value
+def context(at):
+    c = V()
+    ok(cu.cuPointerGetAttribute(ctypes.byref(c), 1, U(at)))
+    return c
+cp.cuda.Device(0).use()
+cp.cuda.runtime.deviceSynchronize()
+if cp.cuda.runtime.memGetInfo()[0] < 2 << 30:
+    print(json.dumps({'skip': 'less than 2048 MiB of GPU memory free'}))
+    sys.exit()
+if have_torch:
+    import torch
+    torch.zeros(1, device='cuda:0')
+    torch.cuda.empty_cache()
+primary, own = current(), V()
+ok(cu.cuCtxCreate_v2(ctypes.byref(own), 0, 0))
+own = own.value
+x = (np.arange(1 << 24) // 7 % 999).astype('u2').reshape(16, 1024, 1024)
+p, w = os.path.join(tmp, 'own.tif'), os.path.join(tmp, 'own_w.tif')
+cpptiff.write_tiff(p, x, 'lzw')
+def copy(at, host, there):
+    # (between host and the array at, in the array's context, once the work of both is done; the current context stays)
+    for c in (primary, own):
+        ok(cu.cuCtxPushCurrent_v2(V(c)))
+        ok(cu.cuCtxSynchronize())
+        ok(cu.cuCtxPopCurrent_v2(ctypes.byref(V())))
+    ok(cu.cuCtxPushCurrent_v2(context(at)))
+    ok(cu.cuMemcpyHtoD_v2(U(at), V(host.ctypes.data), Z(host.nbytes)) if there else cu.cuMemcpyDtoH_v2(V(host.ctypes.data), U(at), Z(host.nbytes)))
+    ok(cu.cuCtxPopCurrent_v2(ctypes.byref(V())))
+ok(cu.cuCtxSetCurrent(V(own)))
+bad, calls = [], 0
+for lib in ('cupy', 'torch') if have_torch else ('cupy',):
+    s = cp.cuda.Stream(non_blocking=True) if lib == 'cupy' else torch.cuda.Stream()
+    where = (lambda a: a.data.ptr) if lib == 'cupy' else (lambda a: a.data_ptr())
+    make = (lambda: cp.empty(x.shape, 'u2')) if lib == 'cupy' else (lambda: torch.empty(x.shape, dtype=torch.uint16, device='cuda:0') if hasattr(torch, 'uint16') else None)
+    if make() is None:
+        # (a PyTorch without uint16)
+        continue
+    for stream in ('default', 'given', 'current'):
+        if stream == 'current':
+            s.use() if lib == 'cupy' else torch.cuda.set_stream(s)
+        for call in ('out', 'gpu=True', 'write', 'short') if lib == 'cupy' else ('out', 'write'):
+            ok(cu.cuCtxSetCurrent(V(own)))
+            held, k = 0, {'stream': s} if stream == 'given' else {}
+            try:
+                a = None if call == 'gpu=True' else make()
+                if a is not None:
+                    copy(where(a), x if call == 'write' else x * 0, True)
+                    if context(where(a)).value != own:
+                        bad.append([lib, stream, call, 'the test itself: the array is not in the own context'])
+                if call == 'short':
+                    # (the GPU full but for 24 MiB, and 256 MiB idle in the pool)
+                    cpptiff.gpu_release_buffers()
+                    idle = cp.empty(256 << 20, 'u1')
+                    held = cp.cuda.runtime.malloc((cp.cuda.runtime.memGetInfo()[0] >> 20) - 24 >> 1 << 21)
+                    del idle
+                if call == 'write':
+                    cpptiff.write_tiff(w, a, 'lzw', **k)
+                    y = cpptiff.read_tiff(w)
+                else:
+                    a, y = cpptiff.read_tiff(p, **(dict(gpu=True) if a is None else dict(out=a)), **k), np.empty_like(x)
+                    copy(where(a), y, False)
+                if not (y == x).all():
+                    bad.append([lib, stream, call, 'WRONG VALUES'])
+                if context(where(a)).value != own:
+                    bad.append([lib, stream, call, 'the new array is not in the own context'])
+            except Exception as e:
+                bad.append([lib, stream, call, f'{type(e).__name__}: {e}'[:200]])
+            if current() != own:
+                bad.append([lib, stream, call, 'another context current afterwards' + (': the primary one' if current() == primary else '')])
+            ok(cu.cuCtxSetCurrent(V(own)))
+            if held:
+                cp.cuda.runtime.free(held)
+            calls += 1
+# (gpu=True on a stream of the primary context: the array is that context's)
+ok(cu.cuCtxSetCurrent(V(primary)))
+cp.cuda.Stream.null.use()
+t = cp.cuda.Stream(non_blocking=True)
+for stream in ('given', 'current'):
+    a = None
+    cp.get_default_memory_pool().free_all_blocks()
+    ok(cu.cuCtxSetCurrent(V(own)))
+    if stream == 'current':
+        t.use()
+    for again in range(2):
+        name = ['cupy', f'{stream}, of the primary context', 'gpu=True', again]
+        try:
+            a, y = cpptiff.read_tiff(p, gpu=True, **({'stream': t} if stream == 'given' else {})), np.empty_like(x)
+            copy(a.data.ptr, y, False)
+            if not (y == x).all():
+                bad.append(name + ['WRONG VALUES'])
+            if context(a.data.ptr).value != primary:
+                bad.append(name + ['the new array is not in the primary context'])
+        except Exception as e:
+            bad.append(name + [f'{type(e).__name__}: {e}'[:200]])
+        if current() != own:
+            bad.append(name + ['another context current afterwards'])
+            ok(cu.cuCtxSetCurrent(V(own)))
+        calls += 1
+a = None
+cp.cuda.Stream.null.use()
+cp.get_default_memory_pool().free_all_blocks()
+# (data on another GPU: cudaSetDevice and back would leave this one's primary context current)
+for lib in () if cp.cuda.runtime.getDeviceCount() < 2 else ('cupy', 'torch') if have_torch and hasattr(torch, 'uint16') else ('cupy',):
+    with cp.cuda.Device(1):
+        a = cp.asarray(x) if lib == 'cupy' else torch.from_numpy(x).to('cuda:1')
+        s = cp.cuda.Stream(non_blocking=True) if lib == 'cupy' else torch.cuda.Stream(device=1)
+        cp.cuda.runtime.deviceSynchronize()
+    for call, k in (('write', {}), ('write', {'stream': s}), ('out', {}), ('out', {'stream': s})):
+        ok(cu.cuCtxSetCurrent(V(own)))
+        name = [lib, 'given' if k else 'default', call + ' on GPU 1']
+        try:
+            if call == 'write':
+                cpptiff.write_tiff(w, a, 'lzw', **k)
+                y = cpptiff.read_tiff(w)
+            else:
+                # (zeros first, on the array's own GPU: CuPy refuses to fill it from another)
+                with cp.cuda.Device(1):
+                    a[:] = 0
+                    cp.cuda.runtime.deviceSynchronize()
+                ok(cu.cuCtxSetCurrent(V(own)))
+                cpptiff.read_tiff(p, out=a, **k)
+                y = None
+        except Exception as e:
+            bad.append(name + [f'{type(e).__name__}: {e}'[:200]])
+            y = x
+        if current() != own:
+            bad.append(name + ['another context current afterwards' + (': the primary one' if current() == primary else '')])
+        if y is None:
+            y = a.get() if lib == 'cupy' else a.cpu().numpy()
+        if not (y == x).all():
+            bad.append(name + ['WRONG VALUES'])
+        # (the same call from a new thread, which has no context, and none afterwards)
+        left = []
+        def work():
+            try:
+                cpptiff.write_tiff(w, a, 'lzw', **k) if call == 'write' else cpptiff.read_tiff(p, out=a, **k)
+            except Exception as e:
+                bad.append(name + ['a new thread', f'{type(e).__name__}: {e}'[:200]])
+            left.append(current())
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+        if left != [None]:
+            bad.append(name + ['a new thread', 'has a context afterwards'])
+        calls += 2
+print(json.dumps({'bad': bad, 'calls': calls, 'cupy': cp.__version__}))
+sys.stdout.flush()
+# (not Python's own end: CuPy's streams would be destroyed in whatever context is current then)
+os._exit(0)
+"""
+    label = "GPU calls with a CUDA context of the program's own current"
+    try:
+        import cupy                                     # noqa: F401
+    except ImportError:
+        print(f"{label}  skipped: no CuPy")
+        return
+    before, seen, calls = len(_failures), '', 0
+    if have_torch and cupy.cuda.runtime.getDeviceCount() > 1:
+        # (PyTorch then only notes that GPU 0 is current; set_device would make a context there, and take the note away)
+        alone = r"""
+import ctypes, os, sys
+import numpy as np, torch, cpptiff
+if not hasattr(torch, 'uint16'):
+    print('right, 0, 0, 1')
+    sys.exit()
+x = (np.arange(1 << 22) // 7 % 999).astype('u2').reshape(4, 1024, 1024)
+p, a = os.path.join(sys.argv[1], 'alone.tif'), torch.from_numpy(x.copy()).to('cuda:1')
+cpptiff.write_tiff(p, a, 'lzw')
+b = torch.zeros(x.shape, dtype=torch.uint16, device='cuda:1')
+cpptiff.read_tiff(p, out=b)
+cu, active = ctypes.CDLL('nvcuda.dll' if sys.platform == 'win32' else 'libcuda.so.1'), ctypes.c_int()
+assert cu.cuDevicePrimaryCtxGetState(0, ctypes.byref(ctypes.c_uint()), ctypes.byref(active)) == 0
+print(f"{'right' if (b.cpu().numpy() == x).all() else 'WRONG'}, {torch.cuda.current_device()}, {active.value}, {b.device.index}")
+"""
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_')}
+        child = subprocess.run([sys.executable, '-c', alone, tmp], env=env, capture_output=True, text=True, timeout=300)
+        check(child.stdout.split() == ['right,', '0,', '0,', '1'], f"a read and a write of tensors on cuda:1 in a program that has not used cuda:0: the values, PyTorch's current "
+              f"device, whether GPU 0 has a context, the tensor's device: {child.stdout.strip() or child.stderr[-600:]} (want right, 0, 0, 1)")
+    for value in (None, '1', '0'):
+        child, name = None, f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}"
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {})
+        try:
+            child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch))], env=env, capture_output=True, text=True, timeout=300)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            check(False, f"{name}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+            return
+        if 'skip' in r:
+            print(f"{label}  skipped: {r['skip']}")
+            return
+        check(not r['bad'], f"{name}, CuPy {r['cupy']}: {len(r['bad'])} faults in {r['calls']} calls: {r['bad'][:4]}")
+        calls += r['calls']
+        seen = f"CuPy {r['cupy']}, {calls} calls"
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({seen}{'' if cupy.cuda.runtime.getDeviceCount() > 1 else '; data on a second GPU skipped: one GPU'})")
+
+
+def test_gpu_copy_after_given(tmp, have_torch):
+    """A write given stream= whose data has to be copied first (reversed, F order, the other byte order, PyTorch's), with work queued on
+    that stream alone that takes 0.3 s and then changes the data: the file gets the new values, three times in a row, with the stream as
+    an object or a handle, the legacy default (0) and the per-thread default (2) among them. With PyTorch alone also of contiguous
+    data, without loading CuPy, and where CuPy is not installed. (Through 1.9.1 the copy, on the library's current stream, did not wait for it.) A process each for the
+    libraries, a few seconds; needs CuPy or PyTorch."""
+    import json
+    import subprocess
+    code = r"""
+import ctypes, json, os, sys
+import numpy as np
+tmp, lib = sys.argv[1], sys.argv[2]
+if lib == 'torch alone':
+    sys.modules['cupy'] = None
+import cpptiff
+if lib == 'cupy':
+    import cupy as cp
+    cp.cuda.runtime.deviceSynchronize()
+    make, where = lambda: cp.empty(new.shape, 'f4'), lambda a: a.data.ptr
+    streams = [('object', cp.cuda.Stream(non_blocking=True)), ('0', cp.cuda.Stream.null), ('2', 2)]
+    views = {'reversed': lambda a: a[:, ::-1], 'F order': lambda a: a.transpose(0, 2, 1), 'big-endian': lambda a: a.view('>f4')}
+    current = cp.cuda.Stream(non_blocking=True)
+    current.use()
+    handle = lambda s: s if isinstance(s, int) else s.ptr
+else:
+    import torch
+    torch.cuda.init()
+    make, where = lambda: torch.empty(new.shape, dtype=torch.float32, device='cuda'), lambda a: a.data_ptr()
+    streams = [('object', torch.cuda.Stream()), ('0', torch.cuda.default_stream()), ('2', 2)]
+    views = {'F order': lambda a: a.transpose(0, 2, 1) if isinstance(a, np.ndarray) else a.permute(0, 2, 1), 'every second': lambda a: a[:, ::2], 'contiguous': lambda a: a}
+    torch.cuda.set_stream(torch.cuda.Stream())
+    handle = lambda s: s if isinstance(s, int) else s.cuda_stream
+streams.insert(1, ('handle', handle(streams[0][1])))
+win = sys.platform == 'win32'
+cu, V, U, Z = ctypes.CDLL('nvcuda.dll' if win else 'libcuda.so.1'), ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t
+sleep = ctypes.WinDLL('kernel32').Sleep if win else ctypes.CDLL(None).usleep
+def ok(r):
+    assert r == 0, r
+new = (np.arange(1 << 20) // 7 % 999).astype('f4').reshape(4, 512, 512)
+old, w, bad, calls = new[::-1] + 1000, os.path.join(tmp, 'after.tif'), [], 0
+source, a = make(), make()
+def put(at, host):
+    ok(cu.cuMemcpyHtoD_v2(U(at), V(host.ctypes.data), Z(host.nbytes)))
+put(where(source), new)
+for name, view in views.items():
+    for kind, s in streams:
+        for again in range(3):
+            ok(cu.cuCtxSynchronize())
+            put(where(a), old)
+            ok(cu.cuLaunchHostFunc(V(handle(s)), sleep, V(300 if win else 300000)))
+            ok(cu.cuMemcpyDtoDAsync_v2(U(where(a)), U(where(source)), Z(new.nbytes), V(handle(s))))
+            try:
+                cpptiff.write_tiff(w, view(a), 'lzw', stream=s)
+                got = cpptiff.read_tiff(w)
+                if not (got == view(new)).all():
+                    bad.append([name, kind, again, 'THE OLD VALUES' if (got == view(old)).all() else 'WRONG VALUES'])
+            except Exception as e:
+                bad.append([name, kind, again, f'{type(e).__name__}: {e}'[:200]])
+            calls += 1
+if lib != 'cupy' and sys.modules.get('cupy'):
+    bad.append(['CuPy was loaded'])
+print(json.dumps({'bad': bad, 'calls': calls}))
+sys.stdout.flush()
+os._exit(0)
+"""
+    label, before, calls = "Writes given a stream whose GPU data is copied first, after the work on that stream", len(_failures), 0
+    libs = ['torch', 'torch alone'] if have_torch else []
+    try:
+        import cupy                                     # noqa: F401
+        libs.insert(0, 'cupy')
+    except ImportError:
+        pass
+    if not libs:
+        print(f"{label}  skipped: neither CuPy nor PyTorch")
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
+    for lib in libs:
+        p = subprocess.run([sys.executable, '-c', code, tmp, lib], env=env, capture_output=True, text=True, timeout=300)
+        try:
+            got = json.loads(p.stdout.splitlines()[-1])
+        except (IndexError, ValueError):
+            got = {'bad': [f'exit {p.returncode}: {p.stderr[-600:]}']}
+        check(not got['bad'], f"{label}, {lib}: {len(got['bad'])} faults in {got.get('calls')} calls: {got['bad'][:4]}")
+        calls += got.get('calls', 0)
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({calls} calls)")
+
+
+def test_gpu_negated(have_torch):
+    """PyTorch's negated views, whose values are those of their memory with the other sign (z.conj().imag of a complex z, torch._neg_view(x)):
+    a write gives their values, in both orders and where the view is contiguous too (through 1.9.1 that got the memory's), and a read
+    into one is refused, before the memory changes. Needs PyTorch."""
+    label = "GPU writes and reads of PyTorch's negated views"
+    if not have_torch:
+        print(f"{label}  skipped: no PyTorch")
+        return
+    import shutil
+    import torch
+    before, tmp, calls = len(_failures), tempfile.mkdtemp(), 0
+    try:
+        p = os.path.join(tmp, 'negated.tif')
+        x = torch.arange(1, 1 + (4 * 64 * 96), dtype=torch.float32, device='cuda').view(4, 64, 96)
+        z = torch.complex(x * 2, x)
+        for name, v in (('z.conj().imag', z.conj().imag), ('torch._neg_view(x)', torch._neg_view(x)), ('its F order', torch._neg_view(x).permute(2, 1, 0)), ('a slice', torch._neg_view(x)[1:3, 5])):
+            check(v.is_neg() and bool((v < 0).all()), f"{name}: the test itself: not a negated view")
+            for order in ('C', 'F'):
+                cpptiff.write_tiff(p, v, 'lzw', order=order)
+                got = np.squeeze(cpptiff.read_tiff(p, order=order))
+                check(np.array_equal(got, v.cpu().numpy()), f"{label}: {name}, order {order}: a write gave {'the values of the memory' if np.array_equal(got, -v.cpu().numpy()) else 'WRONG values'}")
+                was, refused = v.clone(), ''
+                try:
+                    cpptiff.read_tiff(p, out=v, order=order)
+                except ValueError as e:
+                    refused = str(e)
+                check('negated view' in refused and torch.equal(v, was), f"{label}: {name}, order {order}: a read into it: {refused or 'no error'}, the memory {'as before' if torch.equal(v, was) else 'CHANGED'}")
+                calls += 2
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({calls} calls)")
+
+
+def test_gpu_torch_alone(tmp, have_torch):
+    """PyTorch without CuPy, in the GPU's primary CUDA context and in one of the program's own: after reads and writes given stream=, of
+    data that must be copied first, too, the current stream and the CUDA context are what they were, also where Ctrl+C comes as
+    PyTorch has just made another stream current (once "with torch.cuda.stream" left that one current then). A child process for each
+    context, with CPPTIFF_GPU_LEND not set and 1, a few seconds each; needs PyTorch with uint16."""
+    import json
+    import subprocess
+    code = r"""
+import ctypes, json, os, sys, _thread
+sys.modules['cupy'] = None
+import numpy as np, torch, cpptiff
+tmp = sys.argv[1]
+if not hasattr(torch, 'uint16'):
+    print(json.dumps({'skip': 'a PyTorch without uint16'}))
+    sys.exit()
+cu, V = ctypes.CDLL('nvcuda.dll' if sys.platform == 'win32' else 'libcuda.so.1'), ctypes.c_void_p
+def ok(r):
+    assert r == 0, r
+def current():
+    c = V()
+    ok(cu.cuCtxGetCurrent(ctypes.byref(c)))
+    return c.value
+x = (np.arange(1 << 22) // 7 % 999).astype('u2').reshape(4, 1024, 1024)
+p, w = os.path.join(tmp, 'alone.tif'), os.path.join(tmp, 'alone_w.tif')
+cpptiff.write_tiff(p, x, 'lzw')
+torch.zeros(1, device='cuda:0')
+primary, own = current(), V()
+ok(cu.cuCtxCreate_v2(ctypes.byref(own), 0, 0))
+real, sets, at = torch.cuda.set_stream, [], 0
+def set_stream(s):
+    real(s)
+    sets.append(1)
+    if len(sets) == at:
+        _thread.interrupt_main()
+torch.cuda.set_stream = set_stream
+bad, calls, asked, per_thread = [], 0, 0, 0
+# (one context a process: PyTorch makes the streams that it gives out at the first one asked for, all in the context current then)
+for name, c in ((sys.argv[2], own.value if sys.argv[2] == 'own' else primary),):
+    ok(cu.cuCtxSetCurrent(V(c)))
+    torch.cuda.empty_cache()
+    mine, given = torch.cuda.Stream(), torch.cuda.Stream()
+    for call in ('read', 'write', 'write of a copy'):
+        for times in range(6):
+            # (three times as it is, then with Ctrl+C as the stream is set for the first, second and third time)
+            ok(cu.cuCtxSetCurrent(V(c)))
+            t = torch.from_numpy(x if call != 'read' else x * 0).cuda()
+            real(mine)
+            torch.cuda.synchronize()
+            data = t.flip(0).mT if call == 'write of a copy' else t
+            at, got = max(0, times - 2), ''
+            # (PyTorch's own first calls in a process can make the primary context current)
+            ok(cu.cuCtxSetCurrent(V(c)))
+            del sets[:]
+            try:
+                if call == 'read':
+                    cpptiff.read_tiff(p, out=t, stream=given)
+                else:
+                    cpptiff.write_tiff(w, data, 'lzw', stream=given)
+            except KeyboardInterrupt:
+                got = 'interrupted'
+            calls += 1
+            asked += len(sets) > 0
+            here, stream = current(), torch.cuda.current_stream()
+            ok(cu.cuCtxSetCurrent(V(c)))
+            if here != c or stream != mine:
+                bad.append([name, call, at, got, 'another context' if here != c else 'another stream'])
+            if at and (got == 'interrupted') != (len(sets) >= at):
+                bad.append([name, call, at, got, 'the interrupt'])
+            if not got:
+                right = (t.cpu().numpy() == x).all() if call == 'read' else (cpptiff.read_tiff(w) == (x if call == 'write' else x[::-1].swapaxes(1, 2))).all()
+                ok(cu.cuCtxSetCurrent(V(c)))
+                if not right:
+                    bad.append([name, call, 'other values'])
+    # (the per-thread default stream current, which not every PyTorch takes, and a write that must copy its data first)
+    try:
+        real(torch.cuda.ExternalStream(2))
+        own_way = torch.cuda.current_stream().cuda_stream == 2
+    except Exception:
+        own_way = False
+    for h in (given, mine) if own_way else ():
+        ok(cu.cuCtxSetCurrent(V(c)))
+        data = torch.from_numpy(x).cuda().flip(0).mT
+        ok(cu.cuCtxSetCurrent(V(c)))
+        at, said = 0, ''
+        try:
+            cpptiff.write_tiff(w, data, 'lzw', stream=h)
+        except cpptiff.GpuError as e:
+            said = str(e)[:200]
+        calls, per_thread = calls + 1, per_thread + 1
+        here, stream = current(), torch.cuda.current_stream().cuda_stream
+        if said or here != c or stream != 2 or not (cpptiff.read_tiff(w) == x[::-1].swapaxes(1, 2)).all():
+            bad.append([name, call, 'the per-thread default stream current', said or 'other values, context or stream'])
+        ok(cu.cuCtxSetCurrent(V(c)))
+    real(mine)
+print(json.dumps({'bad': bad, 'calls': calls, 'asked': asked, 'per_thread': per_thread, 'torch': torch.__version__}))
+"""
+    label = "PyTorch without CuPy: its current stream and the CUDA context after GPU calls with stream="
+    if not have_torch:
+        print(f"{label}  skipped: no PyTorch")
+        return
+    before, calls, r = len(_failures), 0, {}
+    for value, context in ((None, 'primary'), (None, 'own'), ('1', 'primary'), ('1', 'own')):
+        child, env = None, {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_')}
+        env.update({'CPPTIFF_GPU_LEND': value} if value else {})
+        name = f"{label}, {context} context, CPPTIFF_GPU_LEND {value or 'not set'}"
+        try:
+            child = subprocess.run([sys.executable, '-c', code, tmp, context], env=env, capture_output=True, text=True, timeout=300)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            check(False, f"{name}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+            return
+        if 'skip' in r:
+            print(f"{label}  skipped: {r['skip']}")
+            return
+        check(not r['bad'], f"{name}: {len(r['bad'])} of {r['calls']} calls: {r['bad'][:5]}")
+        # (the wrapper asked PyTorch about the stream given, by making it current: else nothing was tested)
+        check(r['asked'] > 0, f"{name}: PyTorch was never asked about the stream")
+        calls += r['calls']
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} (PyTorch {r['torch']}, {calls} calls{'' if r['per_thread'] else ', none with the per-thread default stream current: not taken by this PyTorch'})")
+
+
+def test_gpu_crossed_contexts(tmp, have_torch):
+    """Data that a write has to copy first (reversed, F order, the other byte order; PyTorch's too) beside a CUDA context of the program's own
+    (cuCtxCreate): in the GPU's primary context or in the program's, with either current, and with work queued on the data's stream that takes
+    0.3 s and then changes it. The file gets the new values, also at the second and third such write, the program's context stays current,
+    and a batch into memory of two streams reads after the work of both. (The libraries' own copies there wrote the old values without an
+    error, PyTorch's through 1.9.1 too, or failed at the second write.) A process each for which copy comes first, a few seconds each;
+    needs CuPy and 2 GiB free (skipped otherwise)."""
+    import json
+    import subprocess
+    code = r"""
+import ctypes, json, os, sys
+import numpy as np, cupy as cp, cpptiff
+tmp, have_torch, first = sys.argv[1], sys.argv[2] == '1', sys.argv[3]
+# (PyTorch's expandable segments, for which the driver names no context: then PyTorch's tensors alone, made with the primary one current)
+segments = 'expandable_segments:True' in os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')
+win = sys.platform == 'win32'
+cu, V, U, Z = ctypes.CDLL('nvcuda.dll' if win else 'libcuda.so.1'), ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t
+sleep = ctypes.WinDLL('kernel32').Sleep if win else ctypes.CDLL(None).usleep
+def ok(r):
+    assert r == 0, r
+def current():
+    c = V()
+    ok(cu.cuCtxGetCurrent(ctypes.byref(c)))
+    return c.value
+def enter(c):
+    ok(cu.cuCtxSetCurrent(V(c)))
+cp.cuda.Device(0).use()
+cp.cuda.runtime.deviceSynchronize()
+if cp.cuda.runtime.memGetInfo()[0] < 2 << 30:
+    print(json.dumps({'skip': 'less than 2048 MiB of GPU memory free'}))
+    sys.exit()
+if have_torch:
+    import torch
+    torch.cuda.init()
+    have_torch = hasattr(torch, 'uint16')
+cp.cuda.Device(0).use()
+primary, own = current(), V()
+ok(cu.cuCtxCreate_v2(ctypes.byref(own), 0, 0))
+own = own.value
+second = V()
+ok(cu.cuCtxCreate_v2(ctypes.byref(second), 0, 0))
+second = second.value
+new = (np.arange(1 << 22) // 7 % 999).astype('u2').reshape(4, 1024, 1024)
+old = new[::-1] + np.uint16(1000)
+r, w = os.path.join(tmp, 'crossed.tif'), os.path.join(tmp, 'crossed_w.tif')
+cpptiff.write_tiff(r, new, 'lzw')
+def put(at, host):
+    ok(cu.cuMemcpyHtoD_v2(U(at), V(host.ctypes.data), Z(host.nbytes)))
+def get(at):
+    host = np.empty_like(new)
+    ok(cu.cuCtxSynchronize())
+    ok(cu.cuMemcpyDtoH_v2(V(host.ctypes.data), U(at), Z(host.nbytes)))
+    return host
+def later(at, stream=None):
+    # (on stream, in the current context: nothing for 0.3 s, then the new values)
+    ok(cu.cuLaunchHostFunc(V(stream), sleep, V(300 if win else 300000)))
+    ok(cu.cuMemcpyDtoDAsync_v2(U(at), U(source[current()]), Z(new.nbytes), V(stream)))
+# (a kernel of about 0.3 s that then writes the new values, on the current context's default stream: with the sleep above, a wait that is left out
+# in a context of neither the array nor the thread did not show)
+slow = cp.cuda.compiler.compile_using_nvrtc('extern "C" __global__ void slow(unsigned short* p, const unsigned short* q) { long long t = clock64(); while (clock64() - t < 400000000); '
+                                            'for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < %d; i += gridDim.x * blockDim.x) p[i] = q[i]; }' % new.size)[0]
+slow = slow if isinstance(slow, bytes) else slow.encode()
+def kernel(at):
+    module, f, values = V(), V(), [U(at), U(source[current()])]
+    ok(cu.cuModuleLoadData(ctypes.byref(module), slow + bytes(1)))
+    ok(cu.cuModuleGetFunction(ctypes.byref(f), module, b'slow'))
+    ok(cu.cuLaunchKernel(f, 64, 1, 1, 256, 1, 1, 0, None, (V * 2)(*map(ctypes.addressof, values)), None))
+def memory(c, host):
+    # (of the driver's own, in context c)
+    at = U()
+    enter(c)
+    ok(cu.cuMemAlloc_v2(ctypes.byref(at), Z(host.nbytes)))
+    put(at.value, host)
+    return at.value
+where = lambda a: a.data.ptr if isinstance(a, cp.ndarray) else a.data_ptr()
+make = {'cupy': lambda: cp.empty(new.shape, 'u2'), 'torch': lambda: torch.empty(new.shape, dtype=torch.uint16, device='cuda:0')}
+source, given = {c: memory(c, new) for c in (primary, own, second)}, {}
+for c in (primary, own, second):
+    enter(c)
+    given[c] = cp.cuda.Stream(non_blocking=c != second)
+views = {'reversed': ('cupy', lambda a: a[:, ::-1]), 'F order': ('cupy', lambda a: a.transpose(0, 2, 1)), 'big-endian': ('cupy', lambda a: a.view('>u2')),
+         'torch': ('torch', lambda a: a.transpose(0, 2, 1) if isinstance(a, np.ndarray) else a.permute(0, 2, 1))}
+bad, calls = [], 0
+for name in sorted(views, key=lambda v: v != first):
+    lib, view = views[name]
+    if lib == 'torch' and not have_torch or segments and lib != 'torch':
+        continue
+    for of, now, streams in ((primary, own, ('default', 'given', 'current', 'thread', 'per-thread')), (own, own, ('default', 'given', 'primary', 'second')), (own, primary, ('default', 'given', 'thread', 'per-thread')), (own, None, ('thread',)), (primary, primary, ('block',)))[:1 if segments else 5]:
+        for stream in streams:
+            # (neither library's cache gives out memory of the other context)
+            a = None
+            enter(primary)
+            cp.get_default_memory_pool().free_all_blocks()
+            if have_torch:
+                torch.cuda.empty_cache()
+            enter(of)
+            a, s = make[lib](), given[of]
+            label = [name, 'primary' if of == primary else 'own', {primary: 'primary current', own: 'own current', None: 'none current'}[now], stream]
+            c = V()
+            got = cu.cuPointerGetAttribute(ctypes.byref(c), 1, U(where(a)))
+            if not segments:
+                ok(got)
+            if c.value != of and not (segments and not c.value):
+                bad.append(label + ['the test itself: the array is in the other context'])
+            put(where(a), old)
+            ok(cu.cuCtxSynchronize())
+            held = []
+            if stream == 'block':
+                # (a block of the program's context idle in the library's cache, for the library's copy: the write then runs in that one)
+                enter(own)
+                while c.value != own and len(held) < 9:
+                    held.append(make[lib]())
+                    ok(cu.cuPointerGetAttribute(ctypes.byref(c), 1, U(where(held[-1]))))
+                if c.value != own:
+                    bad.append(label + ['the test itself: no block in the other context'])
+                put(where(held[-1]), old)
+                ok(cu.cuCtxSynchronize())
+                held.pop()
+                enter(of)
+            if stream == 'current':
+                t = s if lib == 'cupy' else torch.cuda.Stream()
+                t.use() if lib == 'cupy' else torch.cuda.set_stream(t)
+                later(where(a), t.ptr if lib == 'cupy' else t.cuda_stream)
+            else:
+                # (thread: on the default stream of the thread's context, the primary one where it has none, with another stream the library's current one)
+                if stream == 'thread':
+                    s.use() if lib == 'cupy' else torch.cuda.set_stream(torch.cuda.Stream())
+                    enter(now or primary)
+                # (primary: on the default stream of the primary context, neither the array's nor the thread's. second: of another one of the
+                # program's, with an idle stream of that one given)
+                if stream in ('primary', 'second'):
+                    enter(primary if stream == 'primary' else second)
+                    kernel(where(a))
+                # (per-thread: on that default stream of the array's context, given as 2)
+                else:
+                    later(where(a), 2 if stream == 'per-thread' else None)
+            enter(now)
+            for again in range(3 if stream == 'default' else 1):
+                try:
+                    cpptiff.write_tiff(w, view(a), 'lzw', **({'stream': s} if stream == 'given' else {'stream': 2} if stream == 'per-thread' else {'stream': given[second]} if stream == 'second' else {}))
+                    got = cpptiff.read_tiff(w)
+                    if not (got == view(new)).all():
+                        bad.append(label + [again, 'THE OLD VALUES' if (got == view(old)).all() else 'WRONG VALUES'])
+                except Exception as e:
+                    bad.append(label + [again, f'{type(e).__name__}: {e}'[:200]])
+                # (a thread without a context may keep the primary one)
+                if current() != now and now:
+                    bad.append(label + [again, 'another context current afterwards'])
+                    enter(now)
+                calls += 1
+            held = None
+            enter(primary)
+            cp.cuda.Stream.null.use()
+            if have_torch:
+                torch.cuda.set_stream(torch.cuda.default_stream())
+if have_torch:
+    # (a view whose values PyTorch negates only as it reads them)
+    z = np.arange(1 << 15, dtype='f4').view('c8').reshape(4, 64, 64)
+    for of, now in ((primary, primary), (primary, own), (own, own), (own, primary))[:2 if segments else 4]:
+        a = None
+        torch.cuda.empty_cache()
+        enter(of)
+        a = torch.empty(z.shape, dtype=torch.complex64, device='cuda:0')
+        put(a.data_ptr(), z)
+        enter(now)
+        label = ['torch, z.conj().imag', 'primary' if of == primary else 'own', 'primary current' if now == primary else 'own current']
+        # (then all of the same memory as floats, contiguous)
+        for v, host in ((a.conj().imag, -z.imag), (torch._neg_view(torch.view_as_real(a).view(4, 64, 128)), -z.view('f4'))):
+            try:
+                cpptiff.write_tiff(w, v, 'lzw')
+                if not (cpptiff.read_tiff(w) == host).all():
+                    bad.append(label + ['WRONG VALUES', 'contiguous' if v.is_contiguous() else 'strided'])
+            except Exception as e:
+                bad.append(label + [f'{type(e).__name__}: {e}'[:200]])
+            if current() != now:
+                bad.append(label + ['another context current afterwards'])
+                enter(now)
+            calls += 1
+    enter(primary)
+class Named:
+    # (memory known by its interface alone, which names a stream)
+    def __init__(self, a, stream):
+        self.a, self.__cuda_array_interface__ = a, dict(a.__cuda_array_interface__, stream=stream)
+# (in the primary context: the pool may hold blocks of the other one)
+a = None
+enter(primary)
+cp.get_default_memory_pool().free_all_blocks()
+outs = [make['cupy'](), make['cupy']()]
+for a in outs:
+    c = V()
+    ok(cu.cuPointerGetAttribute(ctypes.byref(c), 1, U(where(a))))
+    if c.value != primary:
+        bad.append(['batch', 'the test itself: an array is in the other context'])
+put(source[primary], old)
+later(outs[1].data.ptr)
+enter(own)
+try:
+    cpptiff.read_tiff_batch([(r, None, Named(outs[0], given[primary].ptr)), (r, None, Named(outs[1], 1))])
+except Exception as e:
+    bad.append(['batch', f'{type(e).__name__}: {e}'[:200]])
+if current() != own:
+    bad.append(['batch', 'another context current afterwards'])
+enter(primary)
+if not all((get(a.data.ptr) == new).all() for a in outs):
+    bad.append(['batch', 'WRONG VALUES'])
+print(json.dumps({'bad': bad, 'calls': calls + 1}))
+sys.stdout.flush()
+os._exit(0)
+"""
+    label, before, calls = "Writes of GPU data that is copied first beside a CUDA context of the program's own", len(_failures), 0
+    try:
+        import cupy                                     # noqa: F401
+    except ImportError:
+        print(f"{label}  skipped: no CuPy")
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
+    for first in ('reversed', 'big-endian') + (('torch', 'expandable segments') if have_torch else ()):
+        env.update({'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True'} if first == 'expandable segments' else {})
+        p = subprocess.run([sys.executable, '-c', code, tmp, '1' if have_torch else '0', first], env=env, capture_output=True, text=True, timeout=300)
+        try:
+            got = json.loads(p.stdout.splitlines()[-1])
+        except (IndexError, ValueError):
+            got = {'bad': [f'exit {p.returncode}: {p.stderr[-600:]}']}
+        if 'skip' in got:
+            print(f"{label}  skipped: {got['skip']}")
+            return
+        check(not got['bad'], f"{label}, {first} first: {len(got['bad'])} faults in {got.get('calls')} calls: {got['bad'][:4]}")
+        calls += got.get('calls', 0)
+    print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({calls} calls)")
 
 
 def test_gpu_lending_pressure(tmp, have_torch):
@@ -4000,6 +4698,8 @@ wr.pybind11_gpu_gave_back = lambda device: told.append((device, len(asks)))
 wr._lend_rooms = lambda chain, device: {m: budget[m] - used[m] for m in chain}
 wr._lend_capturing = lambda m, device: False
 wr._lend_stream_captured = lambda h, device: False
+# (the memory of these stand-ins has no address whose CUDA context a driver, where there is one, could be asked for; gpu_idle.py tests that)
+wr._lend_crossed = lambda mem, device: False
 wr._lend_torch_native[:] = [True]
 class Dev:
     def __init__(self, i):
@@ -6423,19 +7123,19 @@ pool6yb = {'free': 0}
 _cached6yb = wr._lend_cached
 wr._lend_cached = lambda m, device: pool6yb['free'] if m == 'cupy' and device in (117, 118) else _cached6yb(m, device)
 class _Dev6yb:
-    def __init__(self, d):
-        pass
-    def __enter__(self):
-        return self
-    def __exit__(self, *a):
-        return False
+    # (Device() is the current one, which use() sets; no CUDA context, as the wrapper asks for it)
+    at = 0
+    def __init__(self, d=None):
+        self.id = _Dev6yb.at if d is None else d
+    def use(self):
+        _Dev6yb.at = self.id
 class _Pool6yb:
     def malloc(self, n):
         return None
     def free_all_blocks(self):
         pass
 fc6yb = _t6yb.ModuleType('cupy')
-fc6yb.cuda = _t6yb.SimpleNamespace(Device=_Dev6yb, get_allocator=lambda: _pool6yb.malloc)
+fc6yb.cuda = _t6yb.SimpleNamespace(Device=_Dev6yb, driver=_t6yb.SimpleNamespace(ctxGetCurrent=lambda: 0, ctxSetCurrent=lambda c: None), get_allocator=lambda: _pool6yb.malloc)
 _pool6yb, had6yb = _Pool6yb(), sys.modules.get('cupy')
 r6yb = {}
 for how, dev in (('asked to', 117), ('a refusal', 118)):
@@ -6560,6 +7260,7 @@ w7_prune = w7._lend_prune
 w7._lend_prune = lambda t, me: None
 w7._lend_capturing = lambda module, device: False
 w7._lend_stream_captured = lambda h, device: False
+w7._lend_crossed = lambda mem, device: False
 w7._lend_cached = lambda m, device: 0
 w7._lend_rooms = lambda chain, device: {m: 1 << 40 for m in chain}
 _alloc7k = w7._lend_alloc
@@ -7121,7 +7822,7 @@ def one7m(lib, names, exc, at):
     return st['k'] >= at, e, len(out7), len(freed7) <= 1, live
 r7m = {}
 for lib in ('torch', 'cupy'):
-    for names, exc in ((('leave',), KeyboardInterrupt), (('take_now',), TimeoutError)):
+    for names, exc in ((('leave',), KeyboardInterrupt), (('take_now', 'take_asked'), TimeoutError)):
         one7m(lib, names, exc, -1)
         bad, at = [], 0
         while at < 80:
@@ -7169,7 +7870,8 @@ def one7k(at, raw, exc=KeyboardInterrupt, first=False, on=False):
     w7._kept_after_lost_work.clear(); w7._lend_kept.clear(); w7._lend_lost.clear(); w7._lend_idle.clear()
     w7._lend_short.clear(); w7._lend_nothing.clear()
     freed7.clear(); out7.clear(); at7k.clear(); at7k.update(on=on, k=0, ran=0, first=first)
-    torch7k = _t7.SimpleNamespace(cuda=_t7.SimpleNamespace(caching_allocator_delete=delete7, device=Dev7k,
+    torch7k = _t7.SimpleNamespace(cuda=_t7.SimpleNamespace(caching_allocator_delete=delete7, device=Dev7k, current_device=lambda: 0,
+                                  _exchange_device=lambda d: 0, _maybe_exchange_device=lambda d: 0,
                                   caching_allocator_alloc=lambda n, device, stream: raw7k(n, stream)), _C=_t7.SimpleNamespace())
     if raw is not None:
         torch7k._C._cuda_cudaCachingAllocator_raw_alloc = raw
@@ -7815,24 +8517,29 @@ class _Pool7:
 _pool7 = _Pool7()
 # (the thread's capture mode is relaxed while the pool frees, and set back: another thread's capture stays valid)
 mode7, relaxed7 = [], [False]
-_relax7, _restore7 = wr.pybind11_gpu_relax_capture_mode, wr.pybind11_gpu_restore_capture_mode
-wr.pybind11_gpu_relax_capture_mode = lambda: relaxed7.__setitem__(0, True) or 0
-wr.pybind11_gpu_restore_capture_mode = lambda mode: relaxed7.__setitem__(0, False)
+_relaxed7 = wr.pybind11_gpu_relaxed
+def relaxed_in7(f):
+    relaxed7[0] = True
+    try:
+        return f()
+    finally:
+        relaxed7[0] = False
+wr.pybind11_gpu_relaxed = relaxed_in7
 class _Dev7:
-    def __init__(self, d):
-        pass
-    def __enter__(self):
-        return self
-    def __exit__(self, *a):
-        return False
+    # (Device() is the current one, which use() sets; no CUDA context, as the wrapper asks for it)
+    at = 0
+    def __init__(self, d=None):
+        self.id = _Dev7.at if d is None else d
+    def use(self):
+        _Dev7.at = self.id
 fc7 = _t7.ModuleType('cupy')
-fc7.cuda = _t7.SimpleNamespace(Device=_Dev7, get_allocator=lambda: _pool7.malloc)
+fc7.cuda = _t7.SimpleNamespace(Device=_Dev7, driver=_t7.SimpleNamespace(ctxGetCurrent=lambda: 0, ctxSetCurrent=lambda c: None), get_allocator=lambda: _pool7.malloc)
 had7 = sys.modules.get('cupy')
 sys.modules['cupy'] = fc7
 try:
     back7 = wr._lend_cupy_back(32)
 finally:
-    wr.pybind11_gpu_relax_capture_mode, wr.pybind11_gpu_restore_capture_mode = _relax7, _restore7
+    wr.pybind11_gpu_relaxed = _relaxed7
     if had7 is None:
         sys.modules.pop('cupy', None)
     else:
@@ -8996,7 +9703,8 @@ def allocated(device=None):
     cnt['memory_allocated'] += 1
     return 120 * MiB
 ft = types.ModuleType('torch')
-ft.cuda = types.SimpleNamespace(memory_stats_as_nested_dict=nested, memory_stats=flat, memory_reserved=reserved,
+ft.cuda = types.SimpleNamespace(current_device=lambda: 0, _exchange_device=lambda d: 0, _maybe_exchange_device=lambda d: 0,
+                                memory_stats_as_nested_dict=nested, memory_stats=flat, memory_reserved=reserved,
                                 memory_allocated=allocated, mem_get_info=lambda device=None: (50 * MiB, 1000 * MiB))
 had = sys.modules.get('torch')
 sys.modules['torch'] = ft
@@ -10478,6 +11186,11 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         test_gpu_cold_reads(tmp, torch is not None)
         test_gpu_lend_short(tmp, torch is not None)
         test_gpu_current_stream(tmp, torch is not None)
+        test_gpu_own_context(tmp, torch is not None)
+        test_gpu_torch_alone(tmp, torch is not None)
+        test_gpu_crossed_contexts(tmp, torch is not None)
+        test_gpu_negated(torch is not None)
+        test_gpu_copy_after_given(tmp, torch is not None)
         test_gpu_lending_pressure(tmp, torch is not None)
     else:
         # (nothing kept: freeing is nothing)
