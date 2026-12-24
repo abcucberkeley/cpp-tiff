@@ -47,7 +47,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
     if(!gpuReadTiffAvailable(why)) mexErrMsgIdAndTxt("tiff:gpuError","GPU reads are not available: %s",why.c_str());
 
     TiffInfo info;
-    if(getTiffInfo(fileName, info)) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    const uint8_t bad = getTiffInfo(fileName, info);
+    if(bad == 1) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    if(bad && nrhs == 1) mexErrMsgIdAndTxt("tiff:cutShort","%s",tiffCutShort(fileName, info, "the range [1 " + std::to_string(info.z) + "]").c_str());
     uint64_t z = info.z, startSlice = 0;
     std::vector<uint64_t> zRange;
     if(nrhs == 2){

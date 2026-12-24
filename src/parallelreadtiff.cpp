@@ -2064,7 +2064,9 @@ CPPTIFF_API bool readTiffRefusal(const char* fileName, const TiffInfo &info, std
 CPPTIFF_API void* readTiffParallelWrapperHelper(const char* fileName, void* tiff, uint8_t flipXY, const std::vector<uint64_t> &zRange = {})
 {
 	TiffInfo info;
-	if(getTiffInfo(fileName, info)) return NULL;
+	const uint8_t bad = getTiffInfo(fileName, info);
+	if(bad == 2 && zRange.empty()) printf("%s\n", tiffCutShort(fileName, info, "the slice range {0, " + std::to_string(info.z) + "}").c_str());
+	if(bad == 1 || (bad && zRange.empty())) return NULL;
 	return readTiffParallelInfo(fileName, info, tiff, flipXY, zRange);
 }
 

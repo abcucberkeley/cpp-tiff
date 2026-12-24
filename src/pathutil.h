@@ -19,6 +19,8 @@ int mkdirPath(const char* path);
 #endif
 // The size of the file at path in bytes, from one stat of it; false when it cannot be found
 bool fileSizePath(const char* path, uint64_t &size);
+// tiffOpenPath with libtiff's options for the handle (NULL: none)
+TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options);
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop
 #endif

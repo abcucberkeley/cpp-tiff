@@ -34,7 +34,9 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // Everything the read needs, from one open and one walk of the directories
     // (it was four or five opens).
     TiffInfo info;
-    if(getTiffInfo(fileName, info)) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    const uint8_t bad = getTiffInfo(fileName, info);
+    if(bad == 1) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    if(bad && nrhs == 1) mexErrMsgIdAndTxt("tiff:cutShort","%s",tiffCutShort(fileName, info, "the range [1 " + std::to_string(info.z) + "]").c_str());
 
     uint64_t x = info.x, y = info.y, z = 1, bits = info.bits, startSlice = 0;
     const uint64_t spp = info.samples;

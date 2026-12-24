@@ -1033,7 +1033,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         for(size_t i = 0; i < reads.size(); i++){
             ReadState &q = rs[i];
             q.r = &reads[i];
-            if(getTiffInfo(reads[i].fileName.c_str(), q.info)) throw Fail("File \""+reads[i].fileName+"\" cannot be opened");
+            const uint8_t bad = getTiffInfo(reads[i].fileName.c_str(), q.info);
+            if(bad == 1) throw Fail("File \""+reads[i].fileName+"\" cannot be opened");
+            if(bad && reads[i].zRange.empty())
+                throw Fail(tiffCutShort(reads[i].fileName, q.info, "the slice range {0, "+std::to_string(q.info.z)+"}"));
             const TiffInfo &info = q.info;
             if(info.bits != 8 && info.bits != 16 && info.bits != 32 && info.bits != 64)
                 throw Fail("\""+reads[i].fileName+"\": "+std::to_string(info.bits)+"-bit samples cannot be read");

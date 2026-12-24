@@ -34,6 +34,8 @@ bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std:
 // not at the pixels.
 bool readTiffRefusal(const char* fileName, const TiffInfo &info, std::string &why, const std::vector<uint64_t> &zRange = {});
 
+// One call for getTiffInfo and readTiffParallelInfo, in MATLAB's layout and (NoXYFlip) row-major. NULL, after printing
+// why, if the read fails; so too, without zRange, for a file whose list of directories breaks off (getTiffInfo's 2).
 void* readTiffParallelWrapper(const char* fileName, const std::vector<uint64_t> &zRange = {});
 
 void* readTiffParallelWrapperNoXYFlip(const char* fileName, const std::vector<uint64_t> &zRange = {});

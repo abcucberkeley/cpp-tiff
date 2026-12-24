@@ -397,6 +397,56 @@ function test_matlab(mexDir)
     assert(throws(@() parallelReadTiff(missing)), 'missing file: parallelReadTiff did not error');
     assert(throws(@() getImageSizeMex(missing)), 'missing file: getImageSizeMex did not error');
 
+    % A stack whose list of directories breaks off was read as the slices up to
+    % there: a read of every slice and getImageSizeMex with one output must
+    % error, and the slices there are read with a range.
+    vol = uint16(reshape(mod(0:24*40*20-1, 65536), [24 40 20]));
+    f = fullfile(tmp, 'cut_short.tif');
+    parallelWriteTiff(f, vol, 'wc', 'lzw');
+    [sz, whole] = getImageSizeMex(f);
+    assert(isequal(double(sz), [24 40 20]) && whole, 'whole stack: [sz, whole]');
+    for left = [13 19]
+        parallelWriteTiff(f, vol, 'wc', 'lzw');
+        info = imfinfo(f);
+        fid = fopen(f, 'r+');
+        if left == 13
+            fseek(fid, info(14).Offset, 'bof');
+            fwrite(fid, [0 0], 'uint8');              % directory 14 (of 1 to 20) of no entries
+        else
+            fseek(fid, 2, 'bof');                     % the last directory without its strip offsets
+            big = fread(fid, 1, 'uint16', 0, 'l') == 43;   % (BigTIFF: longer counts and entries)
+            fseek(fid, info(20).Offset, 'bof');
+            n = fread(fid, 1, 'uint16', 0, 'l');
+            done = false;
+            for i = 0:n-1
+                fseek(fid, info(20).Offset + 2 + 6*big + (12 + 8*big)*i, 'bof');
+                if fread(fid, 1, 'uint16', 0, 'l') == 273
+                    fseek(fid, -2, 'cof');
+                    fwrite(fid, 65000, 'uint16', 0, 'l');
+                    done = true;
+                end
+            end
+            assert(done, 'no strip offsets found');
+        end
+        fclose(fid);
+        said = {'', ''};
+        fns = {@() parallelReadTiff(f), @() getImageSizeMex(f)};
+        for i = 1:2
+            try
+                fns{i}();
+            catch e
+                said{i} = [e.identifier ' ' e.message];
+            end
+            assert(startsWith(said{i}, 'tiff:cutShort ') && contains(said{i}, sprintf('only its first %d slices can be read', left)), 'cut short: %s', said{i});
+        end
+        assert(contains(said{1}, sprintf('Pass the range [1 %d] to read those', left)), 'cut short: %s', said{1});
+        [sz, whole] = getImageSizeMex(f);
+        assert(isequal(double(sz), [24 40 left]) && ~whole, 'cut short: [sz, whole]');
+        assert(isequal(parallelReadTiff(f, [1 left]), vol(:,:,1:left)), 'cut short: the slices there are');
+        assert(throws(@() parallelReadTiff(f, [left left+1])), 'cut short: a range past the break did not error');
+    end
+    delete(f);
+
     % Damage one LZW strip of slice 3. Reading it must error, as a full read and
     % as a single slice, while the undamaged slices still read correctly.
     rng(97531);

@@ -91,6 +91,13 @@ CPPTIFF_API void DummyHandler(const char* module, const char* fmt, va_list ap)
     // ignore errors and warnings
 }
 
+// An error handler for one handle: sets *linkLost when the link from a directory
+// to the next cannot be read, or leads back (see countDirectories).
+static int noteLostLink(TIFF*, void* linkLost, const char* module, const char*, va_list){
+    if(module && !strcmp(module, "TIFFAdvanceDirectory")) *static_cast<bool*>(linkLost) = true;
+    return 0;   // (the message goes on to the usual handler)
+}
+
 // Open a file for walking its directory chain. Counting directories touches a
 // few bytes per IFD (entry count + next-IFD offset), and the IFDs of a stack
 // are spread through the whole file, so the walk is one dependent disk read per
@@ -102,16 +109,23 @@ CPPTIFF_API void DummyHandler(const char* module, const char* fmt, va_list ap)
 // unchanged. Windows and macOS measured slower this way (the extra read() per
 // hop costs more than the mapped fault path there), so they keep the default
 // mmap open. Only the count uses this; the readers keep their mmap handles.
-static TIFF* openForDirectoryWalk(const char* fileName){
+// linkLost (see noteLostLink) must outlive the handle.
+static TIFF* openForDirectoryWalk(const char* fileName, bool &linkLost){
+    linkLost = false;
+    TIFFOpenOptions* options = TIFFOpenOptionsAlloc();
+    if(options) TIFFOpenOptionsSetErrorHandlerExtR(options, noteLostLink, &linkLost);
 #ifdef __linux__
-    TIFF* tif = tiffOpenPath(fileName, "rm");
+    TIFF* tif = tiffOpenPathExt(fileName, "rm", options);
+    if(options) TIFFOpenOptionsFree(options);
     if(!tif) return NULL;
   #ifdef POSIX_FADV_RANDOM
     posix_fadvise(TIFFFileno(tif), 0, 0, POSIX_FADV_RANDOM);
   #endif
     return tif;
 #else
-    return tiffOpenPath(fileName, "r");
+    TIFF* tif = tiffOpenPathExt(fileName, "r", options);
+    if(options) TIFFOpenOptionsFree(options);
+    return tif;
 #endif
 }
 
@@ -164,7 +178,7 @@ CPPTIFF_API uint64_t imageJImGetZ(const char* fileName){
 
 // The number of directories, found by stepping ahead 8x at a time and then
 // bisecting; the handle starts on directory 0.
-static uint32_t countDirectories(TIFF* tif){
+static uint32_t searchDirectories(TIFF* tif){
     uint32_t s = 0, m = 0, t = 1;
     while(TIFFSetDirectory(tif,t)){
         s = t;
@@ -188,18 +202,108 @@ static uint32_t countDirectories(TIFF* tif){
     return s+1;
 }
 
+// The number of n bytes at a place in the file, in its byte order; false if it cannot be read
+static bool numberAt(TIFF* tif, uint64_t at, int n, uint64_t &value){
+    uint8_t b[8];
+    const thandle_t h = TIFFClientdata(tif);
+    if(TIFFGetSeekProc(tif)(h, at, SEEK_SET) != at || TIFFGetReadProc(tif)(h, b, n) != n) return false;
+    value = 0;
+    for(int i = 0; i < n; i++) value = value << 8 | b[TIFFIsBigEndian(tif) ? i : n - 1 - i];
+    return true;
+}
+
+// Whether the list of directories of a file, which does not end with the n-th (the handle's current one) as it should,
+// breaks off there because the file is cut short or damaged:
+// - that directory's link, or the entries or the link of the one it leads to, are not in the file;
+// - it leads ahead to a directory of no entries, as where the space of a file was made before its bytes were written;
+// - it leads to an image's directory (one with a width and a height) not read yet, which libtiff cannot read.
+// A link to anything else in the file, such as an earlier directory or bytes that are no directory, is taken for an end:
+// a stack that is whole but for its last link reads.
+static bool breaksOff(TIFF* tif, uint32_t n){
+    const uint64_t size = (uint64_t)TIFFGetSizeProc(tif)(TIFFClientdata(tif)), at = TIFFCurrentDirOffset(tif);
+    const int countBytes = TIFFIsBigTIFF(tif) ? 8 : 2, entryBytes = TIFFIsBigTIFF(tif) ? 20 : 12, linkBytes = TIFFIsBigTIFF(tif) ? 8 : 4;
+    uint64_t entries = 0, next = 0;
+    if(!numberAt(tif, at, countBytes, entries) || !numberAt(tif, at + countBytes + entries*entryBytes, linkBytes, next)) return true;
+    if(!next) return false;
+    if(next >= size || !numberAt(tif, next, countBytes, entries)) return true;
+    if(!entries) return next > at;
+    // (libtiff takes no directory of more entries, and no more directories: the rest of such a stack cannot be read)
+    if(entries > 4096) return false;
+    if(countBytes + entries*entryBytes + linkBytes > size - next || n >= 1048576) return true;
+    bool width = false, height = false;
+    for(uint64_t i = 0; i < entries; i++){
+        const uint64_t entry = next + countBytes + i*entryBytes;
+        uint64_t tag = 0, type = 0, count = 0, value = 0;
+        if(!numberAt(tif, entry, 2, tag)) return true;
+        if(tag != TIFFTAG_IMAGEWIDTH && tag != TIFFTAG_IMAGELENGTH) continue;
+        if(!numberAt(tif, entry + 2, 2, type) || !numberAt(tif, entry + 4, linkBytes, count)) return true;
+        const int bytes = type == TIFF_SHORT ? 2 : type == TIFF_LONG ? 4 : type == TIFF_LONG8 && linkBytes == 8 ? 8 : 0;
+        if(count != 1 || !bytes) continue;
+        if(!numberAt(tif, entry + 4 + linkBytes, bytes, value)) return true;
+        if(value && value <= INT32_MAX) (tag == TIFFTAG_IMAGEWIDTH ? width : height) = true;
+    }
+    // (TIFFNumberOfDirectories follows the links alone, to directories it has not been to)
+    return width && height && TIFFNumberOfDirectories(tif) > n;
+}
+
+// The number of directories. cut: the list breaks off after them (see breaksOff).
+static uint32_t countDirectories(TIFF* tif, bool &linkLost, bool &cut){
+    uint32_t n = 0;
+    cut = false;
+    // (twice, if need be: a read that failed only once, as on network storage, is no damage)
+    for(int tries = 0; tries < 2; tries++){
+        linkLost = false;
+        n = searchDirectories(tif);
+        // The last one's link should be 0. (A step past the end leaves the handle on the last directory it read, one to a
+        // directory that cannot be read does not. libtiff takes a link it cannot read for a 0 when it reads the directory,
+        // but not when it steps past it, which the search did for the last one: linkLost, see noteLostLink.)
+        if((TIFFCurrentDirectory(tif) == n - 1 || TIFFSetDirectory(tif, n - 1)) && TIFFLastDirectory(tif) && !linkLost) return n;
+    }
+    // (the search ends at a directory that cannot be read if it comes upon it, though its link may lead on: where one behind
+    // it can be read, the list goes on to that one, and only a read of the damaged slice fails)
+    for(uint32_t k = TIFFNumberOfDirectories(tif); k > n + 1; k--)
+        if(TIFFSetDirectory(tif, k - 1)){ n = k; break; }
+    cut = !TIFFSetDirectory(tif, n - 1) || breaksOff(tif, n);
+    return n;
+}
+
+// Whether the file, of size bytes, holds every strip or tile of the current directory
+static bool pixelsInFile(TIFF* tif, uint64_t size){
+    const bool tiled = TIFFIsTiled(tif) != 0;
+    uint32_t height = 0, rows = 0;
+    uint16_t compression = COMPRESSION_NONE;
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rows);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_COMPRESSION, &compression);
+    rows = std::max<uint32_t>(1, std::min(rows, height));
+    const uint32_t n = tiled ? TIFFNumberOfTiles(tif) : TIFFNumberOfStrips(tif), plane = (uint32_t)(((uint64_t)height + rows - 1)/rows);
+    for(uint32_t s = 0; s < n; s++){
+        const uint64_t at = TIFFGetStrileOffset(tif, s);
+        uint64_t bytes = TIFFGetStrileByteCount(tif, s);
+        // (an uncompressed one is read by its size, whatever larger byte count the file gives)
+        if(compression == COMPRESSION_NONE)
+            bytes = std::min<uint64_t>(bytes, tiled ? TIFFTileSize64(tif) : TIFFVStripSize64(tif, std::min(rows, height - (plane ? s % plane : 0)*rows)));
+        if(at > size || bytes > size - at) return false;
+    }
+    return true;
+}
+
 CPPTIFF_API uint32_t getImageSizeZ(const char* fileName){
     TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = openForDirectoryWalk(fileName);
+    bool linkLost, cut;
+    TIFF* tif = openForDirectoryWalk(fileName, linkLost);
     if(!tif){ printf("File \"%s\" cannot be opened\n",fileName); return 0; }
-    const uint32_t z = countDirectories(tif);
+    const uint32_t z = countDirectories(tif, linkLost, cut);
     TIFFClose(tif);
+    TiffInfo info;
+    if(cut && getTiffInfo(fileName, info) == 2){ printf("%s\n", tiffCutShort(fileName, info).c_str()); return 0; }
     return z;
 }
 
 CPPTIFF_API uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
     TIFFSetWarningHandler(DummyHandler);
-    TIFF* tif = openForDirectoryWalk(fileName);
+    bool linkLost, cut;
+    TIFF* tif = openForDirectoryWalk(fileName, linkLost);
     if(!tif) return 1;
     info = TiffInfo();
     uint32_t x = 1, y = 1, rowsPerStrip = 0;
@@ -233,7 +337,7 @@ CPPTIFF_API uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
         // description stored apart, is the other readers'; of a stack of several only the first has strips: refused)
         if(info.imageJImages <= 1 && compression == COMPRESSION_NONE && !info.tiled && !info.planar) imageJDescription = imageJStored(tif, fileName);
     }
-    info.directories = countDirectories(tif);
+    info.directories = countDirectories(tif, linkLost, cut);
     // The walk went through every directory, so the handle's map has them all
     info.offsets.resize(info.directories);
     for(uint64_t d = 0; d < info.directories; d++)
@@ -241,11 +345,18 @@ CPPTIFF_API uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
             info.offsets.clear();
             break;
         }
-    TIFFClose(tif);
+    // (of a list that breaks off, the slices up to the last whole one: a file is often cut within the pixels of the last
+    // directory it holds)
     info.z = info.directories;
+    if(cut){
+        const uint64_t size = (uint64_t)TIFFGetSizeProc(tif)(TIFFClientdata(tif));
+        while(info.z && !(TIFFSetDirectory(tif, (tdir_t)(info.z - 1)) && pixelsInFile(tif, size))) info.z--;
+    }
+    TIFFClose(tif);
     info.imageJ = imageJDescription && info.directories == 1 && compression == COMPRESSION_NONE && !info.tiled && !info.planar;
-    if(info.imageJ && info.imageJImages) info.z = info.imageJImages;
-    return 0;
+    // (an ImageJ stack's slices are not counted by its directories, and whether they are all there the reader checks)
+    if(info.imageJ && info.imageJImages > 1){ info.z = info.imageJImages; return 0; }
+    return cut ? 2 : 0;
 }
 
 CPPTIFF_API int callThreads(){
@@ -261,7 +372,9 @@ CPPTIFF_API void setCallThreads(int n){
 // sizing a volume by it read or wrote one slice of such a stack)
 CPPTIFF_API uint64_t* getImageSize(const char* fileName){
     TiffInfo info;
-    if(getTiffInfo(fileName, info)){ printf("File \"%s\" cannot be opened\n",fileName); return NULL; }
+    const uint8_t bad = getTiffInfo(fileName, info);
+    if(bad == 2){ printf("%s\n", tiffCutShort(fileName, info).c_str()); return NULL; }
+    if(bad){ printf("File \"%s\" cannot be opened\n",fileName); return NULL; }
 
     uint64_t* dims = (uint64_t*)malloc(3*sizeof(uint64_t));
     if(!dims) return NULL;

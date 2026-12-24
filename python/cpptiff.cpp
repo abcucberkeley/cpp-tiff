@@ -65,20 +65,45 @@ static pybind11::array wrapBuffer(void* data, const pybind11::dtype& dt, const u
     return pybind11::array(dt, shape, strides, data, owner);
 }
 
-// Raises a RuntimeError of text err, which may hold a file name that is not UTF-8 (a bytes path on Linux or macOS):
+// Raises an error of type (raiseRuntimeError: a RuntimeError), with an attribute name of that value, of text err, which may hold a file name that is not UTF-8 (a bytes path on Linux or macOS):
 // decoded with surrogateescape, as os.fsdecode decodes such names, so that its words are kept (thrown as a
 // std::runtime_error, pybind11 failed to decode it, and the error became a UnicodeDecodeError without them: a GPU
 // write's "its work may still read the data" was lost, and the wrapper did not keep the data)
-[[noreturn]] static void raiseRuntimeError(const std::string &err){
+[[noreturn]] static void raiseError(PyObject* type, const std::string &err, const char* name = nullptr, const uint64_t value = 0){
     PyObject* m = PyUnicode_DecodeUTF8(err.data(), (Py_ssize_t)err.size(), "surrogateescape");
     if(!m){
         PyErr_Clear();
         m = PyUnicode_DecodeLatin1(err.data(), (Py_ssize_t)err.size(), nullptr);
     }
     if(!m) throw pybind11::error_already_set();
-    PyErr_SetObject(PyExc_RuntimeError, m);
+    PyObject* e = PyObject_CallFunctionObjArgs(type, m, nullptr);
     Py_DECREF(m);
+    if(e && name){
+        PyObject* v = PyLong_FromUnsignedLongLong(value);
+        if(!v || PyObject_SetAttrString(e, name, v)) PyErr_Clear();
+        Py_XDECREF(v);
+    }
+    if(e) PyErr_SetObject(type, e);
+    Py_XDECREF(e);
     throw pybind11::error_already_set();
+}
+
+[[noreturn]] static void raiseRuntimeError(const std::string &err){ raiseError(PyExc_RuntimeError, err); }
+
+// cpptiff.CutShortError (made as the module loads)
+static PyObject* cutShortError = nullptr;
+
+// A file's metadata, from one open and one walk of its directories, without the GIL. whole: the call is for every slice,
+// so that a file whose list of directories breaks off raises CutShortError, slices the number that can be read.
+static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool whole){
+    uint8_t bad = 0;
+    {
+        pybind11::gil_scoped_release release;
+        bad = getTiffInfo(fileName.c_str(), tinfo);
+    }
+    if(bad == 1) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
+    if(bad && (whole || !tinfo.z))
+        raiseError(cutShortError, tiffCutShort(fileName, tinfo, "z_range=(0, " + std::to_string(tinfo.z) + ")"), "slices", tinfo.z);
 }
 
 // A GPU read's or write's bookkeeping, done here while the GIL is held, with no Python bytecode between it and the
@@ -213,12 +238,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
     const bool fortran = order == "F";
     const CallThreads threads(numThreads);
     TiffInfo tinfo;
-    uint8_t bad = 0;
-    {
-        pybind11::gil_scoped_release release;
-        bad = getTiffInfo(fileName.c_str(), tinfo);
-    }
-    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
+    openInfo(fileName, tinfo, zRange.empty());
 
     // The slices: all of them, one (zRange {s}), or [start, end). Slices past
     // the end failed with "the file is damaged" and printed the readers' errors.
@@ -370,12 +390,7 @@ void pybind11_write_tiff(const std::string &fileName, const pybind11::array &dat
 // stack's slices, which read_tiff reads: it was the stack's one directory.
 pybind11::tuple pybind11_get_image_shape(const std::string& fileName){
     TiffInfo tinfo;
-    uint8_t bad = 0;
-    {
-        pybind11::gil_scoped_release release;
-        bad = getTiffInfo(fileName.c_str(), tinfo);
-    }
-    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
+    openInfo(fileName, tinfo, true);
     const uint64_t samples = tinfo.samples, z = tinfo.z, y = tinfo.y, x = tinfo.x;
 	if(samples > 1) return pybind11::make_tuple(z, y, x, samples);
 	return pybind11::make_tuple(z, y, x);
@@ -401,12 +416,7 @@ static std::pair<uint64_t, uint64_t> sliceRange(const std::string &fileName, con
 // order's layout without the z axis of a single slice, as read_tiff gives NumPy arrays
 pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vector<uint64_t> &zRange, const std::string &order){
     TiffInfo tinfo;
-    uint8_t bad = 0;
-    {
-        pybind11::gil_scoped_release release;
-        bad = getTiffInfo(fileName.c_str(), tinfo);
-    }
-    if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
+    openInfo(fileName, tinfo, zRange.empty());
     const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
     if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
         raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
@@ -473,12 +483,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         const std::string &fileName = std::get<0>(r);
         const std::vector<uint64_t> &zRange = std::get<1>(r);
         TiffInfo tinfo;
-        uint8_t bad = 0;
-        {
-            pybind11::gil_scoped_release release;
-            bad = getTiffInfo(fileName.c_str(), tinfo);
-        }
-        if(bad) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
+        openInfo(fileName, tinfo, zRange.empty());
         const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
         if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
             raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
@@ -602,6 +607,12 @@ PYBIND11_MODULE(cpptiff, m) {
 	pybind11::module::import("numpy");
 
     m.doc() = "cpp-tiff python bindings";
+
+    cutShortError = PyErr_NewExceptionWithDoc("cpptiff.CutShortError",
+        "The file is cut short or damaged: its list of directories breaks off. Raised by get_image_shape and by reads\n"
+        "without a z_range. slices is the number of slices that can be read, with z_range=(0, slices).", PyExc_RuntimeError, nullptr);
+    if(!cutShortError) throw pybind11::error_already_set();
+    m.add_object("CutShortError", pybind11::reinterpret_borrow<pybind11::object>(cutShortError));
 
 	m.def("pybind11_read_tiff", &pybind11_read_tiff, pybind11::arg("fileName"), pybind11::arg("zRange") = std::vector<uint64_t>{},
 	      pybind11::arg("numThreads") = 0, pybind11::arg("out") = pybind11::none(), pybind11::arg("order") = "C", "Read a tiff file");

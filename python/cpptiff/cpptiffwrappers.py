@@ -13,6 +13,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
+from .cpptiff import CutShortError
 from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image_shape, pybind11_default_threads
 from .cpptiff import pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
@@ -123,7 +124,10 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     its z axis: (y, x[, c]).
 
     z_range: one slice, or [start, end) as a list, tuple, range or NumPy array;
-    0-based, end excluded. By default every slice.
+    0-based, end excluded. By default every slice: a file cut short or damaged
+    so that not every slice can be found then raises CutShortError (a
+    RuntimeError), whose slices is the number that can be read, with
+    z_range=(0, slices).
     num_threads: the threads this call uses (by default OMP_NUM_THREADS, or
     every CPU). The GIL is released while reading, so reads from several Python
     threads run at once: give each a share of the CPUs.
@@ -435,7 +439,8 @@ def get_image_shape(file_name, order='C'):
     """The shape read_tiff returns for the whole file, without reading it:
     (z, y, x), or (z, y, x, c) for RGB and RGBA files, and with order='F'
     MATLAB's (y, x, z) or (y, x, c, z). z is 1 for a single image, whose z axis
-    read_tiff leaves out."""
+    read_tiff leaves out. A file cut short or damaged so that not every slice
+    can be found raises CutShortError, as read_tiff does."""
     shape = pybind11_get_image_shape(_file_name(file_name))
     if _order(order) == 'F':
         shape = shape[1:3] + shape[3:] + shape[:1]  # (z,y,x[,c]) -> (y,x[,c],z)

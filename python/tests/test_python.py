@@ -10318,6 +10318,57 @@ def main():
                 pass
     os.remove(not_tiff)
 
+    # A stack whose list of directories breaks off was read as the slices up to there. Whole reads, batches and
+    # get_image_shape raise CutShortError, whose slices says how many can be read; z_range reads those.
+    vol = rng.integers(0, 65536, (20, 24, 40), dtype=np.uint16)
+    path, sound = os.path.join(tmp, "cut_short.tif"), os.path.join(tmp, "cut_short_whole.tif")
+    cpptiff.write_tiff(sound, vol, "lzw")
+    for left in (13, 1, 19):   # (19: the last directory, without its strip offsets)
+        cpptiff.write_tiff(path, vol, "lzw")
+        with open(path, "r+b") as fh:
+            head = fh.read(16)
+            big = head[2] == 43
+            at = struct.unpack("<Q", head[8:16])[0] if big else struct.unpack("<I", head[4:8])[0]
+            for k in range(left):
+                fh.seek(at)
+                n = struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<H", fh.read(2))[0]
+                link = at + (8 + n*20 if big else 2 + n*12)
+                fh.seek(link)
+                at = struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<I", fh.read(4))[0]
+            if left == 19:
+                tags = at + (8 if big else 2)
+                fh.seek(at)
+                for i in range(struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<H", fh.read(2))[0]):
+                    fh.seek(tags + i*(20 if big else 12))
+                    if fh.read(2) == struct.pack("<H", 273):
+                        fh.seek(-2, 1)
+                        fh.write(struct.pack("<H", 65000))
+            else:
+                fh.seek(link)
+                fh.write(struct.pack("<Q" if big else "<I", os.path.getsize(path) + 1000))
+        for label, fn in (("read_tiff", lambda: cpptiff.read_tiff(path)), ("order='F'", lambda: cpptiff.read_tiff(path, order="F")),
+                          ("out=", lambda: cpptiff.read_tiff(path, out=np.empty((left, 24, 40), np.uint16))),
+                          ("read_tiff_batch", lambda: cpptiff.read_tiff_batch([sound, path])),
+                          ("get_image_shape", lambda: cpptiff.get_image_shape(path))):
+            try:
+                fn()
+                check(False, f"cut short after {left}: {label} did not raise")
+            except RuntimeError as e:
+                want = (f'"{path}" is cut short or damaged: only its first {"slice" if left == 1 else f"{left} slices"} can be read. '
+                        f'Pass z_range=(0, {left}) to read {"it" if left == 1 else "those"}.')
+                check(type(e) is getattr(cpptiff, "CutShortError", None) and e.slices == left and str(e) == want,
+                      f"cut short after {left}: {label} raised {e!r}")
+        check(np.array_equal(np.atleast_3d(cpptiff.read_tiff(path, (0, left))), np.atleast_3d(vol[:left].squeeze())),
+              f"cut short after {left}: the slices there are")
+        check(np.array_equal(cpptiff.read_tiff_batch([(path, [left - 1])])[0], vol[left - 1]), f"cut short after {left}: a batch's range")
+        try:
+            cpptiff.read_tiff(path, left)
+            check(False, f"cut short after {left}: the slice behind the break did not raise")
+        except IndexError:
+            pass
+    os.remove(path)
+    os.remove(sound)
+
     # Damage one LZW strip of page 2. Reading it must raise, through the 3D and
     # single-slice paths, while the undamaged pages still read correctly.
     vol = rng.integers(0, 65536, (4, 48, 64), dtype=np.uint16)

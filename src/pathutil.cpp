@@ -26,9 +26,13 @@ static std::wstring widePath(const char* path){
     return wide;
 }
 
-CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
+TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options){
     const std::wstring wide = widePath(path);
-    return wide.empty() ? TIFFOpen(path, mode) : TIFFOpenW(wide.c_str(), mode);
+    return wide.empty() ? TIFFOpenExt(path, mode, options) : TIFFOpenWExt(wide.c_str(), mode, options);
+}
+
+CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
+    return tiffOpenPathExt(path, mode, NULL);
 }
 
 CPPTIFF_API bool folderExistsPath(const char* path){
@@ -50,6 +54,10 @@ bool fileSizePath(const char* path, uint64_t &size){
     return true;
 }
 #else
+TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options){
+    return TIFFOpenExt(path, mode, options);
+}
+
 CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
     return TIFFOpen(path, mode);
 }

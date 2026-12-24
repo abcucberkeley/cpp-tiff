@@ -643,8 +643,10 @@ static std::vector<uint16_t> cutStack(uint64_t x, uint64_t y, uint64_t z){
 // Whether file f holds only whole slices of cutStack's stack: libtiff walks
 // directories whose every strip is in the file, getTiffInfo finds as many
 // slices, and each reads back as written (found: how many; no file, or a file
-// with no directory yet, holds 0)
-static bool onlyWholeSlices(const std::string& f, uint64_t x, uint64_t y, uint64_t maxZ, uint64_t& found, std::string& why){
+// with no directory yet, holds 0). mayBreakOff: the list of directories may break
+// off after them (getTiffInfo's 2), as the classic layout's does in a write cut
+// short, whose last directory already links to one that was not written
+static bool onlyWholeSlices(const std::string& f, uint64_t x, uint64_t y, uint64_t maxZ, uint64_t& found, std::string& why, bool mayBreakOff = false){
     found = 0;
     FILE* fp = std::fopen(f.c_str(), "rb");
     if(!fp) return true;
@@ -671,7 +673,8 @@ static bool onlyWholeSlices(const std::string& f, uint64_t x, uint64_t y, uint64
     if(!inFile){ why = "directory " + std::to_string(dirs) + " has a strip that is not in the file"; return false; }
     if(!dirs) return true;
     TiffInfo info;
-    if(getTiffInfo(f.c_str(), info)){ why = "getTiffInfo failed, where libtiff walks " + std::to_string(dirs) + " directories"; return false; }
+    const uint8_t bad = getTiffInfo(f.c_str(), info);
+    if(bad && !(bad == 2 && mayBreakOff)){ why = "getTiffInfo returned " + std::to_string((int)bad) + ", where libtiff walks " + std::to_string(dirs) + " directories"; return false; }
     if(info.z != dirs || info.z > maxZ || info.x != x || info.y != y){
         why = "getTiffInfo finds " + std::to_string(info.z) + " slices, libtiff " + std::to_string(dirs);
         return false;
@@ -1749,7 +1752,7 @@ int main(int argc, char** argv){
                     setrlimit(RLIMIT_FSIZE, &lim);
                     const bool failedAsItShould = writeTiffParallelWrapper(c.x, c.y, c.z, f.c_str(), data.data(), 16, 0, 0, mode.c_str(), false, "lzw", 1, 0) != 0;
                     setrlimit(RLIMIT_FSIZE, &oldLimit);
-                    ok = failedAsItShould && onlyWholeSlices(f, c.x, c.y, c.z, found, why);
+                    ok = failedAsItShould && onlyWholeSlices(f, c.x, c.y, c.z, found, why, mode == "wc");
                     if(!failedAsItShould) why = "a write past the limit reported success";
                     else if(!ok) why = "disk full at " + std::to_string(frac) + ": " + why;
                     seen += " " + std::to_string(found);
@@ -1764,7 +1767,7 @@ int main(int argc, char** argv){
                     std::remove(f.c_str());
                     ok = runChild(selfPath, f, mode.c_str(), c.x, c.y, c.z, whole*frac) >= 0;
                     if(!ok) why = "the child failed or crashed before it was killed";
-                    ok = ok && onlyWholeSlices(f, c.x, c.y, c.z, found, why);
+                    ok = ok && onlyWholeSlices(f, c.x, c.y, c.z, found, why, mode == "wc");
                     if(!ok) why = "killed at " + std::to_string(frac) + ": " + why;
                     seen += " " + std::to_string(found);
                     ok = ok && addTwo("killed at " + std::to_string(frac));
@@ -2548,6 +2551,156 @@ int main(int argc, char** argv){
             else { std::printf("FAIL  %-14s damaged  (expected NULL/0 everywhere)\n", nm); failures++; }
         }
         std::remove(notTiff.c_str());
+
+        // A stack whose list of directories breaks off, as a copy that stopped or an acquisition that crashed leaves it, was
+        // read as the slices up to there, or as one: now getTiffInfo says so (2, with those slices), the size calls and
+        // reads of every slice fail, once saying why, and slice ranges in front of the break read as before
+        {
+            const uint64_t x = 40, y = 24, z = 20;
+            std::vector<uint16_t> d(x*y*z);
+            for(size_t i = 0; i < d.size(); i++) d[i] = (uint16_t)(i*7);
+            const std::string p = dir + "/broken_off.tif", ij = dir + "/broken_ij.tif";
+            enum How { Sound, CutBeforeDir, CutInLastLink, CutInPixels, CutInValues, LinkPastEnd, NoEntries, BadTags, NoOffsets, LastLinkToEnd, LastLinkInside, LastLinkToZeros };
+            struct Broken { const char* what; const char* mode; How how; uint64_t dirs, left; };
+            const Broken all[] = {
+                {"whole, w", "w", Sound, z, z}, {"whole, wc", "wc", Sound, z, z},
+                {"cut before directory 13", "wc", CutBeforeDir, 13, 13}, {"cut in the last link", "plain", CutInLastLink, z, z - 1},
+                {"cut in the pixels of slice 13", "plain", CutInPixels, 14, 13}, {"cut in the pixels of slice 0", "plain", CutInPixels, 1, 0},
+                {"cut in the last directory's strip sizes", "wc", CutInValues, z - 1, z - 1},
+                {"link 12 past the end, w", "w", LinkPastEnd, 13, 13}, {"link 12 past the end, wc", "wc", LinkPastEnd, 13, 13},
+                {"directory 8 of no entries", "wc", NoEntries, 8, 8}, {"directory 1 of no entries", "w", NoEntries, 1, 1},
+                {"directory 8's tags damaged", "wc", BadTags, z, 8}, {"directory 5's tags damaged", "w", BadTags, z, 5},
+                {"the last directory without strip offsets", "wc", NoOffsets, z - 1, z - 1},
+                {"the last link at the file's end", "wc", LastLinkToEnd, z, z},
+                // (whole but for a last link that leads elsewhere in the file: read as ever)
+                {"the last link to directory 3", "wc", LastLinkInside, z, 3}, {"the last link to its own directory", "w", LastLinkInside, z, z - 1},
+                {"the last link back to zeros", "plain", LastLinkToZeros, z, 0}};
+            for(const Broken& b : all){
+                total++;
+                step("broken-off", "damaged", b.what);
+                TiffInfo info;
+                bool made = std::string(b.mode) == "plain" ? writePlainTiff(p, (const uint8_t*)d.data(), x, y, z, 1, 16)
+                            : !writeTiffParallelWrapper(x, y, z, p.c_str(), d.data(), 16, 0, b.how == CutInValues ? 8 : 0, b.mode, false, "lzw", 1, 0);
+                made = made && !getTiffInfo(p.c_str(), info) && info.offsets.size() == z;
+                std::vector<uint8_t> f = readFileBytes(p);
+                if(made && b.how != Sound){
+                    const bool big = f[2] == 43;
+                    auto get = [&](uint64_t at, int n){ uint64_t v = 0; while(n--) v = v << 8 | f[at + n]; return v; };
+                    auto put = [&](uint64_t at, uint64_t v){ for(int i = 0; i < (big ? 8 : 4); i++) f[at + i] = (uint8_t)(v >> 8*i); };
+                    auto link = [&](uint64_t k){ const uint64_t o = info.offsets[k]; return big ? o + 8 + get(o, 8)*20 : o + 2 + get(o, 2)*12; };
+                    if(b.how == CutBeforeDir) f.resize(info.offsets[b.left] + 1);
+                    if(b.how == CutInLastLink) f.resize(link(z - 1) + 2);
+                    if(b.how == CutInPixels) f.resize(link(b.left) + 104);
+                    if(b.how == CutInValues) f.pop_back();   // (those of a directory of several strips come after it)
+                    if(b.how == LinkPastEnd) put(link(12), f.size() + 1000);
+                    if(b.how == NoEntries) f[info.offsets[b.left]] = f[info.offsets[b.left] + 1] = 0;
+                    if(b.how == LastLinkInside) put(link(z - 1), info.offsets[b.left]);
+                    if(b.how == LastLinkToZeros) put(link(z - 1), 6);   // (in the header, of a list that starts at 8)
+                    // (without the image's size, though the link is as it was)
+                    if(b.how == BadTags) for(uint64_t o = info.offsets[b.left] + (big ? 8 : 2), i = 0; o < link(b.left); o += big ? 20 : 12, i++){ f[o] = (uint8_t)i; f[o + 1] = 0xFE; }
+                    if(b.how == NoOffsets) for(uint64_t o = info.offsets[b.left] + (big ? 8 : 2); o < link(b.left); o += big ? 20 : 12) if(get(o, 2) == 273) f[o + 1] = 0xFE;
+                    if(b.how == LastLinkToEnd) put(link(z - 1), f.size());
+                    FILE* o = std::fopen(p.c_str(), "wb");
+                    made = o && std::fwrite(f.data(), 1, f.size(), o) == f.size();
+                    if(o) std::fclose(o);
+                }
+                // (inside: the list is whole, only one slice in it cannot be read)
+                const bool whole = b.how == Sound || b.how >= LastLinkInside, inside = b.how == BadTags && b.dirs == z;
+                TiffInfo got;
+                const uint8_t rc = getTiffInfo(p.c_str(), got);
+                uint64_t* dims = nullptr;
+                void *a = nullptr, *m = nullptr;
+                uint32_t n = 0;
+                std::string text[4];
+                const std::string to = dir + "/printed.txt";
+                text[0] = printedBy(to, [&]{ n = getImageSizeZ(p.c_str()); });
+                text[1] = printedBy(to, [&]{ dims = getImageSize(p.c_str()); });
+                text[2] = printedBy(to, [&]{ a = readTiffParallelWrapperNoXYFlip(p.c_str(), {}); });
+                text[3] = printedBy(to, [&]{ m = readTiffParallelWrapper(p.c_str(), {}); });
+                bool said = true;
+                const std::string only = !b.left ? "not even its first slice is whole." : "only its first " + (b.left == 1 ? std::string("slice") : std::to_string(b.left) + " slices") + " can be read.";
+#ifndef _WIN32
+                for(const std::string& t : text){
+                    const size_t at = t.find(only);
+                    said = said && (whole ? t.empty() : t.find("\"" + p + "\" is cut short or damaged: ") == 0 && at != std::string::npos && t.find(only, at + 1) == std::string::npos);
+                }
+                if(inside) said = text[0].empty() && text[1].empty() && text[2].find("cut short") == std::string::npos;
+                else said = said && (whole || !b.left || text[2].find("{0, " + std::to_string(b.left) + "}") != std::string::npos);
+#endif
+                const uint64_t end = whole ? z : b.left;
+                void* r = end ? readTiffParallelWrapperNoXYFlip(p.c_str(), {0, end}) : nullptr;
+                void* one = end ? readTiffParallelWrapperNoXYFlip(p.c_str(), {end - 1}) : nullptr;
+                void* past = readTiffParallelWrapperNoXYFlip(p.c_str(), {end});
+                void* rest = inside ? readTiffParallelWrapperNoXYFlip(p.c_str(), {b.left + 1, z}) : nullptr;
+                const bool ranges = !past && (!inside || (rest && !std::memcmp(rest, d.data() + (b.left + 1)*x*y, x*y*(z - b.left - 1)*2))) && (!end || (r && !std::memcmp(r, d.data(), x*y*end*2) && one && !std::memcmp(one, d.data() + (end - 1)*x*y, x*y*2)));
+                const bool calls = whole ? rc == 0 && n == z && dims && dims[2] == z && a && m && !std::memcmp(a, d.data(), d.size()*2)
+                                         : inside ? rc == 0 && n == z && dims && dims[2] == z && !a && !m : rc == 2 && n == 0 && !dims && !a && !m;
+                const bool filled = got.z == (inside ? z : end) && got.directories == b.dirs && got.offsets.size() == b.dirs && got.x == x && got.y == y && got.bits == 16;
+                if(made && said && ranges && calls && filled) std::printf("PASS  %-14s damaged  %s\n", "broken-off", b.what);
+                else { std::printf("FAIL  %-14s damaged  %s  (made=%d rc=%d z=%llu calls=%d said=%d ranges=%d)\n", "broken-off", b.what, (int)made, (int)rc,
+                                   (unsigned long long)got.z, (int)calls, (int)said, (int)ranges); failures++; }
+                free(dims); free(a); free(m); free(r); free(one); free(past); free(rest);
+            }
+            // In both byte orders, classic and BigTIFF: a file whose space was made before its bytes were written, which
+            // stopped within its last directory, and a whole stack whose last link leads to bytes that are no directory
+            for(int k = 0; k < 8; k++){
+                total++;
+                const bool be = k & 1, big = k & 2, whole = k & 4;
+                const uint64_t w = 16, h = 8, n = 5;
+                const char* what = whole ? "bytes that are no directory behind it" : "zeros from within the last directory on";
+                step("broken-off", "damaged", what);
+                std::vector<uint8_t> f;
+                auto put = [&](uint64_t v, int bytes){ for(int i = 0; i < bytes; i++) f.push_back((uint8_t)(v >> 8*(be ? bytes - 1 - i : i))); };
+                auto at = [&](uint64_t place, uint64_t v){ const std::vector<uint8_t> all = f; f.clear(); put(v, big ? 8 : 4); const std::vector<uint8_t> b = f; f = all; std::copy(b.begin(), b.end(), f.begin() + place); };
+                const int word = big ? 8 : 4;
+                f = {(uint8_t)(be ? 'M' : 'I'), (uint8_t)(be ? 'M' : 'I')};
+                if(big){ put(43, 2); put(8, 2); put(0, 2); } else put(42, 2);
+                uint64_t link = f.size(), last = 0;
+                put(0, word);
+                for(uint64_t s = 0; s < n; s++){
+                    const uint64_t pixels = f.size();
+                    for(uint64_t i = 0; i < w*h; i++) put(d[s*w*h + i], 2);
+                    at(link, last = f.size());
+                    const uint64_t entries[8][2] = {{256, w}, {257, h}, {258, 16}, {259, 1}, {262, 1}, {273, pixels}, {278, h}, {279, w*h*2}};
+                    put(8, big ? 8 : 2);
+                    for(const auto &e : entries){ put(e[0], 2); put(4, 2); put(1, word); put(e[1], 4); if(big) put(0, 4); }
+                    link = f.size();
+                    put(0, word);
+                }
+                if(whole){ at(link, f.size()); put(5, big ? 8 : 2); for(int i = 0; i < 400; i++) f.push_back((uint8_t)(i*37 + 11)); }
+                else std::fill(f.begin() + last + (big ? 8 + 3*20 : 2 + 3*12), f.end(), (uint8_t)0);
+                FILE* o = std::fopen(p.c_str(), "wb");
+                const bool made = o && std::fwrite(f.data(), 1, f.size(), o) == f.size();
+                if(o) std::fclose(o);
+                TiffInfo got;
+                const uint8_t rc = getTiffInfo(p.c_str(), got);
+                const uint64_t left = whole ? n : n - 1;
+                void* a = readTiffParallelWrapperNoXYFlip(p.c_str(), {});
+                void* r = readTiffParallelWrapperNoXYFlip(p.c_str(), {0, left});
+                const bool good = made && rc == (whole ? 0 : 2) && got.z == left && r && !std::memcmp(r, d.data(), w*h*left*2)
+                                  && (whole ? a && !std::memcmp(a, d.data(), w*h*n*2) : !a);
+                std::printf("%s  %-14s damaged  %s, %s %s  (rc=%d z=%llu)\n", good ? "PASS" : "FAIL", "broken-off", what, big ? "BigTIFF" : "classic", be ? "big-endian" : "little-endian", (int)rc, (unsigned long long)got.z);
+                failures += !good;
+                free(a); free(r);
+            }
+            // An ImageJ stack's slices are not counted by its directories: one directory whose link leads nowhere, as in a
+            // stack that ImageJ wrote with a directory a slice at the end and that lost those, reads as before
+            total++;
+            step("broken-off", "damaged", "imagej");
+            bool made = writeImageJTiff(ij, (const uint8_t*)d.data(), x, y, z, 1, 16, false);
+            FILE* o = std::fopen(ij.c_str(), "r+b");
+            const uint8_t far[4] = {0, 0, 0, 0x7F};
+            made = made && o && !std::fseek(o, 8 + 2 + 11*12, SEEK_SET) && std::fwrite(far, 1, 4, o) == 4;
+            if(o) std::fclose(o);
+            TiffInfo got;
+            void* a = readTiffParallelWrapperNoXYFlip(ij.c_str(), {});
+            if(made && !getTiffInfo(ij.c_str(), got) && got.imageJ && got.z == z && a && !std::memcmp(a, d.data(), d.size()*2))
+                std::printf("PASS  %-14s damaged  an ImageJ stack's link\n", "broken-off");
+            else { std::printf("FAIL  %-14s damaged  an ImageJ stack's link\n", "broken-off"); failures++; }
+            free(a);
+            std::remove(p.c_str());
+            std::remove(ij.c_str());
+        }
 
         // Damage one LZW strip of page 2: reading that page must fail cleanly in
         // both layouts and through the single-image path, and the undamaged

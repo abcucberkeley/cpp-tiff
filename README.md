@@ -69,7 +69,7 @@ cpptiff.write_tiff('tiledFilename.tif', im, tile=256)
 ````
 The writer puts every slice's directory at the start of the file, before the image data, so that a stack of many slices opens with one read of its directories instead of one read per slice: cold from network storage, a stack of 256 slices opened 67 to 101 times as fast and one of 10,000 slices 59 to 260 times (read whole, 5 to 17 times as fast), and stacks of many small slices are written faster too. It is the same TIFF to every reader: libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout.
 
-A write cut short holds only whole slices: those finished by then, of which the last few can be missing. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'.) On macOS the writer writes the classic layout, because there linking each finished slice into the directories made the write wait for the disk at its end; the C++ and MATLAB writers put the directories first there in mode 'wf'.
+A write cut short holds only whole slices: those finished by then, of which the last few can be missing. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'. In that layout, reading such a file takes a slice range: without one, cpp-tiff says that the file is cut short and how many slices it holds.) On macOS the writer writes the classic layout, because there linking each finished slice into the directories made the write wait for the disk at its end; the C++ and MATLAB writers put the directories first there in mode 'wf'.
 
 #### Write an RGB or RGBA tiff file
 ````
@@ -113,6 +113,9 @@ The shape is (z, y, x) or (z, y, x, c), or with order='F' (y, x, z) or (y, x, c,
 import cpptiff
 im_shape = cpptiff.get_image_shape('filename.tif')
 ````
+
+#### Files that are cut short
+A file that is cut short, such as a copy that stopped or a recording that crashed, raises `cpptiff.CutShortError` (a `RuntimeError`) in `read_tiff` and `get_image_shape`, instead of giving a shorter stack. Its `slices` attribute says how many slices can still be read, and `read_tiff(file, z_range=(0, e.slices))` reads them (if `e.slices` is 0, there are none). If the missing end is filled with zeros, as when space was reserved for the whole file before the copy stopped, a shorter stack can still come back without an error in a few cases.
 
 #### Read many files at once
 read_tiff_batch reads a list of files (or slice ranges of them) with the reads overlapping, which is much faster than reading them one after another when each file is small. It returns the arrays in the order of the requests
@@ -333,6 +336,9 @@ On Linux, macOS and Windows the library exports cpp-tiff's own functions and the
 
 Apart from TIFFOpenW and TIFFOpenWExt, which only Windows has, that is a subset of what the Linux and macOS libraries export, which also export about 100 other libtiff names (102 with libtiff 4.7.1, such as TIFFFillStrip, _TIFFGetOffsetFromDirNumber, the codecs' TIFFInit functions, LogL16toY, uv_decode and the fax tables): a program that calls one of those links on Linux and macOS but not against the DLL. A program that was linked to an earlier DLL must be linked again for this one: the linker may have given it names such as libgcc's _Unwind_Resume from the DLL, which it now takes from its own libraries. cmake -DCPPTIFF_WINDOWS_EXPORTS=OFF builds a DLL that exports every name, as up to 1.9.0
 
+### Files that are cut short
+getTiffInfo (helperfunctions.h) returns 2 for a file that is cut short. The z it gives says how many slices can still be read: a read with a slice range within them works, and one without a range fails.
+
 ### Reading into GPU memory and writing from it
 gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, and gpuwritetiff.h writes them from GPU memory, compressing zstd strips on the GPU (see the Python section; Linux only for now). The two headers say how to call them, and errors of the GPU path start with CPPTIFF_GPU_ERROR_PREFIX.
 
@@ -362,6 +368,7 @@ On Linux and macOS a path that starts with ~ or ~name is in that home folder, as
 % [y x z], or [y x z c] for RGB/RGBA
 sz = getImageSizeMex('path/to/file.tif');
 ````
+`[sz, whole] = getImageSizeMex(file)` gives the size of what can be read, and `whole` is false if the file is cut short. With one output, such a file gives the error `tiff:cutShort`.
 
 #### parallelReadTiff - Read a Tiff image into an array
 ````
@@ -372,7 +379,7 @@ im = parallelReadTiff('path/to/file.tif',[1 10]);
 % Read slice 5 alone
 im = parallelReadTiff('path/to/file.tif',[5 5]);
 ````
-It reads and refuses what the Python reader does (see "What it reads" in the Python section). 16-bit floats, for which MATLAB has no class, give an error; Python reads them.
+It reads and refuses what the Python reader does (see "What it reads" in the Python section). 16-bit floats, for which MATLAB has no class, give an error; Python reads them. A file that is cut short gives the error `tiff:cutShort`, which names the range that can be read, such as `[1 19]`.
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
 For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU. zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it, which the warning tiff:noNvcomp says once in a MATLAB session.

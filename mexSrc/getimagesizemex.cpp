@@ -23,7 +23,12 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // Read the size through the library rather than calling libtiff here: a
     // direct call binds to MATLAB's own libtiff once Tiff or imread has loaded it
     TiffInfo info;
-    if(getTiffInfo(fileName, info)) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    const uint8_t bad = getTiffInfo(fileName, info);
+    if(bad == 1) mexErrMsgIdAndTxt("tiff:inputError","File \"%s\" cannot be opened",fileName);
+    // A file whose list of directories breaks off is an error, unless the caller asks with a second output whether it is
+    // whole: then the size is that of the slices that can be read
+    if(nlhs > 1) plhs[1] = mxCreateLogicalScalar(!bad);
+    else if(bad) mexErrMsgIdAndTxt("tiff:cutShort","%s [sz, whole] = getImageSizeMex(...) gives their size.",tiffCutShort(fileName, info).c_str());
 
     const uint64_t x = info.x, y = info.y;
     // The slices parallelReadTiff reads: an ImageJ stack's (one uncompressed, untiled, chunky directory followed

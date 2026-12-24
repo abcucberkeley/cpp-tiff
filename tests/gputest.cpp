@@ -375,7 +375,8 @@ static bool compare(const std::vector<std::string> &paths, const std::vector<std
     bool cpuFailed = false;
     for(size_t i = 0; i < paths.size(); i++){
         TiffInfo info;
-        if(getTiffInfo(paths[i].c_str(), info)){ cpuFailed = true; continue; }
+        const uint8_t bad = getTiffInfo(paths[i].c_str(), info);
+        if(bad == 1 || (bad && ranges[i].empty())){ cpuFailed = true; continue; }
         uint64_t z = info.z;
         if(ranges[i].size()) z = ranges[i].size() == 2 ? ranges[i][1] - ranges[i][0] : 1;
         bytes[i] = info.x*info.y*info.samples*(info.bits/8)*z;
@@ -940,6 +941,24 @@ int main(int argc, char** argv){
     }
 
     }  // (!onlyDamaged)
+
+    // A stack whose list of directories breaks off after its second slice: a GPU read of all of it fails, saying so, and
+    // one of those slices works
+    {
+        const Spec s{64, 64, 4, 1, 16, 1, COMPRESSION_LZW, PREDICTOR_NONE, 16, 0, false, false};
+        const std::string path = fileFor(s);
+        TiffInfo info;
+        FILE* fp = getTiffInfo(path.c_str(), info) || info.offsets.size() != 4 ? nullptr : std::fopen(path.c_str(), "r+b");
+        const uint8_t none[2] = {0, 0};   // (its number of entries)
+        const bool made = fp && std::fseek(fp, (long)info.offsets[2], SEEK_SET) == 0 && std::fwrite(none, 1, 2, fp) == 2;
+        if(fp) std::fclose(fp);
+        if(made){
+            mustFail(path, {}, s.x*s.y*s.z*2, "only its first 2 slices can be read", "directories that break off");
+            compare({path}, {{0, 2}}, false, "the slices before directories break off");
+        }
+        else { std::printf("FAIL  could not damage a directory\n"); failures++; }
+        std::remove(path.c_str());
+    }
 
     // A damaged deflate strip (its zlib header intact): the CPU read fails, and so must the GPU read
     {

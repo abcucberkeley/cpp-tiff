@@ -60,9 +60,9 @@ sz = getImageSizeMex('a.tif');                 % [y x z], color [y x z c]
 
 #### C++
 Headers `parallelreadtiff.h`, `parallelwritetiff.h`, `helperfunctions.h`, `gpureadtiff.h`, `gpuwritetiff.h` (in
-`src/`, installed under the prefix's `include`); link `-lcppTiff`. Writers return 0 on success; `free` what readers
-return; GPU calls can be lent GPU memory (`GpuTiffScratch`). Modes "w", "wc", "wf", "a": `README.md`. `~` in names:
-`expandTilde` first.
+`src/`, installed under the prefix's `include`); link `-lcppTiff`. Writers return 0 on success; `getTiffInfo`
+returns 2 for a file that is cut short (`info.z` slices can be read); `free` what readers return; GPU calls can be
+lent GPU memory (`GpuTiffScratch`). Modes "w", "wc", "wf", "a": `README.md`. `~` in names: `expandTilde` first.
 
 ```cpp
 #include <cstdlib>
@@ -124,8 +124,8 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 ### Limits and pitfalls
 
 - Python raises `FileNotFoundError` (missing file), `RuntimeError` (damaged, or a page it would read wrong: README
-  "What it reads"), and `ValueError`/`TypeError`/`IndexError` (input); MATLAB errors carry identifiers such as
-  `tiff:tiffError`.
+  "What it reads"), `CutShortError` (a `RuntimeError`, with `.slices`) for a file that is cut short, and `ValueError`/
+  `TypeError`/`IndexError` (input); MATLAB errors carry identifiers such as `tiff:tiffError`.
 - Windows: once a MEX file has run, `libcppTiff.dll` and the GCC runtime DLLs stay loaded until MATLAB exits.
 - No wheels for Intel Macs, Linux on ARM or free-threaded Python on Windows (elsewhere: with the GIL).
 
