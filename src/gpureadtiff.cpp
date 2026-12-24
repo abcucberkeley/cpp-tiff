@@ -1616,19 +1616,25 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         if(cold) askAgain();
         // What a read with no scratch asks of the GPU's memory. want: what its parts as planned, two in flight, need beside the
-        // slots' buffers; held: what those hold; one: what the biggest part needs; all: its decoded bytes
+        // slots' buffers; grown: the same as reservePart makes them at ease, a quarter bigger, with those that a later part outgrows, which stay until
+        // the read ends; held: what the slots' hold; one: what the biggest part needs; all: its decoded bytes
         // (most: what the biggest of each slot's parts needs of each buffer)
-        struct Room { uint64_t want = 0, held = 0, one = 0, all = 0, most[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}}; };
+        struct Room { uint64_t want = 0, grown = 0, held = 0, one = 0, all = 0, most[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}}; };
         auto roomFor = [&](){
             Room q;
             auto pages = [](const uint64_t b){ return b < ((uint64_t)1 << 20) ? b : alignUp(b, (uint64_t)2 << 20); };
             for(size_t k = 0; k < 2; k++){
                 const uint64_t has[4] = {slots[k]->compBytes, slots[k]->decBytes, slots[k]->workBytes, slots[k]->tempBytes};
-                uint64_t (&most)[4] = q.most[k], sum = 0;
+                uint64_t (&most)[4] = q.most[k], sum = 0, made[4] = {has[0], has[1], has[2], has[3]};
                 for(size_t pi = k; pi < parts.size(); pi += 2){
                     Part &p = parts[pi];
                     const uint64_t need[4] = {p.staging, std::max<uint64_t>(p.decoded, 16), workOf(p), tempOf(p, *slots[k])};
-                    for(int i = 0; i < 4; i++) most[i] = std::max(most[i], need[i]);
+                    for(int i = 0; i < 4; i++){
+                        most[i] = std::max(most[i], need[i]);
+                        if(need[i] <= made[i]) continue;
+                        made[i] = grownBytes((size_t)need[i], false);
+                        q.grown += pages(made[i]);
+                    }
                     q.all = std::max(q.all, p.decoded);
                 }
                 for(int i = 0; i < 4; i++){
@@ -1640,6 +1646,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             return q;
         };
+        // (what the parts take of the free memory. With two in flight also what the driver may keep of it, see roomSpare, at most an eighth of what
+        // they want: a read that counts as having room must be given it, or it goes on one part at a time. Not for a read of one part, which one
+        // refused buffer costs no more than being short does)
+        auto takes = [&](const Room &q){ return q.want + (parts.size() > 1 ? std::min<uint64_t>(roomSpare, q.want/8) : 0); };
+        // (slotMost: where the buffers of two parts at a time are made of the bytes asked, what the biggest of the slot's parts needs, made at once:
+        // a part a few bytes bigger than the slot's first would make others beside them, for which there is no room)
+        uint64_t slotMost[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
         Room room;
         uint64_t start = 0;
         if(cold && !scratch && freeUsed){
@@ -1650,7 +1663,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             room = roomFor();
             // (what the library itself keeps is room too: where the parts have none beside it, it goes first, when no other call is
             // under way, whose slots keep theirs)
-            if(room.want + start > freeUsed && freesNow(c) && (room.held || holdsIdle(c))){
+            if(takes(room) + start > freeUsed && freesNow(c) && (room.held || holdsIdle(c))){
                 dropDevice(*slots[0], laterDev);
                 dropDevice(*slots[1], laterDev);
                 freedIdle = makeRoom(a, c, laterDev, laterHost);
@@ -1659,7 +1672,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 room = roomFor();
             }
         }
-        const bool isShort = freeUsed && room.want + start > freeUsed;
+        const bool isShort = freeUsed && takes(room) + start > freeUsed;
+        // (room for the parts, but not for the quarter that buffers made at ease have beyond them: made of the bytes asked then. The first part's
+        // quarter would take the second one's room, or what the driver keeps, and the read go on one part at a time)
+        if(cold && !scratch && freeUsed && !isShort && room.want && room.grown + roomSpare + start > freeUsed){
+            exact = true;
+            std::memcpy(slotMost, room.most, sizeof slotMost);
+        }
         // (a caller that asked to be told so, GpuTiffScratch's point 13: nothing is made or queued yet. Told only where the read of a
         // caller that lends nothing leaves the library as one in a block does, see holdNothing: not where that one may start
         // nvCOMP, nor in a context where buffers were or are set aside, nor where the GPU has nothing to do: strips stored as they are,
@@ -1899,9 +1918,6 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         };
         // (part p's GPU buffers, all of them, before any of its GPU work is queued, see partBuffers: the conditions
         // of partFits, so that a warm read's parts grow none and ask nothing)
-        // (slotMost: with two parts at a time in what little is free, what the biggest of the slot's parts needs, made at once: with buffers
-        // of the bytes asked a part a few bytes bigger than the slot's first would make others beside them, for which there is no room)
-        uint64_t slotMost[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
         auto reservePart = [&](Part &p, Slot &sl){
             size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), tempOf(p, sl)};
             for(int i = 0; i < 4; i++) need[i] = std::max<size_t>(need[i], slotMost[&sl == slots[1]][i]);
@@ -2949,7 +2965,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                          tWait, tCpu, tAll, (unsigned long long)partLimit, (unsigned long long)freeUsed, freeHow,
                          (unsigned long long)freeMemoryAsked(), (unsigned long long)heldDevice, (unsigned long long)heldPinned,
                          tight ? " | short of GPU memory: one part at a time, in smaller parts where needed"
-                               : twoAtATime ? " | short of GPU memory: two parts at a time" : exact ? " | short of GPU memory: buffers of the bytes asked" : "",
+                               : twoAtATime ? " | short of GPU memory: two parts at a time" : exact ? " | no room for a quarter more: buffers of the bytes asked" : "",
                          tight && tightCap ? (" (down to "+std::to_string(tightCap)+" bytes)").c_str() : "",
                          (std::string(tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "")+
                           (startShortAny ? " | nvCOMP's start short of GPU memory: its strips decoded on the host" : "")+

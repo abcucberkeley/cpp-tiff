@@ -118,7 +118,8 @@ A read usually finds out before its first part that its parts do not fit. If the
 
 - **Zstd:** each of the two parts must hold at least 100 strips, and every 128 KiB of a big strip counts as one. The GPU takes about as long for fewer, so otherwise the read sends one part at a time, as big as fits.
 - **LZW:** always two at a time where two parts of 8 MB or one strip fit. If all the strips are LZW, a part holds at most 64 MB, since bigger parts are no faster.
-- **One part at a time** is also what a read does with `CPPTIFF_GPU_STRICT=1`, for deflate, and where it starts nvCOMP. So does one that nearly fits: its parts have just room, but not with the quarter that the library adds to each buffer, or the driver refuses a buffer although it reports enough memory free. Such a read can take longer than one with a little less or a little more memory free.
+- **One part at a time** is also what a read does with `CPPTIFF_GPU_STRICT=1`, for deflate, and where it starts nvCOMP. So does one whose buffers the driver refuses although it reports enough memory free.
+- **A read that just fits** goes as with plenty of memory. Where its parts have room, but not with the quarter that the library adds to each buffer, the buffers are made without it, and kept.
 - **Borrowing** ([below](#idle-memory-for-a-read-that-is-short)): a read of LZW strips never does, and one of zstd strips not if two parts fit this way and each holds 410 strips or more, counted the same way. Bigger parts would gain too little.
 
 While a call waits in step 5, other GPU reads and writes that start on that GPU wait before they begin. They go on when that call has its memory or has failed, or when their own limit has passed: `CPPTIFF_GPU_TIMEOUT`, by default 30 s for a read, and 30 s plus 1 s per 50 MB for a write. This limit also holds with `CPPTIFF_GPU_TIMEOUT=0`. A call never fails because of this wait. Calls on other GPUs neither wait nor are waited for.

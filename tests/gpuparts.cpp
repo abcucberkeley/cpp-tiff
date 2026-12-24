@@ -21,8 +21,11 @@
 //      was made for them as stored does not hold. (The stand-in's pinned memory ends at a page that nothing may touch)
 //   P13 the first buffer refused, once, and once more as the read tries again: right at any amount free, and none kept by a short read
 //   P11 the more memory is free, the bigger the parts, and two at a time from some amount on, with nothing in between: up to where a read has room as planned
-//      and keeps its buffers, as without all this. But for two narrow ranges, where the driver refuses such a read a buffer although there is room for its
-//      parts by what it reports free: there one part at a time, as with CPPTIFF_GPU_STRICT=1
+//      and keeps its buffers, as without all this; also where that room does not hold the quarter that its buffers get with more: they are of the bytes
+//      asked there. And also where the driver gives none of the last 7.3 MiB it reports free
+//   P14 parts of different sizes in that range: no buffer refused or made twice, and kept
+//   P15 with room for all quarters, reads that grow by 3 % each make buffers only at the first and where the quarter is used up
+//   P16 a stack of 8 MiB, one part, is never short, and goes in one part, from where its buffers fit
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -292,7 +295,7 @@ int main(int argc, char** argv){
         }
         shown("P2 LZW, 200 MiB", seen, needs[0] && needs[0] < 340*MiB);
         // (streams: of one of two parts of its own, half of what the read says of its parts where one goes at a time. A third off either way, as the last
-        // part is smaller and the parts are cut a little below what fits)
+        // part is smaller and the parts are cut a little below what fits. The read with most memory has room as planned)
         // (borrows: 1 always, 0 never, -1 where the parts hold too few)
         struct Case { const char* what; const Rows &f; int threads; std::vector<uint64_t> mbs; int borrows; };
         for(const Case &c : {Case{"zstd, strips of 32 KiB, a thread", many, 1, {50, 60, 70, 80, 90, 100, 110, 120, 140, 170, 200, 250, 300}, -1}, Case{"zstd, strips of 128 KiB, a thread", zstd, 1, {100, 200, 400, 700, 900}, -1},
@@ -308,7 +311,7 @@ int main(int argc, char** argv){
                 const Went w = once({&c.f}, out, mb, c.threads);
                 const double streams = c.f.streams/w.parts*(w.one ? 0.5 : 1);
                 (asks.isShort ? told : not_)++;
-                if((c.borrows && (asks.isShort ? streams > ctcuda::borrowStreams[ctcuda::Zstd]*4/3 : streams < ctcuda::borrowStreams[ctcuda::Zstd]*0.65)) || (c.borrows > 0 && !asks.isShort) || (!c.borrows && asks.isShort) || (!w.two && !w.one)) wrong += " with " + std::to_string(mb) + " MiB free;";
+                if((c.borrows && (asks.isShort ? streams > ctcuda::borrowStreams[ctcuda::Zstd]*4/3 : streams < ctcuda::borrowStreams[ctcuda::Zstd]*0.65)) || (c.borrows > 0 && !asks.isShort) || (!c.borrows && asks.isShort) || (asks.isShort ? !w.two && !w.one : w.cpu)) wrong += " with " + std::to_string(mb) + " MiB free;";
                 seen += " " + std::to_string(mb) + " MiB free " + std::to_string((int)streams) + " streams, " + (asks.isShort ? "a block" : "none") + ",";
             }
             shown(std::string("P3 ") + c.what, seen, (told || !c.borrows) && (c.borrows > 0 || not_));
@@ -573,7 +576,7 @@ int main(int argc, char** argv){
                 way = is;
             }
             uint64_t before = 0;
-            int fallen = 0, twice = 0;
+            int just = 0, twice = 0;
             // (a read goes by the pinned buffers there are too, those that the one before it left, with other memory free: where the two differ both are
             // asked once more, each now after one at the same amount. At a few amounts only: at more it is the read, not what was there)
             for(const uint64_t mb : amounts) for(const bool again : {false, true}){
@@ -589,9 +592,8 @@ int main(int argc, char** argv){
                 const Went s = once({q.file}, out, mb, 1, nullptr, true);
                 // (one part at a time, or by the CPU; two, in buffers of just what they need; two as planned, or all in one part)
                 const int now = w.cpu || (w.one && w.parts > 1) ? 0 : w.two ? 1 : 2;
-                // (fell: its parts have room as planned by the library's count, but not with the quarter that their buffers get, or not by the driver's: it then goes
-                // one part at a time, just as the strict read does. near: they have none by that count, which takes a page for each of the smallest
-                // buffers, but do find it, as the strict read shows: two smaller ones at a time are as right)
+                // (near: its parts have no room as planned by the library's count, which takes a page for each of the smallest buffers and leaves the driver
+                // some, but do find it, as the strict read shows: two smaller ones at a time are as right)
                 auto lacks = [&]{
                     GpuTiffScratch asks;
                     asks.askShort = true;
@@ -600,17 +602,17 @@ int main(int argc, char** argv){
                     setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
                     return asks.isShort;
                 };
-                const bool fell = w.one && s.one && w.refused == s.refused && w.parts == s.parts && w.kept == s.kept && w.pinned == s.pinned && w.asked == s.asked && !lacks(), near = w.two && !s.one && lacks();
-                if(!fell && now < std::min(rank, 1)) wrong += " FEWER AT A TIME with " + std::to_string(mb) + " MiB free than with less;";
+                const bool near = w.two && !s.one && lacks();
+                if(now < std::min(rank, 1)) wrong += " FEWER AT A TIME with " + std::to_string(mb) + " MiB free than with less;";
                 if(now && rank && w.parts > parts + 1) wrong += " MORE PARTS with " + std::to_string(mb) + " MiB free than with less;";
                 if(now && !(s.one && !w.one && !w.two) && w.asked > std::max(1l, s.asked)) wrong += " " + std::to_string(w.asked) + " questions with " + std::to_string(mb) + " MiB free;";
                 if(now && w.refused > s.refused) wrong += " " + std::to_string(w.refused) + " refused with " + std::to_string(mb) + " MiB free;";
                 // (4 KiB: two parts at a time go through one buffer, as big as the biggest of all of them)
                 if((w.one || w.two) && w.pinned > s.pinned + 4096) wrong += " " + std::to_string(w.pinned >> 20) + " MiB pinned with " + std::to_string(mb) + " MiB free, " + std::to_string(s.pinned >> 20) + " by the strict read;";
                 if((now < 2 || w.two) && w.kept) wrong += " " + std::to_string(w.kept >> 10) + " KiB kept with " + std::to_string(mb) + " MiB free;";
-                if(!fell && !near && (!s.one || (now == 2 && !w.two)) && !w.cpu && (w.parts != s.parts || w.two || w.kept != s.kept || s.one || w.pinned != s.pinned || w.asked != s.asked)) wrong += " NOT AS PLANNED with " + std::to_string(mb) + " MiB free: " + how(s) + ";";
+                if(!near && (!s.one || (now == 2 && !w.two)) && !w.cpu && (w.parts != s.parts || w.two || w.kept != s.kept || s.one || w.pinned != s.pinned || w.asked != s.asked)) wrong += " NOT AS PLANNED with " + std::to_string(mb) + " MiB free: " + how(s) + ";";
                 if(wrong != soFar && !again){ wrong = soFar; twice++; continue; }
-                fallen += fell && rank;
+                just += w.exact;
                 rank = std::max(rank, now);
                 parts = now && rank ? std::min(parts ? parts : w.parts, w.parts) : w.parts;
                 const std::string is = how(w) + " (" + how(s) + ")";
@@ -620,13 +622,101 @@ int main(int argc, char** argv){
             }
             last(0);
             if(twice > (int)std::max<size_t>(2, amounts.size()/20)) wrong += " " + std::to_string(twice) + " DIFFER AT FIRST;";
-            shown(std::string("P11 ") + q.what + (some ? ", the last 7.3 MiB given to none" : "") + ", " + std::to_string(amounts.size()) + " amounts free, parts", seen + " to " + std::to_string(before) + "; " + std::to_string(fallen) + " one at a time though their parts have room as planned, " + std::to_string(twice) + " asked twice", rank == 2);
+            shown(std::string("P11 ") + q.what + (some ? ", the last 7.3 MiB given to none" : "") + ", " + std::to_string(amounts.size()) + " amounts free, parts", seen + " to " + std::to_string(before) + "; " + std::to_string(just) + " with buffers of the bytes asked, " + std::to_string(twice) + " asked twice", rank == 2 && just > 0);
         }
         work(1);
         values = true;
         besides = 0;
         release(out);
         for(const Rows* f : {&z32, &z64, &z160, &l64, &l200, &big}) unlink(f->path.c_str());
+    }
+    // (P14: the file of P7. P15 and P16: slices of 1 MiB in strips of 128 KiB)
+    for(const char* codec : {"zstd", "lzw"}){
+        const uint64_t z = 256;
+        Rows f{dir + "/gpupartsuneven.tif", std::vector<uint16_t>(x*y*z), 0};
+        uint32_t noise = 1;
+        for(size_t i = 0; i < f.v.size(); i++){
+            noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
+            const size_t s = i/(x*y);
+            f.v[i] = (uint16_t)(s < z/3 ? s + i%x/64 : s < 2*z/3 ? (noise & 15) + s : noise);
+        }
+        if(writeTiffParallelHelper(f.path.c_str(), f.v.data(), 16, "w", x, y, z, 0, false, codec, 1, 0, 1)){ std::printf("FAIL no file\n"); return 1; }
+        Ptr out = 0;
+        output(out, z*MiB);
+        once({&f}, out, 6000, 1);
+        std::string seen, was;
+        int just = 0;
+        bool room = false;
+        work(0);
+        values = false;
+        last(7500*1024);
+        const bool z6 = !std::strcmp(codec, "zstd");
+        for(uint64_t mb = z6 ? 500 : 180; mb < (z6 ? 1400u : 600u); mb += z6 ? 6 : 2){
+            const Went w = once({&f}, out, mb, 1);
+            const bool planned = !w.one && !w.two && !w.cpu;
+            just += w.exact;
+            if((room && !planned) || w.one) wrong += " " + how(w) + " with " + std::to_string(mb) + " MiB free;";
+            if(planned && (w.refused || !w.kept)) wrong += " " + std::to_string(w.refused) + " refused, " + std::to_string(w.kept >> 20) + " MiB kept with " + std::to_string(mb) + " MiB free;";
+            // (four buffers a slot at most: none made a second time)
+            if(w.exact && w.made > 8) wrong += " " + std::to_string(w.made) + " buffers made with " + std::to_string(mb) + " MiB free;";
+            room = room || planned;
+            if(how(w) != was) seen += (was.empty() ? " " : ", ") + how(w) + " from " + std::to_string(mb);
+            was = how(w);
+        }
+        last(0);
+        work(1);
+        values = true;
+        shown(std::string("P14 ") + codec + ", later parts bigger than the first, the last 7.3 MiB given to none, parts with so much free", seen, room && just > 2);
+        release(out);
+        unlink(f.path.c_str());
+    }
+    for(const bool z : {false, true}){
+        const Rows f = rowFile("gpupartsgrows", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 60, 128), eight = rowFile("gpupartseight", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 8, 128);
+        const std::string name = z ? "zstd" : "LZW";
+        Ptr out = 0;
+        output(out, 64*MiB);
+        once({&f}, out, 6000, 1);
+        gpuReleaseTiffBuffers();
+        setFree(6000*MiB);
+        std::string seen;
+        // (one part each, of 40 slices and then 3 % more each time, 1.27 times as many at last)
+        const uint64_t slices[] = {40, 41, 42, 44, 45, 46, 48, 49, 51};
+        for(int i = 0; i < 9; i++){
+            allocs();
+            e.clear();
+            if(gpuReadTiff({GpuTiffRead{f.path, {0, slices[i]}, (void*)(uintptr_t)out}}, false, nullptr, 1, e) || std::memcmp((void*)out, f.v.data(), slices[i]*MiB)) wrong += " " + std::to_string(slices[i]) + " slices: " + e.substr(0, 160) + ";";
+            const long made = allocs();
+            seen += " " + std::to_string(made);
+            if(i > 0 && i < 8 ? made > 0 : made < 2) wrong += " " + std::to_string(made) + " made for " + std::to_string(slices[i]) + " slices;";
+        }
+        shown("P15 " + name + ", reads of 40 to 51 slices, each 3 % more than the last: buffers made", seen, true);
+        // (what its buffers take of the bytes asked: held after a read with just room for them)
+        seen.clear();
+        uint64_t need = 0;
+        for(besides = 0; !need && besides < 64*MiB; besides += MiB/4){
+            const Went w = once({&eight}, out, 0, 1);
+            if(!w.cpu && !w.one && !w.two && !w.refused) need = besides;
+        }
+        int one = 0, just = 0;
+        for(besides = need > 2*MiB ? need - 2*MiB : 0; need && besides <= need + need/2; besides += MiB/4){
+            GpuTiffScratch asks;
+            asks.askShort = true;
+            setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:0,lzwborrows:0", 1);
+            once({&eight}, out, 0, 1, &asks);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "", 1);
+            const Went w = once({&eight}, out, 0, 1);
+            // (at need itself the few KiB of its smallest buffer, which share a page that is there, count as lacking: in one part all the same, but not kept)
+            const bool fits = w.parts == 1 && !w.cpu && !w.one && !w.two && !w.refused && (w.kept || besides == need);
+            one += fits;
+            just += w.exact;
+            if(besides >= need && (!fits || (asks.isShort && besides > need))) wrong += " " + how(w) + (asks.isShort ? ", short" : "") + " with " + std::to_string(besides >> 10) + " KiB free;";
+        }
+        besides = 0;
+        // (no more than its buffers of the bytes asked, each in whole pages of 2 MiB: 8 MiB decoded, less than that stored, and nvCOMP's)
+        shown("P16 " + name + ", 8 MiB, in one part from " + std::to_string(need >> 10) + " KiB free on:", " " + std::to_string(one) + " amounts, " + std::to_string(just) + " of them with buffers of the bytes asked", need && one > 8 && just > 0 && need <= (z ? 48 : 22)*MiB);
+        release(out);
+        unlink(f.path.c_str());
+        unlink(eight.path.c_str());
     }
     check(!early, "P8 no buffer let go in any read before the copies to it ended (" + std::to_string(early) + ")");
     std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
