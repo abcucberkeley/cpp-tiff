@@ -173,12 +173,12 @@ ones on Linux with the Parallel Computing Toolbox), linked to `install` by RPATH
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 2 to 10 min (skipped GPU tests show "Passed")
+ctest --test-dir build --output-on-failure              # C++: 2 to 10 min, 20 to 25 on CI's Linux (skipped GPU tests show "Passed")
 PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest names: `roundtrip`, `forkunload` and `exitbeside` (not Windows), `unload` (Windows), `gpuslots`, and the GPU group below.
+- CTest names: `roundtrip`, `forkunload` and `exitbeside` (not Windows), `nothrow` and `firstfork` (Linux), `unload` (Windows), `gpuslots`, and the GPU group below.
 - MATLAB (licence needed; CI: R2024b): under a minute with the MEX build; ends "MATLAB tests PASSED".
 - The C++ and Python tests use the first NVIDIA GPU they can see, some also the second, and fill much of its memory.
   On a shared machine, or to skip the GPU tests, set `CUDA_VISIBLE_DEVICES=` (empty).
@@ -214,7 +214,7 @@ ones again with `CPPTIFF_GPU_LEND=1`.
 Run the GPU rows before a release and after changes to GPU code (`src/gpu*`, `*gpumex.cpp`, the wrappers' GPU parts).
 
 ### CI
-- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; ~5 minutes. Jobs: license
+- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; about 30 minutes. Jobs: license
   copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.12, 3.15, 3.14t, 3.15t), macos-15,
   windows-2025 (build, build-path and export checks, both suites); C++ and the export check with the release's
   Windows GCC 12.2; MATLAB R2024b tests on the three systems. Every job gates; it builds no release.
