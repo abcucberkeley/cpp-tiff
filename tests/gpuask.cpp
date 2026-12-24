@@ -46,8 +46,10 @@
 #include <map>
 #include <sys/stat.h>
 #include <mutex>
+#include <numeric>
 #include <regex>
 #include <sstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <time.h>
@@ -142,6 +144,13 @@ struct Lends : S::Lender {
     uint64_t less = 0;
     std::vector<uint64_t> count, rest;
     std::function<void()> twice;
+    // (parts: which part of the read each question with none left was for; stopAt: from which of these on it gives nothing, smallAt: which one's block is a page
+    // too small; spread: each one's block as many bytes further on)
+    std::vector<uint64_t> parts;
+    std::vector<double> zeros;     // (what each question said that the read, or the part, takes with nothing lent)
+    size_t stopAt = ~(size_t)0, smallAt = ~(size_t)0;
+    uint64_t spread = 0;
+    std::set<int> askers;          // (the threads that asked, each with a number of its own)
     int asked = 0, back_ = 0;
     std::vector<S::Offer> offers;
     double zeroMs = 0;
@@ -151,8 +160,12 @@ struct Lends : S::Lender {
         lend = [](void* me, const S::Need* n, S::Piece* p) -> uint64_t {
             Lends &l = *(Lends*)me;
             l.asked++;
+            static std::atomic<int> threads{0};
+            static thread_local const int number = threads++;
+            l.askers.insert(number);
             l.offers.assign(n->offers, n->offers + n->count);
             l.zeroMs = n->zeroMs;
+            l.zeros.push_back(n->zeroMs);
             if(l.ms > 0) std::this_thread::sleep_for(std::chrono::microseconds((long)(1000*l.ms)));
             if(l.inside) l.inside();
             l.did += l.did.empty() ? "lend" : " lend";
@@ -164,8 +177,11 @@ struct Lends : S::Lender {
                 l.reason = S::Unread;
                 return 0;
             }
+            l.parts.push_back(n->part);
             if(l.unread && l.twice) l.twice();
-            if(!l.gives || !n->count) return 0;
+            if(!l.gives || !n->count || l.parts.size() > l.stopAt) return 0;
+            if(l.spread) l.mine = block + (l.parts.size() - 1)*l.spread;
+            if(l.parts.size() == l.smallAt + 1) l.bad = 1;
             const uint64_t k = l.serve < 0 ? 0 : std::min<uint64_t>((uint64_t)l.serve, n->count - 1);
             l.given = n->offers[k].bytes;
             static char host[4096] __attribute__((aligned(4096)));
@@ -1540,6 +1556,7 @@ struct Hidden {
     explicit Hidden(const std::vector<std::string> &f) : names(f) { for(auto &n : f){ std::ifstream i(n, std::ios::binary); held.emplace_back(std::istreambuf_iterator<char>(i), std::istreambuf_iterator<char>()); } }
     void put(const bool real) const { for(size_t i = 0; i < names.size(); i++){ std::fstream o(names[i], std::ios::binary | std::ios::in | std::ios::out); const std::string none(held[i].size(), (char)0xFF); o.write((real ? held[i] : none).data(), (std::streamsize)held[i].size()); } }
 };
+static std::string each(const size_t n, const char* const end = " (3/0)"){ std::string t = "lend"; for(size_t i = 0; i < n; i++) t += " lend back 3/0"; return t+end; }
 static void unread(){
     void* s = nullptr;
     cuStreamCreate(&s, 1);
@@ -1667,6 +1684,201 @@ static void unread(){
         }
     }
     unlink(f[0].c_str());
+}
+// A lender that says Unread, and a read that is asked for part by part: its bytes in pieces of 16 MiB here, where the piece holds no more than one offer of
+// two parts or the pinned buffer not all of them
+static void apart(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    int number = 0;
+    const char* const on = "borrow:1,partmost:16";
+    const uint64_t byCpu = 20*MiB;
+    // (the last two: small strips first and large ones last, and the other way round, so that no part is a share of the read)
+    const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
+        {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"small strips, then large", {{16, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}}, {"large strips, then small", {{512, 0, 1, false, 0, 34}, {16, 0, 1, false, 0, 30}}}};
+    for(auto &x : all) for(const bool flip : {false, true}){
+        std::vector<std::string> f;
+        for(auto &k : x.second) f.push_back(make(k, number++));
+        const Did z = reads(nullptr, "", f, x.second, flip, s, byCpu);
+        const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+        const Hidden h(f);
+        Lends l;
+        l.gives = l.watches = l.unread = true;
+        l.fits = 1;
+        l.spread = 4*MiB;
+        l.twice = [&]{ h.put(false); };
+        l.inBack = [&]{ h.put(true); };
+        const Did d = reads(&l, "borrow:1,partmost:16,partsays:0", f, x.second, flip, s, byCpu);
+        fake_log(0);
+        const size_t n = l.parts.size();
+        bool order = n > 2;
+        for(size_t i = 0; i < n; i++) order = order && l.parts[i] == i && l.rest[i + 1] == 0 && l.count[i + 1] == 1;
+        check(z.ok && d.ok && told(l) == each(n) && order && l.batches == n && l.calledOut.empty() && !fake_misplaced() && fake_inblock() > 0 && l.untouched() && runsOf(d) == 1 && fake_used() == held && fake_pinnedheld() == pinnedB,
+              std::string("apart, ")+x.first+(flip ? ", MATLAB's order: " : ": ")+told(l)+", parts "+std::to_string(n)+" and "+std::to_string(l.batches)+", out:"+l.calledOut+", misplaced "+std::to_string(fake_misplaced())+" ("+fake_wrong()+"), held "+std::to_string(fake_used())+
+              " for "+std::to_string(held)+", pinned "+std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.err+d.line);
+        fake_block(0, 0);
+        // (what the forecast is told at each part: all the strips from there on, by the files' own numbers)
+        std::vector<double> stored, decoded, frames;
+        for(size_t i = 0; i < f.size(); i++){
+            TIFF* const t = TIFFOpen(f[i].c_str(), "r");
+            do{
+                uint16_t comp = 1;
+                TIFFGetField(t, TIFFTAG_COMPRESSION, &comp);
+                const uint32_t m = TIFFIsTiled(t) ? TIFFNumberOfTiles(t) : TIFFNumberOfStrips(t);
+                for(uint32_t j = 0; j < m; j++){
+                    stored.push_back((double)TIFFGetStrileByteCount(t, j));
+                    decoded.push_back((double)(TIFFIsTiled(t) ? TIFFTileSize(t) : TIFFVStripSize(t, [&]{ uint32_t rows = 0, high = 0; TIFFGetFieldDefaulted(t, TIFFTAG_ROWSPERSTRIP, &rows); TIFFGetField(t, TIFFTAG_IMAGELENGTH, &high); return std::min(rows, high - std::min(high, j*rows)); }())));
+                    frames.push_back(comp == COMPRESSION_ZSTD);
+                }
+            } while(TIFFReadDirectory(t));
+            TIFFClose(t);
+        }
+        size_t at = 0, next = 0, lines = 0;
+        bool same = true;
+        std::string why;
+        while((at = d.line.find("cpp-tiff lending part ", at)) != std::string::npos){
+            size_t part = 0, first = 0, last = 0;
+            double a = 0, b = 0, c = 0, e = 0;
+            int left = 0;
+            const int got = std::sscanf(d.line.c_str() + at, "cpp-tiff lending part %zu: strips %zu to %zu, stored %lf, decoded %lf, frames %lf, strips left %lf, parts %d", &part, &first, &last, &a, &b, &c, &e, &left);
+            const auto from = [&](const std::vector<double> &v){ return first < v.size() ? std::accumulate(v.begin() + (long)first, v.end(), 0.) : -1; };
+            if(got != 8 || part != lines || first != next || a != from(stored) || b != from(decoded) || c != from(frames) || e != (double)(stored.size() - first) || left != (int)(n - part)){ same = false; if(why.empty()) why = d.line.substr(at, 200)+" for "+std::to_string(from(stored))+", "+std::to_string(from(decoded))+", "+std::to_string(from(frames)); }
+            next = last;
+            lines++;
+            at++;
+        }
+        check(same && lines == n && next == stored.size(), std::string("apart, what is told of ")+x.first+(flip ? ", MATLAB's order: " : ": ")+std::to_string(lines)+" parts; "+why);
+        for(auto &q : f) unlink(q.c_str());
+    }
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], number++)};
+    const Did z = reads(nullptr, "", f, k, false, s, byCpu);
+    const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+    size_t n = 0;
+    // (taught: once, the read whose parts were all borrowed. A no: the rest of the read by its own way, the same way and values as with 0 but in parts with
+    // other borders, since those done stay done; nobody is asked again and, but for a no at the first part, nothing is taught)
+    for(int stop = 0; stop < 5; stop++){
+        const double was = reads(nullptr, "borrow:2,sayslend:1", f, k, false, s, byCpu).ok ? 0 : -1;
+        Lends none;
+        const Did before = reads(&none, "borrow:2,sayslend:0", f, k, false, s, byCpu);
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        if(stop) l.stopAt = stop == 1 ? 0 : stop == 2 ? 1 : stop == 3 ? 2 : n - 1;
+        // (a busy machine makes the pause after a question in vain longer)
+        usleep((useconds_t)(1000*std::max(300., pausedMs + 20)));
+        const Did d = reads(&l, "borrow:2,sayslend:1,partmost:16,partsays:0", f, k, false, s, byCpu);
+        if(!stop) n = l.parts.size();
+        const double more = d.number("| reads ") - before.number("| reads ");
+        const size_t done = stop ? l.stopAt : n;
+        const bool taught = d.has("| taught |");
+        // (each part's share of the time to the lender; what is taught goes with the forecast of the whole read, the one made at the first part)
+        bool shares = d.number(", as with 0 ") > 0 && d.number(", zero ") == d.number(", as with 0 ");
+        for(size_t i = 1; i < l.zeros.size(); i++) shares = shares && l.zeros[i] > 0 && l.zeros[i] < 0.6*l.zeros[0];
+        check(was == 0 && d.ok && n > 3 && shares && l.parts.size() == (stop ? done + 1 : n) && told(l) == (stop ? each(done, " lend")+" (1/0)" : each(n)) && runsOf(d) == 1 && fake_used() == held && fake_pinnedheld() == pinnedB &&
+              (stop < 2 ? taught && more == 1 : !taught && more == 0 && d.has("another way than told")) && d.has(stop ? "/CPU, state" : "state"),
+              std::string("apart, ")+(stop ? "a no at part "+std::to_string(done + 1)+" of "+std::to_string(n) : "every part borrowed")+": "+told(l)+", reads "+std::to_string((int)more)+" more, held "+std::to_string(fake_used())+" for "+std::to_string(held)+", pinned "+
+              std::to_string(fake_pinnedheld())+" for "+std::to_string(pinnedB)+"; "+d.err+d.line);
+    }
+    // (a block at the second part that is too small)
+    {
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.smallAt = 1;
+        const Did d = reads(&l, on, f, k, false, s, byCpu);
+        check(d.ok && told(l) == each(1, " lend back 2/3 (2/3)") && l.untouched() && runsOf(d) == 1, "apart, the second part's block a page too small: "+told(l)+"; "+d.err+d.line);
+    }
+    // (work on the caller's stream as the second part's question is put)
+    {
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.twice = [&]{ if(l.parts.size() == 2) fake_kernel(s, 60, 0, 0, 0); };
+        const Did d = reads(&l, on, f, k, false, s, byCpu);
+        check(d.ok && told(l) == each(1, " lend back 2/11 (2/11)"), "apart, the stream busy again at the second part: "+told(l)+"; "+d.err+d.line);
+    }
+    // (a part whose work has not ended: the block does not go back before)
+    {
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        int early = 0;
+        l.inBack = [&]{ early += !std::equal(values.begin(), values.begin() + (long)(4*MiB/2), (const uint16_t*)(uintptr_t)out); };
+        F(void, fake_late, int);
+        fake_late(1);
+        const Did d = reads(&l, on, f, k, false, s, byCpu);
+        fake_late(0);
+        check(d.ok && told(l) == each(n) && !early && l.untouched(), "apart, copies that run late: "+std::to_string(early)+" blocks back too early; "+told(l)+"; "+d.err+d.line);
+    }
+    // (the second part's question finds nothing: what is booked as lost is that question, not those before it, and all are put on one thread)
+    {
+        const Did before = reads(nullptr, on, f, k, false, s, byCpu);
+        Lends l0;
+        l0.gives = true;
+        const double was = reads(&l0, "borrow:1", f, k, false, s, byCpu).number("lost ");
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.stopAt = 1;
+        l.ms = 40;
+        const Did d = reads(&l, on, f, k, false, s, byCpu);
+        const double lost = d.number("lost ") - was;
+        check(before.ok && d.ok && told(l) == each(1, " lend")+" (1/0)" && l.askers.size() == 1 && lost >= 40 && lost < 76, "apart, a no at the second part: "+std::to_string(lost)+" ms lost, "+std::to_string(l.askers.size())+" threads; "+told(l)+"; "+d.err+d.line);
+    }
+    // (a piece that holds not even one of the parts: one question, the parts uncut)
+    {
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.less = 40*MiB;
+        const Did d = reads(&l, on, f, k, false, s, byCpu), as0 = reads(nullptr, on, f, k, false, s, byCpu);
+        check(d.ok && as0.ok && told(l) == "lend (1/10)" && d.has("nothing lent") && fake_used() == held && fake_pinnedheld() == pinnedB, "apart, a piece too small for a part: "+told(l)+"; "+d.err+d.line);
+    }
+    // (a damaged strip in the first part: 0's error, and in the output what 0 leaves there. In the third: 0's error; the parts before it are done, as any
+    // read leaves its parts before the one that fails, so the output has nothing but the file's values and what was there before)
+    const Did fine = reads(nullptr, on, f, k, false, s, byCpu);
+    const std::vector<uint16_t> sound((const uint16_t*)(uintptr_t)out, (const uint16_t*)(uintptr_t)(out + 64*MiB));
+    check(fine.ok, "apart, the file before it is damaged: "+fine.err);
+    for(const int page : {3, 40}){
+        const std::string whole = Hidden(f).held[0];
+        TIFF* const t = TIFFOpen(f[0].c_str(), "r");
+        TIFFSetDirectory(t, (tdir_t)page);
+        const uint64_t at = TIFFGetStrileOffset(t, 5);
+        TIFFClose(t);
+        { std::fstream o(f[0], std::ios::binary | std::ios::in | std::ios::out); o.seekp((std::streamoff)at); o.write("\0\0\0\0", 4); }
+        const Did as0 = reads(nullptr, on, f, k, false, s, byCpu);
+        const std::vector<unsigned char> left((const unsigned char*)(uintptr_t)out, (const unsigned char*)(uintptr_t)(out + 64*MiB));
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        const Did d = reads(&l, on, f, k, false, s, byCpu);
+        const uint16_t* const now = (const uint16_t*)(uintptr_t)out;
+        size_t other = 0;
+        for(size_t i = 0; i < sound.size(); i++) other += now[i] && now[i] != sound[i];
+        const bool alike = page == 3 ? !std::memcmp(left.data(), now, left.size()) : !other;
+        const size_t done = l.parts.size();
+        check(!as0.ok && !d.ok && !as0.err.empty() && d.err == as0.err && alike && (page == 3 ? done == 0 && told(l) == "lend (1/10)" : done > 0 && told(l) == each(done)) && runsOf(d) == 1, "apart, a damaged strip in page "+std::to_string(page)+": "+told(l)+", "+
+              (alike ? "the output as wanted" : std::to_string(other)+" values that are not the file's")+"; "+d.err+" ; as with 0: "+as0.err+" ; "+d.line);
+        { std::fstream o(f[0], std::ios::binary | std::ios::in | std::ios::out); o.write(whole.data(), (std::streamsize)whole.size()); }
+    }
+    unlink(f[0].c_str());
+    // (work that never ends in the second part's block: the block goes back as one that may still be written to, not as used)
+    {
+        setenv("CPPTIFF_GPU_TIMEOUT", "0.3", 1);
+        Lends l;
+        l.gives = l.unread = true;
+        l.fits = 1;
+        l.twice = [&]{ if(l.parts.size() == 2) fake_hang(1); };
+        l.inBack = []{ fake_hang(0); };
+        const std::string sound = make(k[0], number++);
+        const Did d = reads(&l, on, {sound}, k, false, s, byCpu);
+        fake_hang(0);
+        unsetenv("CPPTIFF_GPU_TIMEOUT");
+        unlink(sound.c_str());
+        check(!d.ok && told(l) == each(1, " lend back 5/0 (5/0)") && runsOf(d) == 1, "apart, the second part's work never ends: "+told(l)+"; "+d.err+d.line);
+    }
 }
 static void damage(){
     F(void, fake_result, long, long, size_t, size_t, size_t, int, long);
@@ -2242,7 +2454,7 @@ int main(int argc, char** argv){
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 14}, {"unread", unread, 34}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
+                                 {"grow", grow, 14}, {"unread", unread, 34}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

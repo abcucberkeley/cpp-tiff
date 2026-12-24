@@ -474,7 +474,7 @@ struct GpuTiffScratch {
         void* callerContext;         // the one current on the thread that called the library, noted before anything else; null: none
         const Offer* offers;         // the order in which the lender tries them, fewest parts first: it takes the first that idle memory serves
         uint64_t count;              // how many, 1 to 16
-        uint64_t part;               // 0: asked at the read's first part
+        uint64_t part;               // which part of the read, from 0 on; above 0 only where each is asked for by itself, the one before being done and its block back
         uint64_t restReads;          // the parts still to be read from storage after this question. 0 also says that the caller's stream was
                                      // empty when the question was put, and that until back the library waits for nothing but its own work
                                      // in the pieces: a lender that must hold up the program's other threads meanwhile gives only then, and
@@ -488,7 +488,7 @@ struct GpuTiffScratch {
     };
     // What became of the call's last question. MayRun: the read's work may still use the pieces: keep them alive and unused for good. Off:
     // the library's switch says never. Unread, which lend sets as it returns 0: a piece would serve, but only a read that has nothing left
-    // to read from storage; the library then reads the first part and asks once more. lend writes the bytes of the offer that would have fitted
+    // to read from storage; the library then reads the first part and asks once more, or each part in turn, one question for each (see part). lend writes the bytes of the offer that would have fitted
     // into pieces[0], with no address: 0 there, or fewer than the first offer's, and the library neither reads nor asks again. Busy: other work came onto the caller's stream
     // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
     // Threw: lend or back did not return, see Lender. The library puts off its next question after one in vain, for twice as long each

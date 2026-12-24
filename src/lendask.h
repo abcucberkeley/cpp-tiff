@@ -202,11 +202,28 @@ struct Lending {
         if(!asking) return;
         asking = false;
         if(out()) return;
-        thread.reset();
-        questionMs = 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
-        tookMs = questionMs;
+        if(!goesOn) thread.reset();
+        const double ms = 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        questionMs = askedBefore + ms;
+        tookMs = ms;
         if(answered != NotVain) bookVain();
     }
+    // (a read that asks for each part by itself: each question is booked by itself, and the lender's thread is one for all of them)
+    bool goesOn = false;
+    double askedBefore = 0;
+    void asksAgain(){
+        if(asking) return;
+        asking = true;
+        askedBefore = questionMs;
+        askedMs += cost();
+        notOwnBefore = notOwn();
+        tookMs = readMs = 0;
+        got = false;
+        askedAt = at(std::chrono::steady_clock::now());
+        from = std::chrono::steady_clock::now();
+    }
+    // (neither the program's threads nor a piece that waits for the strips says that there is no memory)
+    Vain refusedBy() const { return who->reason == GpuTiffScratch::OthersRun ? OthersRan : who->reason == GpuTiffScratch::Unread ? Unread : NoBlock; }
     void bookVain(){
         answerIsThere();
         const double ms = costMs = cost();
@@ -257,6 +274,7 @@ struct Lending {
     double askedAt = 0, tookMs = 0, costMs = 0, ownMs = 0;
     bool got = false;                         // (it has a block)
     double readMs = 0, stoodMs = 0, stoodTo = -1;  // (stoodMs, stoodTo: how long it waited for that work before a second question, and until when)
+    double askedMs = 0;                       // (what the askings before this one cost, of a read that asks for each part)
     double at(const std::chrono::steady_clock::time_point t) const { return 1e3*std::chrono::duration<double>(t - events.at).count(); }
     // (not known, as while it runs: as long as the forecast reckoned with, and no less than to the asking's end)
     double workEnds() const {
@@ -272,8 +290,9 @@ struct Lending {
         return std::max(0.0, std::max(ends, ready + tookMs - (got ? readMs : 0)) - std::max(ends, ready));
     }
     // Of it, at most, what the library did itself: without the lender's time and the wait for the program's work. Both are what the pause goes by
-    double ownCost() const { return std::min(cost(), std::max(0.0, tookMs - (got ? readMs : 0) - notOwn())); }
+    double ownCost() const { return std::min(cost(), std::max(0.0, tookMs - (got ? readMs : 0) - (notOwn() - notOwnBefore))); }
     double notOwn() const { return who->askMs + who->backMs + stoodMs; }
+    double notOwnBefore = 0;                  // (that of the askings before this one)
     int runs = 0, looks = 0, questions = 0, offers = 0;
     // (the parts of the read's own way as the forecast was told them, and those that ran)
     uint64_t ownTold = 0, ownRan = 0;
@@ -307,7 +326,7 @@ struct Lending {
         if(!StorageSeen::counted()) return "waits are not counted here";
         const double open = 1e-6*(double)storage.openNs.load()/std::max(1, threads);
         // (to the end of the call: one way gives back GPU buffers of its own there, the other the block)
-        const double waited = endMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? cost() : 0);
+        const double waited = endMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? askedMs + cost() : 0);
         learntMs = waited;
         if(open > 0.25*waited) return "opening its files took too long";
         // (so waited is what the read would have taken without asking, on the clock of the program's work)
