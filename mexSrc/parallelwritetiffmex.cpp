@@ -105,7 +105,8 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // 0 lets the writer choose the rows per strip from the image size.
     uint64_t stripSize = 0;
     void* data = mxGetData(prhs[1]);
-    uint8_t err = writeTiffParallelWrapper(x,y,z,fileName,data,bits,startSlice,stripSize,mode.c_str(),true,compression,sampleFormat,tileSize,samples);
+    std::string why;   // (what the library prints does not reach the Command Window)
+    uint8_t err = writeTiffParallelWrapper(x,y,z,fileName,data,bits,startSlice,stripSize,mode.c_str(),true,compression,sampleFormat,tileSize,samples,why);
 
-    if(err) mexErrMsgIdAndTxt("tiff:tiffError","An Error occured within the write function");
+    if(err) mexErrMsgIdAndTxt("tiff:tiffError","An Error occured within the write function%s%s",why.empty() ? "" : ": ",why.c_str());
 }

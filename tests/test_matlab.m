@@ -561,6 +561,10 @@ function test_matlab(mexDir)
         writeImageJTiff(f, makeData([24 40 3], 'uint16'), bo{1}, 3);
         b = bytesOf(f);
         assert(throws(@() parallelWriteTiff(f, makeData([24 40 2], 'uint16'), 'a')), 'append to an ImageJ stack (%s): no error', bo{1});
+        try, parallelWriteTiff(f, makeData([24 40 2], 'uint16'), 'a'); catch err, end
+        reason = {'ImageJ stack of 3 slices', 'other byte order'};
+        assert(contains(err.message, reason{1 + (bo{1} == 'b')}) && contains(err.message, 'The file is unchanged'), ...
+               'append to an ImageJ stack (%s): the error does not say why: %s', bo{1}, err.message);
         assert(isequal(bytesOf(f), b), 'append to an ImageJ stack (%s): the file changed', bo{1});
         delete(f);
         nchecked = nchecked + 1;

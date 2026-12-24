@@ -192,6 +192,7 @@ struct WriteJob {
     bool transpose;          // data is column-major (y, x[, c], z) instead of row-major (z, y, x[, c])
     int compression;         // COMPRESSION_NONE, COMPRESSION_LZW or COMPRESSION_ZSTD
     uint16_t sampleFormat;
+    mutable std::string why; // what a write that failed printed
 
     // Uncompressed row-major strips go straight from the caller's buffer to the file (a
     // prepared write's strips are made elsewhere: there is no buffer).
@@ -856,7 +857,7 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
                     std::string* whyOut = NULL){
     auto report = [&](const std::string& why){
         if(whyOut) *whyOut = why;
-        else printf("Error: %s\n", why.c_str());
+        else{ printf("Error: %s\n", why.c_str()); j.why = why; }
     };
     // "w": a new file, every directory first; "wc": a new file of the old
     // layout, each slice's directory after its data; "a": slices added to a
@@ -1339,9 +1340,16 @@ CPPTIFF_API uint8_t writeTiffParallel(const uint64_t x, const uint64_t y, const 
 
 // data is row-major (z, y, x[, c]), or column-major MATLAB order (y, x[, c], z) when transpose.
 CPPTIFF_API uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples){
+    std::string why;
+    return writeTiffParallelWrapper(x, y, z, fileName, data, bits, startSlice, stripSize, mode, transpose, compression, sampleFormat, tileSize, samples, why);
+}
+
+CPPTIFF_API uint8_t writeTiffParallelWrapper(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* data, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples, std::string &why){
     WriteJob j;
-    if(makeJob(j, x, y, z, data, bits, startSlice, stripSize, transpose, compression, sampleFormat, tileSize, samples)) return 1;
-    return writeJobRegions(j, fileName, mode, omp_get_max_threads());
+    const uint8_t err = makeJob(j, x, y, z, data, bits, startSlice, stripSize, transpose, compression, sampleFormat, tileSize, samples)
+                        || writeJobRegions(j, fileName, mode, omp_get_max_threads());
+    why = j.why;
+    return err;
 }
 
 CPPTIFF_API uint8_t writeTiffParallelHelper(const char* fileName, const void* tiffOld, uint64_t bits, const char* mode, uint64_t x, uint64_t y, uint64_t z, uint64_t startSlice, const bool transpose, const std::string &compression, const uint16_t sampleFormat, const uint64_t tileSize, const uint64_t samples)
