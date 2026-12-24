@@ -35,6 +35,7 @@
 #include "helperfunctions.h"
 #include "parallelwritetiff.h"
 #include "pathutil.h"
+#include "appendtiff.h"
 #include "tiffdirs.h"
 #include "apiexport.h"
 
@@ -351,7 +352,7 @@ static bool onNfs(dev_t dev){
 }
 #endif
 
-class BatchedFile {
+class BatchedFile final : public RawFile {
 public:
     // compressed: the data comes from compressing, so on NFS its sending is
     // started early (see open).
@@ -391,7 +392,7 @@ public:
 #endif
     }
 
-    tmsize_t write(const void* data, tmsize_t size){
+    tmsize_t write(const void* data, tmsize_t size) override {
         if(size <= 0) return size;
         const uint8_t* src = static_cast<const uint8_t*>(data);
         uint64_t n = (uint64_t)size;
@@ -433,7 +434,7 @@ public:
         return size;
     }
 
-    tmsize_t read(void* data, tmsize_t size){
+    tmsize_t read(void* data, tmsize_t size) override {
         uint8_t* dst = static_cast<uint8_t*>(data);
         uint64_t got = 0;
         while(got < (uint64_t)size && pos_ + got < end_){
@@ -460,15 +461,15 @@ public:
         return (tmsize_t)got;
     }
 
-    toff_t seek(toff_t off, int whence){
+    toff_t seek(toff_t off, int whence) override {
         pos_ = whence == SEEK_SET ? off : whence == SEEK_CUR ? pos_ + off : end_ + off;
         return pos_;
     }
-    toff_t size() const { return end_; }
+    toff_t size() const override { return end_; }
 
     // Sends the queue and closes the file. NFS can accept every write and only
     // report a failure (such as a full quota) at close, so that counts too.
-    int close(){
+    int close() override {
         const bool ok = flush();
         const int r = fd_ >= 0 ? ::close(fd_) : 0;
         fd_ = -1;
@@ -476,7 +477,16 @@ public:
         return failed_ ? -1 : 0;
     }
 
-    bool flush(){ return send(NULL); }
+    bool flush() override { return send(NULL); }
+
+    // (what waits is dropped, and nothing is written after it)
+    bool cut(uint64_t n) override {
+        segs_.clear(); small_.clear(); sentSegs_.clear(); sent_.clear();
+        queued_ = 0;
+        base_ = end_ = n;
+        failed_ = true;
+        return fd_ >= 0 && ftruncate(fd_, (off_t)n) == 0;
+    }
 
 private:
     // A run of bytes at file offset off: borrowed from the caller (ext), or
@@ -883,17 +893,42 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
     DirectoriesFirst firstDirs;
     uint64_t dataAt = 0;   // (directories first: where the next chunk goes)
     TIFF* tif = NULL;
+    // (slices added to a file that holds something go through AppendFile, which checks the file first and changes the old
+    // part last; an empty file or none becomes a new BigTIFF)
+    std::string cannot;
 #ifndef _WIN32
     // Uncompressed row-major strips come straight from the caller's array,
     // which outlives the write, so they can wait in the queue.
     BatchedFile io(j.direct(), j.compression != COMPRESSION_NONE);
-    if(io.open(fileName, append))
+    const bool opened = io.open(fileName, append);
+    const bool adds = append && (!opened || io.size() > 0);
+#else
+    PlainFile io;
+    uint64_t oldBytes = 0;
+    const bool adds = append && fileSizePath(fileName, oldBytes) && oldBytes;
+    const bool opened = !adds || io.open(fileName);
+#endif
+    if(adds && !opened) cannot = std::string(": ")+strerror(errno);
+    AppendFile old(io);
+    if(adds && opened){
+        uint64_t raw = 0;
+        if(j.compression == COMPRESSION_NONE) for(uint64_t c = 0; c < j.chunksPerSlice; c++) raw += j.chunkBytes(c);
+        std::string why;
+        if(!old.check(j.nSlices, j.bytes, raw*j.nSlices, why)){
+            report(std::string("slices cannot be added to \"")+fileName+"\": "+why+". The file is unchanged.");
+            failed = true;
+            return 1;
+        }
+        tif = old.open(fileName);
+    }
+#ifndef _WIN32
+    else if(opened)
         tif = TIFFClientOpen(fileName, append ? "a8" : "w8", (thandle_t)&io, bfRead, bfWrite, bfSeek, bfClose, bfSize, bfMap, bfUnmap);
 #else
-    tif = tiffOpenPath(fileName, append ? "a8" : "w8");
+    else if(!adds) tif = tiffOpenPath(fileName, append ? "a8" : "w8");
 #endif
     if(!tif){
-        report(std::string("File \"")+fileName+"\" cannot be opened");
+        report(std::string("File \"")+fileName+"\" cannot be opened"+cannot);
         failed = true;
         return 1;
     }
@@ -981,9 +1016,17 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
                                 : TIFFWriteRawStrip(tif, (uint32_t)c, (void*)p, (tmsize_t)n);
             // (a prepared write's chunks are their maker's to free: no pool)
             if(ch && pool){ pool->put(ch->data); ch->data = NULL; }
-            if(w != (tmsize_t)n){ err = 1; what = "a strip could not be written (disk full or I/O error?)"; break; }
+            if(w != (tmsize_t)n){
+                err = 1;
+                what = adds && old.tooBig((uint64_t)n) ? AppendFile::tooBigText() : "a strip could not be written (disk full or I/O error?)";
+                break;
+            }
         }
-        if(!err && !dirsFirst && !TIFFWriteDirectory(tif)){ err = 1; what = "a directory could not be written (disk full or I/O error?)"; }
+        if(!err && !dirsFirst && !TIFFWriteDirectory(tif)){
+            err = 1;
+            // (its tags, and 4 bytes a strip for each of its two arrays, in a classic file)
+            what = adds && old.tooBig(256 + 8*j.chunksPerSlice) ? AppendFile::tooBigText() : "a directory could not be written (disk full or I/O error?)";
+        }
         // Directories first: the finished slices' data sent first (it may wait
         // in the queue), then their arrays, then the links to them, so that a
         // write cut short never links a slice whose data or arrays are not in
@@ -1001,7 +1044,24 @@ uint8_t writeSlices(const WriteJob& j, const char* fileName, const char* mode, C
         }
     }
     if(!err && !TIFFFlush(tif)){ err = 1; what = "the file could not be flushed (disk full or I/O error?)"; }
+    // (the new slices linked to the old ones, or everything written dropped)
+    if(!err && adds && !old.commit()){ err = 1; what = "the file could not be written (disk full or I/O error?)"; }
+    if(err && adds) old.abandon();
     TIFFClose(tif);
+    if(adds){
+        bool asItWas = true;
+        if(!err && io.close() != 0){
+            err = 1;
+            what = "the file could not be written or closed (disk full or I/O error?)";
+            asItWas = old.undo(fileName);
+        }
+        if(err){
+            report(std::string("adding slices to \"")+fileName+"\" failed: "+what+(asItWas ? ". Nothing was added: the file holds the slices it held."
+                   : ". The file could not be put back as it was: it holds the slices it held, and may hold some of the new ones."));
+            failed = true;
+        }
+        return err;
+    }
 #ifndef _WIN32
     // TIFFClose sends the rest of the queue and closes the file, and ignores
     // the result (NFS, for one, can accept every write and only report a

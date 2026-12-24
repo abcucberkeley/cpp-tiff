@@ -190,7 +190,7 @@ add_dependencies(tiff libzstd_static)
 set(SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 # (GPU reads: the CUDA driver and nvCOMP are loaded at run time, so they need nothing to build)
-add_library(cppTiff_shared SHARED ${SRC_DIR}/helperfunctions.cpp ${SRC_DIR}/pathutil.cpp ${SRC_DIR}/lzwencode.cpp ${SRC_DIR}/lzwdecode.cpp ${SRC_DIR}/parallelreadtiff.cpp ${SRC_DIR}/parallelwritetiff.cpp ${SRC_DIR}/forksafety.cpp
+add_library(cppTiff_shared SHARED ${SRC_DIR}/helperfunctions.cpp ${SRC_DIR}/pathutil.cpp ${SRC_DIR}/appendtiff.cpp ${SRC_DIR}/lzwencode.cpp ${SRC_DIR}/lzwdecode.cpp ${SRC_DIR}/parallelreadtiff.cpp ${SRC_DIR}/parallelwritetiff.cpp ${SRC_DIR}/forksafety.cpp
             ${SRC_DIR}/gpureadtiff.cpp ${SRC_DIR}/gpuwritetiff.cpp ${SRC_DIR}/gpu/cudaapi.cpp ${SRC_DIR}/gpu/gpucommon.cpp)
 # Windows: the library stays loaded until the process ends (src/winruntime.cpp)
 if(WIN32)

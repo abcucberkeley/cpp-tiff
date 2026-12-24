@@ -17,7 +17,17 @@
 // 1 MB can be missing (64 MB in the classic layout). "wc" writes a new file
 // of the classic layout, each slice's directory after its data (as cpp-tiff
 // wrote "w" before). "a" adds slices to a file, of either layout, as "wc"
-// writes them. On macOS "w" writes the classic layout, as "wc" does, and "wf"
+// writes them: the file may be another program's, classic TIFF or BigTIFF, and
+// stays what it is (one that is empty or not there becomes a BigTIFF). Slices
+// that cannot be added are refused (1 is returned and the reason printed), and
+// the file stays as it was: samples of more than 8 bits to a file in the other byte
+// order, slices to a classic file that would grow past 4 GB, to a stack with a
+// directory for its first slice only (ImageJ's), or to a file that is cut
+// short, damaged or no TIFF. The old slices are linked to the new ones last, so
+// that an append that fails or is killed leaves the slices the file held.
+// The new slices should have the file's size, type and samples per pixel:
+// others are added as they are, but the readers then refuse to read the file as
+// one stack. On macOS "w" writes the classic layout, as "wc" does, and "wf"
 // writes the directories first (there, linking each slice made the write wait
 // for the disk at its end).
 uint8_t writeTiffSingle(const uint64_t x, const uint64_t y, const uint64_t z, const char* fileName, const void* tiff, const void* tiffOld, const uint64_t bits, const uint64_t startSlice, const uint64_t stripSize, const char* mode, const bool transpose, const std::string &compression, uint16_t sampleFormat = 0, uint64_t tileSize = 0, uint64_t samples = 1);

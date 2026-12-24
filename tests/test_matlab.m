@@ -528,6 +528,45 @@ function test_matlab(mexDir)
     end
     fprintf('PASS  paths in other scripts\n');
 
+    % 10b. Slices added (mode 'a') to files that imwrite wrote, which are
+    %     classic TIFFs: imread, imfinfo and parallelReadTiff find the old and
+    %     the new slices. An append took the file for a BigTIFF and wrote over
+    %     its first slice. Slices of 16 bits are not added to a big-endian
+    %     file, nor to an ImageJ stack with one directory: an error, the file
+    %     as it was.
+    for t = {'uint8', 'uint16'}
+        for c = {'none', 'lzw'}
+            tag = sprintf('append to imwrite''s %s %s', t{1}, c{1});
+            f = fullfile(tmp, 'ap.tif');
+            data = makeData([24 40 5], t{1});
+            for s = 1:3
+                if s == 1, wm = 'overwrite'; else, wm = 'append'; end
+                imwrite(data(:, :, s), f, 'WriteMode', wm, 'Compression', c{1});
+            end
+            parallelWriteTiff(f, data(:, :, 4:5), 'a', c{1});
+            b = bytesOf(f);
+            assert(isequal(b(1:4)', uint8([73 73 42 0])), '%s: no longer a classic TIFF', tag);
+            assert(numel(imfinfo(f)) == 5, '%s: %d slices', tag, numel(imfinfo(f)));
+            for s = 1:5
+                assert(isequal(imread(f, s), data(:, :, s)), '%s: imread slice %d', tag, s);
+            end
+            assert(isequal(parallelReadTiff(f), data), '%s: data mismatch', tag);
+            assert(isequal(getImageSizeMex(f), [24 40 5]), '%s: getImageSizeMex', tag);
+            delete(f);
+            nchecked = nchecked + 1;
+        end
+    end
+    for bo = {'b', 'l'}
+        f = fullfile(tmp, 'ij.tif');
+        writeImageJTiff(f, makeData([24 40 3], 'uint16'), bo{1}, 3);
+        b = bytesOf(f);
+        assert(throws(@() parallelWriteTiff(f, makeData([24 40 2], 'uint16'), 'a')), 'append to an ImageJ stack (%s): no error', bo{1});
+        assert(isequal(bytesOf(f), b), 'append to an ImageJ stack (%s): the file changed', bo{1});
+        delete(f);
+        nchecked = nchecked + 1;
+    end
+    fprintf('PASS  slices added to other programs'' files\n');
+
     % 11. GPU reads (parallelReadTiffGPU, where it was built, MATLAB has a GPU
     %     it can use and nvCOMP is found): gpuArrays of what parallelReadTiff
     %     reads, for every class and codec, ranges, color and ImageJ stacks in

@@ -6,6 +6,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #include <string>
 
 // The path in UTF-16: read as UTF-8, or in the ANSI code page when its bytes are not valid UTF-8 (empty
@@ -53,11 +55,16 @@ bool fileSizePath(const char* path, uint64_t &size){
     size = (uint64_t)info.st_size;
     return true;
 }
+
+int openPathUpdate(const char* path){
+    return _wopen(widePath(path).c_str(), _O_RDWR | _O_BINARY | _O_NOINHERIT);
+}
 #else
 TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options){
     return TIFFOpenExt(path, mode, options);
 }
 
+#include <fcntl.h>
 CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
     return TIFFOpen(path, mode);
 }
@@ -76,5 +83,9 @@ bool fileSizePath(const char* path, uint64_t &size){
     if(stat(path, &info) != 0) return false;
     size = (uint64_t)info.st_size;
     return true;
+}
+
+int openPathUpdate(const char* path){
+    return open(path, O_RDWR | O_CLOEXEC);
 }
 #endif

@@ -230,16 +230,17 @@ static std::string printedBy(const std::string& file, const std::function<void()
 
 // ---- Plain multi-page fixture writer -----------------------------------------
 // Classic TIFF, uncompressed, one strip per page, chunky samples; little-endian
-// unless bigEndian (data is in host order and swapped as written). The library's
-// writer picks its own strips and only writes little-endian, so these fixtures
-// are written here.
+// unless bigEndian (data is in host order and swapped as written); with a
+// SampleFormat tag when sampleFormat is not 0 (without one, unsigned integers).
+// The library's writer picks its own strips and only writes little-endian, so
+// these fixtures are written here.
 static bool writePlainTiff(const std::string& path, const uint8_t* data,
                            uint64_t x, uint64_t y, uint64_t z, uint64_t spp, uint64_t bits,
-                           bool bigEndian = false){
+                           bool bigEndian = false, uint16_t sampleFormat = 0){
     const bool be = bigEndian;
     const uint64_t es = bits/8;
     const uint64_t pageBytes = x*y*spp*(bits/8);
-    const uint32_t nEntries = 10;
+    const uint32_t nEntries = sampleFormat ? 11 : 10;
     const uint32_t ifdSize = 2 + nEntries*12 + 4;
     const uint32_t bpsLen = (spp > 1) ? (uint32_t)(spp*2) : 0;
     std::vector<uint8_t> v;
@@ -263,6 +264,7 @@ static bool writePlainTiff(const std::string& path, const uint8_t* data,
         ijEntry(v,278,3,1,be); shortVal((uint16_t)y);                  // RowsPerStrip
         ijEntry(v,279,4,1,be); longVal((uint32_t)pageBytes);           // StripByteCounts
         ijEntry(v,284,3,1,be); shortVal(1);                            // PlanarConfig: chunky
+        if(sampleFormat){ ijEntry(v,339,3,1,be); shortVal(sampleFormat); }   // SampleFormat
         ijPut32(v, next, be);                                          // next IFD
         if(spp > 1) for(uint64_t i = 0; i < spp; i++) ijPut16(v, (uint16_t)bits, be);
         if(!be || es == 1) v.insert(v.end(), data + k*pageBytes, data + (k + 1)*pageBytes);
@@ -1781,6 +1783,424 @@ int main(int argc, char** argv){
         std::signal(SIGXFSZ, oldHandler);
     }
 #endif
+
+    // ---- Slices added (mode "a") to files other programs write: classic TIFFs, which stay classic, with the old and new
+    // slices right (libtiff took one for a BigTIFF and wrote the link to the new slices over its first strip, and they
+    // were never found). What cannot be added is refused with the file as it was: samples of more than 8 bits to a file in
+    // the other byte order, slices to an ImageJ stack with one directory (they would hide its others), to a file that is
+    // cut short, damaged or no TIFF, or past the 4 GB of a classic file; and one that fails on a full disk leaves the file
+    // as it was.
+    {
+        const uint64_t ax = 40, ay = 24;
+        const std::string f = dir + "/append-classic.tif";
+        auto put = [&](const std::vector<uint8_t>& b){
+            FILE* o = std::fopen(f.c_str(), "wb");
+            const bool ok = o && (b.empty() || std::fwrite(b.data(), 1, b.size(), o) == b.size());
+            if(o) std::fclose(o);
+            return ok;
+        };
+        auto add = [&](const std::vector<uint8_t>& d, uint64_t z, uint64_t bits, const char* comp, uint64_t tile){
+            return writeTiffParallelWrapper(ax, ay, z, f.c_str(), d.data(), bits, 0, 8, "a", false, comp, bits == 64 ? 3 : 1, tile, 1);
+        };
+        auto pixels = [&](uint64_t z, uint64_t bits){
+            std::vector<uint8_t> v(ax*ay*z*(bits/8));
+            for(uint64_t i = 0; i < v.size(); i++) v[i] = (uint8_t)((i*2654435761u) >> 13);
+            return v;
+        };
+        for(uint64_t bits : {8, 16, 32, 64})
+            for(bool bigEndian : {false, true})
+                for(const char* comp : {"none", "lzw", "zstd"})
+                    for(uint64_t tile : {0, 16}){
+                        total++;
+                        const std::string label = "append-" + std::to_string(bits) + (bigEndian ? "-be" : "") + (tile ? "-tiles" : "");
+                        step(label.c_str(), comp, "to a classic file");
+                        const std::vector<uint8_t> all = pixels(5, bits), a(all.begin(), all.begin() + ax*ay*3*(bits/8)), b(all.begin() + a.size(), all.end());
+                        // (64 bits: floats in both; the readers refuse slices of different types)
+                        const bool made = writePlainTiff(f, a.data(), ax, ay, 3, 1, bits, bigEndian, bits == 64 ? 3 : 0);
+                        // (the file's last directory: the one place that changes is its link, 4 bytes)
+                        const std::vector<uint8_t> before = readFileBytes(f);
+                        const uint8_t r = made ? add(b, 2, bits, comp, tile) : 9;
+                        const std::vector<uint8_t> after = readFileBytes(f);
+                        bool ok = made && !before.empty();
+                        if(bigEndian && bits > 8) ok = ok && r != 0 && after == before;
+                        else{
+                            uint64_t changed = 0, first = 0, last = 0;
+                            for(uint64_t i = 0; i < before.size() && i < after.size(); i++) if(before[i] != after[i]){ if(!changed++) first = i; last = i; }
+                            void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+                            TiffInfo info;
+                            ok = ok && !r && after.size() > before.size() && after[2 + bigEndian] == 42 && changed && last - first < 4
+                                 && !getTiffInfo(f.c_str(), info) && info.z == 5 && back && std::memcmp(back, all.data(), all.size()) == 0;
+                            free(back);
+                        }
+                        if(ok) std::printf("PASS  %-16s %-4s  added to a classic file%s\n", label.c_str(), comp, bigEndian && bits > 8 ? " is refused" : "");
+                        else { std::printf("FAIL  %-16s %-4s  added to a classic file (returned %d)\n", label.c_str(), comp, (int)r); failures++; }
+                    }
+        const std::vector<uint8_t> a = pixels(3, 16), b = pixels(2, 16);
+        writePlainTiff(f, a.data(), ax, ay, 3, 1, 16);
+        const std::vector<uint8_t> plain = readFileBytes(f);
+        writeImageJTiff(f, a.data(), ax, ay, 3, 1, 16, false);
+        const std::vector<uint8_t> imageJ = readFileBytes(f);
+        std::remove(f.c_str());
+        writeTiffParallelWrapper(ax, ay, 3, f.c_str(), a.data(), 16, 0, 8, "wc", false, "lzw", 1, 0, 1);
+        const std::vector<uint8_t> own = readFileBytes(f);
+        // (the last directory of the plain file is 126 bytes with its link at the end, and its slice's data follow)
+        std::vector<uint8_t> loop = plain;
+        const uint64_t link = loop.size() - ax*ay*2 - 4;
+        if(loop.size() > link + 4){ loop[link] = 8; loop[link + 1] = loop[link + 2] = loop[link + 3] = 0; }
+        // (the second of its three directories without an ImageLength: that entry, its second, made another ImageWidth.
+        // libtiff stops there, so slices added behind it would be found by no reader)
+        std::vector<uint8_t> noLength = plain;
+        const uint64_t lengthTag = 8 + (plain.size() - 8)/3 + 2 + 12;
+        if(noLength.size() > lengthTag) noLength[lengthTag] = 0;
+        const std::string text = "not a TIFF file, but some text";
+        const struct { const char* name; std::vector<uint8_t> file; const char* says; } refused[] = {
+            {"imagej-stack", imageJ, "ImageJ stack of 3 slices"},
+            {"cut-short", std::vector<uint8_t>(plain.begin(), plain.end() - 100), "cut short"},
+            {"cut-directory", std::vector<uint8_t>(own.begin(), own.end() - own.size()/4), "cut short"},
+            {"circle", loop, "circle"},
+            {"no-length", noLength, "lacks the image's size"},
+            {"text", std::vector<uint8_t>(text.begin(), text.end()), "not a TIFF"},
+            {"two-bytes", {'I', 'I'}, "not a TIFF"},
+        };
+        for(const auto& c : refused){
+            total++;
+            step(c.name, "none", "append refused");
+            uint8_t r = 0;
+            const bool made = put(c.file);
+            const std::string said = printedBy(dir + "/said.txt", [&]{ r = add(b, 2, 16, "none", 0); });
+            bool ok = made && r != 0 && readFileBytes(f) == c.file;
+#ifndef _WIN32
+            ok = ok && said.find(c.says) != std::string::npos;
+#endif
+            if(ok) std::printf("PASS  append-%-14s refused, the file as it was\n", c.name);
+            else { std::printf("FAIL  append-%-14s (returned %d)\n", c.name, (int)r); failures++; }
+        }
+        // Three slices of 1024 strips, the second one's data at the end of the file, in order or its strips in the opposite
+        // order, which is as sound: the file does not end with the last slice's data, so every directory is checked whole.
+        // Cut short by 4 bytes, where it is the second slice's last or first strip that is not whole, the file is refused.
+        // Cut exactly where the last slice's data end, it looks like a file that ends as it should: it is refused since
+        // the first places of the second slice's strips came in with its directory (with its tables elsewhere in the
+        // file it would not be; see AppendFile::check). A strip past the end in the middle of the last slice, or of its
+        // SubIFD, is found in any file
+        const struct { const char* name; bool backwards; uint32_t cut; bool sub, damaged; } many[] = {
+            {"in order", false, 0, false, false},          {"backwards", true, 0, false, false},
+            {"in order, cut", false, 4, false, false},     {"backwards, cut", true, 4, false, false},
+            {"slice cut off", false, 8*1024, false, false}, {"last damaged", false, 0, false, true},
+            {"with a SubIFD", false, 0, true, false},      {"SubIFD damaged", false, 0, true, true},
+        };
+        for(const auto& c : many){
+            total++;
+            step("append-1024", c.name, "to three slices");
+            const uint32_t mx = 8, my = 1024, dirBytes = 2 + 9*12 + 4 + 8*my, place[3] = {0, 2, 1};
+            const uint32_t dataAt = 8 + 3*dirBytes + 12*c.sub, subAt = dataAt + 3*mx*my;
+            std::vector<uint8_t> all(mx*my*4), v = {'I', 'I'};
+            for(uint64_t i = 0; i < all.size(); i++) all[i] = (uint8_t)((i*2654435761u) >> 13);
+            ijPut16(v, 42, false); ijPut32(v, 8, false);
+            // (sub: the offset of its SubIFD, or 0)
+            auto directory = [&](uint32_t data, bool turned, uint32_t sub, uint32_t next, bool damaged){
+                const uint32_t arrays = (uint32_t)v.size() + 2 + (9 + (sub ? 1 : 0))*12 + 4;
+                ijPut16(v, sub ? 10 : 9, false);
+                const uint32_t entries[9][3] = {{256, 1, mx}, {257, 1, my}, {258, 1, 8}, {259, 1, 1}, {262, 1, 1}, {273, my, arrays},
+                                                {277, 1, 1}, {278, 1, 1}, {279, my, arrays + 4*my}};
+                for(const auto& e : entries){ ijEntry(v, (uint16_t)e[0], 4, e[1], false); ijPut32(v, e[2], false); }
+                if(sub){ ijEntry(v, 330, 4, 1, false); ijPut32(v, sub, false); }
+                ijPut32(v, next, false);
+                for(uint32_t i = 0; i < my; i++) ijPut32(v, damaged && i == my/2 ? 0x7FFFFFF0u : data + (turned ? my - 1 - i : i)*mx, false);
+                for(uint32_t i = 0; i < my; i++) ijPut32(v, mx, false);
+            };
+            for(uint32_t k = 0; k < 3; k++)
+                directory(dataAt + place[k]*mx*my, c.backwards && k == 1, c.sub && k == 2 ? subAt : 0, k < 2 ? 8 + (k + 1)*dirBytes : 0,
+                          c.damaged && !c.sub && k == 2);
+            for(uint32_t k : {0, 2, 1})
+                for(uint32_t i = 0; i < my; i++){
+                    const uint8_t* row = &all[(k*my + (c.backwards && k == 1 ? my - 1 - i : i))*mx];
+                    v.insert(v.end(), row, row + mx);
+                }
+            if(c.sub) directory(dataAt, false, 0, 0, c.damaged);
+            v.resize(v.size() - c.cut);
+            const bool refuse = c.cut || c.damaged, made = put(v);
+            const uint8_t r = writeTiffParallelWrapper(mx, my, 1, f.c_str(), &all[3*mx*my], 8, 0, 1, "a", false, "none", 1, 0, 1);
+            void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+            const bool ok = made && (refuse ? r != 0 && readFileBytes(f) == v : back && std::memcmp(back, all.data(), all.size()) == 0);
+            free(back);
+            if(ok) std::printf("PASS  append-1024      %-15s %s\n", c.name, refuse ? "refused, the file as it was" : "added");
+            else { std::printf("FAIL  append-1024      %-15s (returned %d)\n", c.name, (int)r); failures++; }
+        }
+        // An uncompressed strip or tile is as long as its rows need, whatever its byte count says. Three slices of one kind, the
+        // second one's data at the end of the file. Cut short with byte counts that are too small, the file is refused: a
+        // reader says that it ends too early, and would take the new slice's bytes for the missing ones. Whole, with byte
+        // counts far past the end, it is added to. lzw: marked as compressed, where the byte count is what there is.
+        const struct { const char* name; uint32_t w, h, bits, spp, rps, tile; int comp; bool planar; uint32_t across, down, slice; } kinds[] = {
+            {"one strip", 40, 24, 16, 1, 24, 0, 1, false, 0, 0, 1920},     {"no tag 259", 40, 24, 16, 1, 24, 0, 0, false, 0, 0, 1920},
+            {"short last", 40, 10, 16, 1, 4, 0, 1, false, 0, 0, 800},      {"rps 2^32-1", 40, 24, 8, 1, 0xFFFFFFFFu, 0, 1, false, 0, 0, 960},
+            {"tiles", 20, 20, 8, 1, 0, 16, 1, false, 0, 0, 1024},          {"rgb", 20, 10, 8, 3, 4, 0, 1, false, 0, 0, 600},
+            {"planar", 20, 10, 8, 3, 4, 0, 1, true, 0, 0, 600},            {"planar tiles", 20, 20, 8, 3, 0, 16, 1, true, 0, 0, 3072},
+            {"12 bits", 5, 10, 12, 1, 4, 0, 1, false, 0, 0, 80},           {"1 bit", 21, 9, 1, 1, 4, 0, 1, false, 0, 0, 27},
+            {"ycbcr 2x2", 21, 9, 8, 3, 4, 0, 1, false, 2, 2, 330},         {"width twice", 40, 24, 16, 1, 24, 0, 1, false, 0, 0, 1920},
+            {"huge", 40, 24, 16, 1, 24, 0, 1, false, 0, 0, 1920},          {"lzw", 40, 24, 16, 1, 24, 0, 5, false, 0, 0, 1920},
+        };
+        enum { Right, CountsLarge, CountsSmall, CutCountsRight, CutCountsSmall, Damages };
+        const char* damages[Damages] = {"whole", "whole, counts large", "whole, counts small", "cut", "cut, counts small"};
+        for(const auto& c : kinds)
+            for(int damage = 0; damage < Damages; damage++){
+                const std::string name = c.name;
+                total++;
+                step("append-needed", c.name, damages[damage]);
+                // (the bytes of each strip or tile of a slice)
+                std::vector<uint32_t> sizes;
+                const uint32_t planes = c.planar ? c.spp : 1, samples = c.planar ? 1 : c.spp;
+                for(uint32_t p = 0; p < planes; p++){
+                    if(c.tile) for(uint32_t t = 0; t < ((c.w + c.tile - 1)/c.tile)*((c.h + c.tile - 1)/c.tile); t++) sizes.push_back(c.tile*c.tile*samples*c.bits/8);
+                    else for(uint32_t r = 0; r < c.h; r += std::min(c.rps, c.h)){
+                        const uint32_t rows = std::min(std::min(c.rps, c.h), c.h - r);
+                        sizes.push_back(c.across ? (rows + c.down - 1)/c.down*((c.w + c.across - 1)/c.across*(c.across*c.down + 2)) : rows*((c.w*samples*c.bits + 7)/8));
+                    }
+                }
+                const uint32_t n = (uint32_t)sizes.size(), place[3] = {0, 2, 1};
+                uint32_t slice = 0;
+                for(uint32_t q : sizes) slice += q;
+                std::vector<uint8_t> v = {'I', 'I'}, all((size_t)slice*3);
+                for(uint64_t i = 0; i < all.size(); i++) all[i] = (uint8_t)((i*2654435761u) >> 13);
+                ijPut16(v, 42, false); ijPut32(v, 8, false);
+                uint32_t dirBytes = 0;
+                for(int pass = 0; pass < 2; pass++){   // (the first for the directory's length)
+                    v.resize(8);
+                    for(uint32_t k = 0; k < 3; k++){
+                        struct E { uint32_t tag, type, count, value; };
+                        std::vector<E> e = {{256, 4, 1, c.w}, {257, 4, 1, name == "huge" && k == 1 ? 0xFFFFFFFEu : c.h}, {258, 3, c.spp, c.bits}};
+                        if(name == "width twice") e.insert(e.begin() + 1, {256, 4, 1, 1});   // (libtiff takes the first)
+                        if(c.comp) e.push_back({259, 3, 1, (uint32_t)c.comp});
+                        e.push_back({262, 3, 1, c.across ? 6u : 1u});
+                        if(!c.tile) e.push_back({273, 4, n, 0});
+                        e.push_back({277, 3, 1, c.spp});
+                        if(!c.tile){ e.push_back({278, 4, 1, name == "huge" && k == 1 ? 0xFFFFFFFEu : c.rps}); e.push_back({279, 4, n, 0}); }
+                        e.push_back({284, 3, 1, c.planar ? 2u : 1u});
+                        if(c.tile) for(const E& t : {E{322, 4, 1, c.tile}, E{323, 4, 1, c.tile}, E{324, 4, n, 0}, E{325, 4, n, 0}}) e.push_back(t);
+                        if(c.across) e.push_back({530, 3, 2, c.across | c.down << 16});
+                        const uint32_t start = (uint32_t)v.size(), arrays = start + 2 + (uint32_t)e.size()*12 + 4;
+                        std::vector<uint8_t> tail;
+                        ijPut16(v, (uint16_t)e.size(), false);
+                        for(const E& t : e){
+                            const bool offsets = t.tag == 273 || t.tag == 324, counts = t.tag == 279 || t.tag == 325;
+                            std::vector<uint8_t> x;
+                            if(offsets){
+                                uint32_t at = 8 + 3*dirBytes + place[k]*slice;
+                                for(uint32_t q : sizes){ ijPut32(x, at, false); at += q; }
+                            }
+                            else if(counts) for(uint32_t q : sizes) ijPut32(x, damage == CountsLarge ? 100000000 + q : damage == CountsSmall || damage == CutCountsSmall ? q/2 : q, false);
+                            else if(t.tag == 258) for(uint32_t q = 0; q < c.spp; q++) ijPut16(x, (uint16_t)c.bits, false);
+                            else ijPut32(x, t.value, false);
+                            ijEntry(v, (uint16_t)t.tag, (uint16_t)t.type, t.count, false);
+                            if(x.size() <= 4){ x.resize(4); v.insert(v.end(), x.begin(), x.end()); }
+                            else{ ijPut32(v, arrays + (uint32_t)tail.size(), false); tail.insert(tail.end(), x.begin(), x.end()); }
+                        }
+                        ijPut32(v, k < 2 ? 8 + (k + 1)*dirBytes : 0, false);
+                        v.insert(v.end(), tail.begin(), tail.end());
+                        dirBytes = (uint32_t)v.size() - start;
+                    }
+                }
+                for(uint32_t k : {0, 2, 1}) v.insert(v.end(), all.begin() + (long)(k*slice), all.begin() + (long)((k + 1)*slice));
+                const bool cut = damage == CutCountsRight || damage == CutCountsSmall;
+                if(cut) v.pop_back();
+                const bool refuse = name == "huge" || (c.comp == 5 ? damage == CountsLarge || damage == CutCountsRight : cut), made = put(v) && slice == c.slice;
+                const std::vector<uint8_t> more(c.w*c.h*2, 7);
+                const uint8_t r = writeTiffParallelWrapper(c.w, c.h, 1, f.c_str(), more.data(), c.bits == 16 ? 16 : 8, 0, 4, "a", false, "none", 1, 0, 1);
+                const std::vector<uint8_t> after = readFileBytes(f);
+                const size_t link = 8 + 3*(size_t)dirBytes;   // (somewhere before it, in the last directory)
+                bool ok = made && (refuse ? r != 0 && after == v : !r && after.size() > v.size() && std::equal(v.begin() + (long)link, v.end(), after.begin() + (long)link));
+                // (gray whole samples: the old slices and the new one read right)
+                if(ok && !refuse && c.spp == 1 && c.bits % 8 == 0 && c.comp != 5 && !c.tile){
+                    void* back = readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+                    ok = back && !std::memcmp(back, all.data(), all.size()) && !std::memcmp(static_cast<uint8_t*>(back) + all.size(), more.data(), slice);
+                    free(back);
+                }
+                if(ok) std::printf("PASS  append-needed    %-13s %-20s %s\n", c.name, damages[damage], refuse ? "refused, the file as it was" : "added");
+                else { std::printf("FAIL  append-needed    %-13s %-20s (returned %d, %u bytes a slice)\n", c.name, damages[damage], (int)r, slice); failures++; }
+            }
+        // The link of the last directory is what an append changes. Where that directory's number of entries is damaged, the link
+        // lies in the slice's own data (uncompressed, or as long as its byte count says) or in its tables, and the file is
+        // refused: the slice would change without a word. Numbers of a signed type, which libtiff takes, are checked as others.
+        for(const char* how : {"in a strip", "in a compressed strip", "in the tables", "signed", "signed, cut"}){
+            total++;
+            step("append-link", how, "to a classic file");
+            const std::string name = how;
+            std::vector<uint8_t> v = plain;
+            const uint64_t page = (plain.size() - 8)/3, last = 8 + 2*page, entries = (page - ax*ay*2 - 6)/12;
+            const bool sign = name.compare(0, 6, "signed") == 0;
+            if(sign) for(uint64_t k = 0; k < 3; k++) for(uint64_t i = 0; i < entries; i++){ uint8_t& type = v[8 + k*page + 2 + i*12 + 2]; type = type == 3 ? 8 : type == 4 ? 9 : type; }
+            if(name == "signed, cut") v.resize(v.size() - 100);
+            if(name == "in a strip" || name == "in a compressed strip"){   // (the slice's data, all 0, right behind the directory)
+                std::fill(v.end() - (long)(ax*ay*2), v.end(), (uint8_t)0);
+                v[last] = (uint8_t)(entries + 5);
+                if(name != "in a strip") for(uint64_t i = 0; i < entries; i++) if(v[last + 2 + i*12] == 3 && v[last + 3 + i*12] == 1) v[last + 2 + i*12 + 8] = 5;
+            }
+            if(name == "in the tables"){   // (one slice of three strips that were never written: their places are 0)
+                v = {'I', 'I'};
+                ijPut16(v, 42, false); ijPut32(v, 8, false); ijPut16(v, 10, false);   // (9 entries are there)
+                const uint32_t tables = 8 + 2 + 9*12 + 4, e[9][3] = {{256, 1, 40}, {257, 1, 24}, {258, 1, 16}, {259, 1, 1}, {262, 1, 1}, {273, 3, tables}, {277, 1, 1}, {278, 1, 8}, {279, 3, tables + 12}};
+                for(const auto& q : e){ ijEntry(v, (uint16_t)q[0], 4, q[1], false); ijPut32(v, q[2], false); }
+                v.resize(v.size() + 4 + 6*4 + 100);
+            }
+            const bool refuse = name != "signed", made = put(v) && (entries == 9 || entries == 10);
+            const uint8_t r = add(b, 2, 16, "none", 0);
+            std::vector<uint8_t> all = a;
+            all.insert(all.end(), b.begin(), b.end());
+            void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+            const bool ok = made && (refuse ? r != 0 && readFileBytes(f) == v : back && !std::memcmp(back, all.data(), all.size()));
+            free(back);
+            if(ok) std::printf("PASS  append-link      %-22s %s\n", how, refuse ? "refused, the file as it was" : "added");
+            else { std::printf("FAIL  append-link      %-22s (returned %d)\n", how, (int)r); failures++; }
+        }
+        // Sound files, their parts in each order that programs write, where the link touches a strip or a table, or lies between
+        // two: slices are added, twice, and all are right. (S: a slice's strips, D: its directory, T: its tables)
+        const struct { const char* name; const char* order; uint32_t z, large; } layouts[] = {
+            {"tifffile", "DTS", 3, 0},                {"tifffile, one strip", "DS", 3, 0},     {"libtiff, imwrite", "SDT", 3, 0},
+            {"imwrite, one strip", "SD", 3, 0},       {"tables first", "TDS", 3, 0},           {"between strips", "sDTS", 3, 0},
+            {"ImageJ, one slice", "DTS", 1, 0},       {"counts too large", "SDT", 3, 60},      {"counts too large, one strip", "SD", 3, 60},
+        };
+        for(const auto& c : layouts){
+            total++;
+            step("append-layout", c.name, "twice");
+            const std::string order = c.order;
+            const uint32_t n = order.find('T') == std::string::npos ? 1 : 3, dirBytes = 2 + 9*12 + 4, tableBytes = n > 1 ? 8*n : 0, strip = (uint32_t)(ax*ay*2)/n;
+            const uint32_t page = dirBytes + tableBytes + n*strip;
+            std::vector<uint8_t> v = {'I', 'I'}, all(a.begin(), a.begin() + (long)(ax*ay*2*c.z));
+            ijPut16(v, 42, false);
+            for(uint32_t k = 0; k < c.z; k++){
+                // (s: the first strip, S: the others)
+                const uint32_t start = 8 + k*page;
+                uint32_t at = start, dir = 0, table = 0, place[3] = {0, 0, 0};
+                const bool split = order[0] == 's';
+                for(char p : order){
+                    if(p == 'D'){ dir = at; at += dirBytes; }
+                    if(p == 'T'){ table = at; at += tableBytes; }
+                    if(p == 's'){ place[0] = at; at += strip; }
+                    if(p == 'S') for(uint32_t i = split ? 1 : 0; i < n; i++){ place[i] = at; at += strip; }
+                }
+                if(!k) ijPut32(v, dir, false);
+                for(char p : order){
+                    if(p == 'D'){
+                        ijPut16(v, 9, false);
+                        const uint32_t e[9][3] = {{256, 1, (uint32_t)ax}, {257, 1, (uint32_t)ay}, {258, 1, 16}, {259, 1, 1}, {262, 1, 1}, {273, n, n > 1 ? table : place[0]},
+                                                  {277, 1, 1}, {278, 1, (uint32_t)ay/n}, {279, n, n > 1 ? table + 4*n : strip + c.large}};
+                        for(const auto& q : e){ ijEntry(v, (uint16_t)q[0], 4, q[1], false); ijPut32(v, q[2], false); }
+                        ijPut32(v, k + 1 < c.z ? dir + page : 0, false);
+                    }
+                    if(p == 'T'){ for(uint32_t i = 0; i < n; i++) ijPut32(v, place[i], false); for(uint32_t i = 0; i < n; i++) ijPut32(v, strip + c.large, false); }
+                    const auto from = all.begin() + (long)(k*n*strip);
+                    if(p == 's') v.insert(v.end(), from, from + (long)strip);
+                    if(p == 'S') v.insert(v.end(), from + (long)(split ? strip : 0), from + (long)(n*strip));
+                }
+            }
+            bool ok = put(v);
+            for(int twice = 0; twice < 2; twice++){
+                ok = ok && !add(b, 2, 16, "none", 0);
+                all.insert(all.end(), b.begin(), b.end());
+                void* back = ok ? readTiffParallelWrapperNoXYFlip(f.c_str(), {}) : nullptr;
+                ok = back && !std::memcmp(back, all.data(), all.size());
+                free(back);
+            }
+            if(ok) std::printf("PASS  append-layout    %s\n", c.name);
+            else { std::printf("FAIL  append-layout    %s\n", c.name); failures++; }
+        }
+        // Slices of one strip without StripByteCounts (libtiff works the count out from the size): slices are added as to any
+        // other file. With counts of a type that is no whole number no reader opens the file, before or after: the call
+        // returns, and of the old file only the last link may change
+        for(const char* how : {"without", "as floats"}){
+            total++;
+            step("append-no-counts", how, "to three slices");
+            std::vector<uint8_t> v = plain;
+            const uint64_t page = (plain.size() - 8)/3;
+            for(uint64_t k = 0; k < 3; k++){
+                uint8_t* e = &v[8 + k*page + 2 + 8*12];   // (the ninth entry, 279: made a private tag, or of type 11)
+                if(how[0] == 'w'){ e[0] = 0xF1; e[1] = 0xFF; std::memmove(e, e + 12, 12); e[12] = 0xF1; e[13] = 0xFF; }
+                else e[2] = 11;
+            }
+            const bool made = put(v);
+            const uint8_t r = add(b, 2, 16, "none", 0);
+            std::vector<uint8_t> all = a;
+            all.insert(all.end(), b.begin(), b.end());
+            void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+            bool ok = made && back && std::memcmp(back, all.data(), all.size()) == 0;
+            if(how[0] == 'a'){
+                const std::vector<uint8_t> after = readFileBytes(f);
+                ok = made && after.size() >= v.size() && std::equal(v.begin(), v.begin() + (long)link, after.begin())
+                     && std::equal(v.begin() + (long)link + 4, v.end(), after.begin() + (long)link + 4);
+            }
+            if(ok) std::printf("PASS  append-no-counts %s\n", how);
+            else { std::printf("FAIL  append-no-counts %s (returned %d)\n", how, (int)r); failures++; }
+            free(back);
+        }
+        // An empty file, and one with a header only, become TIFFs of the new slices
+        const uint8_t classicHead[8] = {'I', 'I', 42, 0, 0, 0, 0, 0};
+        for(int head : {0, 8}){
+            total++;
+            put(std::vector<uint8_t>(classicHead, classicHead + head));
+            const uint8_t r = add(b, 2, 16, "lzw", 0);
+            void* back = r ? nullptr : readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+            const std::vector<uint8_t> after = readFileBytes(f);
+            if(back && std::memcmp(back, b.data(), b.size()) == 0 && after[2] == (head ? 42 : 43)) std::printf("PASS  append-to-%d-bytes\n", head);
+            else { std::printf("FAIL  append-to-%d-bytes (returned %d)\n", head, (int)r); failures++; }
+            free(back);
+        }
+#ifndef _WIN32
+        // Near 4 GB, the file sparse: its one directory first, its slice's data at its end
+        for(int64_t below : {100, 60000, 300000})
+            for(const char* comp : {"none", "lzw"}){
+                total++;
+                step("append-4GB", comp, "near the limit");
+                const uint64_t sliceBytes = ax*ay*2, end = 0xFFFFFFFFull - (uint64_t)below, more = 60;
+                std::mt19937 gen(5);
+                std::vector<uint8_t> noise(sliceBytes*more);
+                for(uint8_t& v : noise) v = (uint8_t)gen();
+                writePlainTiff(f, a.data(), ax, ay, 1, 1, 16);
+                std::vector<uint8_t> one = readFileBytes(f);
+                one.resize(one.size() - sliceBytes);
+                const uint32_t at = (uint32_t)(end - sliceBytes);
+                for(int k = 0; k < 4; k++) one[8 + 2 + 5*12 + 8 + k] = (uint8_t)(at >> 8*k);   // (its 6th entry: StripOffsets)
+                put(one);
+                const int fd = ::open(f.c_str(), O_RDWR);
+                const bool made = fd >= 0 && pwrite(fd, a.data(), sliceBytes, (off_t)at) == (ssize_t)sliceBytes;
+                if(fd >= 0) ::close(fd);
+                uint8_t r = 0;
+                const std::string said = printedBy(dir + "/said.txt", [&]{ r = add(noise, more, 16, comp, 0); });
+                struct stat st;
+                const bool fits = below == 300000;   // (115 KB of data, and as LZW more)
+                void* back = readTiffParallelWrapperNoXYFlip(f.c_str(), {});
+                TiffInfo info;
+                bool ok = made && stat(f.c_str(), &st) == 0 && (fits ? !r && st.st_size > (off_t)end && st.st_size <= (off_t)0xFFFFFFFF : r && st.st_size == (off_t)end)
+                          && !getTiffInfo(f.c_str(), info) && info.z == (fits ? more + 1 : 1) && back && std::memcmp(back, a.data(), sliceBytes) == 0
+                          && (!fits || std::memcmp((uint8_t*)back + sliceBytes, noise.data(), noise.size()) == 0)
+                          && (fits || said.find("4 GB") != std::string::npos);
+                free(back);
+                if(ok) std::printf("PASS  append-4GB       %-4s  %lld bytes below: %s\n", comp, (long long)below, fits ? "added" : "refused, the file as it was");
+                else { std::printf("FAIL  append-4GB       %-4s  %lld bytes below (returned %d)\n", comp, (long long)below, (int)r); failures++; }
+            }
+        // A disk that fills up midway
+        {
+            struct rlimit oldLimit;
+            getrlimit(RLIMIT_FSIZE, &oldLimit);
+            void (*oldHandler)(int) = std::signal(SIGXFSZ, SIG_IGN);
+            const std::vector<uint8_t> many = pixels(400, 16);
+            for(const std::vector<uint8_t>* start : {&plain, &own})
+                for(const char* comp : {"none", "lzw"})
+                    for(double frac : {0.01, 0.5, 0.9}){
+                        total++;
+                        step("append-full", comp, start == &plain ? "classic" : "own");
+                        put(*start);
+                        struct rlimit lim = oldLimit;
+                        lim.rlim_cur = (rlim_t)(start->size() + many.size()*frac);
+                        setrlimit(RLIMIT_FSIZE, &lim);
+                        const uint8_t r = add(many, 400, 16, comp, 0);
+                        setrlimit(RLIMIT_FSIZE, &oldLimit);
+                        if(r && readFileBytes(f) == *start) std::printf("PASS  append-full      %-4s  the file as it was\n", comp);
+                        else { std::printf("FAIL  append-full      %-4s  at %.2f (returned %d)\n", comp, frac, (int)r); failures++; }
+                    }
+            std::signal(SIGXFSZ, oldHandler);
+        }
+#endif
+        std::remove(f.c_str());
+    }
 
     // ---- Directories unlike the first. The readers plan a read from the first
     // directory, and a directory laid out otherwise read wrong data with no

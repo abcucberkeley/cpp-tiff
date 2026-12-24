@@ -351,6 +351,36 @@ int main(int argc, char** argv){
             readsBack(pg, c, data, label);
         }
 
+    // Slices added to a classic TIFF that libtiff wrote, which stays one; and to a big-endian one, refused with the
+    // reason, the file as it was
+    for(const char* order : {"wl", "wb"}){
+        total++;
+        const bool big = order[1] == 'b';
+        const std::string label = std::string("append to a classic file, ")+(big ? "big-endian" : "little-endian"), p = dir + "/gw_classic.tif";
+        const Case c{70, 50, 4, 1, 16, SAMPLEFORMAT_UINT};
+        std::vector<uint8_t> data = make(c), old(data.begin(), data.begin() + data.size()/2);
+        TIFF* t = TIFFOpen(p.c_str(), order);
+        bool ok = t != nullptr;
+        for(int s = 0; s < 2 && ok; s++){
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 70); TIFFSetField(t, TIFFTAG_IMAGELENGTH, 50); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+            TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, 1); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, 50); TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+            TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+            ok = TIFFWriteEncodedStrip(t, 0, old.data() + s*7000, 7000) == 7000 && TIFFWriteDirectory(t);
+        }
+        if(t) TIFFClose(t);
+        const std::vector<uint8_t> before = fileBytes(p), added(data.begin() + data.size()/2, data.end());
+        std::string err;
+        const CUdeviceptr d = toGpu(added);
+        const uint8_t r = gpuWriteTiff(p.c_str(), (void*)(uintptr_t)d, 70, 50, 2, 16, 1, SAMPLEFORMAT_UINT, "lzw", "a", false, 0, nullptr, 4, err);
+        A->cuMemFree(d);
+        if(!ok) fail(label, "the file could not be made");
+        else if(big){ if(!r || err.find("byte order") == std::string::npos || fileBytes(p) != before) fail(label, "not refused as it should be: "+err); }
+        else if(r) fail(label, "the write failed: "+err);
+        else if(fileBytes(p)[2] != 42) fail(label, "no longer a classic TIFF");
+        else readsBack(p, c, data, label);
+        std::remove(p.c_str());
+    }
+
     // After work queued on a stream of the caller's: the data the stream's memset leaves is written
     {
         total++;

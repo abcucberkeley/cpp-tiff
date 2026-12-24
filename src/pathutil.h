@@ -21,6 +21,9 @@ int mkdirPath(const char* path);
 bool fileSizePath(const char* path, uint64_t &size);
 // tiffOpenPath with libtiff's options for the handle (NULL: none)
 TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options);
+// The file at path, which must be there, opened to read and write it (binary, not inherited by programs started); -1
+// with errno when it cannot be
+int openPathUpdate(const char* path);
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop
 #endif
