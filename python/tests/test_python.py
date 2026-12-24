@@ -10288,6 +10288,34 @@ def test_idle():
     print(f"idle memory  {'OK' if child.returncode == 0 and not bad else 'FAIL'}")
 
 
+def test_gpu_profile_values():
+    """CPPTIFF_GPU_PROFILE unset, empty or 0 is off in the Python wrapper, as in the library, and any other value on: the wrapper's own lines, and
+    what a read tells the library while the pause after a look in vain for memory to borrow lasts (to say whether it is short with the
+    profile on, and nothing with it off). In a child process; needs no GPU."""
+    code = r'''
+import os, time
+from cpptiff import cpptiffwrappers as wr
+wr._idle_size = lambda outs, reqs: 1
+for value, on in ((None, False), ('', False), ('0', False), ('1', True), ('on', True)):
+    os.environ.pop('CPPTIFF_GPU_PROFILE', None)
+    if value is not None:
+        os.environ['CPPTIFF_GPU_PROFILE'] = value
+    wr._lend_env()
+    wr._idle_next[1] = time.monotonic() + 1000
+    got = wr._profile_on(), wr._idle_told, wr._idle_due(None, None)
+    print('right' if got == (on, on, 16 if on else -1) else 'wrong', repr(value), got)
+# (and no other place of the wrapper reads the variable by a rule of its own, as the line of a call that waited for GPU memory)
+with open(wr.__file__) as f:
+    reads = [q.strip() for q in f if 'environ' in q and 'CPPTIFF_GPU_PROFILE' in q]
+print('right' if len(reads) == 1 else 'wrong', reads)
+'''
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_PROFILE', 'CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_KEEP_MB')}
+    r = run_child([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=120)
+    ok = r.returncode == 0 and [q.split()[0] for q in r.stdout.splitlines()] == ['right']*6
+    check(ok, f"CPPTIFF_GPU_PROFILE's values in the wrapper: {r.stdout[-600:]} {r.stderr[-600:]}")
+    return ok
+
+
 def test_gpu_load(tmp, what):
     """While one thread loads nvCOMP (what: 'nvcomp') or the NVIDIA driver ('driver', by the first call that relaxes the
     capture mode), held inside the load (the file is a FIFO, opened for writing here and left empty), in a child process:
@@ -11230,6 +11258,7 @@ def main():
     test_gpu_library_errors()
     test_run_child()
     test_gpu_load(tmp, 'driver')
+    test_gpu_profile_values()
     # (the wrapper's line of GPU calls lent GPU memory, with stand-ins for the allocators and the binding: no GPU needed)
     test_lend_line()
     if sys.platform != "win32":

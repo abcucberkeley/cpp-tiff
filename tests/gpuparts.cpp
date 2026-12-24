@@ -37,6 +37,7 @@
 //   P19 two reads at once with the memory filled, the buffers of one held
 //   P22 stacks of 32,768 strips cut by the free memory, whose parts with plenty of it would not do: planned once, in a first read and in the next
 //   P23 a stack stored as it is: in the parts that the free memory gives, never in the bigger ones of plenty
+//   PROFILE a read, one short of GPU memory and a write say nothing with CPPTIFF_GPU_PROFILE unset, empty or 0, and with 1 or on each of their lines
 //   P24 a stack read with the buffers of a smaller one held: they go where there is no room beside them, with what the driver may keep, and it never goes two
 //      parts at a time with more free than where it goes as planned
 //   P25 a stack of which the buffers held take all but the stored bytes: buffers of the bytes asked only where the one it makes has no room for its quarter
@@ -73,6 +74,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
+#include "gpuwritetiff.h"
 #include "oldquestion.h"
 #include "gpu/gpucommon.h"
 #include "parallelwritetiff.h"
@@ -1109,6 +1111,36 @@ int main(int argc, char** argv){
             }
             shown("P23 96 MiB stored as they are, parts with so much free", seen, true);
             unlink(raw.path.c_str());
+        }
+        // (PROFILE)
+        {
+            const Rows raw = rowFile("gpupartsraw", COMPRESSION_NONE, 96, 64);
+            const std::string to = dir + "/gpupartsprofile.tif";
+            for(const char* const value : {(const char*)nullptr, "", "0", "1", "on"}){
+                const bool on = value && *value && std::strcmp(value, "0");
+                for(const uint64_t mb : {4000, 60}){
+                    setFree(ease);
+                    gpuReleaseTiffBuffers();
+                    setFree(mb*MiB);
+                    if(value) setenv("CPPTIFF_GPU_PROFILE", value, 1);
+                    else unsetenv("CPPTIFF_GPU_PROFILE");
+                    bool read = false, written = false;
+                    std::string e1, e2;
+                    const std::string text = printed([&]{ read = askedRead({GpuTiffRead{raw.path, {}, (void*)(uintptr_t)out}}, false, nullptr, 1, e1) == 0; }),
+                                      wrote = printed([&]{ written = gpuWriteTiff(to.c_str(), (void*)(uintptr_t)out, x, y, 96, 16, 1, 1, "none", "w", false, 0, nullptr, 1, e2) == 0; });
+                    unsetenv("CPPTIFF_GPU_PROFILE");
+                    const bool times = text.find("cpp-tiff GPU read: ") != std::string::npos, memory = text.find("cpptiff GPU memory: ") != std::string::npos,
+                               writes = wrote.find("cpptiff GPU write ") != std::string::npos;
+                    const std::string with = std::string(!value ? "unset" : *value ? value : "empty") + " and " + std::to_string(mb) + " MiB free";
+                    if(!read || !written) wrong += " failed with " + with + ": " + e1 + e2 + ";";
+                    if(on ? !times || !memory || !writes : !text.empty() || !wrote.empty())
+                        wrong += " with " + with + " said: " + (times ? "the read's times, " : "") + (memory ? "its memory, " : "") + (writes ? "the write's times" : "") + ";";
+                    seen += (seen.empty() ? " " : ", ") + with + " " + std::to_string((int)times) + std::to_string((int)memory) + std::to_string((int)writes);
+                }
+            }
+            shown("PROFILE the lines of a read and a write (the read's times, its memory, the write's) with CPPTIFF_GPU_PROFILE", seen, true);
+            unlink(raw.path.c_str());
+            unlink(to.c_str());
         }
         // (P24, P25: a read of f with the buffers of another held, and mb MiB free beside them)
         auto after = [&](const Rows &held, const uint64_t mb){

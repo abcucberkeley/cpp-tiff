@@ -92,7 +92,7 @@ int main(){
 | `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU; smaller when GPU memory is short) |
 | `CPPTIFF_GPU_KEEP_MB` | most pinned staging a host-decoding GPU read keeps (default min(1024, memory/8); 0: none); set: borrowing only with `CPPTIFF_GPU_LEND=1`: `docs/gpu-memory.md` |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
-| `CPPTIFF_GPU_PROFILE` | any value: print where each GPU read's or write's time went (stderr) |
+| `CPPTIFF_GPU_PROFILE` | any value but `0`: print where each GPU read's or write's time went (stderr) |
 | `CPPTIFF_GPU_LEND` | unset: as `0` (the library's switch for reads short of GPU memory is off for now); `1`: all GPU calls borrow what PyTorch/CuPy hold idle, whose own allocations can then fail; `0`: none |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread reads also go to the child's helper thread |
 

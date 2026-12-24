@@ -1333,6 +1333,9 @@ void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, u
 // when it is not a whole number of 0 or more; most when it is more)
 uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most = ~0ull);
 
+// Whether calls say on stderr where their time went (CPPTIFF_GPU_PROFILE, read at each call): not where it is unset, empty or 0
+bool profileOn();
+
 // The CUDA context GPU memory belongs to: the one it was allocated in, or for memory that belongs to none
 // (CUDA's virtual memory API or a stream-ordered pool, as PyTorch's expandable segments and CuPy's async pool
 // are) its device's primary context, the one the CUDA runtime uses

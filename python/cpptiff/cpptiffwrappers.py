@@ -1030,13 +1030,18 @@ def _lend_nested():
     return False
 
 
+def _profile_on():
+    # Whether CPPTIFF_GPU_PROFILE is on, by the library's rule (profileOn): not where it is unset, empty or 0
+    return os.environ.get('CPPTIFF_GPU_PROFILE', '') not in ('', '0')
+
+
 def _lend_env():
     # (1: lending as described above; not set, or empty: only what _idle_read borrows; anything else, as 0: none. Not set, but
     # CPPTIFF_GPU_KEEP_MB is: as 0, so that what a program set by hand is all that decides over the library's memory; as 0 too while the
     # library's own switch says never, as it is shipped: tests set CPPTIFF_GPU_TEST_FAIL=borrow:3)
     global _lend_off, _idle_on, _idle_told, _idle_lend
     how = os.environ.get('CPPTIFF_GPU_LEND') or ('0' if os.environ.get('CPPTIFF_GPU_KEEP_MB') else '')
-    _idle_on, _idle_told = not how and pybind11_gpu_borrows(), bool(os.environ.get('CPPTIFF_GPU_PROFILE'))
+    _idle_on, _idle_told = not how and pybind11_gpu_borrows(), _profile_on()
     _idle_lend = 16 if _idle_on else -1
     _idle_next.clear()
     _idle_times.clear()
@@ -2668,7 +2673,7 @@ class _Lend:
         if self.queued and t.head() is not self:
             # (out of time: on without its turn)
             self.unqueue()
-        if self.waited and os.environ.get('CPPTIFF_GPU_PROFILE'):
+        if self.waited and _profile_on():
             sys.stderr.write(f"cpptiff GPU {'read' if not self.key or self.key[0] == 'r' else 'write'}: waited "
                              f"{time.monotonic() - start:.3f} s in line for GPU memory (other calls lent GPU memory under way"
                              f"{', its limit reached' if late else ''}), then lent {self.bytes >> 20} MiB\n")
@@ -3476,7 +3481,7 @@ _idle_on = False
 # (what a read tells the library then, the one thing of all this that a read with room looks at: 16, to say where it is short;
 # -1, nothing, as with 0; 0, after a look in vain: as _idle_due says)
 _idle_lend = -1
-# (whether CPPTIFF_GPU_PROFILE is set: a read short of memory then says what it borrowed, or why nothing)
+# (whether CPPTIFF_GPU_PROFILE is on: a read short of memory then says what it borrowed, or why nothing)
 _idle_told = False
 # The GPUs where a block came from elsewhere than an idle piece, or none came: no borrowing there any more (_idle_switch_off)
 _idle_off = {}

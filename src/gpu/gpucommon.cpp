@@ -1860,6 +1860,11 @@ uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most){
     return v > most ? most : (uint64_t)v;
 }
 
+bool profileOn(){
+    const char* e = std::getenv("CPPTIFF_GPU_PROFILE");
+    return e && *e && std::strcmp(e, "0");
+}
+
 double gpuTimeout(double dflt){
     const char* e = std::getenv("CPPTIFF_GPU_TIMEOUT");
     if(!e || !*e) return dflt;

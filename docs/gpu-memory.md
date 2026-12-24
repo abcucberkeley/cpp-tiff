@@ -72,7 +72,7 @@ nvCOMP works on a part's strips side by side, so it needs many of them at once. 
 
 A read that decompresses strips on the CPU also limits the pinned memory of a part, see "Pinned memory" below.
 
-`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how often it planned its parts, and how much GPU memory and pinned memory the library's buffers take after it. Any value turns it on, `0` too.
+`CPPTIFF_GPU_PROFILE` prints a line for each call with the size limit of its parts, the free memory that limit came from, and how often the process has asked the driver for it. A read's line also says how often it planned its parts, and how much GPU memory and pinned memory the library's buffers take after it. Any value but `0` turns it on.
 
 Each read prints a second, short line when it ends, also when it failed or went to the CPU: `cpptiff GPU memory: short: yes (wants 1225 MiB, 361 counted, 400 MiB free), borrowed: no, batches: 4, thread 4242`. It says whether the read was short of GPU memory, whether its GPU work used [borrowed memory](#borrowing-from-pytorch-or-cupy), how many parts it sent, and which thread made the call. "wants" goes by the memory that nvCOMP asks for. "counted" is there only for a read [planned by the count](#zstd-reads-planned-by-the-count). `short: no (not asked)` means that nothing was compared: the kept buffers were enough, the call lent the read memory (`CPPTIFF_GPU_LEND=1`), the CPU read the file, or the read failed before that. The numbers above are an example.
 

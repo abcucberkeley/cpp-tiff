@@ -209,7 +209,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
     RoomTurn turn;
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     const CUstream s = (CUstream)stream;
-    const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
+    const bool profile = profileOn();
     // (CPPTIFF_GPU_STRICT=1: a zstd write that would be compressed on the host for want of nvCOMP fails instead;
     // CPPTIFF_GPU_TEST_NO_CPU=1, for the tests only: also one that would be compressed on the host for another reason,
     // but CPPTIFF_GPU_WRITE_HOST, or copied to the host whole for the CPU writer)

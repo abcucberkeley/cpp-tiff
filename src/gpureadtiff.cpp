@@ -1168,7 +1168,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     const int threads = threadsGiven > 0 ? threadsGiven : std::max(1, omp_get_max_threads());
     CUstream s = (CUstream)stream;
     // CPPTIFF_GPU_PROFILE: where the read's time went, to stderr
-    const bool profile = std::getenv("CPPTIFF_GPU_PROFILE") && *std::getenv("CPPTIFF_GPU_PROFILE");
+    const bool profile = profileOn();
     // (CPPTIFF_GPU_STRICT=1: a read whose zstd or deflate strips would be decoded on the host for want of nvCOMP (not
     // found, refused, turned off, lacking that codec's decompression, or not running on this GPU or driver) fails instead; every other route to the CPU stays. CPPTIFF_GPU_TEST_NO_CPU=1, for
     // the tests only: a read that would be read on the CPU fails instead, so that a GPU path that does not work cannot
@@ -3645,8 +3645,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
 
 // CPPTIFF_GPU_PROFILE's second line: once a call, whatever became of it, behind the frees at its end, with the number of the thread that called
 static void printLine(const ReadLine &l, const size_t reads, const Caller &caller){
-    const char* const e = std::getenv("CPPTIFF_GPU_PROFILE");
-    if(!e || !*e || !reads || l.handed) return;
+    if(!profileOn() || !reads || l.handed) return;
     char why[128] = "not asked", also[40] = "";
     if(l.counted) std::snprintf(also, sizeof also, "%llu counted, ", (unsigned long long)(l.countWants >> 20));
     if(l.asked) std::snprintf(why, sizeof why, "wants %llu MiB, %s%llu MiB free", (unsigned long long)(l.wants >> 20), also, (unsigned long long)(l.freeB >> 20));
