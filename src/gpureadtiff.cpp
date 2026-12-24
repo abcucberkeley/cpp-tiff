@@ -664,6 +664,7 @@ struct Part {
     uint64_t maxChunk[NKinds] = {0, 0, 0}, total[NKinds] = {0, 0, 0};
     uint32_t esCount[4] = {0, 0, 0, 0};               // (units of 1-, 2-, 4- and 8-byte elements, in that order in the table)
     uint32_t maxRows[4] = {0, 0, 0, 0}, maxTiles[4] = {0, 0, 0, 0};
+    uint64_t cutRoom = 0, cutOver = 0;                // (the zstd strips with more room than the image's rows take, see Planned: their room, and what of it is more)
     size_t tempNeed[NCodecs] = {0, 0};                // (nvCOMP's temporary memory for all its streams, when partFits asked)
     bool tempAsked[NCodecs] = {false, false};
     size_t tempNamed = 0;                             // (what nvCOMP itself names for its zstd streams, where the part is planned by the count; else 0)
@@ -717,6 +718,7 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
                 p.nGpu[codec]++;
                 p.maxChunk[codec] = std::max(p.maxChunk[codec], q.decoded);
                 p.total[codec] += q.decoded;
+                if(codec == Zstd && q.least < q.decoded){ p.cutRoom += q.decoded; p.cutOver += q.decoded - q.least; }
             }
         }
     uint32_t nAll = 0;
@@ -782,7 +784,7 @@ bool joinedCopies(const std::vector<Planned> &units, const Part &p, const std::v
 
 // Whether part p (laid out) fits the buffers slot sl holds, so that the parts loop grows none of them: its conditions
 // one for one, with every GPU-decoded unit of the part counted (before the loop no read has gone to the CPU, which can
-// only make a part need less). nvCOMP's temporary size is asked as the loop asks it (on sl's stream) and kept in p for
+// only make a part need less). nvCOMP's temporary size is asked as the loop asks it (on sl's stream), unless p has it, and kept in p for
 // the loop; a size it cannot give counts as not fitting (the loop asks again and reports it).
 bool partFits(const Api* a, Part &p, const Slot &sl){
     if(p.staging > sl.compBytes || std::max<uint64_t>(p.decoded, 16) > sl.decBytes) return false;
@@ -791,9 +793,10 @@ bool partFits(const Api* a, Part &p, const Slot &sl){
     for(int codec = 0; codec < NCodecs; codec++){
         if(!p.nGpu[codec]) continue;
         NvcompOpts o{};
-        size_t temp = 0;
-        if(a->tempSize6[codec]) queuedBeside(sl.stream);
-        const int tr = a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
+        size_t temp = p.tempNeed[codec];
+        if(!p.tempAsked[codec] && a->tempSize6[codec]) queuedBeside(sl.stream);
+        const int tr = p.tempAsked[codec] ? 0
+                     : a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
                      : a->tempSize5[codec] ? a->tempSize5[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec]) : -1;
         if(tr) return false;
         p.tempNeed[codec] = temp;
@@ -855,16 +858,23 @@ struct Sampled { uint32_t place; uint64_t stored, room, need; };
 // By the calling thread, in 0.01 to 0.10 ms where the file is in the page cache. Of a cold file, where each small read would wait for the storage: no
 // estimate. In the order 0, 2 ... 14, 1, 3 ... 15, since it ends after 8 strips once 48 small reads are done, which would leave the read's second half
 // out. Of a batch, 4 files at most, spread evenly: a file can have to be opened for it
+// Where slices' short last strips have a whole one's room (cut), which they take next to nothing for unless they are stored with all the rows, half of the
+// places are among those, and they have an estimate of their own
+struct NeedPerByte {
+    double whole = 0, cut = 0;
+    // (all, cutRoom: the room of all the strips, and of those)
+    double of(const uint64_t all, const uint64_t cutRoom) const { return whole*(double)(all - cutRoom) + cut*(double)cutRoom; }
+};
 const uint32_t samplesMost = 16;
-double zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, const size_t nReads, const uint32_t version, Handles &hs, std::vector<Sampled> &taken){
+double zstdNeedOf(const std::vector<Planned> &units, const uint64_t nZstd, const size_t nReads, const uint32_t version, Handles &hs, const int cut, const uint32_t most, double &took, int &reads){
     const uint32_t filesMost = 4;
-    taken.clear();
+    std::vector<Sampled> taken;
     // (for tests, CPPTIFF_GPU_TEST_FAIL=countcold:0: every file cold; :1: none, whatever its reads take)
     if(!nZstd || testHook("countcold", 0)) return 0;
     const bool warm = testHook("countcold", 1);
-    // (of: the units to choose from, where they are not all of them)
+    // (of: the units to choose from, where they are not all of them; cut: 1 those with more room than their rows take, 0 the others, -1 all)
     std::vector<size_t> of;
-    if(nZstd != units.size() || nReads > filesMost){
+    if(nZstd != units.size() || nReads > filesMost || cut >= 0){
         std::vector<uint32_t> files;
         for(const Planned &q : units) if(q.how == GpuZstd && (files.empty() || files.back() != q.read)) files.push_back(q.read);
         if(files.size() > filesMost){
@@ -874,13 +884,13 @@ double zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, 
         }
         for(size_t i = 0, f = 0; i < units.size(); i++){
             while(f < files.size() && files[f] < units[i].read) f++;
-            if(f < files.size() && files[f] == units[i].read && units[i].how == GpuZstd) of.push_back(i);
+            if(f < files.size() && files[f] == units[i].read && units[i].how == GpuZstd && (cut < 0 || (units[i].least < units[i].decoded) == (cut == 1))) of.push_back(i);
         }
+        if(of.empty()) return 0;
     }
     const uint64_t n = of.empty() ? units.size() : of.size();
-    const uint32_t places = (uint32_t)std::min<uint64_t>(samplesMost, n);
-    double took = 0;
-    int reads = 0;
+    const uint32_t places = (uint32_t)std::min<uint64_t>(most, n);
+    const int before = reads;
     bool cold = false;
     for(uint32_t k = 0; k < places; k++){
         const uint32_t place = 2*k < places ? 2*k : 2*(k - (places + 1)/2) + 1;
@@ -909,7 +919,7 @@ double zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, 
         const uint64_t need = known ? cpptiff_forecast::workBytes(w, version, 0) : 0;
         if(cold || !need) return 0;
         taken.push_back({place, q.stored, roomOf(q), need});
-        if(taken.size() >= samplesMost/2 && reads >= 48) break;
+        if(taken.size() >= most/2 && reads - before >= (int)(3*most)) break;
     }
     std::sort(taken.begin(), taken.end(), [](const Sampled &x, const Sampled &y){ return x.place < y.place; });
     const size_t beside = taken.size() < samplesMost/2 ? 1 : 4;
@@ -920,6 +930,13 @@ double zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, 
         dearest = std::max(dearest, need/std::max(room, 1.0));
     }
     return 1.1*dearest;
+}
+bool zstdNeedPerByte(const std::vector<Planned> &units, const uint64_t nZstd, const size_t nReads, const uint32_t version, Handles &hs, const bool anyCut, NeedPerByte &need){
+    double took = 0;
+    int reads = 0;
+    need.whole = zstdNeedOf(units, nZstd, nReads, version, hs, anyCut ? 0 : -1, anyCut ? samplesMost/2 : samplesMost, took, reads);
+    if(need.whole > 0 && anyCut) need.cut = zstdNeedOf(units, nZstd, nReads, version, hs, 1, samplesMost/2, took, reads);
+    return need.whole > 0 && (!anyCut || need.cut > 0);
 }
 // The temporary memory given to nvCOMP for zstd strips counted to take so much together
 uint64_t countGiven(const uint64_t counted){ return alignUp(counted + 64, 4096); }
@@ -1676,10 +1693,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // are all unlike those looked at goes in four or five calls of nvCOMP at most, and room for the biggest strip alone as nvCOMP names it; never
         // more than the named size. Of what that saves, up to reserveMost is room between the strips and the end mark, since nvCOMP's output is checked before it is used.
         // So behind and decoded grow as a part is asked for: read them after, see needsOf.
-        // A part that partFits asked for keeps the named size: the parts are planned anew once counted is set.
+        // A part that was asked for before keeps the named size: the parts are planned anew once counted is set.
         // For tests, CPPTIFF_GPU_TEST_FAIL=countestimate:<percent> of the estimate, without the quarter)
         bool counted = false;
-        double needPerByte = 0;
+        NeedPerByte needPerByte;
         const uint64_t hookEstimate = testHookNumber("countestimate", 0);
         uint64_t oneChunk = 0;
         size_t oneNamed = 0;
@@ -1701,7 +1718,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                             if(one) return one;
                             oneChunk = p.maxChunk[Zstd];
                         }
-                        const double thought = needPerByte*(double)p.total[Zstd]*(hookEstimate ? (double)hookEstimate/100 : 1);
+                        const double thought = needPerByte.of(p.total[Zstd], p.cutRoom)*(hookEstimate ? (double)hookEstimate/100 : 1);
                         const uint64_t named = temp, planned = std::min(named, countGiven(std::max<uint64_t>({(uint64_t)thought, hookEstimate ? 0 : named/4, oneNamed})));
                         const uint64_t behind = std::min<uint64_t>(reserveMost, (named - planned)/4096*4096);
                         p.decoded += behind - p.behind;
@@ -1826,6 +1843,39 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             hostKeep = told.keep;
             keepSet = true;
         }
+        // (the look at the strips, for the count: whether there is an estimate, of strips that are not stored almost as they are)
+        auto lookAtStrips = [&]() -> bool {
+            uint64_t n = 0, all = 0, cut = 0;
+            for(const Part &p : parts){
+                if(p.nGpu[Deflate] || p.nGpu[LzwKind]) return false;
+                n += p.nGpu[Zstd];
+                all += p.total[Zstd];
+                cut += p.cutRoom;
+            }
+            const uint32_t version = n ? zstdCountVersion(a) : 0;
+            return version && zstdNeedPerByte(units, n, rs.size(), version, hs, cut > 0, needPerByte) && needPerByte.of(all, cut) >= 0.05*(double)all;
+        };
+        // (short last strips whose room of a whole one makes nvCOMP name 256 MiB more for a part than the image's rows would: planned by the count too, with
+        // plenty of memory as without, but for a cold file. Every read of the file is, before its parts are held against the slots' buffers: those that
+        // the last one made and left are as big as its count, not as what nvCOMP names)
+        {
+            const uint64_t over = (uint64_t)256 << 20;
+            Part* most = nullptr;
+            for(Part &p : parts) if(p.cutOver > (most ? most->cutOver : over/4)) most = &p;
+            size_t named = 0, rows = 0;
+            const NvcompOpts o{};
+            if(most && !scratch && !limitSet && !tempAsk(*most, *slots[0], named) &&
+               !(a->tempSize6[Zstd] ? a->tempSize6[Zstd](most->nGpu[Zstd], most->maxChunk[Zstd], o, &rows, most->total[Zstd] - most->cutOver, slots[0]->stream)
+                                    : a->tempSize5[Zstd](most->nGpu[Zstd], most->maxChunk[Zstd], o, &rows, most->total[Zstd] - most->cutOver)) &&
+               named >= rows + over && lookAtStrips()){
+                counted = true;
+                plan(plannedFor);
+            }
+        }
+        auto fitsSlot = [&](Part &p, const Slot &sl){
+            size_t most = 0;
+            return !(counted && tempAsk(p, sl, most)) && partFits(a, p, sl);
+        };
         // (whether the free memory cut the parts below what plenty of it gives: strips stored as they are stay as cut, as several parts overlap their
         // reading and copying)
         auto cutByFree = [&](){
@@ -1852,6 +1902,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     p.nGpu[codec]++;
                     p.maxChunk[codec] = std::max(p.maxChunk[codec], u.decoded);
                     p.total[codec] += u.decoded;
+                    if(codec == Zstd && u.least < u.decoded){ p.cutRoom += u.decoded; p.cutOver += u.decoded - u.least; }
                 }
             parts.swap(q);
             const bool may = check();
@@ -1867,7 +1918,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const size_t n = parts.size();
             auto fit = [&](){
                 bool fits = parts.size() < n;
-                for(size_t pi = 0; pi < parts.size() && fits; pi++) fits = partFits(a, parts[pi], *slots[pi % 2]);
+                for(size_t pi = 0; pi < parts.size() && fits; pi++) fits = fitsSlot(parts[pi], *slots[pi % 2]);
                 return fits;
             };
             if(plentyMayDo(0, fit)){
@@ -1879,12 +1930,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // the read asks the free memory now, and plans its parts again from it. With a scratch, a read whose lent block
         // holds its plan and whose slots' pinned buffers hold its staging fits too: it asks nothing and allocates nothing)
         if(!cold && !scratch)
-            for(size_t pi = 0; pi < parts.size() && !cold; pi++) cold = !partFits(a, parts[pi], *slots[pi % 2]);
+            for(size_t pi = 0; pi < parts.size() && !cold; pi++) cold = !fitsSlot(parts[pi], *slots[pi % 2]);
         else if(!cold){
             bool slotsFit = true, hostFits = true;
             for(size_t pi = 0; pi < parts.size(); pi++){
                 hostFits = hostFits && (window || parts[pi].staging <= slots[pi % 2]->hostBytes);
-                slotsFit = slotsFit && partFits(a, parts[pi], *slots[pi % 2]);
+                slotsFit = slotsFit && fitsSlot(parts[pi], *slots[pi % 2]);
             }
             const uint64_t need = planLent();
             cold = !hostFits || (!slotsFit && !(lent.has() && need && need <= lent.room()));
@@ -2003,6 +2054,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         line.asked = cold && !scratch && freeUsed;
         line.isShort = isShort;
         line.wants = room.want + start;
+        // (planned by the count from the start: what nvCOMP names is that much more)
+        if((line.counted = counted)){
+            uint64_t more[2] = {0, 0};
+            for(size_t pi = 0; pi < parts.size(); pi++) more[pi % 2] = std::max<uint64_t>(more[pi % 2], parts[pi].tempNamed - parts[pi].tempNeed[Zstd] - parts[pi].behind);
+            line.countWants = room.want;
+            line.wants += more[0] + more[1];
+        }
         line.freeB = freeUsed;
         const uint64_t has = freeUsed + room.held, avail = has > start ? has - start : 0;
         // (the least a read short of GPU memory cuts its parts to: 8 MiB, or a quarter of its limit when that is less)
@@ -2039,16 +2097,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         double roomShare = roomFor1(), share = shareOf(roomShare);
         bool ownWorth = isShort && worthIn(0.5*share);
         const bool smallest = isShort && smallestFits();
-        // (the read's way is settled here, by the size nvCOMP names: see toPinned. The count then only changes how a read that goes by the GPU does so. One
+        // (the read's way is settled here, by the size nvCOMP names, but for a read planned by the count from the start: see toPinned. The count then only changes how a read that goes by the GPU does so. One
         // that goes by the CPU stays as it is, to the last call of the driver: a count that gave it room took up to 1.43 times as long on the GPU)
         const bool byGpu = strict || testHook("shortread", 2) || (!allThisWay && !testHook("shortread", 1) && (!byCpu || (ownWorth && smallest)));
         // (a read short by the size nvCOMP names, where zstd is all that the GPU decodes, nvCOMP has started here and is a build whose need zstdwork.h
         // counts: planned by the count from here on, where a look at some of its strips gives an estimate. isShort stays as it is. Not with an estimate
         // under a twentieth of the decoded bytes: such strips are stored almost as they are, and the CPU's way is little more than a copy)
-        std::vector<Sampled> sampled;
-        if(isShort && byGpu && !start && !scratch && !limitSet && strips[Zstd] && !strips[Deflate] && !strips[LzwKind]){
-            if(const uint32_t version = zstdCountVersion(a)) needPerByte = zstdNeedPerByte(units, strips[Zstd], rs.size(), version, hs, sampled);
-            if(needPerByte >= 0.05){
+        if(isShort && !counted && byGpu && !start && !scratch && !limitSet){
+            if(lookAtStrips()){
                 counted = line.counted = true;
                 plan(plannedFor);
                 room = roomFor();
@@ -2060,7 +2116,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         // (room for all of it by the count, two parts in flight: it goes as a read with room does, but holds nothing after, and its buffers are of the bytes
         // asked)
-        const bool wholeByCount = byCountWhole = counted && takes(room) <= freeUsed;
+        const bool wholeByCount = byCountWhole = isShort && counted && takes(room) <= freeUsed;
         if(wholeByCount){
             exact = true;
             std::memcpy(slotMost, room.most, sizeof slotMost);

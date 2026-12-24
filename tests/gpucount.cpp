@@ -12,9 +12,11 @@
 //   C6 4 and 8 threads read at once
 //   C7 with CPPTIFF_GPU_STRICT=1 a read that works with so much free memory works with more, zstd, deflate and LZW; and two threads at once
 //   C8 a caller that asks to be told: not of a read that has room by the count; else told by the named size, as with the other build, and read in the block
-//   C9 small parts whose pinned buffer is refused: cut all the same
+//   C9 small parts whose pinned buffer is refused, and parts short of memory: cut all the same
 //   C10 a batch of ten files
 //   C13 slices whose short last strip is stored with all the rows of the others, looked at and counted as such
+//   C14 slices of a strip of 1 MiB and one of a row, which has the room of a whole one: counted with plenty of memory too, each kind of strip by itself, where nvCOMP
+//      names 256 MiB more for that room; ten reads of it make their buffers once. Stored with all the rows the count is of those. Not of a cold file, nor with less
 //   C12 what a read does that goes by the CPU with the build that is not known: the same, with as many calls of the driver; and one that goes by the GPU there does so
 #include <algorithm>
 #include <cstdio>
@@ -125,15 +127,19 @@ int main(int argc, char** argv){
         const double named = 3.05*(double)total, planned = std::max({1.25*(double)need, named/4, named/(double)n}) + 4096 + 64;
         return named < planned + 4096 ? 0 : (size_t)std::min(4.0*(double)MiB, named - planned - 4096);
     };
+    // (stay: a read after another, with what that one left)
+    bool stay = false;
     auto read = [&](const std::vector<const File*> &files, const Ptr out, const double mb, const int threads, GpuTiffScratch* s = nullptr){
         Went w;
-        setFree(ease);
-        gpuReleaseTiffBuffers();
+        if(!stay){
+            setFree(ease);
+            gpuReleaseTiffBuffers();
+        }
         std::vector<GpuTiffRead> reads;
         uint64_t at = 0;
         for(const File* f : files){ reads.push_back(GpuTiffRead{f->path, {}, (void*)(uintptr_t)(out + at)}); at += f->v.size()*2; }
         std::memset((void*)out, 1, at);
-        setFree((uint64_t)(mb*(double)MiB));
+        if(!stay) setFree((uint64_t)(mb*(double)MiB));
         const uint64_t before = used();
         refused(); allocs(); calls(); queries();
         clearBatches(1);
@@ -216,6 +222,22 @@ int main(int argc, char** argv){
         }
         check(wrong.empty() && was == 4, name + "from so many MiB free on:" + seen + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
     }
+    // (after a read that left buffers with room for the strips and none for nvCOMP's memory, for which it was asked before the count: 60 MiB, one part with 512 MiB
+    // free as with less, so that it is not planned anew for another reason)
+    {
+        const File other = make(p + "lzw.tif", COMPRESSION_LZW, 60, 16, [](uint64_t){ return Noise; }), one = make(p + "one.tif", COMPRESSION_ZSTD, 60, 16, [](uint64_t){ return Camera; });
+        for(const double mb : {30., 45., 60.}){
+            read({&other}, out, 500, 1);
+            const uint64_t held = used();
+            setFree((uint64_t)(mb*(double)MiB));
+            stay = true;
+            const Went w = read({&one}, out, 0, 1);
+            stay = false;
+            check(fine(w) && w.isShort && w.counted && w.count < w.wants*3/4 && w.way == "whole", "C1 60 MiB, " + std::to_string((int)mb) + " MiB free beside what the library holds, " + std::to_string(held >> 20) + " MiB in use:" + shown(w));
+        }
+        unlink(other.path.c_str());
+        unlink(one.path.c_str());
+    }
     // C2
     for(const double mb : {220.0, 100.0}){
         const Went plain = read({&cam}, out, mb, 1);
@@ -292,6 +314,14 @@ int main(int argc, char** argv){
             pinnedMost(~0ull);
             check(fine(a), "C9 1 MiB in strips of 16 KiB, pinned buffers of at most " + std::to_string(kib) + " KiB:" + shown(a));
         }
+        // (parts short of memory, with room between their strips and the end mark: once a part is no bigger than that room, half of its buffers is no less than all of them)
+        for(const char* strict : {"0", "1"}) for(const uint64_t kib : {256, 64}){
+            setenv("CPPTIFF_GPU_STRICT", strict, 1);
+            pinnedMost(kib << 10);
+            const Went a = read({&cam}, out, 120, 1);
+            pinnedMost(~0ull);
+            check(fine(a) && a.counted, "C9 64 MiB, 120 free, pinned buffers of at most " + std::to_string(kib) + " KiB" + (*strict == '1' ? ", strict:" : ":") + shown(a));
+        }
         setenv("CPPTIFF_GPU_STRICT", "0", 1);
         unlink(few.path.c_str());
     }
@@ -354,6 +384,65 @@ int main(int argc, char** argv){
         }
         unlink(f.path.c_str());
     }
+    // C14
+    auto shortLast = [&](const uint64_t z, const bool whole){
+        const uint64_t y = 513, rows = 512;
+        File f{p + "last.tif", std::vector<uint16_t>(X*y*z)};
+        std::mt19937 rnd(5);
+        TIFF* const t = TIFFOpen(f.path.c_str(), "w");
+        bool ok = t != nullptr;
+        for(uint64_t s = 0; ok && s < z; s++){
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+            TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)rows);
+            for(uint64_t q = 0; ok && q < 2; q++){
+                std::vector<uint16_t> v((q && !whole ? 1 : rows)*X);
+                for(uint64_t i = 0; i < v.size(); i++) v[i] = (uint16_t)((rnd() & 7) ? i%50 + s : rnd() & 255);
+                std::copy(v.begin(), v.begin() + (ptrdiff_t)((q ? 1 : rows)*X), f.v.begin() + (ptrdiff_t)((s*y + q*rows)*X));
+                std::vector<char> b(ZSTD_compressBound(v.size()*2));
+                const size_t got = ZSTD_compress(b.data(), b.size(), v.data(), v.size()*2, 1);
+                ok = !ZSTD_isError(got) && TIFFWriteRawStrip(t, (uint32_t)q, b.data(), (tmsize_t)got) == (tmsize_t)got;
+            }
+            ok = ok && TIFFWriteDirectory(t);
+        }
+        if(t) TIFFClose(t);
+        if(!ok){ std::printf("FAIL no file\n"); std::exit(1); }
+        return f;
+    };
+    for(const bool whole : {false, true}){
+        const File f = shortLast(120, whole);
+        const std::string name = std::string("C14 120 slices, their last strip of a row ") + (whole ? "stored whole" : "stored as usual");
+        hook("countcold:0");
+        const Went cold = read({&f}, out, 6000, 1);
+        hook("");
+        const Went first = read({&f}, out, 6000, 1);
+        std::string wrong;
+        stay = true;
+        for(int i = 2; i <= 10; i++){
+            const Went w = read({&f}, out, 6000, 1);
+            if(!fine(w) || w.made || w.isShort || w.most > 1 || w.parts != first.parts) wrong += " read " + std::to_string(i) + ":" + shown(w);
+        }
+        stay = false;
+        check(fine(cold) && fine(first) && first.way == "room" && first.counted && first.count + 256 <= first.wants && first.most == 1 && first.made == 4 && first.parts == cold.parts && (double)first.peak < (whole ? 0.75 : 0.55)*(double)cold.peak && wrong.empty(),
+              name + ", ten reads: peak " + std::to_string(first.peak >> 20) + " MiB, " + std::to_string(cold.peak >> 20) + " as a cold file;" + shown(first) + (wrong.empty() ? "" : ". WRONG" + wrong));
+        // (short of memory by the count as well, down to the CPU)
+        std::string seen;
+        for(const double mb : {900., 600., 400., 200., 60.}){
+            const Went w = read({&f}, out, mb, 1);
+            seen += " " + std::to_string((int)mb) + " " + w.way + ",";
+            if(!fine(w) || w.few || (w.isShort && w.kept)) wrong += " " + std::to_string((int)mb) + ":" + shown(w);
+        }
+        check(wrong.empty(), name + ", with less free:" + seen + (wrong.empty() ? "" : " WRONG" + wrong));
+        unlink(f.path.c_str());
+    }
+    {
+        const File f = shortLast(50, false);
+        const Went w = read({&f}, out, 6000, 1);
+        hook("nvcount:0");
+        const Went other = read({&f}, out, 6000, 1);
+        hook("");
+        check(fine(w) && w.calls == other.calls && w.made == other.made && w.peak == other.peak, "C14 50 slices, for which nvCOMP names less than 256 MiB more:" + shown(w) + "; the other build:" + shown(other));
+        unlink(f.path.c_str());
+    }
     // C10
     {
         std::vector<File> ten;
@@ -414,10 +503,11 @@ int main(int argc, char** argv){
         check(wrong.empty() && after <= before, "C6 " + std::to_string(threads) + " threads, " + std::to_string(mb) + " MiB free, " + std::to_string(rounds) + " rounds: " + std::to_string((after - std::min(after, before)) >> 10) + " KiB more taken after" + wrong.substr(0, 800));
         for(const Ptr o : outs) release(o);
     }
-    // C7
-    for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE, COMPRESSION_LZW}) for(const uint64_t rows : {(uint64_t)256, (uint64_t)64}){
-        const File f = make(p + "gap.tif", codec, 8, rows, [](uint64_t){ return Camera; });
-        const std::string name = std::string(codec == COMPRESSION_ZSTD ? "zstd" : codec == COMPRESSION_LZW ? "LZW" : "deflate") + ", 8 MiB in strips of " + std::to_string(rows*2) + " KiB";
+    // C7 (noise: strips stored whole, whose cut parts find no room beside the buffers of the part as it was, unless those go)
+    for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE, COMPRESSION_LZW}) for(const uint64_t rows : {(uint64_t)256, (uint64_t)64}) for(const Kind kind : {Camera, Noise}){
+        if(kind == Noise && (codec != COMPRESSION_ZSTD || rows != 256)) continue;
+        const File f = make(p + "gap.tif", codec, 8, rows, [kind](uint64_t){ return kind; });
+        const std::string name = std::string(codec == COMPRESSION_ZSTD ? "zstd" : codec == COMPRESSION_LZW ? "LZW" : "deflate") + ", 8 MiB in strips of " + std::to_string(rows*2) + " KiB" + (kind == Noise ? ", noise" : "");
         for(const char* h : {"", "nvcount:0"}){
             if(*h && codec != COMPRESSION_ZSTD) continue;
             hook(h);
