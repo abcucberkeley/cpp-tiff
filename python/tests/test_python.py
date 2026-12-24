@@ -1461,7 +1461,7 @@ def test_gpu_memory(tmp, have_torch):
     read works once it is emptied; a write with 0.6 of what it takes works, and with 4 MiB too (its zstd strips
     compressed on the host when nvCOMP compresses them at ease), keeping no GPU memory, while with CPPTIFF_GPU_STRICT=1
     it fails as a read does and makes no file; read_tiff(gpu=True) with next to nothing free raises GpuError from CuPy's
-    own allocation; at the end gpu_release_buffers() gives back everything. Skipped, with a note, with less than 6 GiB of
+    own allocation, and with room for its array only in the library's kept buffers works; at the end gpu_release_buffers() gives back everything. Skipped, with a note, with less than 6 GiB of
     the GPU free. Run with CPPTIFF_GPU_LEND=0: the library's own buffers, kept between calls, which these cases measure
     (lent, a read beside a full cache works: test_gpu_lending)."""
     import json
@@ -1813,6 +1813,20 @@ unfill(blocks)
 reset()
 res['gpu=True'] = [good, why]
 
+# read_tiff(gpu=True) with room for its array only where the library's buffers of the read before are: they are given back
+cpptiff.read_tiff(src, out=out)
+blocks = fill_to(ref.nbytes // 2)
+try:
+    left = free()
+    a = cpptiff.read_tiff(src, gpu=True)
+    good, why = left < ref.nbytes and bool(np.array_equal(cupy.asnumpy(a), ref)), f'{left >> 20} MiB free before'
+    del a
+except Exception as e:
+    good, why = False, f'{type(e).__name__}: {str(e)[:200]}'
+unfill(blocks)
+reset()
+res['gpu=True, room in the buffers kept'] = [good, why]
+
 reset()
 f_end = free()
 res['all given back'] = [abs(f_start - f_end) <= 2 * MiB, f'{(f_start - f_end) >> 20} MiB less free than at the start']
@@ -1838,7 +1852,7 @@ print(json.dumps(res))
         return
     before = len(_failures)
     for name in ('at ease', 'reads short of memory', 'kept buffers freed', 'reads at once', "the caller's cache", 'writes short of memory',
-                 'gpu=True', 'all given back'):
+                 'gpu=True', 'gpu=True, room in the buffers kept', 'all given back'):
         v = r.get(name)
         if not check(bool(v and v[0]), f"{label}: {name}: {v if v else 'not run'}"):
             print(f"  {name}: {v if v else 'not run'}")
@@ -10488,6 +10502,47 @@ def test_gpu_library_errors():
         check(text in got and 'the array could not be made' in got and got.count(said) == over, f"error of a GPU library {text!r}: {got}")
 
 
+def test_gpu_array_refused():
+    """read_tiff(gpu=True) whose array CuPy refuses for want of memory: the library's buffers are given back, once, and CuPy is asked
+    once more; a second refusal is CuPy's own error, and another error is raised at once. A stand-in for CuPy: no GPU is needed
+    (test_gpu_memory has the same on a GPU)."""
+    import types
+    wr = cpptiffwrappers
+
+    class OutOfMemoryError(MemoryError):   # (as CuPy's)
+        pass
+
+    pool, driver = OutOfMemoryError('allocating 5 bytes'), RuntimeError('cudaErrorMemoryAllocation: out of memory')
+    names = ('pybind11_gpu_release_buffers', '_stream_context', '_stream_handle')
+    was = {n: getattr(wr, n) for n in names}
+    try:
+        for what, raised, want in (('nothing refused', [], 'array, 1 asked, 0 given back'),
+                                   ("the pool's refusal", [pool], 'array, 2 asked, 1 given back'),
+                                   ("the driver's refusal", [driver], 'array, 2 asked, 1 given back'),
+                                   ('refused twice', [driver, pool], 'the last error, 2 asked, 1 given back'),
+                                   ('another error', [ValueError('no such dtype')], 'the last error, 1 asked, 0 given back')):
+            asked, given, left = [], [], list(raised)
+
+            def empty(shape, dtype=None, order=None):
+                asked.append((shape, dtype, order))
+                if left:
+                    raise left.pop(0)
+                return 'array'
+
+            wr.pybind11_gpu_release_buffers = lambda: given.append(1)
+            wr._stream_context = wr._stream_handle = lambda s: 0
+            cupy = types.SimpleNamespace(empty=empty, cuda=types.SimpleNamespace(get_current_stream=lambda: None))
+            try:
+                got = wr._cupy_empty_on(cupy, None, (2, 3), 'u2', 'C')
+            except Exception as e:
+                got = 'the last error' if raised and e is raised[-1] and e.__context__ is None else repr(e)
+            got = f'{got}, {len(asked)} asked, {len(given)} given back'
+            check(got == want and set(asked) == {((2, 3), 'u2', 'C')}, f"gpu=True's array, {what}: {got}, not {want}")
+    finally:
+        for n, f in was.items():
+            setattr(wr, n, f)
+
+
 def test_gpu_driver_once():
     """Without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
     with none, and CuPy not importable): the device of memory known only by its __cuda_array_interface__, asked 200
@@ -11287,6 +11342,7 @@ def main():
     # orders and planar color; outs of the wrong type or shape refused
     test_gpu_driver_once()
     test_gpu_library_errors()
+    test_gpu_array_refused()
     test_run_child()
     test_gpu_load(tmp, 'driver')
     test_gpu_profile_values()

@@ -3686,14 +3686,27 @@ def _cupy_empty_on(cupy, stream, shape, dtype, order):
     inside = _stream_context(_stream_handle(cupy.cuda.get_current_stream() if stream is None else stream))
     if inside and (_cuda_context(cupy) in (0, inside) or _cupy_on(cupy, None, None, _driver_context, inside)[1] != cupy.cuda.Device().id):
         inside = 0
+
+    def empty():
+        try:
+            return cupy.empty(shape, dtype=dtype, order=order)
+        except Exception as e:
+            # (CuPy's OutOfMemoryError is a MemoryError; a refusal by the driver says so only in its text)
+            if not isinstance(e, MemoryError) and 'out of memory' not in str(e).lower():
+                raise
+        # (no memory for it, CuPy's own cache emptied already: the buffers this library keeps between calls given back, which does
+        # nothing while another call is under way, and once more. A second refusal is CuPy's own error)
+        pybind11_gpu_release_buffers()
+        return cupy.empty(shape, dtype=dtype, order=order)
+
     if stream is None:
-        return _cupy_on(cupy, None, None, lambda: cupy.empty(shape, dtype=dtype, order=order), inside) if inside else cupy.empty(shape, dtype=dtype, order=order)
+        return _cupy_on(cupy, None, None, empty, inside) if inside else empty()
     if isinstance(stream, cupy.cuda.Stream):
         on = stream
     else:
         h = _stream_handle(stream)
         on = cupy.cuda.Stream.null if h in (0, 1) else cupy.cuda.Stream.ptds if h == 2 else _cupy_external_stream(cupy, h)
-    return _cupy_on(cupy, None, on, lambda: cupy.empty(shape, dtype=dtype, order=order), inside)
+    return _cupy_on(cupy, None, on, empty, inside)
 
 
 # ---- A read with too little GPU memory borrows what PyTorch or CuPy has idle, in the middle of its call (CPPTIFF_GPU_LEND not set)
