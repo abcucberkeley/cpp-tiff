@@ -78,8 +78,9 @@ struct File { std::string path, name; uint64_t z; };
 // A call of a program: a read of one or two files (a, b), or a write (of a's size), or a release of the library's buffers. cap: what the
 // program leaves of the device to the library; idle: the biggest idle block it has then; later: 10 s after the call before it, not at once;
 // last (1, 2): with 3 MiB more than the library holds, whatever cap says, 1 as a read short of memory whatever buffers the library has; refuse: so many of its requests for pinned memory refused, from the
-// refuseFrom-th on; still: the work of a timed-out read goes on until the call after it has returned, not just until its own return
-struct Step { char kind; int a, b; uint64_t cap, idle; bool strict = false; int threads = 2; bool later = false; int last = 0; int refuseFrom = 0, refuse = 0; bool still = false; };
+// refuseFrom-th on; still: the work of a timed-out read goes on until the call after it has returned, not just until its own return; gpuRefuse: so
+// many of its first requests for the GPU's memory refused, whatever the driver reports free
+struct Step { char kind; int a, b; uint64_t cap, idle; bool strict = false; int threads = 2; bool later = false; int last = 0; int refuseFrom = 0, refuse = 0; bool still = false; int gpuRefuse = 0; };
 // (the GPU's buffers there are, each with its number, which no other one gets, and its bytes)
 typedef std::vector<std::pair<unsigned long long, uint64_t>> Gpu;
 struct Seen { uint64_t held; bool ok, borrowed, isShort, started, lost; std::string error; uint64_t tables = 0, pinned = 0; size_t free = 0; std::vector<uint64_t> buffers{}, replaced{}; uint64_t freed = 0, mappedMost = 0; Gpu before{}, told{}, after{}; long asked = 0; };
@@ -112,6 +113,7 @@ int main(int argc, char** argv){
     const auto hang = (void(*)(int))fn("fake_hang"), work = (void(*)(int))fn("fake_work");
     const auto start = (void(*)(size_t))fn("fake_start");
     const auto refuse = (void(*)(long, long))fn("fake_pinnedrefuse");
+    const auto refuseGpu = (void(*)(long, long))fn("fake_refuse");
     const auto started = (int(*)())fn("fake_started");
     const auto queries = (long(*)())fn("fake_queries");
     const auto take = (int(*)(Ptr*, size_t))fn("cuMemAlloc_v2");
@@ -181,6 +183,7 @@ int main(int argc, char** argv){
         setFree(q.cap > h ? q.cap - h : 0);
         setenv("CPPTIFF_GPU_STRICT", q.strict ? "1" : "0", 1);
         refuse(q.refuseFrom, q.refuse);
+        refuseGpu(0, q.gpuRefuse);
         queries();
         if(q.kind == 'f') gpuReleaseTiffBuffers();
         else if(q.kind == 'w')
@@ -524,8 +527,8 @@ int main(int argc, char** argv){
             check(d.empty(), "H8 a read left running, then a call refused while its work goes on, then others: "+(d.empty() ? std::to_string(seen[1][1].freed >> 10)+" KiB less pinned after the first two, by just what the told read freed, and as much after those that follow" : "WRONG"+d));
         }
         // (H9 one that is left running with its part's buffers, where the other stopped before it made any: what onlyItsPart allows is gone after the next
-        // call. That takes a read that finds no room for a buffer before its first GPU work, as one that sends one part at a time does, with
-        // CPPTIFF_GPU_STRICT=1 for one. Of these files and amounts free some do that, of zstd too: at the others the two hold the same, or what
+        // call. That takes a read that finds no room for a buffer before its first GPU work. A read cuts its parts to what the driver reports free,
+        // so here the driver refuses the first one all the same. Of these files and amounts free some do that, of zstd too: at the others the two hold the same, or what
         // onlyReplaced allows, and the same after each later call; where it came, as much of the GPU's memory after the short read that comes last
         // but two, and the same in all after the release and the read behind it)
         {
@@ -534,7 +537,7 @@ int main(int argc, char** argv){
             uint64_t more = 0;
             long asked = 0;
             for(const char* name : {"lzw 72", "zstd 72", "zstd 200"}) for(const bool strict : {false, true}) for(uint64_t cap = 20; cap <= 200; cap += 12){
-                std::vector<Step> p{{'r', file(name[0] == 'z' ? "zstd 40" : "lzw 40"), -1, name[0] == 'z' ? 600*MiB : 300*MiB, 0}, {'h', file(name), -1, cap*MiB, 0, strict, 2, true}, {'r', lzw, -1, 100*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}};
+                std::vector<Step> p{{'r', file(name[0] == 'z' ? "zstd 40" : "lzw 40"), -1, name[0] == 'z' ? 600*MiB : 300*MiB, 0}, {'h', file(name), -1, cap*MiB, 0, strict, 2, true, 0, 0, 0, false, 1}, {'r', lzw, -1, 100*MiB, 0}, {'r', lzw, -1, 1500*MiB, 0}};
                 for(const int last : {1, 0, 2}){
                     p.push_back(Step{last ? 'r' : 'f', last ? file("lzw 72") : 0, -1, 0, 0});
                     p.back().last = last;

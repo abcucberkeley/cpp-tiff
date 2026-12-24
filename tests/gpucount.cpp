@@ -19,12 +19,13 @@
 //   C14 slices of a strip of 1 MiB and one of a row, which has the room of a whole one: counted with plenty of memory too, each kind of strip by itself, where nvCOMP
 //      names 256 MiB more for that room; ten reads of it make their buffers once. Stored with all the rows the count is of those. Not of a cold file, nor with less
 //   C11 the room between the strips and the end mark whole at every amount of free memory in steps of 64 KiB, or no strip decoded by nvCOMP
-//   C12 what a read does that goes by the CPU with the build that is not known: the same, with as many calls of the driver; and one that goes by the GPU there does so
+//   C12 what a read does that goes by the CPU with the build that is not known: the same, with as many calls of the driver, but where only the count finds room for a part; and one that goes by the GPU there does so
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <random>
 #include <string>
 #include <thread>
@@ -381,6 +382,10 @@ int main(int argc, char** argv){
             const File f = make(p + "way.tif", COMPRESSION_ZSTD, 16, rows, [](uint64_t){ return Camera; });
             int cpu = 0, gpu = 0, counted = 0;
             std::string wrong;
+            // (with the build that is not known, a read that is worth the GPU, but of which not even the smallest part has room by the size named, goes by the
+            // CPU at once. The same read counted has room, and has to go by the GPU by its count. How many of these, by threads: with 1 and 2 those of 35, 36
+            // and 37 MiB, with more the same, or none where the machine has the CPUs that make the CPU the faster way)
+            std::map<int, std::string> roomByCount;
             for(const int threads : {1, 2, 4, 16}) for(int mb = 0; mb <= 88; mb++){
                 hook("nvcount:0");
                 const Went other = read({&f}, out, mb, threads);
@@ -389,8 +394,14 @@ int main(int argc, char** argv){
                 const bool byCpu = other.way == "cpu";
                 (byCpu ? cpu : gpu)++;
                 counted += w.counted;
-                if(!fine(w) || !fine(other) || (byCpu ? w.way != "cpu" || w.counted || w.calls != other.calls || w.made != other.made || w.parts != other.parts : w.way == "cpu"))
+                const bool only = byCpu && w.counted && w.way != "cpu";
+                if(only) roomByCount[threads] += " " + std::to_string(mb);
+                if(!fine(w) || !fine(other) || (only ? !w.batches : byCpu ? w.way != "cpu" || w.counted || w.calls != other.calls || w.made != other.made || w.parts != other.parts : w.way == "cpu"))
                     wrong += " " + std::to_string(threads) + " threads, " + std::to_string(mb) + " MiB:" + shown(w) + "; the other build:" + shown(other);
+            }
+            for(const int threads : {1, 2, 4, 16}){
+                const std::string got = roomByCount[threads];
+                if(got != (rows == 16 ? " 35 36 37" : "") && !(got.empty() && threads > 2)) wrong += " " + std::to_string(threads) + " threads, room by the count only at" + got + " MiB;";
             }
             check(wrong.empty() && cpu && gpu, "C12 16 MiB in strips of " + std::to_string(rows*2) + " KiB, 0 to 88 MiB free, 1 to 16 threads: " + std::to_string(cpu) + " reads by the CPU, " + std::to_string(gpu) + " by the GPU, " +
                   std::to_string(counted) + " of them planned by the count" + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));

@@ -488,7 +488,7 @@ int main(int argc, char** argv){
         for(const char* hook : {"borrow:1", "borrow:2", "borrow:3"}){
             setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
             gpuReadTiff({}, false, nullptr, 2, err, &s);
-            if(one.reason != (hook[7] == '3' ? S::NoReason : S::Off)) e2 += std::string(" ")+hook+": reason "+std::to_string(one.reason)+";";
+            if(one.reason != S::NoReason) e2 += std::string(" ")+hook+": reason "+std::to_string(one.reason)+";";
         }
         unsetenv("CPPTIFF_GPU_TEST_FAIL");
     }

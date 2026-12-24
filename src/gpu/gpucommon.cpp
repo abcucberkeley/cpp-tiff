@@ -1788,6 +1788,11 @@ void checkCallerStream(const Api* a, CUstream stream, const char* what){
     if(!r && status != 0 /* CU_STREAM_CAPTURE_STATUS_NONE */) throw GpuFail(capturingStreamText(what, status == 2));
 }
 
+bool streamFree(const Api* a, const CUstream stream){
+    int status = 0;
+    return !a->cuStreamIsCapturing || (!a->cuStreamIsCapturing(stream, &status) && !status);
+}
+
 std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost, const char* what){
     bool gpu = lost;
     if(isGpuText(err)){

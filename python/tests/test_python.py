@@ -10269,8 +10269,10 @@ print(json.dumps(res))
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
             continue
+        # (borrow:1 and borrow:2 let the library borrow, so that it is asked with 16, as with borrow:3, though the wrapper has no lender for
+        # it yet: such a read goes as with CPPTIFF_GPU_LEND=0, see tests/gpuask.cpp's group wrapper. Step D changes these two)
         want = lambda k: (['lends', [], []] if value == '1' else
-                          ['worked', [[16 if not value and hook == 'borrow:3' and ' read' in k else -1, False]], []])
+                          ['worked', [[16 if not value and hook and ' read' in k else -1, False]], []])
         bad = {k: v for k, v in r['route'].items() if v != want(k)}
         check(len(r['route']) == 12 and not bad, f"{label}: CPPTIFF_GPU_LEND {value!r}, {hook}: not {want('')}, reads {want('Tensor read')}: {bad}")
         wrong = [s for s in r['said'] if not s[1]]

@@ -1,6 +1,38 @@
 #include "pathutil.h"
 #include "apiexport.h"
 #include <sys/stat.h>
+#include <chrono>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
+long threadSleeps(){
+#ifdef __linux__
+    struct rusage u;
+    return getrusage(RUSAGE_THREAD, &u) ? -1 : u.ru_nvcsw;
+#else
+    return -1;
+#endif
+}
+static thread_local OpenMeter* openMeter = nullptr;
+OpenMeter::OpenMeter(const bool on, const bool counts) : counts(counts), was(openMeter){ if(on) openMeter = this; }
+OpenMeter::~OpenMeter(){ openMeter = was; }
+namespace {
+// (one file opened, in the thread's meter where it has one)
+struct Opening {
+    OpenMeter* const m = openMeter;
+    const long before = m && m->slow ? threadSleeps() : m ? m->from : 0;
+    const std::chrono::steady_clock::time_point from = m ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    ~Opening(){
+        if(!m) return;
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+        m->seconds += took;
+        if(!m->counts || took <= 50e-6) return;
+        m->sleeps += threadSleeps() - before;
+        m->slow = true;
+    }
+};
+}
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -29,6 +61,7 @@ static std::wstring widePath(const char* path){
 }
 
 TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options){
+    const Opening opening;
     const std::wstring wide = widePath(path);
     return wide.empty() ? TIFFOpenExt(path, mode, options) : TIFFOpenWExt(wide.c_str(), mode, options);
 }
@@ -61,11 +94,13 @@ int openPathUpdate(const char* path){
 }
 #else
 TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* options){
+    const Opening opening;
     return TIFFOpenExt(path, mode, options);
 }
 
 #include <fcntl.h>
 CPPTIFF_API TIFF* tiffOpenPath(const char* path, const char* mode){
+    const Opening opening;
     return TIFFOpen(path, mode);
 }
 

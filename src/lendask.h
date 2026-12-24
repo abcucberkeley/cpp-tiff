@@ -1,0 +1,213 @@
+// A GPU read that is short of GPU memory and may ask its caller for some (GpuTiffScratch::Lender): what the call keeps of it. Part of
+// gpureadtiff.cpp, which alone includes it (behind lender_form.h, with hidden names).
+#ifndef CPPTIFF_LENDASK_H
+#define CPPTIFF_LENDASK_H
+
+namespace {
+// The events that a read records on its caller's stream. They belong to the call: in the context another thread's read would record them on
+// its own stream, before this one's slots have waited for them. now: the one that everything waits for. For a read that may ask its caller it
+// is recorded as soon as the call is counted in its context (recorded; else with its slots' setup, as for any other read), and so begins with
+// the call: whether the program's work on that stream is done is asked of it alone, never of the stream (on a blocking stream cuStreamQuery
+// says that nothing is there while the default stream works, and an event there waits for that). partner: recorded at the same moment on a
+// stream of the library's own, where nothing is, which with now tells how long that work went on. second: for the read that is given a block,
+// recorded behind the question. They go once everything else of the call has: the destructor makes the context current itself
+struct CallerEvents {
+    const Api* a = nullptr;
+    CUcontext ctx = nullptr;
+    CUevent now = nullptr, first = nullptr, partner = nullptr, second = nullptr;
+    bool recorded = false, timed = false;
+    std::chrono::steady_clock::time_point at;
+    CallerEvents() = default;
+    CallerEvents(const CallerEvents&) = delete;
+    CallerEvents& operator=(const CallerEvents&) = delete;
+    ~CallerEvents(){
+        if(!a || (!now && !first && !partner && !second)) return;
+        const CaptureRelaxed relaxed(a);
+        const CtxScope scope(a, ctx);
+        const CUevent all[4] = {now, first, partner, second};
+        for(int i = 0; i < 4; i++){
+            bool gone = !all[i];
+            for(int j = 0; j < i; j++) gone = gone || all[j] == all[i];
+            if(!gone) a->cuEventDestroy(all[i]);
+        }
+    }
+    // An event, or null where the driver has none: nothing is freed for it, and it is no error
+    CUevent make(const bool timing) const {
+        CUevent e = nullptr;
+        return a->cuEventCreate(&e, timing ? 0 : 2 /* CU_EVENT_DISABLE_TIMING */) ? nullptr : e;
+    }
+    // now recorded on the caller's stream s; beside: the stream for its partner, null for none. Where the driver refuses, the read records now
+    // with its slots' setup, and asks nobody (recorded stays false)
+    void begin(const Api* api, const CUcontext c, const CUstream s, const CUstream beside){
+        a = api;
+        ctx = c;
+        now = make(beside != nullptr);
+        if(!now) return;
+        if(beside){
+            partner = make(true);
+            if(!partner) return;
+            timed = !a->cuEventRecord(partner, beside);
+        }
+        if(a->cuEventRecord(now, s)) return;
+        first = now;
+        recorded = true;
+        at = std::chrono::steady_clock::now();
+    }
+    // How long the program's work went on after the call began, in ms, once both events are done; below 0: not known
+    double busyMs() const {
+        float ms = 0;
+        if(!timed || !first || a->cuEventQuery(first) || a->cuEventQuery(partner) || a->cuEventElapsedTime(&ms, partner, first)) return -1;
+        return std::max(0.0, (double)ms);
+    }
+};
+
+// Whether a read waited for the storage of its files, as its threads saw it, and what opening them took. A read that did teaches nothing: its
+// time is the storage's. The sign is that a thread gave up its CPU while it read (threadSleeps). (Not the time of its reads: one of a file that
+// is not in memory and hardly waits takes twice as long all the same)
+struct StorageSeen {
+    bool on = false;                                 // (the time that opening takes is seen)
+    // (and the waits, which takes system calls for each file and part: only in the 32 reads of the process after one that was short of memory, from
+    // the first that asks on. So reads that have room make none of them for long, and a read that asks after more than 32 of them, whose waits are not known, teaches nothing. For tests, CPPTIFF_GPU_TEST_FAIL=waits:0, from the first)
+    bool counts = false;
+    static std::atomic<int> &left(){ static std::atomic<int> n{0}; return n; }     // (how many reads are still to look)
+    static void met(){ left().store(32, std::memory_order_relaxed); }
+    static void shortOne(){ if(left().load(std::memory_order_relaxed)) met(); }
+    void start(){
+        on = true;
+        std::atomic<int> &l = left();
+        int n = l.load(std::memory_order_relaxed);
+        while(n > 0 && !l.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)){}
+        counts = n > 0 || testHook("waits", 0);
+    }
+    std::atomic<bool> slept{false};
+    std::atomic<int64_t> openNs{0};
+    static long sleeps(){ return testHook("sleepcount", 0) ? 0 : threadSleeps(); }
+    // A thread's share of the work, from here to end() or its own end: before a loop's barrier, where threads sleep. Files opened in it count apart
+    struct Share {
+        StorageSeen* const of;
+        OpenMeter meter;
+        long before = 0;
+        bool open, begun = false;
+        // (later: from begin() on)
+        explicit Share(StorageSeen &s, const bool later = false) : of(s.on ? &s : nullptr), meter(s.on, s.counts), open(s.on) { if(!later) begin(); }
+        void begin(){
+            if(!open || begun) return;
+            begun = true;
+            if(of->counts) meter.from = before = sleeps();
+        }
+        void end(){
+            if(!open || !begun) return;
+            open = false;
+            const long after = of->counts ? sleeps() : 0;
+            if(before < 0 || after < 0 || after - before > meter.sleeps) of->slept.store(true, std::memory_order_relaxed);
+            of->openNs.fetch_add((int64_t)(1e9*meter.seconds), std::memory_order_relaxed);
+        }
+        ~Share(){ end(); }
+    };
+    // Whether the system counts a thread's waits here: looked at once a process, by a wait of its own. Where it does not (Windows, some
+    // containers) no read teaches
+    static bool counted(){
+        static std::atomic<int> known{0};
+        if(!known.load()){
+#ifdef __linux__
+            const long from = sleeps();
+            const struct timespec t = {0, 100000};
+            nanosleep(&t, nullptr);
+            const long to = sleeps();
+            known.store(from >= 0 && to > from ? 1 : 2);
+#else
+            known.store(2);
+#endif
+        }
+        return known.load() == 1;
+    }
+};
+
+// What a read with a lender does and notes, from its entry on: made in readRun, outside the read itself
+struct Lending {
+    GpuTiffScratch::Lender* who = nullptr;    // (null: the read asks nobody)
+    // (always: wherever there is an offer, whatever the forecast says and however long ago the last question in vain was)
+    bool always = false;
+    CallerEvents events;
+    StorageSeen storage;
+    int threads = 1;
+    Ctx* c = nullptr;
+    // (the time that went into buffers of the library's own, the same whichever way the read goes: not in what is learnt)
+    double makingMs = 0;
+    int making = 0;
+    struct Making {
+        Lending &l;
+        const std::chrono::steady_clock::time_point from;
+        explicit Making(Lending &x) : l(x), from(x.who && !x.making ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point()) { l.making++; }
+        ~Making(){ if(!--l.making && l.who) l.makingMs += 1e3*std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); }
+    };
+    // (what became of the question. step: how far the read came towards one, in a few words; asked: whether the forecast decided about it, with
+    // answer; empty: the caller's stream was seen empty; questionMs: from the look at the strips to the answer)
+    const char* step = "not short";
+    bool asked = false, empty = false, vain = false;
+    cpptiff_forecast::Answer answer;
+    cpptiff_forecast::Constants constants;
+    cpptiff_forecast::Way went = cpptiff_forecast::AsWithZero;
+    double questionMs = 0;
+    // What asking costs a read: the time by which it ends later because it asked. The one value (cost) for all that goes by it: whether too little is to be won, the
+    // pause after a question in vain, the account of what borrowing may cost, and what is not in the time taught. The asking took so many ms from askedAt on;
+    // the GPU begins with the read once the program's work ends (workEnds) and the way it goes has done its part on the CPU. So a wait for that work that this
+    // way has too costs nothing.
+    // All on the clock of events.at
+    double askedAt = 0, tookMs = 0, costMs = 0;
+    bool got = false;                         // (it has a block)
+    double at(const std::chrono::steady_clock::time_point t) const { return 1e3*std::chrono::duration<double>(t - events.at).count(); }
+    // (not known, as while it runs: as long as the forecast reckoned with, and no less than to the asking's end)
+    double workEnds() const {
+        if(empty) return 0;
+        if(busyMs >= 0) return busyMs;
+        const double known = events.busyMs();
+        return known >= 0 ? known : std::max(askedAt + tookMs, answer.busyMs);
+    }
+    double cost() const {
+        // (its part on the CPU. By the GPU: as the constants have it, since what such reads took more, or less, is the GPU's; the CPU's way: as they took,
+        // and all of it where that is not known)
+        const double host = got ? answer.hostLentMs : !answer.zeroOnCpu ? answer.hostZeroMs : answer.hostZeroMs > 0 ? answer.times*answer.hostZeroMs : 1e9, ends = workEnds(), ready = askedAt + host;
+        return std::max(0.0, std::max(ends, ready + tookMs) - std::max(ends, ready));
+    }
+    int looks = 0, questions = 0, offers = 0;
+    // (the parts of the read's own way as the forecast was told them, and those that ran)
+    uint64_t ownTold = 0, ownRan = 0;
+    bool toldCpu = false, ranCpu = false;     // (and whether by the CPU)
+    // (set as the read's work is done: when, and how long the program's work went on)
+    double workMs = -1, busyMs = -1;
+    bool asTold = false;                      // (it went the way that the forecast was asked about)
+    std::unique_ptr<LenderThread<GpuTiffScratch, insideQuestion>> thread;
+    // What the read took goes into what the context has learnt. Returns why not, null where it did
+    const char* teach(){
+        if(!asked) return "not asked";
+        if(!asTold || workMs < 0) return "another way than told";
+        if(!storage.counts) return "the process's first read that asks";
+        if(storage.slept) return "it waited for its storage";
+        if(!StorageSeen::counted()) return "waits are not counted here";
+        const double open = 1e-6*(double)storage.openNs.load()/std::max(1, threads);
+        const double waited = workMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? cost() : 0) + (went == cpptiff_forecast::Borrow ? who->backMs : 0);
+        if(open > 0.25*waited) return "opening its files took too long";
+        // (so waited is what the read would have taken without asking, on the clock of the program's work)
+        cpptiff_forecast::tell(c->lend.zstd, constants, answer, went, waited, cpptiff_forecast::Busy(empty ? 0 : busyMs));
+        return nullptr;
+    }
+    // For tests (CPPTIFF_GPU_TEST_FAIL=lendsays:0): a line of all this on stderr as the call ends, with a number made of what the context learnt
+    void say(const char* const taught) const {
+        uint64_t h = 1469598103934665603ull, pauses = 0;
+        if(c){
+            const auto add = [&](const uint64_t v){ h = (h ^ v)*1099511628211ull; };
+            const cpptiff_forecast::State &s = c->lend.zstd;
+            for(const auto &x : s.learnt) for(const auto &y : x) add(y.load());
+            for(const auto &x : s.seen) add(x.load());
+            add(s.spentUs.load()); add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
+            for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max<uint64_t>(pauses, y.ms.load());
+        }
+        std::fprintf(stderr, "cpp-tiff lending: %s | looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
+                     "%s | reads %u, pause %llu, own parts %llu/%llu, by the %s/%s, state %016llx\n", step, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught",
+                     c ? c->lend.zstd.reads.load() : 0, (unsigned long long)pauses, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h);
+    }
+};
+}  // namespace
+#endif

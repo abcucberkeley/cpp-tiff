@@ -36,6 +36,26 @@ TIFF* tiffOpenPathExt(const char* path, const char* mode, TIFFOpenOptions* optio
 // The file at path, which must be there, opened to read and write it (binary, not inherited by programs started); -1
 // with errno when it cannot be
 int openPathUpdate(const char* path);
+// How often the calling thread has given up its CPU to wait so far, as the system counts it (Linux); -1 where it does not. A thread that reads
+// a file from memory never waits, one that waits for storage always does
+long threadSleeps();
+// While one lives, what opening files with the functions above takes on the thread that made it: the time, and if it counts the waits in it (a network
+// server is asked each time, also for a file in memory). One at a time on a thread
+struct OpenMeter {
+    double seconds = 0;
+    long sleeps = 0;
+    // (the waits too, by system calls, but only of files that took over 50 us, as one that waits for a server does: from holds the thread's before the
+    // first of them, whose own are then all since, and slow says that there was one)
+    const bool counts;
+    long from = 0;
+    bool slow = false;
+    explicit OpenMeter(bool on, bool counts);
+    ~OpenMeter();
+    OpenMeter(const OpenMeter&) = delete;
+    OpenMeter& operator=(const OpenMeter&) = delete;
+private:
+    OpenMeter* was;
+};
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility pop
 #endif

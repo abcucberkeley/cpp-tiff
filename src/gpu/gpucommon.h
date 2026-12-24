@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "cudaapi.h"
+#include "lendkept.h"
 #include "../gpureadtiff.h"
 #if defined(__linux__) && defined(__GLIBCXX__)
 #include <cxxabi.h>
@@ -285,6 +286,8 @@ struct Ctx {
     // When (steady-clock nanoseconds) a call here last asked its caller to give GPU memory back for its setup
     // (setupGiveBack): at most once a second
     std::atomic<int64_t> setupAskedAt{0};
+    // What it keeps of its reads that may borrow from their caller
+    LendKept lend;
 };
 
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
@@ -1313,6 +1316,8 @@ std::string legacyCaptureText(const char* what);
 // it would depend on a captured stream.) Anything else it answers is left to cuEventRecord, as before. The context must
 // be current. what: "read" or "write".
 void checkCallerStream(const Api* a, CUstream stream, const char* what);
+// The same as a question: whether neither is so
+bool streamFree(const Api* a, CUstream stream);
 
 // Whether message says that a call's GPU work may still run (timeoutText, unconfirmedText)
 bool saysWorkMayRun(const std::string &message);
@@ -1389,16 +1394,18 @@ void testFailure(const char* where, uint64_t n);
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
 // "nvcount:1", every zstd frame taken for one whose need is not known;
 // "trees:0", every zstd frame refused whose Huffman trees are followed to the end;
-// "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp; "halfcpus:<n>", as if its
-// threads could run on n CPUs, for the halves of a zstd read: mayHalve there)
+// "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0", ":1" or ":2", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp; "halfcpus:<n>", as if its
+// threads could run on n CPUs, for the halves of a zstd read: mayHalve there;
+// "lendsays:0", "sayslend:0" or ":1", "fixzero:<ms>", "fixlent:<ms>", "sleepcount:0" and "slowread:<ms>", for a read that may ask its lender:
+// askToLend in gpureadtiff.cpp and lendask.h)
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is
 uint64_t testHookNumber(const char* where, uint64_t dflt);
 // The library's switch for reads that borrow GPU memory from their caller (GpuTiffScratch's points 13 and 15): never, as shipped. For tests,
-// CPPTIFF_GPU_TEST_FAIL=borrow:<n>: 1 always, 2 by the forecast (as never yet: nothing asks), 3 the question of point 13
+// CPPTIFF_GPU_TEST_FAIL=borrow:<n>: 1 always, 2 where a forecast says that borrowing is faster, 3 the question of point 13
 enum Borrow { BorrowNever = 0, BorrowAlways = 1, BorrowForecast = 2, BorrowOldQuestion = 3 };
 int borrowSwitch();
-// Whether this thread is one that a read asks its caller on, and is in the caller's lend or back now (lender_form.h; nothing reads it yet)
+// Whether this thread is one that a read asks its caller on, and is in the caller's lend or back now (lender_form.h): a read made there asks nobody
 bool &insideQuestion();
 // The number the system gives the calling thread (Linux: gettid's)
 uint64_t threadNumber();
@@ -1450,7 +1457,8 @@ struct CtxScope {
     CtxScope& operator=(const CtxScope&) = delete;
 };
 
-inline uint64_t alignUp(uint64_t n, uint64_t a){ return a > 1 ? (n + a - 1)/a*a : n; }
+// (by a mask where a is a power of two, as nearly every a is: a plan that is only tried rounds up twice a strip, and the divisions were half of its time)
+inline uint64_t alignUp(uint64_t n, uint64_t a){ return a < 2 ? n : a & (a - 1) ? (n + a - 1)/a*a : (n + a - 1) & ~(a - 1); }
 
 }  // namespace ctcuda
 #if defined(__GNUC__) && !defined(_WIN32)
