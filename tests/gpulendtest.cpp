@@ -53,6 +53,10 @@
 //      compress on the host; once one of the two has ended, a write lent a block compresses on the host too, by the offer a
 //      refused one left, allocating nothing and reporting needed 0, its file right, in C order and in MATLAB's layout; not
 //      with CPPTIFF_GPU_STRICT=1, which leaves the offer; and with no offer left the next one is on the GPU
+//      (the two writes are held by kernels of the test's own; if the first stands behind the other's kernel, which the driver
+//      may do to it (a note says so), all of it is run again, three times at most; if it is not back within 10 s of its kernel
+//      being told to stop for any other reason, or a third time for that one, one failure says what the kernels saw and
+//      which held it, and the rest of L17, and L19, are left out)
 //   L18 a write lent a block that ends after a write with no block, whose GPU buffers it then frees: it does not ask the
 //      driver for the free memory, and the figure the next write plans by is no less than what the driver says then, and at
 //      most 2 MiB a buffer more
@@ -64,8 +68,8 @@
 //      write is right and uses that staging
 //   L22 a zstd write of zeros, lent a block that has room for its part as it is beside the five, once one like it has been
 //      written: it pins ahead what its strips take, not the part, so that a write that stages 40 MiB next pins them anew
-//   L23 a zstd write lent a block, its slots empty, while a kernel of 3 s on another stream fills the GPU, with a limit of
-//      0.5 s: what it pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
+//   L23 a zstd write lent a block, its slots empty, while a kernel of 6 s on another stream fills the GPU, with a limit of
+//      2 s: what it pins once its work is queued does not wait for the GPU, and it fails at the limit; the next write is right
 //   X1 a new context's first zstd read (cuCtxCreate: nvCOMP starts anew there), lent a block of what it needs, with 40
 //      MiB free on the device: the sized error with the give-back words (nvCOMP's start needs memory free on the device,
 //      beside the block, and is not tried); the same call again: right, decoded on the host; a third: on the host, no
@@ -126,6 +130,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2344,13 +2349,25 @@ int main(int argc, char** argv){
     // test lets it end (or for 4 minutes; the GPU otherwise free), and the device is filled: three writes with no block, and L19's,
     // are refused nvCOMP's memory, each leaving an offer. The first of the two ends; then, one at a time and with a block: a
     // write in C order and one in MATLAB's layout go to the host by offers, one with CPPTIFF_GPU_STRICT=1 stays on the GPU,
-    // L19's and one more take the last offers, and the next is on the GPU
-    if(zstdOnGpu){
-        // (until the word at stop is set; ns: at most)
-        static const char* ptx17 = ".version 7.0\n.target sm_70\n.address_size 64\n.visible .entry spin(.param .u64 ns, .param .u64 stop){\n"
-            " .reg .u64 %t0, %t1, %d, %n, %a;\n .reg .u32 %v;\n .reg .pred %p, %q;\n ld.param.u64 %n, [ns];\n ld.param.u64 %a, [stop];\n mov.u64 %t0, %globaltimer;\n"
-            "L: ld.volatile.global.u32 %v, [%a];\n setp.ne.u32 %q, %v, 0;\n @%q bra E;\n mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n"
-            " setp.lt.u64 %p, %d, %n;\n @%p bra L;\nE: ret;\n}\n";
+    // L19's and one more take the last offers, and the next is on the GPU. The driver spreads streams over a limited number of
+    // queues, and work can wait there for a kernel of another stream: a first write that stood behind the second's kernel, and came
+    // back right once that ended, says nothing about the library, and all of this is run again (three times at most)
+    bool again17 = zstdOnGpu;
+    for(int turn17 = 1; again17; turn17++){
+        again17 = false;
+        // (until the word at stop, or the one at all, is set; ns: at most. At say it writes 1 as it begins and 2 as it ends, and
+        // with every 4096th look, some milliseconds apart, how often it has looked and what it read at stop)
+        static const char* ptx17 = ".version 7.0\n.target sm_70\n.address_size 64\n"
+            ".visible .entry spin(.param .u64 ns, .param .u64 stop, .param .u64 all, .param .u64 say){\n"
+            " .reg .u64 %t0, %t1, %d, %n, %a, %b, %s;\n .reg .u32 %v, %w, %c, %m;\n .reg .pred %p, %q, %r;\n"
+            " ld.param.u64 %n, [ns];\n ld.param.u64 %a, [stop];\n ld.param.u64 %b, [all];\n ld.param.u64 %s, [say];\n"
+            " mov.u32 %c, 0;\n mov.u32 %m, 1;\n st.volatile.global.u32 [%s], %m;\n mov.u64 %t0, %globaltimer;\n"
+            "L: ld.volatile.global.u32 %v, [%a];\n add.u32 %c, %c, 1;\n setp.ne.u32 %q, %v, 0;\n @%q bra E;\n"
+            " and.b32 %m, %c, 4095;\n setp.ne.u32 %r, %m, 0;\n @%r bra K;\n"
+            " st.volatile.global.u32 [%s+4], %c;\n st.volatile.global.u32 [%s+8], %v;\n"
+            " ld.volatile.global.u32 %w, [%b];\n setp.ne.u32 %q, %w, 0;\n @%q bra E;\n"
+            "K: mov.u64 %t1, %globaltimer;\n sub.u64 %d, %t1, %t0;\n setp.lt.u64 %p, %d, %n;\n @%p bra L;\n"
+            "E: st.volatile.global.u32 [%s+4], %c;\n st.volatile.global.u32 [%s+8], %v;\n mov.u32 %m, 2;\n st.volatile.global.u32 [%s], %m;\n ret;\n}\n";
         CUmodule mod = nullptr;
         CUfunction spin = nullptr;
         ck(A->cuModuleLoadDataEx(&mod, ptx17, 0, nullptr, nullptr), "cuModuleLoadDataEx");
@@ -2384,13 +2401,15 @@ int main(int argc, char** argv){
         void* pinned = nullptr;
         ck(A->cuMemHostAlloc(&pinned, 4096, 0), "cuMemHostAlloc");
         volatile uint32_t* const stop17 = (volatile uint32_t*)pinned;
-        stop17[0] = stop17[1] = 0;
+        // (words 0 and 1: each kernel's stop; 32: both kernels'; from 64 and 80: what each says)
+        for(int k = 0; k < 1024; k++) stop17[k] = 0;
         // (the held writes wait for as long as the kernels run)
         setenv("CPPTIFF_GPU_TIMEOUT", "300", 1);
         for(int k = 0; k < 2; k++){
             std::remove(p17[k].c_str());
-            unsigned long long ns = 240000000000ull, at = (unsigned long long)(uintptr_t)(stop17 + k);
-            void* args[] = {&ns, &at};
+            unsigned long long ns = 240000000000ull, at = (unsigned long long)(uintptr_t)(stop17 + k),
+                               all = (unsigned long long)(uintptr_t)(stop17 + 32), say = (unsigned long long)(uintptr_t)(stop17 + 64 + 16*k);
+            void* args[] = {&ns, &at, &all, &say};
             ck(A->cuStreamCreate(&st17[k], 1), "cuStreamCreate");
             ck(A->cuLaunchKernel(spin, 1, 1, 1, 1, 1, 1, 0, st17[k], args, nullptr), "cuLaunchKernel");
             held[k] = std::thread([&, k]{
@@ -2447,52 +2466,107 @@ int main(int argc, char** argv){
         }
         if(dT) tallWrite(false);
         const bool both = inPlace && !ended[0] && !ended[1];
+        // (write 0 is back at once when its kernel has ended. If it is not within 10 s: what the kernels say, and which of them it
+        // stood behind, kernel 1 let go first if kernel 0 has ended; the rest of the block is left out, and it has failed)
         stop17[0] = 1;
-        held[0].join();
-        lastLine();
-        const uint64_t f0 = freeNow();
-        uint64_t rose = 0;
-        auto next = [&](const WK &k, bool byOffer, const std::string &what){
-            const Counts c0 = snap();
-            s = scratchOf(b17[0], need17, false);
-            const uint8_t r = write(k, &s);
-            rose += risen(snap(), c0, allocKeys);
-            want(!r && has(line.text, choice) == byOffer && has(line.text, byOffer ? "zstd on the host" : "zstd on the GPU") && line.own == 0 &&
-                 s.used > 0 && (s.needed == 0) == byOffer && readsBack(pW, k.flip), what);
-        };
-        next(wks[0], true, "C order by an offer");
-        next(flipped, true, "MATLAB's layout by an offer");
-        setenv("CPPTIFF_GPU_STRICT", "1", 1);
-        next(wks[0], false, "CPPTIFF_GPU_STRICT=1");
-        unsetenv("CPPTIFF_GPU_STRICT");
-        if(dT) tallWrite(true);
-        // (a write sent to the host plans by the free memory, whatever its block holds: 16 MiB here at most)
-        unsetenv("CPPTIFF_GPU_WRITE_PART_MB");
-        next(wks[0], true, "the last offer");
-        want(has(line.text, "parts of at most 16777216 bytes"), "the last offer's parts");
-        setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
-        next(wks[0], false, "no offer left");
-        const uint64_t f1 = freeNow();
-        const bool during = !ended[1];
-        if(dT)
-            check(good19, "L19 strips taller than nvCOMP compresses in one frame (512 rows of 32,800 bytes), compressed on the host, are the CPU writer's: " + said19);
-        else note("L19 not run: it needs 5.3 GiB free on the GPU");
-        stop17[1] = 1;
-        held[1].join();
-        lastLine();
-        const bool files = !r17[0] && !r17[1] && readsBack(p17[0], false) && readsBack(p17[1], false);
-        unfill(fill);
-        for(int k = 0; k < 2; k++){ std::remove(p17[k].c_str()); A->cuMemFree(b17[k]); }
-        if(dT) A->cuMemFree(dT);
-        A->cuMemFreeHost(pinned);
-        gpuReleaseTiffBuffers();
-        check(!n0 && !n1 && bad.empty() && both && during && files && near(f0, f1) && rose == 0,
-              "L17 while the GPU is full of zstd writes, one lent a block compresses on the host for each write refused memory before it: " +
-              std::to_string(rose) + " allocation control calls, free " + mib(f0) + " before, " + mib(f1) + " after" + (bad.empty() ? "" : "; WRONG: " + bad) +
-              (both && during ? "" : inPlace ? "; the writes held under way ended too soon" : "; the writes to be held were not under way within a minute") + (files ? "" : "; THE WRITES HELD: " + e17[0] + e17[1]));
+        const auto stopAt = std::chrono::steady_clock::now();
+        const time_t stopTime = std::time(nullptr);
+        auto since = [&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now() - stopAt).count(); };
+        auto back = [&](double until){ while(!ended[0] && since() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1)); return ended[0].load(); };
+        if(!back(10)){
+            auto kernels = [&]{
+                uint32_t was[2] = {stop17[65], stop17[81]};
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                std::string t;
+                for(int k = 0; k < 2; k++){
+                    const volatile uint32_t* const w = stop17 + 64 + 16*k;
+                    t += std::string(k ? "; " : "") + "kernel " + std::to_string(k) + (w[0] == 0 ? " not begun" : w[0] == 1 ? " runs" : " has ended") + ", " + std::to_string(w[1]) + " looks, " +
+                         std::to_string(w[1] - was[k]) + " of them in 0.2 s, its stop " + (stop17[k] ? "set" : "not set") + " and read as " + std::to_string(w[2]);
+                }
+                return t;
+            };
+            char at[16] = "";
+            struct tm lt;
+            if(localtime_r(&stopTime, &lt)) std::strftime(at, sizeof at, "%H:%M:%S", &lt);
+            const std::string first = kernels();
+            const bool ended0 = stop17[64] == 2;
+            std::string then;
+            if(ended0){
+                stop17[1] = 1;
+                const double t1 = since();
+                then = back(t1 + 10) ? "back " + std::to_string((int)((since() - t1)*1000)) + " ms after kernel 1 was told to stop" : "not back 10 s after kernel 1 was told to stop as well";
+            }
+            const bool behind1 = ended[0];
+            stop17[32] = 1;
+            if(!ended0){
+                const double t1 = since();
+                then = back(t1 + 10) ? "back " + std::to_string((int)((since() - t1)*1000)) + " ms after both kernels were told to end by another word" : "not back 10 s after both kernels were told to end by another word";
+            }
+            const std::string last = kernels();
+            for(std::thread &h : held) h.join();
+            lastLine();
+            unfill(fill);
+            const std::string saw = std::string(". The stop of kernel 0 set at ") + at + ", 10 s later: " + first + "; the write " + then + "; at the end: " + last + "; the writes: ";
+            // (only for this one reason, and only if both writes are right)
+            const bool failed = r17[0] || r17[1], right = !failed && readsBack(p17[0], false) && readsBack(p17[1], false);
+            again17 = ended0 && behind1 && inPlace && right && turn17 < 3;
+            if(again17) note("L17 run again, for the " + std::string(turn17 == 1 ? "second" : "third") + " time: kernel 0 had ended, but its write stood behind kernel 1 (a hardware queue in common)" + saw + "right");
+            else check(false, std::string("L17 ") + (!ended0 ? "the test's own kernel ran on: kernel 0 did not end when told to" :
+                         behind1 ? "kernel 0 had ended, but its write stood behind kernel 1 (a hardware queue in common), in run " + std::to_string(turn17) :
+                         "a held write did not come back though its kernel had ended, nor when the other was let go") +
+                         "; the rest of L17, and L19, not run" + saw + (failed ? "FAILED " + e17[0] + e17[1] : right ? "right" : "A FILE IS WRONG"));
+            for(int k = 0; k < 2; k++){ std::remove(p17[k].c_str()); A->cuMemFree(b17[k]); }
+            if(dT) A->cuMemFree(dT);
+            A->cuMemFreeHost(pinned);
+            gpuReleaseTiffBuffers();
+        }
+        else{
+            held[0].join();
+            lastLine();
+            const uint64_t f0 = freeNow();
+            uint64_t rose = 0;
+            auto next = [&](const WK &k, bool byOffer, const std::string &what){
+                const Counts c0 = snap();
+                s = scratchOf(b17[0], need17, false);
+                const uint8_t r = write(k, &s);
+                rose += risen(snap(), c0, allocKeys);
+                want(!r && has(line.text, choice) == byOffer && has(line.text, byOffer ? "zstd on the host" : "zstd on the GPU") && line.own == 0 &&
+                     s.used > 0 && (s.needed == 0) == byOffer && readsBack(pW, k.flip), what);
+            };
+            next(wks[0], true, "C order by an offer");
+            next(flipped, true, "MATLAB's layout by an offer");
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            next(wks[0], false, "CPPTIFF_GPU_STRICT=1");
+            unsetenv("CPPTIFF_GPU_STRICT");
+            if(dT) tallWrite(true);
+            // (a write sent to the host plans by the free memory, whatever its block holds: 16 MiB here at most)
+            unsetenv("CPPTIFF_GPU_WRITE_PART_MB");
+            next(wks[0], true, "the last offer");
+            want(has(line.text, "parts of at most 16777216 bytes"), "the last offer's parts");
+            setenv("CPPTIFF_GPU_WRITE_PART_MB", "8", 1);
+            next(wks[0], false, "no offer left");
+            const uint64_t f1 = freeNow();
+            const bool during = !ended[1];
+            if(dT)
+                check(good19, "L19 strips taller than nvCOMP compresses in one frame (512 rows of 32,800 bytes), compressed on the host, are the CPU writer's: " + said19);
+            else note("L19 not run: it needs 5.3 GiB free on the GPU");
+            stop17[1] = 1;
+            held[1].join();
+            lastLine();
+            const bool files = !r17[0] && !r17[1] && readsBack(p17[0], false) && readsBack(p17[1], false);
+            unfill(fill);
+            for(int k = 0; k < 2; k++){ std::remove(p17[k].c_str()); A->cuMemFree(b17[k]); }
+            if(dT) A->cuMemFree(dT);
+            A->cuMemFreeHost(pinned);
+            gpuReleaseTiffBuffers();
+            check(!n0 && !n1 && bad.empty() && both && during && files && near(f0, f1) && rose == 0,
+                  "L17 while the GPU is full of zstd writes, one lent a block compresses on the host for each write refused memory before it: " +
+                  std::to_string(rose) + " allocation control calls, free " + mib(f0) + " before, " + mib(f1) + " after" + (bad.empty() ? "" : "; WRONG: " + bad) +
+                  (both && during ? "" : inPlace ? "; the writes held under way ended too soon" : "; the writes to be held were not under way within a minute") + (files ? "" : "; THE WRITES HELD: " + e17[0] + e17[1]));
+        }
         (void)mod;
     }
-    else note("L17 skipped: zstd strips are not compressed on the GPU here");
+    if(!zstdOnGpu) note("L17 skipped: zstd strips are not compressed on the GPU here");
 
     // L20: zstd writes of 128 MiB lent a block of what one in parts of 16 MiB needs, on a full device, with the library's own
     // parts' limit (16 MiB by the free memory here): in the block, the free memory asked before the slots' buffers are made,
@@ -2686,9 +2760,11 @@ int main(int argc, char** argv){
               std::to_string(q2 - q1) + " queries by its end, " + std::to_string(q3 - q2) + " more by the next write's, which plans by " + mib(kept) + (asLast ? " as last asked" : "") +
               (files ? "" : "; A WRITE FAILED OR A FILE IS WRONG: " + err + e18) + (during ? "" : "; the held write ended too soon"));
 
-        // L23: a write lent a block, its slots empty, with a limit of 0.5 s, while the same kernel fills the GPU from another stream (the
-        // limit counts from the end of the caller's own earlier work, so not behind it on the write's stream): it fails at the limit while the
-        // kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right
+        // L23: a write lent a block, its slots empty, with a limit of 2 s, while the same kernel, of 6 s, fills the GPU from another stream
+        // (the limit counts from the end of the caller's own earlier work, so not behind it on the write's stream): it fails at the limit while
+        // the kernel runs, whatever it pins once its work is queued; the next write, once that work has ended, is right. It is back before
+        // twice the limit: the time before the limit's clock starts is the driver's, which pins the staging, and not the limit's, and a pinning
+        // took 0.5 s, not 0.04, beside other programs
         if(zstdOnGpu){
             unsetenv("CPPTIFF_GPU_WRITE_PART_MB");
             const CUdeviceptr b23 = block(need18);
@@ -2696,10 +2772,12 @@ int main(int argc, char** argv){
             s = scratchOf(b23, need18, false);
             const uint8_t n23 = write(wks[0], &s);
             gpuReleaseTiffBuffers();
-            setenv("CPPTIFF_GPU_TIMEOUT", "0.5", 1);
+            setenv("CPPTIFF_GPU_TIMEOUT", "2", 1);
+            unsigned long long ns23 = 6000000000ull;
+            void* args23[] = {&ns23};
             CUstream hog = nullptr;
             ck(A->cuStreamCreate(&hog, 1), "cuStreamCreate");
-            ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args, nullptr), "cuLaunchKernel");
+            ck(A->cuLaunchKernel(spin, 32*(unsigned)sms, 1, 1, 64, 1, 1, 0, hog, args23, nullptr), "cuLaunchKernel");
             std::string e23;
             GpuTiffScratch h = scratchOf(b23, need18, false);
             const auto t0 = std::chrono::steady_clock::now();
@@ -2726,9 +2804,9 @@ int main(int argc, char** argv){
             char said[96];
             std::snprintf(said, sizeof said, "%.2f s, then %llu allocation control calls", took, (unsigned long long)rose);
             // (the limit's error, not a CUDA error's, which ends with the same words; and once the limit, not twice)
-            check(!n23 && r23 && has(e23, "within CPPTIFF_GPU_TIMEOUT (0.5 s); its work may still read the data") && runs && took >= 0.5 && took < 1 && !r24 && rose == 0 && readsBack(pW, false),
+            check(!n23 && r23 && has(e23, "within CPPTIFF_GPU_TIMEOUT (2 s); its work may still read the data") && runs && took >= 2 && took < 4 && !r24 && rose == 0 && readsBack(pW, false),
                   std::string("L23 a write whose work the GPU cannot start within its limit fails at the limit, its staging pinned meanwhile: ") + said +
-                  (!r23 ? "; IT DID NOT FAIL" : has(e23, "within CPPTIFF_GPU_TIMEOUT (0.5 s)") ? "" : "; ANOTHER ERROR: " + e23) + (runs ? "" : "; the kernel had ended") + (r24 ? "; THE NEXT WRITE FAILED: " + err : ""));
+                  (!r23 ? "; IT DID NOT FAIL" : has(e23, "within CPPTIFF_GPU_TIMEOUT (2 s)") ? "" : "; ANOTHER ERROR: " + e23) + (runs ? "" : "; the kernel had ended") + (r24 ? "; THE NEXT WRITE FAILED: " + err : ""));
         }
         else note("L23 skipped: zstd strips are not compressed on the GPU here");
         (void)mod;

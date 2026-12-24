@@ -236,6 +236,7 @@ The limit does not count:
 - the work you queued on the stream before the call;
 - CUDA's setup at a process's first GPU call on a GPU: loading the kernels and the first allocations;
 - a tiled write's copy of the data to host memory;
+- allocating pinned host memory for a call's buffers, which can take longer while other programs use the machine;
 - the waits and the copy of a write whose data is copied first beside [a CUDA context of your own](#streams);
 - the copy of a file that the GPU could not decompress and that was read on the CPU instead;
 - freeing buffers, as a call makes room or ends. The call waits for its own GPU work first, and that wait has the limit. But the driver then holds a free until all other GPU work in the CUDA context is done, your own on any stream too: a call that gives memory back waits for a kernel of yours however long it runs, and never returns behind one that never ends. `cpptiff.gpu_release_buffers()` waits in the same way, and so does the first GPU call of a forked child, for its default stream. A read short of GPU memory gives back at its end the GPU buffers it made. Frees are left for later while another call is under way on that GPU. Calls that start there meanwhile wait for them. A read that is short of GPU memory, with `CPPTIFF_GPU_LEND` not set, can free the pinned buffers it outgrew before its GPU work, not after it. Behind a kernel of yours that never ends and keeps the GPU busy, it then waits there for good. With `CPPTIFF_GPU_LEND=0` it fails with the timeout error, unless the driver refused it a GPU buffer: those it already had are then freed before its GPU work too.
@@ -442,6 +443,8 @@ The check is made as the call starts. If a capture begins on that stream during 
 ## Streams
 
 A call's GPU work runs on the library's own streams. On your stream it queues only an event (a mark that other work can wait for), so your other work there goes on. A file that the GPU could not decompress is read on the CPU and copied on your stream, and the read waits for that copy without a limit.
+
+Work on one stream can wait for a long kernel on another, since the driver spreads streams over a limited number of queues. The data is right then, and the call takes longer.
 
 - **`__cuda_array_interface__`** may name a stream: 1 (the legacy default stream), 2 (the thread's default stream) or a stream's handle. Without one the legacy default stream is used. Anything but None or a positive integer raises `cpptiff.GpuError`.
 - **A batch without `stream=`** runs on its first out's stream, after the work queued on the other outs' streams. It waits for them on the GPU with events, not on the CPU, with one exception: beside outs in another CUDA context than the current one, the CPU waits for PyTorch's or CuPy's stream if it is not of the outs' context, or is a default stream. Outs of other libraries on different streams need CuPy or PyTorch for this.
