@@ -12,8 +12,9 @@
 // image data (as GDAL writes cloud-optimized TIFFs), so that a reader finds them
 // all at the start of the file instead of one after each slice's data (a walk
 // of a stack's directories cold from network storage took a read for each);
-// each slice is linked into the file once its data is written, so that a write
-// cut short holds exactly the slices that were finished. "wc" writes a new file
+// slices are linked into the file once their data is written, so that a write cut
+// short holds only whole slices: those finished by then, of which up to the last
+// 1 MB can be missing (64 MB in the classic layout). "wc" writes a new file
 // of the classic layout, each slice's directory after its data (as cpp-tiff
 // wrote "w" before). "a" adds slices to a file, of either layout, as "wc"
 // writes them. On macOS "w" writes the classic layout, as "wc" does, and "wf"

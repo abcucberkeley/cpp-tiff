@@ -636,7 +636,7 @@ void mfUnmap(thandle_t, void*, toff_t){}
 // each directory's to the next) is 0, and all of it goes to the start of the
 // file. As each slice is finished, its data in the file, its arrays are filled
 // in and then its directory is linked (finish), so that a file cut short (a
-// write killed, a full disk) holds exactly the slices that were finished, as a
+// write killed, a full disk) holds only slices that were finished, as a
 // file of the old layout (mode "wc") does: a directory not yet linked is never
 // read. The directories are written by libtiff, the rest by the writer itself:
 // no directory is read back. Every slice has the same tags, so libtiff writes

@@ -1,8 +1,9 @@
 function build_mex(installDir, outDir)
 %BUILD_MEX Compile the cpp-tiff mex files for the GitHub Actions tests.
 %   BUILD_MEX(installDir, outDir) builds parallelReadTiff, parallelWriteTiff and
-%   getImageSizeMex into outDir, linked against the cpp-tiff library that CMake
-%   installed into installDir. The compile_*.m scripts in mexSrc build the
+%   getImageSizeMex into outDir, and on Linux with the Parallel Computing Toolbox
+%   parallelReadTiffGPU and parallelWriteTiffGPU too, linked against the cpp-tiff
+%   library that CMake installed into installDir. The compile_*.m scripts in mexSrc build the
 %   release binaries from each Jenkins agent's own paths, so CI uses this.
     inc = fullfile(installDir, 'include');
     lib = fullfile(installDir, 'lib');

@@ -84,7 +84,7 @@ So a call asks for the free memory only when it has to allocate GPU memory, or w
 - a call that runs short of GPU memory;
 - a call that works in more parts than it would with the whole GPU free, going by the free memory found earlier.
 
-A call that allocated GPU memory asks again as it ends. One that only made pinned memory anew does not, since the driver takes at most about 2 MiB of the GPU for each GiB of that. Of reads that overlap, only the last to end does, or the next call that starts. A last read that allocated and freed no GPU memory asks nothing; the next call that needs to allocate some asks then. Calls that ask at the same moment share an answer.
+A call that allocated GPU memory asks again as it ends. One that only made pinned memory anew does not, since the driver takes at most about 2 MiB of the GPU for each GiB of that. Of several reads that overlap, only the last one to end asks. If a call starts before that, it asks instead. If the last read to end has itself allocated and freed no GPU memory, it does not ask: the next call that has to allocate some does. Calls that ask at the same moment share an answer.
 
 A call that allocated nothing, but frees buffers that other calls left, adds their size to the free memory it knows and asks nothing.
 
@@ -229,7 +229,7 @@ A call that gives up while its GPU work may still be running raises `cpptiff.Gpu
 
 Keep out, or the data, alive and do not reuse it. In C++ and MATLAB, look for "its work may still" in the message.
 
-A write that fails so leaves a file with the slices finished before the error, each right. It opens normally, so write it again.
+A write that fails so leaves a file with the slices finished before the error, each right. If any slice was finished, the file opens normally, so do not take it for complete: write it again.
 
 One error is different: "could not confirm that the streams of this read are idle (...); it had queued no GPU work, so nothing of it writes into out". `work_may_still_run` is False there, and out can be used again. But GPU calls on that GPU fail, as below, until those streams answer.
 

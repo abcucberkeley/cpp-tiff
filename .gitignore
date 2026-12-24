@@ -1,0 +1,9 @@
+# Outputs of the commands in AGENTS.md
+/build/
+/install/
+/mex/
+__pycache__/
+# The Python module built in place, and on Windows the DLLs beside it
+/python/cpptiff/*.so
+/python/cpptiff/*.pyd
+/python/cpptiff/*.dll

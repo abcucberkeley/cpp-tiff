@@ -13,11 +13,11 @@ A Python version of cpp-tiff is available through pip
 1. Python version 3.9-3.15
 
 #### OS
-Linux: All Linux distros made within the past 10 years should work
+Linux: x86-64 with glibc 2.26 or newer (`ldd --version` shows it)
 
 Mac Apple Silicon (M1, M2, etc.): macOS 13 or newer is required
 
-Mac Intel: Support has been discontinued as of v1.5.0 (macOS 12 or newer is required)
+Mac Intel: Support has been discontinued as of v1.5.0
 
 Windows: Windows 10 or newer is required
 
@@ -36,14 +36,6 @@ pip install cupy-cuda12x
 
 ### Usage
 
-The reader returns a zyx numpy array for the given tiff file (zyxc for RGB/RGBA tiffs, with the color channel last, whether the file stores the colors interleaved or as separate planes)
-
-The writer takes an output filename and a zyx numpy array, or a zyxc array for RGB/RGBA (3 or 4 colors last). A single yxc color image needs rgb=True, since a 3D array is otherwise written as a stack of grayscale images
-
-By default, the writer uses lzw compression but you can also pass 'zstd' or 'none' (in any case) as the third argument. Passing a tile size (a multiple of 16) writes square tiles instead of strips
-
-File names can be strings or path objects such as pathlib.Path. On Linux and macOS a name that starts with ~ or ~name is in that home folder, as a shell expands it; nothing else in a name is expanded
-
 #### Read and Write a tiff file
 ````
 import cpptiff
@@ -52,15 +44,30 @@ im = cpptiff.read_tiff('filename.tif')
 cpptiff.write_tiff('outputFilename.tif', im)
 ````
 
+The reader returns a zyx numpy array for the given tiff file (zyxc for RGB/RGBA tiffs, with the color channel last, whether the file stores the colors interleaved or as separate planes). A single slice has no z axis: yx, or yxc
+
+**What it reads**
+- Samples of 8, 16, 32 or 64 bits: not 1-bit masks, not packed 12-bit camera data.
+- Uncompressed files and LZW, zstd, deflate or PackBits compression: not JPEG, JPEG XL, PNG, WebP or LZMA.
+- Every page of the file becomes one slice, in the file's order, so all pages must have the same size and data type. An ImageJ or OME hyperstack comes back as one z axis: reshape it to its channels and times yourself.
+- Only the pixels, as they are stored (a color-mapped image gives its indices). Axes, pixel sizes and other metadata are neither returned nor written.
+
+**What it writes:** a zyx (or yx) array of integers of 8, 16, 32 or 64 bits or floats of 16, 32 or 64 bits. Convert masks first: `mask.astype('uint8')`. A zyxc array is written as RGB or RGBA (3 or 4 colors last); a single yxc color image needs rgb=True, since a 3D array is otherwise written as a stack of grayscale images. It always makes a new file (a BigTIFF, which can pass 4 GB): a file of that name is replaced, and folders that are missing are made.
+
+The compression is 'lzw' by default, or 'zstd' or 'none' (in any case) as the third argument. Not every program reads zstd files: MATLAB's imread does not. Passing a tile size (a multiple of 16) writes square tiles instead of strips
+
+File names can be strings or path objects such as pathlib.Path. On Linux and macOS a name that starts with ~ or ~name is in that home folder, as a shell expands it; nothing else in a name is expanded
+
 #### Write with zstd compression, or in tiles
 ````
 import cpptiff
+im = cpptiff.read_tiff('filename.tif')
 cpptiff.write_tiff('outputFilename.tif', im, 'zstd')
 cpptiff.write_tiff('tiledFilename.tif', im, tile=256)
 ````
 The writer puts every slice's directory at the start of the file, before the image data, so that a stack of many slices opens with one read of its directories instead of one read per slice: cold from network storage, a stack of 256 slices opened 67 to 101 times as fast and one of 10,000 slices 59 to 260 times (read whole, 5 to 17 times as fast), and stacks of many small slices are written faster too. It is the same TIFF to every reader: libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout.
 
-A write cut short holds exactly the slices that were finished. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'.) On macOS the writer writes the classic layout, because there linking each finished slice into the directories made the write wait for the disk at its end; the C++ and MATLAB writers put the directories first there in mode 'wf'.
+A write cut short holds only whole slices: those finished by then, of which the last few can be missing. (The C++ and MATLAB writers write the classic layout, each slice's directory after its data, in mode 'wc'.) On macOS the writer writes the classic layout, because there linking each finished slice into the directories made the write wait for the disk at its end; the C++ and MATLAB writers put the directories first there in mode 'wf'.
 
 #### Write an RGB or RGBA tiff file
 ````
@@ -76,8 +83,10 @@ cpptiff.write_tiff('rgbImage.tif', im[0], rgb=True)
 #### Read a single slice of a tiff file
 ````
 import cpptiff
-# Read the first slice
+# Read the first slice: (y, x), or (y, x, c) for RGB/RGBA
 im = cpptiff.read_tiff('filename.tif', 0)
+# The file's data type
+dtype = im.dtype
 ````
 
 #### Read a specified slice range of a tiff file
@@ -112,6 +121,14 @@ ims = cpptiff.read_tiff_batch(['a.tif', ('b.tif', [0, 2])])
 
 #### Threads and reading into an existing array
 By default every call uses all CPUs (or OMP_NUM_THREADS). num_threads sets the threads of one call, and since reads and writes release the GIL, calls from several Python threads run at once. out reads into an existing array (of the shape read_tiff returns and the file's data type, C-ordered, or Fortran-ordered with order='F') instead of a new one
+
+**Several processes on the same CPUs** (multiprocessing, PyTorch DataLoader workers, several scripts): pass `num_threads`, the CPUs they share divided by the number of processes (more of them for a process that reads or writes much more than the others). Otherwise, on Linux, their threads wait for one another: four processes reading 512 x 512 LZW images on 8 CPUs read 143 images a second in all, where one process alone read 4,880 and four with `num_threads=2` read 5,700; with 50-slice stacks they fell a third below one process alone. Count the CPUs with `len(os.sched_getaffinity(0))`, not `os.cpu_count()`, and don't divide them when each process has CPUs of its own (`srun` tasks, `taskset`).
+
+**PyTorch DataLoader workers:** pass `num_threads` there too. Without it, on Linux, a worker's calls use one thread if your program imported torch before cpptiff, as PyTorch's own do, and every CPU if it imported cpptiff first. Workers cannot use the GPU if they are forked, the default on Linux before Python 3.14, after your program has used it: give the DataLoader `multiprocessing_context='spawn'` when they read into GPU memory (see "Processes made by fork()" below).
+
+**Free-threaded Python** (3.14t, 3.15t): importing cpptiff turns the GIL on again, and Python says so in a RuntimeWarning, unless you start it with `PYTHON_GIL=0` or `-X gil=0`. With the GIL off, cpp-tiff is tested only in part.
+
+**Before the program ends,** join the threads that read or write. If a daemon thread is still in a call then, Python before 3.13.8 can abort, and with any version a write can crash or leave an unfinished file.
 ````
 import numpy as np
 import cpptiff
@@ -130,6 +147,7 @@ im = cpptiff.read_tiff('filename.tif', [0, 2], order='F', gpu=True)
 
 # Or read into GPU memory you have: a CuPy array, a PyTorch CUDA tensor, or anything with __cuda_array_interface__
 import torch
+# (dtype: the file's data type, here uint16; any other raises ValueError)
 out = torch.empty(cpptiff.get_image_shape('filename.tif'), dtype=torch.uint16, device='cuda')
 cpptiff.read_tiff('filename.tif', out=out)
 
@@ -150,10 +168,12 @@ version, why = cpptiff.gpu_nvcomp_version()
 write_tiff also takes data in GPU memory: a CuPy array, a PyTorch CUDA tensor, or anything with `__cuda_array_interface__`. Linux only for now
 ````
 import cupy
+import torch
 import cpptiff
 im = cupy.random.randint(0, 1000, (100, 512, 512), dtype=cupy.uint16)
 cpptiff.write_tiff('filename.tif', im, 'zstd')
 # The write starts after the work queued on the current stream of the data's library, or on stream=
+torch_tensor = torch.zeros((100, 512, 512), dtype=torch.uint16, device='cuda')
 cpptiff.write_tiff('filename.tif', torch_tensor, 'zstd', stream=torch.cuda.current_stream())
 ````
 - **zstd** strips are compressed on the GPU with nvCOMP, which has one compression level. The file reads the same as one written from the CPU, but its compressed bytes differ.
@@ -179,7 +199,7 @@ except cpptiff.GpuError as e:
 - **After a timeout** GPU calls on that GPU fail at once until the stuck work ends, and then work again. Calls on other GPUs go on. If the work never ends, only restarting the process helps.
 - **After a timeout, read that file on the CPU,** not on another GPU: nvCOMP can hang on damaged data.
 - **While a GPU is stuck** do not free memory on it, and do not call `torch.cuda.empty_cache()` at all: both wait for that work.
-- **A failed write** can leave a file with only the slices finished before the error, which opens normally. Write it again. A write that fails with "Not enough GPU memory" has not touched the file.
+- **A failed write** can leave a file with only the slices finished before the error, which opens normally if any slice was finished. Write it again. A write that fails with "Not enough GPU memory" has not touched the file.
 - **Errors about the file or the arguments** are ordinary exceptions, not GpuError. Damaged data that makes nvCOMP hang or fail with a CUDA error does raise GpuError.
 - **A damaged deflate file can make the GPU unusable for the whole process,** PyTorch and CuPy included, as seen on a B200: only a new process helps, and `CPPTIFF_NVCOMP=0` avoids it (see [Damaged files](docs/gpu-memory.md#damaged-files)).
 
@@ -225,11 +245,11 @@ The library's own buffers are made in whatever GPU memory is free at that moment
 
 Set `CPPTIFF_GPU_LEND=1` only for a program that allocates no GPU memory while reads or writes run and leaves some free on the device beside what it caches (60 MiB were enough in our test, 24 were not), or for a process that only loads data. What can go wrong otherwise, and what it costs:
 
-- **Your own code can run out of memory.** A training step beside reading threads can fail with an out-of-memory error although it had the room without them. In our test, with 220 MiB free on the GPU, a program that asked for its whole PyTorch cache back at each step while four threads kept reading was refused every time (2,518 of 2,518 steps); without borrowing it never was (0 of 4,416), but the reads ran at a fifth of the speed.
+- **Your own code can run out of memory.** A training step beside reading threads can fail with an out-of-memory error although it had the room without them. In our test, with 220 MiB free on the GPU, a program that at each step allocated as much memory as PyTorch held idle in its cache (2 GiB), while four threads kept reading, was refused every time (2,518 of 2,518 steps); without borrowing it never was (0 of 4,416), but the reads ran at a fifth of the speed.
 - **Emptying the cache gets expensive.** On an A100, a program that emptied PyTorch's or CuPy's cache after every burst of calls took 1.02 to 1.30 times as long in most cases as without borrowing, and 4.3 times for eight 4 MiB zstd writes at once.
 - **Small zstd writes take a little longer.** On A100s, zstd writes of one 64 x 64 or 512 x 512 slice took 1.02 to 1.12 times as long as with 1.9.1, 0.05 to 0.13 ms more a call.
 - **A call can pass its time limit** (`CPPTIFF_GPU_TIMEOUT`) by the time it takes to pin host memory, up to about 0.2 s in our tests with 256 MiB writes.
-- **A zstd write can take longer once for each buffer it makes** where its data pack to far less than the last zstd write's did, such as constant data right after ordinary images: with borrowing it then pins more host memory than it needs. In our test on an A100, with writes from C++, 256 MiB took 70 ms instead of 25 ms, and 32 MiB 11 ms instead of 9 ms.
+- **A zstd write can be slower the first time** after data that compress much less well, for example a constant image right after ordinary ones: it then pins more host memory than it needs, once for each buffer it makes. In our test on an A100, with writes from C++, 256 MiB took 70 ms instead of 25 ms, and 32 MiB 11 ms instead of 9 ms.
 - **C++ calls and the MATLAB functions** do not borrow from these allocators by themselves. Leave borrowing off in a process that mixes them with Python calls.
 
 `1` helps where PyTorch or CuPy hold memory idle that a read or write lacks. If your program has loaded one of them, the error of a call short of GPU memory names this setting. The [details](docs/gpu-memory.md#borrowing-from-pytorch-or-cupy) say how much a call borrows, and how calls wait for one another.
@@ -251,7 +271,7 @@ With no variable set, GPU reads and writes use the library's own buffers and kee
 - **A big-endian CuPy view as out** raises ValueError, where it was filled with bytes in the wrong order.
 
 #### GPU settings
-Environment variables, to set before the process starts. Sizes are in MB. A size or time that is not a number is ignored with a warning.
+Environment variables. Set them before the process's first GPU call, `gpu_nvcomp_version()` included: in the shell, with `os.environ` in Python or with `setenv` in MATLAB. Some are read only once. Sizes are in MB. A size or time that is not a number is ignored with a warning.
 
 | Variable | What it does |
 |---|---|
@@ -259,28 +279,32 @@ Environment variables, to set before the process starts. Sizes are in MB. A size
 | `CPPTIFF_NVCOMP` | `0`: do not use nvCOMP, even if it is installed |
 | `CPPTIFF_GPU_STRICT` | `1`: fail instead of doing zstd or deflate on the CPU for want of nvCOMP or of memory for it, or a read for want of GPU memory |
 | `CPPTIFF_GPU_LZW` | `0`: decompress LZW on the CPU |
-| `CPPTIFF_GPU_TIMEOUT` | Seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. Default: 30, plus 1 for each 50 MB; `0`: no limit |
+| `CPPTIFF_GPU_TIMEOUT` | Seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. Default: 30, plus 1 for each 50 MB; `0`: no limit (some waits for other calls keep the default) |
 | `CPPTIFF_GPU_PART_MAX_MB` | The most a read sends to the GPU at once, at least 1. Default: 256 to 1024, less on a full GPU |
 | `CPPTIFF_GPU_WRITE_PART_MB` | The most a write takes from the GPU at once, at least 1. Default: 256, for zstd up to 2048, less on a full GPU |
 | `CPPTIFF_GPU_KEEP_MB` | Limits the pinned host memory kept by reads that decompress on the CPU. Default: 1024, or an eighth of the memory if that is less. If it is set, reads borrow only with `CPPTIFF_GPU_LEND=1` |
 | `CPPTIFF_GPU_LEND` | Not set: only a read short of GPU memory borrows, from what PyTorch or CuPy hold idle, but not of LZW or deflate files, and none if `CPPTIFF_GPU_KEEP_MB` is set; `1`: calls borrow whenever they can; `0`: never (see above) |
-| `CPPTIFF_GPU_PROFILE` | `1`: print on stderr where each call's time went, and how big its parts were |
+| `CPPTIFF_GPU_PROFILE` | `1`, or any other value: print on stderr where each call's time went, and how big its parts were |
 
 #### Processes made by fork()
 Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called.
 
-Give each worker num_threads (the CPUs divided among the workers, or 1 for workers that make many small reads): workers that each use every CPU make one another's calls several times slower. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too.
+Give each worker its share of the CPUs as num_threads (see "Several processes on the same CPUs" above), or 1 for workers that make many small reads. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too.
 
 GPU reads and writes take the same route, but a child can use the GPU only if its parent had not used CUDA before forking (CUDA's rule, for any library): otherwise they fail with an error that says so. `cpptiff.gpu_available()` starts CUDA too, so children forked after it cannot use the GPU. Use the spawn or forkserver start method for workers that use the GPU
 ````
 import multiprocessing as mp
+import os
 import cpptiff
 
+workers = 2
+threads = max(1, len(os.sched_getaffinity(0)) // workers)   # (Linux; each worker's share of the CPUs)
+
 def load(name):
-    return cpptiff.read_tiff(name, num_threads=4).mean()
+    return cpptiff.read_tiff(name, num_threads=threads).mean()
 
 if __name__ == '__main__':
-    with mp.get_context('fork').Pool(8) as p:
+    with mp.get_context('fork').Pool(workers) as p:
         means = p.map(load, ['a.tif', 'b.tif'])
 ````
 
@@ -289,19 +313,18 @@ if __name__ == '__main__':
 The C++ library can be compiled using the CMakeLists.txt file
 
 ### Prerequisites
-1. CMake downloads the dependencies (LibTIFF, zlib, libdeflate and zstd) when it configures the build, so the first configure needs internet access
-2. Currently the only officially supported compiler is gcc on Linux and Mac and MinGW on Windows but others may work
+1. CMake downloads the dependencies (LibTIFF, zlib, libdeflate and zstd) when it configures the build, so the first configure needs internet access. CMake must be 3.18 or newer (`pip install cmake` installs one)
+2. Currently the only officially supported compiler is gcc on Linux and Mac and MinGW on Windows but others may work. On a Mac install Homebrew's (`brew install gcc@13`) and set `CC=gcc-13 CXX=g++-13` before the first cmake command, since Apple's own compiler has no OpenMP
 
 ### Download and Install
 ````
 git clone https://github.com/abcucberkeley/cpp-tiff
 cd cpp-tiff
-mkdir build
-cd build
-cmake ..
-make -j
-make install
+cmake -S . -B build
+cmake --build build --parallel 8
+cmake --install build --prefix install
 ````
+The library and its headers are then in the folder install. Another --prefix puts them elsewhere
 
 ### What the library exports
 On Linux, macOS and Windows the library exports cpp-tiff's own functions and the functions of the libtiff built into it, so a program can call libtiff through it (tiffio.h is installed with cpp-tiff's headers). Since 1.9.1 the Windows DLL exports cpp-tiff's functions and libtiff's API as libtiff's libtiff.def lists it (175 names with libtiff 4.7.1: the 197 it lists less those of parts of libtiff the library does not link), and nothing else: none of the zstd, libdeflate and zlib built into it, of libgcc or of cpp-tiff's internals, which the DLLs up to 1.9.0 exported with every other name in them (938 names in 1.9.0).
@@ -335,7 +358,7 @@ On Linux and macOS a path that starts with ~ or ~name is in that home folder, as
 #### getImageSizeMex - Get the dimensions of a Tiff image
 ````
 % [y x z], or [y x z c] for RGB/RGBA
-size = getImageSizeMex('path/to/file.tif');
+sz = getImageSizeMex('path/to/file.tif');
 ````
 
 #### parallelReadTiff - Read a Tiff image into an array
@@ -344,12 +367,24 @@ size = getImageSizeMex('path/to/file.tif');
 im = parallelReadTiff('path/to/file.tif');
 % Read slices 1 through 10
 im = parallelReadTiff('path/to/file.tif',[1 10]);
+% Read slice 5 alone
+im = parallelReadTiff('path/to/file.tif',[5 5]);
 ````
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
 For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU. zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it, which the warning tiff:noNvcomp says once in a MATLAB session.
 
-The release archives do not include parallelReadTiffGPU and parallelWriteTiffGPU: build cpp-tiff from source and install it into jenkinsBuild/install (`cmake -DCMAKE_INSTALL_PREFIX=install ..` and `make install` in a folder jenkinsBuild), then run compile_parallelReadTiffGPU.m and compile_parallelWriteTiffGPU.m from mexSrc.
+The release archives do not include parallelReadTiffGPU and parallelWriteTiffGPU: build them from source. In a clone, with [patchelf](https://github.com/NixOS/patchelf) installed:
+````
+cmake -S . -B jenkinsBuild -DCMAKE_INSTALL_LIBDIR=lib64
+cmake --build jenkinsBuild --parallel 8
+cmake --install jenkinsBuild --prefix jenkinsBuild/install
+cd mexSrc
+matlab -batch "compile_parallelReadTiffGPU; compile_parallelWriteTiffGPU"
+cp ../jenkinsBuild/install/lib64/libcppTiff.so ../linux/
+cp "$(g++ -print-file-name=libstdc++.so.6)" ../linux/libstdc++.so.6.0.32
+````
+The functions are then in the folder linux of the clone: add it to MATLAB's path.
 
 Failures of the GPU path are the error tiff:gpuError, and the settings and the behavior on a full GPU are those of the Python section. Both functions keep GPU memory for the next call; clear parallelReadTiffGPU and parallelWriteTiffGPU frees it. After an error that says "its work may still ...", the function stays locked and keeps its gpuArray until MATLAB exits.
 
@@ -366,7 +401,7 @@ im = rand(100,100,100);
 parallelWriteTiff('path/to/file.tif',im);
 ````
 
-The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds exactly the slices that were finished.
+The data can be of any integer class, single or double: convert logical masks first, as in uint8(mask). Folders that are missing are made. The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds only whole slices: those finished by then, of which the last few can be missing.
 
 'wc' writes each directory after its slice's data, as cpp-tiff wrote 'w' before. On macOS 'w' writes the classic layout, as 'wc' does, because there linking each finished slice made the write wait for the disk at its end; 'wf' puts the directories first there.
 ````

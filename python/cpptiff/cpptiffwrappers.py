@@ -114,7 +114,7 @@ def _compression(compression):
 
 
 def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gpu=False, stream=None):
-    """Read a TIFF file into a NumPy array.
+    """Read a TIFF file into a NumPy array, one slice per page.
 
     order='C' (the default) returns (z, y, x), or (z, y, x, c) for RGB and RGBA
     files, C-contiguous. order='F' returns the array MATLAB's parallelReadTiff
@@ -122,69 +122,61 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
     the file is decoded (no copy). Either way a single slice comes back without
     its z axis: (y, x[, c]).
 
-    z_range: one slice, or [start, end) as a sequence of two (a list, tuple or
-    NumPy array); 0-based, end excluded. By default every slice.
+    z_range: one slice, or [start, end) as a list, tuple, range or NumPy array;
+    0-based, end excluded. By default every slice.
     num_threads: the threads this call uses (by default OMP_NUM_THREADS, or
     every CPU). The GIL is released while reading, so reads from several Python
     threads run at once: give each a share of the CPUs.
     out: a NumPy array to read into instead of a new one, of the shape read_tiff
     returns (or with a z axis of 1 for a single slice) and the file's data type,
     writeable and C-contiguous (F-contiguous for order='F'). It is returned.
-    out can also be GPU memory: a CuPy array, a PyTorch tensor on a CUDA device,
-    or anything with __cuda_array_interface__, in this machine's byte order (a
-    big-endian CuPy view raises ValueError). The strips' stored bytes are then
-    read, copied to the GPU and decompressed there (zstd and deflate with nvCOMP,
-    LZW with cpp-tiff's own GPU decoder, or on the CPU with CPPTIFF_GPU_LZW=0;
-    other codecs on the CPU; without nvCOMP, zstd and deflate on the CPU too),
-    with the GPU work on stream (a PyTorch or CuPy stream, or a CUDA stream
-    handle), after the work queued there before, and done when this returns. A
-    read uses cpp-tiff's own GPU buffers, kept between calls. With
-    CPPTIFF_GPU_LEND=1 one into a tensor or a CuPy array (gpu=True's too) borrows
-    them for the call from that library's allocator instead, waiting its turn
-    when the GPU is short of memory (README.md, which says when not to). By
-    default stream is the current stream of out's library: PyTorch's on the
-    tensor's device for a tensor, CuPy's on the array's device for a CuPy array,
-    and on the current device for gpu=True; for other GPU memory the stream its
-    __cuda_array_interface__ names (version 3's 'stream': 1 the legacy default
-    stream, 2 the per-thread default stream, or a stream's handle, any positive
-    integer, NumPy's too; anything else, 0, a negative number or a bool among
-    them, raises GpuError), and
-    the legacy default stream when it names none. gpu=True returns a new CuPy
-    array read that way, made on stream when one is given (so that CuPy's
-    stream-ordered MemoryAsyncPool allocates it there). Needs an NVIDIA
-    GPU and its driver; nvCOMP (pip install "cpp-tiff[gpu]") decompresses zstd
-    and deflate on the GPU. See gpu_available(). An error that says "its work
-    may still write into out" (after "the GPU did not finish this read within
-    CPPTIFF_GPU_TIMEOUT", seconds of the read's own GPU work, by default 30 plus
-    1 per 50 MB, or after "could not confirm that the GPU finished this read" and
-    a CUDA error) means that its GPU work may still write into out: keep out alive
-    and do not reuse it. Failures of the GPU path itself (these, no GPU, CUDA and
-    nvCOMP errors, and others: see GpuError) raise cpptiff.GpuError, whose
-    work_may_still_run says whether out may still be written. cpp-tiff keeps a reference to such outs itself (gpu=True's
-    too, and the GPU memory it lent the read), until the library finds that the GPU's timed-out work has ended, in every
-    CUDA context of the process (asked after a later GPU read or write on that GPU; outs known only by their
-    __cuda_array_interface__: for the life of the process), and also when a KeyboardInterrupt or SystemExit comes as the read runs or
-    returns, unless the read had worked, or failed without saying so, by then. That work runs on cpp-tiff's own streams
-    (the read queues nothing on stream but an event, and for a file read on the
-    CPU instead, its copy, which the read waits for with no limit). Until it ends, GPU reads
-    and writes on that GPU begun after the read returned fail at once with "the GPU is still
-    running the work of an earlier call that timed out, ..." (they touch no GPU
-    memory), and then work again; reads and writes already under way there in other
-    threads end on their own clock, and those on other GPUs go on as usual. After a
-    timeout, read that file on the CPU, not on another GPU: if its data made the GPU
-    hang (nvCOMP can hang on damaged data), it would hold that GPU up as well.
-    CPPTIFF_GPU_TIMEOUT bounds a read's own GPU
-    work, not the work queued on stream before it, CUDA's setup on the process's
-    first GPU read or write (loading the kernels, first allocations) nor
-    freeing, at the read's end, the buffers it outgrew (not done while another
-    GPU call is under way on that GPU or the work of one that timed out may
-    run on it), which can wait while other work fills the GPU. GPU reads run beside CUDA graph
-    captures (torch.cuda.graph, CuPy's begin_capture) in any thread and leave
-    them valid; one whose stream (by default out's library's current stream) is
-    being captured, or is the legacy default stream while a stream that is not
-    non-blocking is being captured (a CuPy Stream()), raises GpuError before it
-    queues anything, and for gpu=True before CuPy makes its array: pass stream=
-    a non-blocking stream that is not being captured (README.md).
+
+    GPU memory (Linux, an NVIDIA GPU and its driver; see gpu_available()):
+    out can also be a CuPy array, a PyTorch tensor on a CUDA device, or anything
+    with __cuda_array_interface__, in this machine's byte order (a big-endian
+    CuPy view raises ValueError). gpu=True returns a new CuPy array.
+    The file's stored bytes are copied to the GPU and decompressed there: zstd
+    and deflate with nvCOMP (pip install "cpp-tiff[gpu]"), LZW with cpp-tiff's
+    own decoder. Other codecs, zstd and deflate without nvCOMP, and LZW with
+    CPPTIFF_GPU_LZW=0 are decompressed on the CPU.
+    stream: the PyTorch or CuPy stream, or CUDA stream handle, whose queued work
+    the read waits for; the read is done when this returns. By default it is the
+    current stream of out's library on out's device (CuPy's on the current device
+    for gpu=True, whose array is made on stream). For other GPU memory it is the
+    stream that __cuda_array_interface__ names ('stream': 1 the legacy default
+    stream, 2 the per-thread default stream, or a handle), else the legacy default
+    stream; a value that is not None or a positive integer raises GpuError.
+
+    GPU memory the read needs beside out: the library's own buffers, kept for the
+    next call (gpu_release_buffers() frees them). With CPPTIFF_GPU_LEND not set, a
+    read that the GPU has too little free memory for can borrow memory that PyTorch
+    (out a tensor) or CuPy (a CuPy array) holds idle, if nothing else in the
+    program can ask for it meanwhile; it gives that back as it ends. Such a read
+    keeps no GPU buffers, whether it borrowed or not. With 1 every read may borrow
+    (README.md says when not to set it), with 0 none.
+
+    When the GPU could not do the read, it raises cpptiff.GpuError; reading the
+    file on the CPU may well work. If the error's work_may_still_run is True
+    (after CPPTIFF_GPU_TIMEOUT, by default 30 seconds plus 1 per 50 MB, or a CUDA
+    error while waiting), the GPU may still write into out:
+    - Do not reuse out. cpp-tiff keeps a reference to it until a later GPU call
+      on that GPU finds the work ended (for the life of the process, if out is
+      known only by its __cuda_array_interface__). It does so too when a
+      KeyboardInterrupt or SystemExit comes during the read, and then for the life
+      of the process if it cannot tell how the read ended.
+    - GPU reads and writes on that GPU that begin before the work has ended fail
+      at once. Those on other GPUs go on.
+    - Read that file on the CPU, not on another GPU: nvCOMP can hang on damaged
+      data.
+    CPPTIFF_GPU_TIMEOUT does not count work queued on stream before the read, CUDA's
+    setup at the process's first GPU call, nor freeing buffers the read outgrew.
+
+    GPU reads can run beside CUDA graph captures (torch.cuda.graph, CuPy's
+    begin_capture). A read raises GpuError, and queues nothing, if its stream is
+    being captured, or is the legacy default stream while a blocking stream (a
+    CuPy Stream()) is: give it a non-blocking stream that is not being captured.
+
+    Details: README.md and docs/gpu-memory.md on cpp-tiff's GitHub page.
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -209,7 +201,11 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
 
 
 def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads=None, order='C', stream=None):
-    """Write data as a TIFF file, one page per slice.
+    """Write data as a new TIFF file, one page per slice.
+
+    data: integers of 8, 16, 32 or 64 bits, or floats of 16, 32 or 64 bits (masks
+    as mask.astype('uint8')). A file of that name is replaced, and folders that
+    are missing are made.
 
     order='C' (the default): grayscale data is (z, y, x) or (y, x); RGB and RGBA
     data has its 3 or 4 color samples last, (z, y, x, c), or (y, x, c) for one
@@ -227,44 +223,39 @@ def write_tiff(file_name, data, compression='lzw', tile=0, rgb=None, num_threads
     released while writing).
 
     Every slice's directory goes at the start of the file, before the image
-    data, and a write cut short holds exactly the slices that were finished.
+    data, and a write cut short holds only whole slices: those finished by
+    then, of which the last few can be missing.
     On macOS the file has the classic layout instead, each slice's directory
     after its data: there, linking each finished slice made the write wait for
     the disk at its end.
 
-    data in GPU memory (a CuPy array, a PyTorch tensor on a CUDA device, or
-    anything with __cuda_array_interface__) is written from the GPU: zstd strips
-    are compressed there (with nvCOMP: pip install "cpp-tiff[gpu]"), and the file
-    reads as the CPU writer's (LZW and uncompressed files are the CPU writer's,
-    byte for byte; without nvCOMP zstd strips are compressed on the CPU, and so
-    are they, with the same values, when the GPU has too little memory for
-    nvCOMP's compressor, unless CPPTIFF_GPU_STRICT=1, which makes such a write
-    raise GpuError instead, with the file untouched). The GPU
-    work goes on stream (a PyTorch or CuPy stream, or a CUDA stream handle; by
-    default the current stream of the data's library, on the data's device,
-    where the work that made the data most likely went, or for other GPU memory
-    the stream its __cuda_array_interface__ names, as for read_tiff), after the
-    work queued there before, and is done when this returns. An error that says
-    "its work may still read the data" (a timeout, or a CUDA error while waiting,
-    as for read_tiff; later GPU calls on that GPU then fail at once until that work ends)
-    means that its GPU work may still read the data: keep it
-    alive and unchanged (cpp-tiff keeps a reference to it, to a copy it made
-    of it and to the GPU memory it lent the write, until the library finds that the GPU's timed-out work has ended, in
-    every CUDA context of the process, as for read_tiff, and also when a KeyboardInterrupt or
-    SystemExit comes as the write runs or returns, unless the write had worked,
-    or failed without saying so, by then). Failures of the GPU path itself raise cpptiff.GpuError (see
-    read_tiff; a __cuda_array_interface__ naming a stream that is not None or a
-    positive integer among them). Data the wrapper copies first (not contiguous in the order
-    asked for, or CuPy data not in this machine's byte order) is copied on its
-    library's current stream, which a write given another stream waits for on the
-    GPU (an event). GPU writes run beside CUDA graph captures as GPU reads do
-    (read_tiff); one whose data's library's current stream is being captured
-    (inside torch.cuda.graph on this thread) raises GpuError before it copies,
-    waits for or queues anything, whatever stream it is given; one that would copy
-    the data first, given a stream that is being captured (or the legacy default
-    stream while a blocking stream is being captured), raises GpuError before it
-    copies, as that stream could not wait for the copy. A write from a tensor
-    or a CuPy array borrows its GPU buffers with CPPTIFF_GPU_LEND=1, as a read does (read_tiff).
+    data in GPU memory (Linux: a CuPy array, a PyTorch tensor on a CUDA device, or
+    anything with __cuda_array_interface__) is written from the GPU:
+    - 'zstd' is compressed there with nvCOMP (pip install "cpp-tiff[gpu]"). The
+      file reads the same as the CPU writer's, but its bytes differ. Without
+      nvCOMP, or with too little GPU memory for it, the CPU compresses instead;
+      with CPPTIFF_GPU_STRICT=1 the write then raises GpuError, normally with the
+      file untouched.
+    - 'lzw' and 'none' give the CPU writer's file, byte for byte. These, and tiled
+      files, are compressed on the CPU.
+    stream: as for read_tiff; by default the current stream of the data's library
+    on the data's device, where the work that made the data most likely went. The
+    write starts after the work queued there and is done when this returns.
+    GPU memory it needs beside data: the library's own buffers, kept for the next
+    call. Writes borrow from PyTorch or CuPy only with CPPTIFF_GPU_LEND=1.
+
+    When the GPU could not do the write, it raises cpptiff.GpuError. If the error's
+    work_may_still_run is True, the GPU may still read data: keep it alive and
+    unchanged. cpp-tiff keeps a reference to it, and later calls on that GPU fail
+    at once until the work has ended, as for read_tiff. A write that failed can
+    leave a file with only the slices finished before: write it again.
+
+    Data that is not contiguous in the order asked for, or not in this machine's
+    byte order, is copied first, on its library's current stream. Beside CUDA graph
+    captures: a write raises GpuError, and queues nothing, while the current stream
+    of the data's library is being captured, whatever stream it is given, and, if
+    the data has to be copied first, while the stream given is being captured (or
+    is the legacy default stream while a blocking stream is being captured).
     """
     file_name = _file_name(file_name)
     order = _order(order)
@@ -364,31 +355,28 @@ _BYTES_PER_THREAD = 16 << 20
 
 
 def read_tiff_batch(requests, num_threads=None, order='C', gpu=False, stream=None):
-    # Read many files (or slice ranges of them) at once, as reading them one after
-    # another with read_tiff does, but with the reads overlapping (the GIL is
-    # released while reading): the way to read a batch of files when each is small
-    # or the storage is slow. requests: a list of file names, or of
-    # (file_name, z_range) or (file_name, z_range, out) tuples, where z_range and
-    # out may be None. Returns the arrays, in the order of the requests, in the
-    # layout order gives (as for read_tiff).
-    # num_threads: the threads the batch uses (by default, as for read_tiff,
-    # OMP_NUM_THREADS, or every CPU). Each read gets a thread per 16 MB of file (at
-    # least one, at most all of them), and as many reads as the threads allow run
-    # at once.
-    # With gpu=True, or GPU memory as outs (see read_tiff), the batch goes to the GPU
-    # together, which decompresses all of its strips at once, on stream: by default
-    # the first out's stream as read_tiff picks it (CuPy's current stream for
-    # gpu=True), after the work queued on the other outs' streams, which it waits for
-    # on the GPU (an event recorded on each, waited for on the first: nothing waits
-    # on the host; without CuPy, through PyTorch's streams, where memory naming the
-    # per-thread default stream among outs of other streams raises GpuError). Each
-    # library's current stream on each device is checked (read_tiff: GpuError when it
-    # is being captured) and looked up once, and a stream only an out's
-    # __cuda_array_interface__ names is checked the same way before the batch waits
-    # for or on it. Outs on different GPUs are not waited for: the read then fails
-    # with the library's "the reads' outputs are on more than one GPU". On an error that
-    # says "its work may still write into out", keep the outs alive and do not reuse
-    # them (see read_tiff; cpp-tiff keeps references to them too).
+    """
+    Read many files, or slice ranges of them, at once, and return the arrays in the
+    order of the requests. Much faster than one read_tiff after another when each
+    file is small or the storage is slow.
+
+    requests: a list of file names, or of (file_name, z_range) or
+    (file_name, z_range, out) tuples; z_range and out may be None (see read_tiff).
+    num_threads: the threads the whole batch uses (by default OMP_NUM_THREADS, or
+    every CPU). Each read gets one thread per 16 MB of file, at least one, and as
+    many reads as the threads allow run at once.
+    order: as for read_tiff.
+
+    gpu=True, or GPU memory as outs: the batch goes to the GPU together, which
+    decompresses all of its strips at once. The outs must all be on one GPU.
+    stream: by default the first out's (see read_tiff). The batch waits on the GPU
+    for the work queued on the other outs' streams (outs known only by their
+    __cuda_array_interface__ need CuPy or PyTorch for this, and CuPy if one names
+    the per-thread default stream). GpuError is raised, as in read_tiff, if one of
+    these streams is being captured into a CUDA graph.
+    When an error's work_may_still_run is True, keep all the outs alive and do not
+    reuse them.
+    """
     order = _order(order)
     reqs = []
     for r in requests:
@@ -3405,52 +3393,41 @@ def _look_for_nvcomp():
 
 
 def gpu_available():
-    """(True, '') when reads into GPU memory and writes from it can run here: there is an NVIDIA GPU of compute
-    capability 7.0 (Volta) or newer and a driver that works (it is started, so a child made by fork() after this call
-    cannot use the GPU); (False, why) when not (a read or write whose memory is on an older GPU fails saying so).
-    nvCOMP (pip install "cpp-tiff[gpu]") is not needed for this: GPU reads and writes load it when they first have
-    zstd or deflate strips to decompress, or zstd strips to compress, and without it (or with a version other than 5
-    or 6) do those on the CPU, which the first such read or write in a process says once on stderr
-    (CPPTIFF_GPU_STRICT=1 makes them fail instead, as it does zstd writes that would compress on the CPU for want of
-    GPU memory; CPPTIFF_GPU_PROFILE=1 shows it); gpu_nvcomp_version() tells whether it is in use."""
+    """(True, '') when GPU reads and writes can run here: an NVIDIA GPU of compute capability 7.0 (Volta) or newer
+    and a driver that works. (False, why) when not. (A call whose memory is on an older GPU fails and says so.)
+    This starts CUDA, so a child made by fork() afterwards cannot use the GPU.
+    nvCOMP is not needed for True: without it zstd and deflate are done on the CPU, see gpu_nvcomp_version()."""
     _find_nvcomp()
     return pybind11_gpu_available()
 
 
 def gpu_nvcomp_version():
-    """The nvCOMP that reads into GPU memory and writes from it use: (version, '') with its version as
-    'major.minor.patch' (from nvcompGetProperties, e.g. '6.1.0'), or (None, why) when there is none, with why saying
-    which: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, turned off by
-    CPPTIFF_NVCOMP=0 (read once, at the first load: nvCOMP is then not loaded even where it is installed), a child
-    made by fork() after the parent used CUDA, or a build for CUDA 13 (nvidia-libnvcomp-cu13) that does not run on
-    device 0 (CUDA's first device of those the process sees: a GPU older than Turing, compute capability 7.5) or under
-    the driver (one for an older CUDA), where reads and writes on that GPU do without it. It finds and loads nvCOMP as a read with zstd strips would (the gpu extra's
-    nvidia-libnvcomp-cu12 package, or CPPTIFF_NVCOMP_LIBRARY), and starts CUDA (see gpu_available()); the load is
-    tried once, so the answer stays the same for the process. With None, zstd and deflate strips are decoded, and zstd
-    strips compressed, on the CPU (GPU reads and writes still work, often much more slowly), and the first read or
-    write in the process that does so prints one line saying so to stderr ("cpp-tiff: nvCOMP is not available
-    (why), ..."); CPPTIFF_GPU_STRICT=1 makes such reads and writes fail instead, and zstd writes that would compress
-    on the CPU for want of GPU memory for nvCOMP's compressor (and only those: reads and writes that go to the CPU for
-    other reasons, such as damaged data, still do)."""
+    """(version, ''), such as ('6.1.0', ''), when GPU reads and writes can use nvCOMP, else (None, why).
+    Reasons are: no usable NVIDIA driver, nvCOMP not found, a version other than 5 or 6, functions missing, turned off by
+    CPPTIFF_NVCOMP=0, a child made by fork() after its parent used CUDA, or a build for CUDA 13 (nvidia-libnvcomp-cu13)
+    that does not run on device 0 (it needs compute capability 7.5, Turing) or under the driver.
+    This finds and loads nvCOMP as a read of a zstd file would (the gpu extra's package, or CPPTIFF_NVCOMP_LIBRARY), and
+    starts CUDA (see gpu_available()). It is tried once: the answer stays the same for the process.
+    Without nvCOMP GPU reads and writes still work, but zstd and deflate are done on the CPU, often much more slowly; the
+    first such call says so once on stderr. CPPTIFF_GPU_STRICT=1 makes such calls fail instead, and also zstd writes that
+    the GPU has too little memory to compress, and reads that have no room there even in small parts. Calls that go to the
+    CPU for other reasons, such as damaged data, still do."""
     _find_nvcomp()
     return pybind11_gpu_nvcomp_version()
 
 
 def gpu_release_buffers():
-    """Free the GPU memory (and pinned host memory) that reads into GPU memory and writes from it keep for the next
-    call: buffers for two parts of a read or write, which after writes of zstd strips are several GB of GPU memory. Reads
-    into and writes from PyTorch tensors and CuPy arrays borrow their buffers from that library's allocator and keep
-    none with CPPTIFF_GPU_LEND=1, but for calls that need less than 64 MiB (README.md; without it every call keeps its
-    own). The
-    next GPU read or write makes new ones, and asks the driver for the GPU's free memory, which can wait for seconds
-    beside another process that frees and allocates much GPU memory (README.md): do not call this in a loop. While
-    another GPU read or write is under way in another thread, this frees nothing and returns at once (a free could wait
-    for that call's GPU work). Buffers set aside after a read or write whose GPU work may still run (an error saying
-    "its work may still write into out" or "its work may still read the data") are not freed but used again once that
-    work ends; while it runs, this leaves that GPU's buffers as they are and frees those of the other GPUs. A GPU call
-    that starts while it frees waits for it. The arrays cpp-tiff kept for such a call (gpu=True's, outs, the data of a write and the copies a write
-    makes) stay allocated until the library finds that work ended (see read_tiff). Reads and writes short of GPU memory free the library's idle
-    buffers themselves (when no other GPU read or write is under way on that GPU) before they work in smaller parts or fail."""
+    """Free the GPU memory and pinned host memory that this process's GPU reads and writes keep for the next call,
+    which can be several GB after big zstd writes. (A read that found the GPU short of memory has kept no GPU buffers, nor
+    have calls that borrowed with CPPTIFF_GPU_LEND=1.)
+    - The next GPU read or write makes new buffers, which can wait for seconds beside another process that frees and
+      allocates much GPU memory: do not call this in a loop, unless your own code runs out of GPU memory after a read (then
+      after each read; CPPTIFF_GPU_LEND=1 helps there too).
+    - While another GPU read or write is under way in another thread, this frees nothing and returns at once. A call that
+      starts while it frees waits for it.
+    - On a GPU where the work of a timed-out call may still run (GpuError.work_may_still_run), it leaves the buffers, and
+      the arrays kept for that call, as they are. It frees the buffers of the other GPUs.
+    A call short of GPU memory frees the library's idle buffers by itself."""
     pybind11_gpu_release_buffers()
 
 
@@ -4318,35 +4295,28 @@ _GPU_ERROR_PREFIX = 'GPU: '
 
 
 class GpuError(RuntimeError):
-    """A GPU read or write (read_tiff, read_tiff_batch or write_tiff with GPU memory) that failed because the GPU path
-    could not run: no NVIDIA driver or GPU, a GPU older than compute capability 7.0, a child made by fork() after the
-    parent used CUDA, a CUDA error, too little GPU or pinned host memory (for GPU memory: after the library freed its
-    idle buffers and tried smaller parts, a zstd write having compressed, and a read having been done, on the CPU
-    instead unless CPPTIFF_GPU_STRICT=1; the message, "GPU: Not enough GPU memory for this read (...", says what is
-    needed, what is free and what gives memory back, and, with lending off and PyTorch or CuPy loaded, that
-    CPPTIFF_GPU_LEND=1 may help;
-    a call that borrowed GPU memory from PyTorch or CuPy has been run once more, its turn waited for, and
-    its message ends with what their allocators refused and lent), nvCOMP failing to run, its GPU work not
-    finished within CPPTIFF_GPU_TIMEOUT (or a wait for it that ended in a CUDA error), the work of an earlier call that
-    timed out still running on that GPU, CPPTIFF_GPU_STRICT=1 without a usable nvCOMP (a CUDA 13 build on an unsupported GPU or
-    driver among them) or for a zstd write without the GPU memory for nvCOMP, a stream that cannot be followed beside a CUDA graph capture (the stream being captured, or the
-    legacy default stream while a stream that is not non-blocking is being captured, a call's default stream, the
-    current stream of out's or the data's library, a stream an out's __cuda_array_interface__ names that a batch would
-    wait for, the stream given to a gpu=True read, on which its CuPy array would be made, and the stream given to a write
-    that would wait for the wrapper's copy of the data, among them: nothing was queued, and the capture is as it was),
-    out's or the data's __cuda_array_interface__ naming a stream that is not None or a positive integer (0, a negative
-    number, a bool, anything else; a call given no stream), the per-thread default stream named among outs of other
-    streams in a batch without CuPy, outs on different streams that only their __cuda_array_interface__ names in a batch
-    with neither CuPy nor PyTorch installed (waiting for them needs one), or CuPy's or PyTorch's own failures in the wrapper (making the CuPy array for gpu=True, finding
-    or waiting for the outs' streams, copying the data of a write and waiting for that copy). The same file read or written on the CPU may well work. Errors about the
-    data (a damaged strip, a file that cannot be read) and the arguments stay plain RuntimeErrors or other exceptions,
-    but damaged data that makes nvCOMP fail with a CUDA error or hang comes back as a GpuError. The message starts with
-    'GPU: '.
-    work_may_still_run: True when the call returned while its GPU work may still run (the message says "its work may
-    still write into out" or "its work may still read the data"): that work may still write into out (a read) or read
-    the data (a write), which cpptiff then keeps alive until GPU calls on that GPU get past that work (see read_tiff); a
-    caller must not reuse that out or
-    change that data, so that a retry on the CPU needs a new output. False otherwise."""
+    """A GPU read or write (read_tiff, read_tiff_batch or write_tiff with GPU memory) that failed because the GPU
+    could not do the work. The same file may well be read or written on the CPU. The message starts with 'GPU: '.
+
+    work_may_still_run: True when the call returned while its GPU work may still run, usually after a timeout (the message
+    says "its work may still write into out" or "its work may still read the data"). Do not reuse that out or change that
+    data, and retry into a new output; cpptiff keeps it alive meanwhile (see read_tiff). False otherwise.
+
+    Reasons are:
+    - no NVIDIA driver or GPU, a GPU older than compute capability 7.0, or a child made by fork() after its parent used CUDA;
+    - a CUDA error, or a failure of CuPy or PyTorch in cpptiff's calls of them;
+    - too little GPU or pinned host memory, after smaller parts and the CPU were tried where they can help ("GPU: Not enough
+      GPU memory for this read (..." says what was needed and free, and what gives memory back);
+    - the GPU work did not finish within CPPTIFF_GPU_TIMEOUT, or that of an earlier call that timed out still runs there;
+    - CPPTIFF_GPU_STRICT=1, where nvCOMP is missing, or GPU memory is too short even in small parts, and the CPU would have
+      done the work;
+    - a stream that is being captured into a CUDA graph, or cannot be used beside a capture (nothing was queued, and the
+      capture is as it was);
+    - a __cuda_array_interface__ whose stream is not None or a positive integer, or outs of a batch on different streams that
+      cpptiff cannot make wait for one another without CuPy or PyTorch.
+    Damaged files and bad arguments raise other exceptions, but damaged data that makes nvCOMP hang or fail with a CUDA error
+    raises this one. Details: docs/gpu-memory.md on cpp-tiff's GitHub page.
+    """
 
     def __init__(self, message):
         super().__init__(message)
