@@ -1052,10 +1052,11 @@ inline uint64_t lentBytes(const size_t* need, const size_t n){
     for(size_t i = 0; i < n; i++) if(need[i]) t += al4k(need[i]);
     return t;
 }
-// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0)
-inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n){
+// The buffers of n sizes laid out from at (each 4 KiB aligned; 0: a buffer not needed, left 0), the last of them first with lastFirst
+inline void placeLent(PartBufs &v, const CUdeviceptr at, const size_t* need, const size_t n, const bool lastFirst = false){
     CUdeviceptr q = at;
-    for(size_t i = 0; i < n; i++){
+    for(size_t k = 0; k < n; k++){
+        const size_t i = !lastFirst ? k : k ? k - 1 : n - 1;
         v.p[i] = need[i] ? q : 0;
         v.b[i] = need[i];
         q += need[i] ? al4k(need[i]) : 0;
@@ -1110,6 +1111,17 @@ struct Lent {
         }
         return 0;
     }
+    // Whether owner's place got n bytes more (laid out): at its end where it is at the block's start, at its start where it is at the
+    // block's end, so what is in it stays where it is; false where the other place leaves no room for them
+    bool grow(const uint64_t owner, const uint64_t n){
+        if(owner && ownerLo == owner && n <= (ownerHi ? startHi : hi) - endLo) endLo += n;
+        else if(owner && ownerHi == owner && n <= startHi - (ownerLo ? endLo : lo)) startHi -= n;
+        else return false;
+        note();
+        return true;
+    }
+    // Whether owner's place is the one at the block's end
+    bool atEnd(const uint64_t owner) const { return owner && ownerHi == owner; }
     // owner's place in the block let go
     void leave(const uint64_t owner){
         if(!owner) return;
@@ -1333,7 +1345,9 @@ std::string oldGpuText(int cc);
 // (a GPU read's "part": after queuing part n's GPU work, before its event)
 void testFailure(const char* where, uint64_t n);
 // Whether CPPTIFF_GPU_TEST_FAIL is <where>:<n>, or holds it among hooks separated by commas (for tests: "writetimeout:n",
-// a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0)
+// a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0;
+// "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
+// "nvcount:1", every zstd frame taken for one whose need is not known)
 bool testHook(const char* where, uint64_t n);
 // Whether work set aside in any context of device may still run (gpuTiffSetAsideOn): 1 yes, 0 no, -1 cannot tell (a
 // context of the device marked so, or a query failed). Two atomic loads when nothing is set aside or marked anywhere;

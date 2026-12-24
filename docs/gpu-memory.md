@@ -44,7 +44,7 @@ The library keeps the GPU buffers and the pinned memory of a call for the next o
 | a 12 GB GPU | read of a 512 MiB zstd stack | 3.1 GiB |
 | a 12 GB GPU | write of a 512 MiB zstd stack | 1.8 GiB |
 
-Most of it is nvCOMP's own work memory. Smaller parts need less.
+Most of it is nvCOMP's own work memory. zstd files of level 16 and higher can need about twice as much of it. With an nvCOMP that cpp-tiff does not know, such as a newer version, a read counts half as much again, which can also raise it for ordinary files. Smaller parts need less.
 
 A read that is short of GPU memory keeps no GPU buffers: it frees its own as it ends, and the library's idle ones (see [below](#when-the-gpu-is-short-of-memory)). It keeps its pinned memory.
 
@@ -428,7 +428,7 @@ A call's GPU work runs on the library's own streams. On your stream it queues on
 
 ## Damaged files
 
-- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop.
+- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. A file with a frame whose need of memory cpp-tiff cannot tell is read on the CPU too. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop.
 - **deflate:** each strip's Adler-32 checksum is checked on the GPU, since nvCOMP checks none.
 - **Damaged deflate data on GPUs where nvCOMP uses a hardware decoder for deflate:** a damaged file can make the CUDA context unusable, for PyTorch and CuPy too. Only a new process helps. This was seen on a B200 with driver 595.91 and nvCOMP 5.3, 6.0 and 6.1, where CUDA reported "unspecified launch failure", and not on an A100 with driver 580. For deflate files that may be damaged, set `CPPTIFF_NVCOMP=0` before the process's first GPU call: zstd and deflate strips are then decompressed on the CPU, which reports the damage.
 - **Sizes and offsets** past the end of the file send the read to the CPU reader, which reports them. A stored size bigger than any encoder makes of a strip sends the strip to the CPU's decoder.

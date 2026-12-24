@@ -22,9 +22,15 @@
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include "gpu/cudaapi.h"
+#pragma GCC visibility push(hidden)
+#define ZSTDWORK_NAMESPACE cpptiff_forecast
+#include "gpu/zstdwork.h"
+#pragma GCC visibility pop
 #include "gpureadtiff.h"
 #include "gpuwritetiff.h"
 #include "helperfunctions.h"
@@ -351,6 +357,63 @@ static bool writeZstdChecksummed(const std::string &path, const Spec &s, const s
     }
     ZSTD_freeCCtx(cc);
     TIFFClose(tif);
+    return ok;
+}
+
+// 512 x 512 x z values of 16 bits, a strip a slice, compressed by zstd at level 19, whose sequences are then many and
+// short, as levels 16 to 22 make them of noisy or dithered data: nvCOMP decodes such strips with more temporary memory than
+// it names from their sizes alone. colours: 3-byte values drawn from so many (0: a ramp with noise; -1: a slower ramp with
+// noise in strips of 4 MiB, 512 x 4096, which take 6.3 times the decoded bytes, where nvCOMP names 3.05). storedBlocks:
+// slice 1 in blocks of 512 bytes only stored instead, which take little of it
+static bool writeShortMatches(const std::string &path, const uint32_t z, const int colours, const bool storedBlocks = false){
+    const uint32_t x = 512, y = colours == -1 ? 4096 : 512;
+    const size_t bytes = (size_t)x*y*2;
+    std::mt19937 rng(7);
+    std::vector<uint8_t> v(bytes), f(ZSTD_compressBound(bytes));
+    std::vector<uint32_t> colour((size_t)std::max(colours, 0));
+    for(uint32_t &c : colour) c = rng();
+    TIFF* tif = TIFFOpen(path.c_str(), "w8l");
+    bool ok = tif != nullptr;
+    for(uint32_t k = 0; k < z && ok; k++){
+        uint32_t c = 0;
+        for(size_t i = 0; i < bytes; i++){
+            if(colours > 0){
+                if(i % 3 == 0) c = colour[rng() % colour.size()];
+                v[i] = (uint8_t)(c >> (8*(i % 3)));
+            }
+            else{
+                if(i % 2 == 0) c = colours == -1 ? (uint32_t)((i/2)/20 + (rng() & 15)) : (uint32_t)((k*(uint64_t)x*y + i/2)/7 % 3000 + (rng() & 7));
+                v[i] = (uint8_t)(c >> (8*(i % 2)));
+            }
+        }
+        if(storedBlocks && k == 1){
+            // (magic number, one segment with a size of 4 bytes, the size, the blocks)
+            f = {0x28, 0xB5, 0x2F, 0xFD, 0xA0, (uint8_t)bytes, (uint8_t)(bytes >> 8), (uint8_t)(bytes >> 16), (uint8_t)(bytes >> 24)};
+            for(size_t at = 0; at < bytes; at += 512){
+                const uint32_t h = (512u << 3) | (at + 512 == bytes ? 1u : 0u);
+                for(int b = 0; b < 3; b++) f.push_back((uint8_t)(h >> (8*b)));
+                f.insert(f.end(), v.begin() + (long)at, v.begin() + (long)at + 512);
+            }
+        }
+        else{
+            f.resize(ZSTD_compressBound(bytes));
+            ZSTD_CCtx* const cc = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, 19);
+            const size_t n = ZSTD_compress2(cc, f.data(), f.size(), v.data(), bytes);
+            ZSTD_freeCCtx(cc);
+            ok = !ZSTD_isError(n);
+            f.resize(ok ? n : 0);
+        }
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, x);
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, y);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)1);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, y);
+        ok = ok && TIFFWriteRawStrip(tif, 0, f.data(), (tmsize_t)f.size()) == (tmsize_t)f.size() && TIFFWriteDirectory(tif);
+    }
+    if(tif) TIFFClose(tif);
     return ok;
 }
 
@@ -730,12 +793,91 @@ static void captureChecks(const std::string &dir){
     for(const std::string &p : {pz, pl, pk, pw}) std::remove(p.c_str());
 }
 
+#ifdef __linux__
+// The build id that tells nvCOMP's builds apart (buildIdIn, buildOf): found in made-up program headers, and 0 where the
+// object has none, or its notes are not loaded or cut short. Needs no GPU
+static void buildIds(){
+    // (the segment: a note of another kind, then the build id's)
+    alignas(8) unsigned char m[64] = {4,0,0,0, 4,0,0,0, 1,0,0,0, 'G','N','U',0, 9,9,9,9,
+                                      4,0,0,0, 20,0,0,0, 3,0,0,0, 'G','N','U',0, 0x36,0x92,0xc9,0x8d,0xef,0xed,0xc0,0x10,0x0f,0x2e,0x8d,0x6f};
+    const uint64_t id = 0x3692c98defedc010;
+    // (at the end of a page before one that cannot be read, so that a byte read beyond the segment ends the test)
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), n = 56;
+    unsigned char* const two = (unsigned char*)mmap(nullptr, 2*page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if(two == MAP_FAILED || mprotect(two + page, page, PROT_NONE)){ std::printf("FAIL  no memory for the build ids' test\n"); failures++; return; }
+    auto look = [&](const char* what, const size_t bytes, const bool loaded, const uint64_t want){
+        total++;
+        unsigned char* const at = two + page - bytes;
+        std::memcpy(at, m, bytes);
+        ElfW(Phdr) ph[2] = {};
+        ph[0].p_type = loaded ? PT_LOAD : PT_NULL;
+        ph[1].p_type = PT_NOTE;
+        ph[0].p_vaddr = ph[1].p_vaddr = (uintptr_t)at - 4096;
+        ph[0].p_filesz = ph[0].p_memsz = ph[1].p_filesz = ph[1].p_memsz = bytes;
+        const uint64_t got = buildIdIn(4096, ph, 2);
+        if(got != want){ std::printf("FAIL  build id, %s: %llx, not %llx\n", what, (unsigned long long)got, (unsigned long long)want); failures++; }
+    };
+    look("whole", n, true, id);
+    for(size_t bytes = 0; bytes < n; bytes += 4) look("cut short", bytes, true, 0);
+    look("its notes not loaded", n, false, 0);
+    m[24] = 4;
+    look("an id of 4 bytes", n, true, 0);
+    m[24] = 0xff; m[25] = m[26] = m[27] = 0xff;
+    look("a length beyond the segment", n, true, 0);
+    munmap(two, 2*page);
+    total++;
+    if(buildIdIn(0, nullptr, 0) || buildOf(nullptr)){ std::printf("FAIL  build id: one found where there is no object\n"); failures++; }
+    // (nvCOMP linked into the program: the program's own id, if it has one, which is no nvCOMP's)
+    total++;
+    const uint64_t own = buildOf(reinterpret_cast<const void*>(&buildIds));
+    if(own == id || own != buildOf(reinterpret_cast<const void*>(&compare))){ std::printf("FAIL  build id of this program: %llx\n", (unsigned long long)own); failures++; }
+    // (what zstdwork.h makes of it: a version counts as itself only with the id of a build of it that was compared, and any
+    // other gets 1.5 times the count)
+    using namespace cpptiff_forecast;
+    const uint64_t id60 = 0xa1bdce9583047149;
+    total++;
+    if(versionTried(5300, id) != 5300 || versionTried(6000, id60) != 6000 || versionTried(6000, id) || versionTried(5300, id60) || versionTried(6000, id60 + 1) ||
+       versionTried(6000, 0) || versionTried(6200, id60)){ std::printf("FAIL  build id: versionTried takes a build for one that was compared, or one that was for none\n"); failures++; }
+    total++;
+    Work w;
+    w.known = true;
+    w.frames = 3; w.blocks = 700; w.sequenceBlocks = 600; w.literalBlocks = 500; w.literals = 40000; w.sequences = 90000;
+    const uint64_t count = workBytes(w, 6100, 0), careful = workBytes(w, 0, 0);
+    if(count < 90000*12 || careful != count + (count + 1)/2 || workBytes(w, 0, careful + 1) != careful + 1){
+        std::printf("FAIL  build id: %llu bytes for a build that was not compared, where %llu are counted\n", (unsigned long long)careful, (unsigned long long)count);
+        failures++;
+    }
+}
+#endif
+
+// A frame of zstd's is counted by addFrameAt with a limit of as many blocks as it has, and not with one block less. Needs no GPU
+static void blockLimit(){
+    using namespace cpptiff_forecast;
+    std::vector<uint8_t> v((size_t)1 << 20);
+    for(size_t i = 0; i < v.size(); i++) v[i] = (uint8_t)(i % 2 ? i/1400 : i/14 % 251);
+    std::vector<uint8_t> f(ZSTD_compressBound(v.size()));
+    const size_t n = ZSTD_compress(f.data(), f.size(), v.data(), v.size(), 5);
+    const auto at = [&](const uint64_t from, size_t, uint8_t*){ return f.data() + from; };
+    Work all, enough, less;
+    total++;
+    const bool ok = !ZSTD_isError(n) && addFrameAt(all, at, n, v.size()) && all.known && all.blocks > 1;
+    if(!ok || !addFrameAt(enough, at, n, v.size(), all.blocks) || !enough.known || enough.blocks != all.blocks || workBytes(enough, 6000, 0) != workBytes(all, 6000, 0) ||
+       addFrameAt(less, at, n, v.size(), all.blocks - 1) || less.known || workBytes(less, 6000, 0)){
+        std::printf("FAIL  a zstd frame of %llu blocks, counted with a limit of as many and of one less\n", (unsigned long long)all.blocks);
+        failures++;
+    }
+}
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
+#ifdef __linux__
+    buildIds();
+#endif
+    blockLimit();
     if(!gpuReadTiffAvailable(why)){
         std::printf("GPU tests skipped: %s\n", why.c_str());
-        return 0;
+        return failures ? 1 : 0;
     }
     A = api(&why);
     CUdevice dev = 0;
@@ -1769,6 +1911,318 @@ int main(int argc, char** argv){
             strict(true);
         }
         std::remove(path.c_str());
+    }
+
+    // Strips that take more of nvCOMP's temporary memory than it names from their sizes (see writeShortMatches)
+    if(haveNv && !onlyDamaged){
+        const std::string ramp = dir + "/gpu_short_ramp.tif", dither = dir + "/gpu_short_colours.tif", many = dir + "/gpu_many_blocks.tif",
+                          smooth = dir + "/gpu_short_smooth.tif", checked = dir + "/gpu_short_checked.tif";
+        if(!writeShortMatches(ramp, 21, 0) || !writeShortMatches(dither, 16, 1024) || !writeShortMatches(many, 6, 0, true) ||
+           !writeShortMatches(smooth, 3, -1)){
+            std::printf("FAIL  could not write the zstd files of short matches\n");
+            failures++;
+        }
+        else{
+            // (a buffer kept from a smaller read, which holds what nvCOMP names for the larger one, but not what it takes)
+            gpuReleaseTiffBuffers();
+            compare({ramp}, {{0, 17}}, false, "zstd strips of short matches, 17 slices");
+            compare({ramp}, {{}}, false, "zstd strips of short matches, 21 slices after 17");
+            // (more than a buffer made a quarter larger than what nvCOMP names holds)
+            gpuReleaseTiffBuffers();
+            compare({dither}, {{}}, false, "zstd strips of 1,024 colours");
+            // (twice what nvCOMP names)
+            gpuReleaseTiffBuffers();
+            compare({smooth}, {{}}, false, "zstd strips of 4 MiB in many blocks");
+            // (the same in parts of a strip each, so that each part's own count is what it gets)
+            gpuReleaseTiffBuffers();
+            setEnv("CPPTIFF_GPU_PART_MAX_MB", "4");
+            compare({smooth}, {{}}, false, "zstd strips of 4 MiB in many blocks, a part each");
+            setEnv("CPPTIFF_GPU_PART_MAX_MB", nullptr);
+            // (two reads in one batch; and one that takes little before one that takes much, with no buffer kept that would hold it)
+            compare({dither, ramp}, {{0, 5}, {}}, false, "zstd strips of short matches of two files in one call");
+            gpuReleaseTiffBuffers();
+            compare({ramp, smooth}, {{0, 5}, {}}, false, "zstd strips of short matches and of 4 MiB in many blocks in one call");
+            // (very many blocks that take little: nvCOMP decodes them)
+            compare({many}, {{}}, false, "a zstd strip of 1,024 stored blocks among others");
+            // (a file with a frame whose need is not known is read on the CPU, as the test hook takes them all for)
+            setEnv("CPPTIFF_GPU_TEST_FAIL", "nvcount:1");
+            mustFail(ramp, {}, (size_t)21*512*512*2, "would have been read on the CPU (CPPTIFF_GPU_TEST_NO_CPU)", "zstd frames whose need is not known (strict)");
+            strict(false);
+            compare({ramp}, {{}}, false, "zstd frames whose need is not known");
+            strict(true);
+            setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+            {
+                // (what a read says it needs is what its frames were counted to take, all files' of the call, after the first read already: ramp's
+                // take up to a quarter more than nvCOMP names, which the read's own buffer holds; of smooth's beside ramp's, both files' count.
+                // Looked at before the block is lent, so that nvCOMP is given no block too small)
+                auto counted = [&](const std::string &file, const uint32_t slices, uint64_t &all) -> bool {
+                    cpptiff_forecast::Work w;
+                    bool ok = true;
+                    TIFF* tif = TIFFOpen(file.c_str(), "r");
+                    if(!tif) return false;
+                    uint32_t z = 0;
+                    do for(uint32_t i = 0; ok && i < TIFFNumberOfStrips(tif); i++){
+                        std::vector<uint8_t> raw((size_t)TIFFGetStrileByteCount(tif, i));
+                        ok = TIFFReadRawStrip(tif, i, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size() &&
+                             cpptiff_forecast::addFrame(w, raw.data(), raw.size(), (uint64_t)TIFFStripSize(tif));
+                    }while(ok && ++z < slices && TIFFReadDirectory(tif));
+                    TIFFClose(tif);
+                    all += cpptiff_forecast::workBytes(w, 6000, 0) + w.stored + w.decoded;
+                    return ok;
+                };
+                const size_t few = (size_t)5*512*512*2, twenty = (size_t)21*512*512*2, big = (size_t)3*512*4096*2;
+                for(const bool two : {false, true}){
+                    total++;
+                    const std::string name = two ? "zstd strips of short matches and of 4 MiB in many blocks in one call, " : "zstd strips of short matches, 21 slices, ";
+                    uint64_t all = 0;
+                    bool ok = two ? counted(ramp, 5, all) && counted(smooth, 3, all) : counted(ramp, 21, all);
+                    std::vector<GpuTiffRead> reads;
+                    std::vector<std::vector<uint8_t>> want;
+                    std::vector<CUdeviceptr> out;
+                    for(const bool other : {false, true}){
+                        if(other && !two) break;
+                        const std::string &file = other ? smooth : ramp;
+                        const std::vector<uint64_t> range = two && !other ? std::vector<uint64_t>{0, 5} : std::vector<uint64_t>{};
+                        want.emplace_back(other ? big : two ? few : twenty);
+                        TiffInfo info;
+                        ok = ok && !getTiffInfo(file.c_str(), info) && readTiffParallelInfo(file.c_str(), info, want.back().data(), 0, range);
+                        out.push_back(0);
+                        ck(A->cuMemAlloc(&out.back(), want.back().size()), "cuMemAlloc");
+                        reads.push_back(GpuTiffRead{file, range, (void*)(uintptr_t)out.back()});
+                    }
+                    uint64_t needed = 0;
+                    for(const bool lends : {false, true}){
+                        if(!ok) break;
+                        gpuReleaseTiffBuffers();
+                        GpuTiffScratch s;
+                        CUdeviceptr block = 0;
+                        if(lends){
+                            ck(A->cuMemAlloc(&block, needed), "cuMemAlloc");
+                            s.base = (void*)(uintptr_t)block;
+                            s.bytes = needed;
+                        }
+                        for(size_t i = 0; i < out.size(); i++) ck(A->cuMemsetD8Async(out[i], 0xab, want[i].size(), nullptr), "cuMemsetD8Async");
+                        std::string err;
+                        ok = !gpuReadTiff(reads, false, nullptr, 4, err, &s);
+                        for(size_t i = 0; ok && i < out.size(); i++){
+                            std::vector<uint8_t> got(want[i].size());
+                            ck(A->cuMemcpyDtoHAsync(got.data(), out[i], got.size(), nullptr), "cuMemcpyDtoHAsync");
+                            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                            ok = got == want[i];
+                        }
+                        if(!ok) std::printf("FAIL  %s%s: %s\n", name.c_str(), lends ? "in a block of what the first read says it needs" : "lent nothing", err.empty() ? "wrong values" : err.c_str());
+                        if(!lends) needed = s.needed;
+                        else if(ok && (s.needed > needed || s.used < needed/100*95)){
+                            std::printf("FAIL  %sin a block of what the first read says it needs, %llu bytes: %llu used, %llu needed\n", name.c_str(), (unsigned long long)needed, (unsigned long long)s.used, (unsigned long long)s.needed);
+                            ok = false;
+                        }
+                        if(ok && !lends && needed < all){
+                            std::printf("FAIL  %slent nothing: %llu bytes said to be needed, %llu counted\n", name.c_str(), (unsigned long long)needed, (unsigned long long)all);
+                            ok = false;
+                        }
+                        if(block) A->cuMemFree(block);
+                    }
+                    if(!ok) failures++;
+                    for(const CUdeviceptr o : out) A->cuMemFree(o);
+                }
+            }
+#ifdef __linux__
+            // (by whose count that memory is made, as the profile line says: an nvCOMP of a build that was tried counts as its
+            // version in zstdwork.h's table, one that was not carefully)
+            if(A->nvcompVersion == "5.3.0" || A->nvcompVersion == "6.0.0" || A->nvcompVersion == "6.1.0"){
+                const std::string careful = "(carefully)";
+                // (another package's build of the version has an id that is not in the table)
+                const std::string as = A->nvcompBuild && !cpptiff_forecast::versionTried(A->nvcompNumber, A->nvcompBuild) ? careful :
+                                       "(as version " + std::string(1, A->nvcompVersion[0]) + A->nvcompVersion[2] + "00)";
+                const std::string log = dir + "/gpu_short_profile.txt";
+                // (one read with the hook, and what its profile line says of the count)
+                auto countedAs = [&](const char* hook, const std::string &want, const std::string &label, const std::vector<std::string> &paths = {},
+                                     const std::string &from = "nvCOMP's memory for zstd"){
+                    setEnv("CPPTIFF_GPU_TEST_FAIL", hook);
+                    setEnv("CPPTIFF_GPU_PROFILE", "1");
+                    std::fflush(stderr);
+                    const int was = dup(2);
+                    FILE* f = std::fopen(log.c_str(), "w");
+                    if(f) dup2(fileno(f), 2);
+                    if(paths.empty()) compare({ramp}, {{}}, false, label);
+                    else compare(paths, std::vector<std::vector<uint64_t>>(paths.size()), false, label);
+                    std::fflush(stderr);
+                    dup2(was, 2);
+                    close(was);
+                    if(f) std::fclose(f);
+                    setEnv("CPPTIFF_GPU_PROFILE", nullptr);
+                    setEnv("CPPTIFF_GPU_TEST_FAIL", nullptr);
+                    std::string text;
+                    if((f = std::fopen(log.c_str(), "r"))){
+                        char b[4096];
+                        for(size_t n; (n = std::fread(b, 1, sizeof b, f)); ) text.append(b, n);
+                        std::fclose(f);
+                    }
+                    total++;
+                    const size_t at = text.find(from);
+                    if(at == std::string::npos || text.find(want, at) == std::string::npos){
+                        std::printf("FAIL  %s: the profile line says \"%s\", not \"%s\"\n", label.c_str(),
+                                    at == std::string::npos ? text.c_str() : text.substr(at, 160).c_str(), want.c_str());
+                        failures++;
+                    }
+                };
+                gpuReleaseTiffBuffers();
+                countedAs("nvcount:0", careful, "zstd strips of short matches, a build not tried");
+                countedAs(nullptr, as, "zstd strips of short matches, the build as it is");
+                // (beside a file whose frames are not given to nvCOMP, as these with a checksum, only that file is read on the CPU)
+                const Spec few{200, 120, 3, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 40, 0, false, false};
+                const std::vector<uint8_t> values = make(few);
+                strict(false);
+                if(writeZstdChecksummed(checked, few, values, [](uint64_t, uint32_t, std::vector<uint8_t>&){}))
+                    for(const bool first : {false, true})
+                        countedAs(nullptr, "; 1 read on the CPU instead", "zstd strips of a file the CPU reads and of one the GPU reads, in one call",
+                                  first ? std::vector<std::string>{checked, ramp} : std::vector<std::string>{ramp, checked}, "cpp-tiff GPU read");
+                else{ std::printf("FAIL  could not write the checksummed zstd file\n"); failures++; }
+                strict(true);
+                std::remove(log.c_str());
+            }
+#endif
+            for(const std::string &file : {ramp, smooth}){
+                // Its reads with memory lent, and short of it, as the Python wrapper makes them: one with a block that ends for want
+                // of memory is made once more with none (what: where it was, for its FAIL line)
+                const std::string name = file == ramp ? "zstd strips of short matches " : "zstd strips of 4 MiB in many blocks ";
+                TiffInfo info;
+                bool ok = !getTiffInfo(file.c_str(), info);
+                const size_t bytes = ok ? info.x*info.y*info.z*2 : 0;
+                std::vector<uint8_t> want(bytes), got(bytes);
+                ok = ok && readTiffParallelInfo(file.c_str(), info, want.data(), 0, {});
+                CUdeviceptr out = 0;
+                ck(A->cuMemAlloc(&out, bytes), "cuMemAlloc");
+                auto readRight = [&](GpuTiffScratch* lent, const std::string &what){
+                    ck(A->cuMemsetD8Async(out, 0xab, bytes, nullptr), "cuMemsetD8Async");
+                    std::string err;
+                    uint8_t r = gpuReadTiff({GpuTiffRead{file, {}, (void*)(uintptr_t)out}}, false, nullptr, 4, err, lent);
+                    if(r && lent && err.find("Not enough GPU memory for this read") != std::string::npos)
+                        r = gpuReadTiff({GpuTiffRead{file, {}, (void*)(uintptr_t)out}}, false, nullptr, 4, err);
+                    if(!r){
+                        ck(A->cuMemcpyDtoHAsync(got.data(), out, bytes, nullptr), "cuMemcpyDtoHAsync");
+                        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                    }
+                    if(!r && !std::memcmp(got.data(), want.data(), bytes)) return true;
+                    std::printf("FAIL  %s%s: %s\n", name.c_str(), what.c_str(), r ? err.c_str() : "wrong values");
+                    return false;
+                };
+                // (a block lent of 60 to 240 % of what a read lent nothing says it needs, its frames counted: the caller learns
+                // from it how much to lend)
+                total++;
+                GpuTiffScratch none;
+                gpuReleaseTiffBuffers();
+                ok = ok && readRight(&none, "lent nothing");
+                if(file == smooth && ok){
+                    cpptiff_forecast::Work w;
+                    if(TIFF* tif = TIFFOpen(file.c_str(), "r")){
+                        do for(uint32_t i = 0; ok && i < TIFFNumberOfStrips(tif); i++){
+                            std::vector<uint8_t> raw((size_t)TIFFGetStrileByteCount(tif, i));
+                            ok = TIFFReadRawStrip(tif, i, raw.data(), (tmsize_t)raw.size()) == (tmsize_t)raw.size() &&
+                                 cpptiff_forecast::addFrame(w, raw.data(), raw.size(), (uint64_t)TIFFStripSize(tif));
+                        }while(ok && TIFFReadDirectory(tif));
+                        TIFFClose(tif);
+                    }
+                    const uint64_t counted = cpptiff_forecast::workBytes(w, 6000, 0);
+                    if(!ok || counted < 5*bytes || none.needed < counted + bytes){
+                        std::printf("FAIL  %slent nothing: %llu bytes said to be needed, %llu counted for nvCOMP alone\n", name.c_str(), (unsigned long long)none.needed, (unsigned long long)counted);
+                        ok = false;
+                    }
+                }
+                for(uint64_t percent = 60; percent <= 240 && ok; percent += file == ramp ? 5 : file == smooth ? 90 : 20){
+                    gpuReleaseTiffBuffers();
+                    GpuTiffScratch lent;
+                    CUdeviceptr block = 0;
+                    lent.bytes = none.needed/100*percent;
+                    ck(A->cuMemAlloc(&block, lent.bytes), "cuMemAlloc");
+                    lent.base = (void*)(uintptr_t)block;
+                    ok = readRight(&lent, "in a lent block of " + std::to_string(percent) + " % of what the read says it needs");
+                    A->cuMemFree(block);
+                    // (a block that holds it all is what the read uses: no work memory made beside it)
+                    if(ok && percent >= 100 && lent.used < none.needed/100*95){
+                        std::printf("FAIL  %sin a lent block of %d %% of what the read says it needs: %llu bytes of it used, %llu needed\n", name.c_str(), (int)percent, (unsigned long long)lent.used, (unsigned long long)none.needed);
+                        ok = false;
+                    }
+                }
+                // (the same in parts of a strip each, two in the block at a time, one from its start and one from its end)
+                if(file == smooth && ok){
+                    setEnv("CPPTIFF_GPU_PART_MAX_MB", "4");
+                    GpuTiffScratch some, lent;
+                    gpuReleaseTiffBuffers();
+                    ok = readRight(&some, "in parts, lent nothing");
+                    gpuReleaseTiffBuffers();
+                    CUdeviceptr block = 0;
+                    lent.bytes = some.needed;
+                    ck(A->cuMemAlloc(&block, lent.bytes), "cuMemAlloc");
+                    lent.base = (void*)(uintptr_t)block;
+                    ok = ok && readRight(&lent, "in parts, in a lent block of what they need");
+                    A->cuMemFree(block);
+                    if(ok && lent.used < some.needed/100*95){
+                        std::printf("FAIL  %sin parts, in a lent block of what they need: %llu bytes of it used, %llu needed\n", name.c_str(), (unsigned long long)lent.used, (unsigned long long)some.needed);
+                        ok = false;
+                    }
+                    // (a block that holds two parts as nvCOMP names their work memory, or one as its frames need it, and 4 MiB free
+                    // beside it: the part that finds no room to grow beside the other is tried again, alone in the block)
+                    if(ok){
+                        gpuReleaseTiffBuffers();
+                        ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                        GpuTiffScratch tight;
+                        tight.bytes = some.needed/100*62;
+                        ck(A->cuMemAlloc(&block, tight.bytes), "cuMemAlloc");
+                        tight.base = (void*)(uintptr_t)block;
+                        size_t freeB = 0, all = 0;
+                        ck(A->cuMemGetInfo(&freeB, &all), "cuMemGetInfo");
+                        CUdeviceptr hold = 0;
+                        if(freeB > ((size_t)6 << 20) && A->cuMemAlloc(&hold, freeB - ((size_t)4 << 20))) hold = 0;
+                        strict(false);
+                        std::string err;
+                        ck(A->cuMemsetD8Async(out, 0xab, bytes, nullptr), "cuMemsetD8Async");
+                        const uint8_t r = hold ? gpuReadTiff({GpuTiffRead{file, {}, (void*)(uintptr_t)out}}, false, nullptr, 4, err, &tight) : 1;
+                        strict(true);
+                        if(!r){
+                            ck(A->cuMemcpyDtoHAsync(got.data(), out, bytes, nullptr), "cuMemcpyDtoHAsync");
+                            ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                        }
+                        ok = !r && !std::memcmp(got.data(), want.data(), bytes) && tight.used >= some.needed/100*45;
+                        if(!ok) std::printf("FAIL  %sin parts, in a lent block with no room to grow and a full GPU: %s (%llu bytes of %llu used, %llu needed)\n", name.c_str(),
+                                            !hold ? "the GPU could not be filled" : r ? err.c_str() : "wrong values, or the block not used", (unsigned long long)tight.used, (unsigned long long)tight.bytes, (unsigned long long)tight.needed);
+                        if(hold) A->cuMemFree(hold);
+                        A->cuMemFree(block);
+                    }
+                    setEnv("CPPTIFF_GPU_PART_MAX_MB", nullptr);
+                }
+                if(!ok) failures++;
+                // (short of GPU memory, where the buffers are made of just what is asked: 60 amounts of free memory (fewer
+                // for the files after the first, and 3 for the one of 4 MiB strips, whose reads take seconds), from 9 times the read's bytes down, on the GPU or the CPU as the library decides; at the odd ones a block is lent of
+                // what the read needs or of most of what there is)
+                total++;
+                strict(false);
+                ok = none.needed > 0;
+                for(size_t step = 60; step > 0 && ok; step -= file == ramp ? 1 : file == smooth ? 20 : 5){
+                    gpuReleaseTiffBuffers();
+                    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                    size_t freeB = 0, all = 0;
+                    ck(A->cuMemGetInfo(&freeB, &all), "cuMemGetInfo");
+                    const size_t leave = bytes/60*9*step;
+                    CUdeviceptr hold = 0, block = 0;
+                    if(freeB > leave + ((size_t)4 << 20) && A->cuMemAlloc(&hold, freeB - leave)) hold = 0;
+                    GpuTiffScratch lent;
+                    if(step % 2){
+                        lent.bytes = std::min<uint64_t>(none.needed, leave/10*9);
+                        if(A->cuMemAlloc(&block, lent.bytes)) block = 0;
+                        lent.base = (void*)(uintptr_t)block;
+                        if(!block) lent.bytes = 0;
+                    }
+                    ok = readRight(step % 2 ? &lent : nullptr, "with " + std::to_string(leave >> 20) + " MiB of GPU memory free" + (block ? ", most of it lent" : ""));
+                    if(block) A->cuMemFree(block);
+                    if(hold) A->cuMemFree(hold);
+                }
+                A->cuMemFree(out);
+                if(!ok) failures++;
+                strict(true);
+            }
+        }
+        for(const std::string &f : {ramp, dither, many, smooth, checked}) std::remove(f.c_str());
     }
 
     // A strip that decodes to almost 4 GB (65536 x 65535 bytes, LZW), more than the GPU's LZW decoder takes (its byte

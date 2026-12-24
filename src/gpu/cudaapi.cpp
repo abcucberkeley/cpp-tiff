@@ -263,6 +263,8 @@ bool useNvcomp(Api &a, void* lib, std::string &why){
         }
     }
     a.nvcompMajor = (int)major;
+    a.nvcompNumber = props.version;
+    a.nvcompBuild = buildOf(reinterpret_cast<const void*>(getProperties));
     if(!a.decompressAsync[Zstd]){
         why = "the nvCOMP found ("+a.nvcompPath+", version "+a.nvcompVersion+") lacks the functions cpp-tiff calls";
         return false;
@@ -284,6 +286,56 @@ bool useNvcomp(Api &a, void* lib, std::string &why){
 }
 
 }  // namespace
+
+#ifdef __linux__
+uint64_t buildIdIn(const uintptr_t addr, const ElfW(Phdr)* const ph, const size_t n){
+    for(size_t i = 0; ph && i < n; i++){
+        if(ph[i].p_type != PT_NOTE) continue;
+        // (notes that are not loaded are not in memory)
+        bool loaded = false;
+        for(size_t k = 0; k < n; k++)
+            loaded = loaded || (ph[k].p_type == PT_LOAD && ph[i].p_vaddr >= ph[k].p_vaddr && ph[i].p_filesz <= ph[k].p_filesz &&
+                                ph[i].p_vaddr - ph[k].p_vaddr <= ph[k].p_filesz - ph[i].p_filesz);
+        if(!loaded) continue;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(addr + ph[i].p_vaddr);
+        for(uint64_t left = ph[i].p_filesz; left >= sizeof(ElfW(Nhdr)); ){
+            ElfW(Nhdr) h;
+            std::memcpy(&h, p, sizeof h);
+            const uint64_t name = ((uint64_t)h.n_namesz + 3) & ~(uint64_t)3, desc = ((uint64_t)h.n_descsz + 3) & ~(uint64_t)3;
+            if(sizeof h + name + desc > left) break;
+            p += sizeof h;
+            if(h.n_type == NT_GNU_BUILD_ID && h.n_namesz == 4 && !std::memcmp(p, "GNU", 4) && h.n_descsz >= 8){
+                uint64_t id = 0;
+                for(int k = 0; k < 8; k++) id = id << 8 | p[name + k];
+                return id;
+            }
+            p += name + desc;
+            left -= sizeof h + name + desc;
+        }
+    }
+    return 0;
+}
+#endif
+
+uint64_t buildOf(const void* fn){
+#ifdef __linux__
+    struct Look { uintptr_t fn; uint64_t id; } look = {reinterpret_cast<uintptr_t>(fn), 0};
+    dl_iterate_phdr([](dl_phdr_info* o, size_t, void* arg) -> int {
+        Look &l = *static_cast<Look*>(arg);
+        for(int i = 0; i < o->dlpi_phnum; i++){
+            const ElfW(Phdr) &p = o->dlpi_phdr[i];
+            if(p.p_type != PT_LOAD || l.fn - (o->dlpi_addr + p.p_vaddr) >= p.p_memsz) continue;
+            l.id = buildIdIn(o->dlpi_addr, o->dlpi_phdr, o->dlpi_phnum);
+            return 1;
+        }
+        return 0;
+    }, &look);
+    return look.id;
+#else
+    (void)fn;
+    return 0;
+#endif
+}
 
 void setNvcompLibrary(const std::string &path){
     std::lock_guard<std::mutex> g(loadMutex);
@@ -384,6 +436,8 @@ bool nvcomp(const Api* a, std::string* why){
                 }
                 loaded.nvcompMajor = n.nvcompMajor;
                 loaded.nvcompCudaVersion = n.nvcompCudaVersion;
+                loaded.nvcompNumber = n.nvcompNumber;
+                loaded.nvcompBuild = n.nvcompBuild;
                 loaded.nvcompPath = n.nvcompPath;
                 loaded.nvcompVersion = n.nvcompVersion;
                 st = 1;

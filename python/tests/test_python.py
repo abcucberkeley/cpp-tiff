@@ -1807,7 +1807,8 @@ def test_gpu_lending(tmp, have_torch):
     P9 a process's first zstd read on the GPU (nvCOMP not started) beside a full PyTorch cache: "Not enough GPU memory"
     naming nvCOMP's start (it needs memory free on the device, which no block gives), and the read works after
     torch.cuda.empty_cache(); P10 PyTorch's cache asked with one call of its statistics, unflattened, none of
-    memory_stats, memory_reserved and memory_allocated called. Without nvCOMP, where these reads need less than the 64 MiB from which calls are lent,
+    memory_stats, memory_reserved and memory_allocated called; 20 strips whose zstd frames take twice what nvCOMP names, read three
+    times: right, and the third makes no GPU buffer beside its block. Without nvCOMP, where these reads need less than the 64 MiB from which calls are lent,
     every call is lent. Needs CuPy and PyTorch and a GPU with 4 GiB free; skipped, with a note, otherwise."""
     import json
     import subprocess
@@ -1869,6 +1870,51 @@ def fill_cache(leave=16 * MiB):
     left = free()
     del blocks
     return left
+
+if part == 'counted':
+    # 20: strips whose zstd frames take twice the work memory nvCOMP names from their sizes, as levels 16 to 22 make them: a slow
+    # ramp with noise in strips of 4 MiB at level 19, by the libtiff in the library. Read three times beside idle memory of
+    # PyTorch's: the third borrows what the first two said they needed
+    import ctypes
+    lib = ctypes.CDLL(sys.modules['cpptiff.cpptiff'].__file__)
+    if not hasattr(lib, 'TIFFOpen'):
+        # (Windows: a library's functions are not found through the module that uses it)
+        res['20 frames that take more than nvCOMP names'] = [True, 'not written: no libtiff to write level 19 with', False]
+        print(json.dumps(res))
+        sys.exit(0)
+    tif, i32 = ctypes.c_void_p, ctypes.c_int
+    lib.TIFFOpen.restype, lib.TIFFOpen.argtypes = tif, [ctypes.c_char_p, ctypes.c_char_p]
+    lib.TIFFSetField.argtypes = [tif, ctypes.c_uint32]
+    lib.TIFFWriteEncodedStrip.restype, lib.TIFFWriteEncodedStrip.argtypes = ctypes.c_ssize_t, [tif, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_ssize_t]
+    lib.TIFFWriteDirectory.argtypes = [tif]
+    lib.TIFFClose.restype, lib.TIFFClose.argtypes = None, [tif]
+    q = os.path.join(tmp, 'lend_counted.tif')
+    t = lib.TIFFOpen(q.encode(), b'w8')
+    ramp = np.arange(4096*512)//20
+    for z in range(8):
+        # (width, length, bits, samples, zstd, black is zero, rows a strip, zstd's level)
+        for tag, v in ((256, 512), (257, 4096), (258, 16), (277, 1), (259, 50000), (262, 1), (278, 4096), (65564, 19)):
+            assert lib.TIFFSetField(t, tag, i32(v))
+        page = (ramp + rng.integers(0, 16, ramp.size)).astype(np.uint16).tobytes()
+        assert lib.TIFFWriteEncodedStrip(t, 0, page, len(page)) == len(page) and lib.TIFFWriteDirectory(t)
+    lib.TIFFClose(t)
+    truth = np.asarray(cpptiff.read_tiff(q))
+    out = tout(truth.shape)
+    cpptiff.read_tiff(q, out=out)
+    reset()
+    idle = torch.empty(1024 * MiB, dtype=torch.uint8, device='cuda')
+    del idle
+    good = []
+    for i in range(3):
+        out.zero_()
+        sys.stderr.flush()
+        os.write(2, f'\nREAD {i}\n'.encode())
+        cpptiff.read_tiff(q, out=out)
+        good.append(np.array_equal(back(out), truth))
+    os.write(2, b'\nREADS DONE\n')
+    res['20 frames that take more than nvCOMP names'] = [all(good), f'right {good}', nv is not None]
+    print(json.dumps(res))
+    sys.exit(0)
 
 if part == 'first':
     # P9: this process's first zstd read on the GPU (nvCOMP not started), beside a full PyTorch cache
@@ -2309,11 +2355,21 @@ print(json.dumps(res))
              '17 a capture begun during a wait in line', '18 a read given a stream another thread captures', '19 reads the binding refuses',
              'P8 big-endian out and write', 'P10 the cache asked once']
     r = {}
-    for part in ('main', 'first'):
+    for part in ('main', 'first', 'counted'):
         child = None
         try:
-            child = run_child([sys.executable, '-c', code, tmp, part], env=env, capture_output=True, text=True, timeout=1200)
+            child = run_child([sys.executable, '-c', code, tmp, part], env=dict(env, CPPTIFF_GPU_PROFILE='1') if part == 'counted' else env,
+                              capture_output=True, text=True, timeout=1200)
             got = json.loads(child.stdout.strip().splitlines()[-1])
+            if part == 'counted' and 'skip' not in got:
+                # (the buffers the third read made beside its block, from its profile line: none)
+                import re
+                name20 = '20 frames that take more than nvCOMP names'
+                last = child.stderr.split('READ 2\n')[-1].split('READS DONE')[0]
+                own = re.findall(r'lent (\d+) MiB[^:]*: used (\d+), needed (\d+), made its own (\d+) MiB', last)
+                good, why, onGpu = got[name20]
+                got[name20] = [good and (not onGpu or len(own) == 1 and int(own[0][0]) > 0 and int(own[0][3]) == 0),
+                               why + '; the third: ' + (f'lent {own[0][0]} MiB, needed {own[0][2]}, made its own {own[0][3]}' if own else last[-600:])]
         except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
             check(False, f"{label} ({part}): the child failed ({type(e).__name__}): {(child.stderr[-1500:] if child is not None else '')}")
             print(f"{label}  FAIL")
@@ -2322,7 +2378,7 @@ print(json.dumps(res))
             print(f"{label}  skipped (needs 4 GiB of GPU memory free: {got['skip']})")
             return
         r.update(got)
-    names.append('P9 first zstd read beside a full cache')
+    names += ['P9 first zstd read beside a full cache', '20 frames that take more than nvCOMP names']
     before = len(_failures)
     for name in names:
         v = r.get(name)

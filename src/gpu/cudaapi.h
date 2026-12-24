@@ -9,6 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#ifdef __linux__
+#include <link.h>
+#endif
 
 // (hidden: not exported from the library, as nothing of the GPU internals is; .github/scripts/check_exports.sh)
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -104,6 +107,8 @@ struct Api {
     int (*compMaxOutput[NCodecs])(size_t, NvcompOpts, size_t*);
     int (*compAlignments[NCodecs])(NvcompOpts, NvcompAlignments*);
     int nvcompMajor = 0;
+    uint32_t nvcompNumber = 0;                       // (its version as it reports it: 6000 for 6.0.0)
+    uint64_t nvcompBuild = 0;                        // (which build of it: the first 8 bytes of its GNU build id; 0: none)
     // (the CUDA runtime version nvCOMP was built for, nvcompGetProperties': 12090 for 12.9, 13040 for 13.4; 0 when it
     // did not say)
     uint32_t nvcompCudaVersion = 0;
@@ -156,6 +161,14 @@ const Api* apiLoadedHere();
 // has zstd or deflate strips to decompress or a GPU write zstd strips to compress; why: the reason when not.
 // Only after it has returned true are a's nvCOMP functions set.
 bool nvcomp(const Api* a, std::string* why);
+
+// The first 8 bytes, as one number, of the GNU build id of the loaded object (a library or the program) that holds fn: what
+// tells two builds of one version of nvCOMP apart. Read from its notes in memory; 0: it has none, or not on Linux
+uint64_t buildOf(const void* fn);
+#ifdef __linux__
+// (the same from an object's program headers and the address it is loaded at)
+uint64_t buildIdIn(uintptr_t addr, const ElfW(Phdr)* ph, size_t n);
+#endif
 
 // Whether nvCOMP is loaded, loading nothing
 bool nvcompLoaded();
