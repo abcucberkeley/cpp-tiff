@@ -159,7 +159,9 @@ static thread_local void* st[64]; static thread_local int sp = 0;
 X R cuCtxPushCurrent_v2(void* c){ calls++; st[sp++] = cur; cur = c; return 0; }
 X R cuCtxPopCurrent_v2(void** c){ calls++; if(c) *c = cur; cur = st[--sp]; return 0; }
 X R cuCtxGetDevice(int* d){ calls++; *d = 0; return 0; }
-X R cuDeviceGetAttribute(int* v, int a, int){ calls++; *v = a == 75 ? 8 : a == 76 ? 0 : a == 16 ? 80 : 1; return 0; }
+// (FAKE_CC: the device's compute capability, major * 10 + minor; 0: none known)
+static int capability(){ const char* const e = std::getenv("FAKE_CC"); return e ? std::atoi(e) : 80; }
+X R cuDeviceGetAttribute(int* v, int a, int){ calls++; *v = a == 75 ? capability()/10 : a == 76 ? capability()%10 : a == 16 ? 80 : 1; return 0; }
 struct F { std::string n; long born = resets; };
 // (modules loaded since last read)
 static std::atomic<long> modules{0};

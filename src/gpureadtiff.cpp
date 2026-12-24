@@ -1954,13 +1954,15 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // that take its halves and not its one part: it takes them, in place of making bigger ones. halfMost: half of what is staged or decoded, with the 64 bytes that cutInto counts for each strip,
         // and the strip that is cut at. LZW reads with room whose parts have a limit of their own do not come here)
         bool mayHalve = !scratch && !limitSet && !byRows && codecUnits >= 8*(uint64_t)std::max(1, c.sms);
+        bool zstd = false;
         uint64_t stagedAll = 0, decodedAll = 0;
         if(mayHalve) for(const Planned &q : units){
             const int codec = q.how == GpuZstd ? Zstd : q.how == GpuDeflate ? Deflate : q.how == GpuLzw ? LzwKind : -1;
             stagedAll += (codec < 0 ? q.decoded : q.stored) + 64;
             if(codec < 0) continue;
             decodedAll += q.decoded + 64;
-            mayHalve = mayHalve && halfLeast[codec] && codecBytes >= 2*halfLeast[codec];
+            zstd = zstd || codec == Zstd;
+            mayHalve = mayHalve && (codec == Zstd || (halfLeast[codec] && codecBytes >= 2*halfLeast[codec]));
         }
         const uint64_t halfMost = (std::max(stagedAll, decodedAll) + 1)/2 + unitMost + 64;
         mayHalve = mayHalve && halfMost <= limitFor(c.memTotal.load());
@@ -1971,11 +1973,16 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             uint64_t rest = 0;
             if(q.size() == 2) for(size_t i = q[1].begin; i < q[1].end; i++) if(units[i].how != Raw && units[i].how != Host) rest += units[i].decoded;
             mayHalve = q.size() == 1 || (q.size() == 2 && rest < halfRest);
+            if(mayHalve && zstd){
+                const uint64_t least = zstdHalfLeast(c.cc);
+                mayHalve = (rest >= zstdHalfRest || (least && codecBytes >= 2*least)) && std::min(threads, (int)testHookNumber("halfcpus", omp_get_num_procs())) >= zstdHalfThreads;
+            }
         }
         // (a later read: the halves where the buffers held take them and not the parts of plenty. Three parts or more that fill the GPU by themselves, see
-        // readPartLimit, and fit the buffers stay: of deflate, 3 of 87 MiB took less time than 2 of 128)
+        // readPartLimit, and fit the buffers stay: of deflate, 3 of 87 MiB took less time than 2 of 128. Not of zstd,
+        // whose halves took less time than 3 to 6 parts)
         bool halved = false;
-        if(!cold && mayHalve && partMax != halfMost && slots[0]->decBytes + slots[1]->decBytes >= codecBytes && !(cutByFree() ? parts.size() > 2 && partMax*codecUnits >= 4*(uint64_t)std::max(1, c.sms)*codecBytes && allFit() : allFit()) &&
+        if(!cold && mayHalve && partMax != halfMost && slots[0]->decBytes + slots[1]->decBytes >= codecBytes && !(cutByFree() ? !zstd && parts.size() > 2 && partMax*codecUnits >= 4*(uint64_t)std::max(1, c.sms)*codecBytes && allFit() : allFit()) &&
            ifCut(halfMost, stagingFor(halfMost), 2, allFit)){
             const uint64_t was = plannedFor;
             plan(8*halfMost);

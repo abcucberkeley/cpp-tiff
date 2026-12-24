@@ -44,7 +44,9 @@
 //   P27 the first zstd read of a context: the room of nvCOMP's start counts, for one part in place of two and for the quarter: nothing refused
 //   P30 stacks that go in one part or two uneven ones, with so much free that what their buffers leave would cut the next read: in two halves, or in more parts
 //      that fill the GPU, from the first read to the last, the buffers made by the first, asked for with no more than 8 MiB above the others' (each is then made in whole pages of 2 MiB). With more free, as with
-//      plenty; and so do always zstd, halves that would be too small (halfLeast in gpucommon.h), big strips and files cut by the image's rows, and a read with plenty after one in halves takes these
+//      plenty; and so do always zstd with one thread, halves that would be too small (halfLeast in gpucommon.h), big strips and files cut by the image's rows, and a read with plenty after one in halves takes these
+//   P32 (gpuPartsTest <folder> bycard, with FAKE_CC) which zstd stacks go in two halves so, by the GPU's compute capability: one on each side of every border, by the
+//      limit of a part and not only their number, for three reads, the buffers made by the first; and with plenty as ever
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -245,6 +247,44 @@ int main(int argc, char** argv){
     };
     auto how = [&](const Went &w){ return std::to_string(w.parts) + (w.two ? " by two" : w.one ? " by one" : w.cpu ? " by the CPU" : w.exact ? " exact" : ""); };
     auto shown = [&](const std::string &what, const std::string &seen, const bool ok){ check(ok && wrong.empty(), what + ":" + seen + (wrong.empty() ? "" : ". WRONG" + wrong)); wrong.clear(); };
+    if(argc > 2 && !std::strcmp(argv[2], "bycard")){
+        // (P32. The stand-in says FAKE_CC as its compute capability. No values, which do not depend on it, but in one read)
+        const int cc = std::atoi(std::getenv("FAKE_CC") ? std::getenv("FAKE_CC") : "80");
+        const bool newer = cc == 70 || cc == 89, ten = cc == 100;
+        // (free: MiB free for each MiB of the stack. 7: so few that the parts as cut fill the GPU, four or more, and fit the buffers of halves)
+        struct Stack { uint64_t z; int threads; bool halves; uint64_t free = 8; };
+        const std::vector<Stack> stacks = newer ? std::vector<Stack>{{120, 5, false}, {144, 4, false}, {144, 5, true}}
+                                        : ten ? std::vector<Stack>{{160, 5, false}, {264, 5, false}, {272, 4, false}, {272, 5, true}, {320, 5, false}}
+                                              : std::vector<Stack>{{144, 5, false}, {160, 4, false}, {160, 5, true}, {288, 5, true, 7}, {320, 5, false}};
+        setenv("CPPTIFF_GPU_TEST_FAIL", "halfcpus:5", 1);   // (a machine with fewer CPUs too)
+        Rows many;
+        for(size_t i = 0; i < stacks.size(); i++){
+            const Stack &q = stacks[i];
+            if(!i || q.z != stacks[i - 1].z) many = rowFile("gpupartscard", COMPRESSION_ZSTD, q.z, 32, 0, 1, true);
+            Ptr out = 0;
+            output(out, q.z*MiB);
+            // (the limit of halves: half of the decoded bytes, with 64 bytes for each strip, a strip, and 64 bytes. Parts as the free memory cuts them can be as big but for a few strips)
+            const uint64_t evenly = (q.z*MiB + 64*q.z*16 + 1)/2 + 65536 + 64;
+            const Went plenty = memoryOnly([&]{ return once({&many}, out, 25*q.z, q.threads); });
+            bool right = plenty.parts == (q.z < 256 ? 1 : 2) && plenty.limit != evenly;
+            std::string seen = " " + how(plenty) + " with plenty, then";
+            uint64_t held = 0;
+            for(int k = 1; k <= 3; k++){
+                const auto one = [&]{ return once({&many}, out, q.z*q.free, q.threads, nullptr, false, -1, k > 1); };
+                const Went w = k == 2 && q.halves && cc == 80 ? one() : memoryOnly(one);
+                if(k == 1) held = w.held;
+                right = right && w.ok && !w.one && !w.two && (w.limit == evenly) == q.halves && (k > 1 || w.kept <= plenty.kept + 8*MiB);
+                if(q.halves) right = right && w.parts == 2 && (k == 1 || (!w.made && w.asked <= 1 && w.held == held));
+                else right = right && (k > 1 || w.parts == plenty.parts);
+                seen += " " + how(w) + "/" + std::to_string(w.limit/MiB) + (k > 1 && w.made ? "+" + std::to_string(w.made) : "");
+            }
+            shown("P32 zstd, compute capability " + std::to_string(cc) + ", " + std::to_string(q.z) + " MiB, " + std::to_string(q.threads) + " threads, " + std::to_string(q.z*q.free) + " MiB free, three reads, parts/the most MiB of one (+ buffers made)", seen, right);
+            release(out);
+        }
+        unlink(many.path.c_str());
+        std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
+        return failures ? 1 : 0;
+    }
     if(keep0){
         // (a stack that packs well leaves a big GPU buffer for what is decoded. A read that the CPU decodes makes the one for what is stored bigger, and
         // the pinned one, which it lets go as it ends. Both GPU buffers then hold a third stack in one part, for which only the pinned one is missing)

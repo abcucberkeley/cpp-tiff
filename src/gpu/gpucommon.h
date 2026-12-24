@@ -622,6 +622,18 @@ constexpr uint64_t roomSpare = (uint64_t)8 << 20;
 //   halfRest: 352 MiB for parts of 256 and 96, 1 thread: deflate 0.945 and LZW 1.075 on the RTX 6000 Ada, 0.999 and 1.070 (two runs), and 1.034 on the B200
 constexpr uint64_t halfLeast[NCodecs + 1] = {0, (uint64_t)64 << 20, (uint64_t)64 << 20};   // (zstd, deflate, LZW)
 constexpr uint64_t halfRest = (uint64_t)64 << 20;
+// zstd: a read that goes in two parts with plenty of memory, whose second one decodes this much or more and less than halfRest, by this many threads or more.
+// Time with halves over the time without, 288 MiB for parts of 256 and 32, 5 threads, plenty of memory and 3,200 MiB free: 0.779 and 0.768 on an RTX 6000 Ada, 0.783 and
+// 0.774 on a B200 (16 threads there 0.796 and 0.793). A second part of 0.25 MiB costs next to nothing (256 MiB, 16 threads: 1.031 and 1.020 on the B200). With few
+// threads the reading takes most of the time, and the last part should be small
+constexpr uint64_t zstdHalfRest = (uint64_t)16 << 20;
+constexpr int zstdHalfThreads = 5;
+// And, by as many threads, a zstd read that goes in one part with plenty of memory or whose second one is smaller than that, by the GPU's compute capability (major * 10 +
+// minor; 0 when not known): the least half, as halfLeast; 0: never. Time with halves over the time without, plenty of memory, 5 and, where two are given, 16 threads:
+//   7.0 (TITAN V): 128 MiB 0.918. 8.9 (RTX 6000 Ada): 128 MiB 0.853, 160 MiB 0.802
+//   8.0 (A100): 128 MiB 1.006 and 1.040, 160 MiB 0.964 and 0.964
+//   10.0 (B200): 192 MiB 1.046 and 1.124, 256 MiB 0.955 and 1.031
+constexpr uint64_t zstdHalfLeast(const int cc){ return cc == 100 ? 0 : (uint64_t)(cc == 70 || cc == 89 ? 64 : 80) << 20; }
 // The streams (as startWorth's) of so many strips of a kind and decoded bytes; whether they are worth a part, see partStreams (lent: in a
 // block, see borrowStreams and borrowCpuStreams)
 double partHolds(int kind, double strips, double bytes);
@@ -1374,7 +1386,8 @@ void testFailure(const char* where, uint64_t n);
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
 // "nvcount:1", every zstd frame taken for one whose need is not known;
 // "trees:0", every zstd frame refused whose Huffman trees are followed to the end;
-// "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp)
+// "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp; "halfcpus:<n>", as if its
+// threads could run on n CPUs, for the halves of a zstd read: mayHalve there)
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is
 uint64_t testHookNumber(const char* where, uint64_t dflt);
