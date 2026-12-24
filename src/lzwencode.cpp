@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <atomic>
 #include <mutex>
-#include <vector>
+#include <type_traits>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -247,21 +247,40 @@ namespace {
 struct LzwTable {
     uint16_t child[256 << BITS_MAX];
     uint32_t added[1 << BITS_MAX];
+    LzwTable* next;     // (while it lies in the pool)
 };
 
 // Tables kept between encodes, so a strip does not allocate and fault in 2 MB.
 // There are as many as the most strips ever encoded at once with them.
 // The lock is held around fork(), so that a child never gets it locked by a thread it does not have (see
 // forksafety.h).
+// Nothing here is ever destroyed (a list through the tables, no container): as the process ends through exit(), which
+// destroys the static objects, writes in other threads may still run, and take and give back tables. With a vector of
+// tables that its destructor freed and left in place, such a write encoded with a freed table and crashed.
 struct TablePool {
     std::mutex m;
-    std::vector<LzwTable*> tables;
+    LzwTable* idle = nullptr;
     TablePool(){ cpptiff_fork::guardAcrossFork(m); }
-    ~TablePool(){
-        for(LzwTable* t : tables) free(t);
-    }
 };
+static_assert(std::is_trivially_destructible<TablePool>::value, "the pool outlives the static objects");
 TablePool pool;
+
+// Frees the idle tables as the library is unloaded, and as the process ends: the pool, now empty, goes on working for a
+// write that is still under way then. (try_lock: on Windows the other threads are gone by then, one of them maybe with
+// the lock, and where another thread has it the process is ending, which frees everything)
+struct FreeIdleTables {
+    ~FreeIdleTables(){
+        if(!pool.m.try_lock()) return;
+        LzwTable* t = pool.idle;
+        pool.idle = nullptr;
+        pool.m.unlock();
+        while(t){
+            LzwTable* next = t->next;
+            free(t);
+            t = next;
+        }
+    }
+} freeIdleTables;
 
 // A new table costs its first touch: faulting in its 2 MB took about a
 // millisecond, and threads doing it at once wait on each other (8 tables 5 ms,
@@ -288,9 +307,8 @@ struct MakingAcrossFork {
 LzwTable* takeTable(){
     {
         std::lock_guard<std::mutex> g(pool.m);
-        if(!pool.tables.empty()){
-            LzwTable* t = pool.tables.back();
-            pool.tables.pop_back();
+        if(LzwTable* t = pool.idle){
+            pool.idle = t->next;
             return t;
         }
     }
@@ -309,7 +327,8 @@ LzwTable* takeTable(){
 
 void returnTable(LzwTable* t){
     std::lock_guard<std::mutex> g(pool.m);
-    pool.tables.push_back(t);
+    t->next = pool.idle;
+    pool.idle = t;
 }
 
 

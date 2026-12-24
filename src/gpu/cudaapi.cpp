@@ -59,16 +59,18 @@ void* symbol(void* lib, const char* name){
 #endif
 }
 
+// (what has a destructor here is never destroyed: as the process ends through exit(), GPU calls in other threads may
+// still run, and read these)
 std::mutex loadMutex;
-std::string nvcompPathSet;
+std::string &nvcompPathSet = *new std::string;
 std::atomic<bool> tried{false};
 std::atomic<bool> loading{false};    // (api() is loading the driver, under loadMutex)
-Api loaded;
+Api &loaded = *new Api();
 std::atomic<const Api*> result{nullptr};
-std::string failure;
+std::string &failure = *new std::string;
 // nvCOMP: 0 not tried yet, 1 loaded into `loaded`, 2 not found or not usable (nvFailure says why)
 std::atomic<int> nvState{0};
-std::string nvFailure;
+std::string &nvFailure = *new std::string;
 #if !defined(_WIN32)
 // The process that loaded the driver: in a child made by fork() after that, CUDA cannot be used
 std::atomic<pid_t> loadedBy{0};
@@ -78,10 +80,8 @@ std::atomic<pid_t> loadedBy{0};
 // CUDA, or was starting it): set by a handler registered as the library loads, which also unlocks loadMutex anew in
 // the child (another thread of the parent may have held it; it is not held across fork(), since the driver forks from
 // inside cuInit where the device files are missing, to run nvidia-modprobe, while api() holds it). A load that had
-// failed in the parent stays failed, with its reason. Two windows are left open, as unlikely and harmless enough: a
-// C++ child that ends through exit() after a parent thread was in the middle of adding to the contexts' table, their
-// slots or the primary contexts (gpucommon.cpp), whose destructors may then see them half changed; and a child of a
-// parent that never loaded the driver reading nvcompPathSet while a parent thread was setting it
+// failed in the parent stays failed, with its reason. One window is left open, as unlikely and harmless enough: a
+// child of a parent that never loaded the driver reading nvcompPathSet while a parent thread was setting it
 // (setNvcompLibrary), which can leave the child with a damaged path.
 std::atomic<bool> forkChild{false};
 bool loadCutShort = false;

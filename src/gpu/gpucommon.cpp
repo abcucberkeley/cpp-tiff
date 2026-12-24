@@ -48,11 +48,11 @@ std::atomic<int> callsInFlight{0};
 // seconds, so that calls on a GPU another library has filled do not each load the kernels again, under the contexts'
 // lock, which calls on other GPUs wait for)
 struct FailedCtx { CUcontext ctx; std::string why; bool forGood; std::chrono::steady_clock::time_point at; };
-std::vector<FailedCtx> failedCtxs;
+std::vector<FailedCtx> &failedCtxs = *new std::vector<FailedCtx>;   // (never destroyed, like ctxs)
 const double retryAfterSeconds = 3;
-// (each device's primary context, retained once)
+// (each device's primary context, retained once; never destroyed, like ctxs)
 std::mutex primaryMutex;
-std::map<int, CUcontext> primary;
+std::map<int, CUcontext> &primary = *new std::map<int, CUcontext>;
 // In a child made by fork(), these locks unlocked anew, as another thread of the parent may have held them (not held
 // across fork() as the library's other tables' are, see forksafety.h: the driver forks from inside its own calls, such
 // as cuInit, which nvidia-modprobe runs from where the device files are missing, while a lock here is held around the
@@ -1874,9 +1874,9 @@ void* streamForHandOff(void* stream, const char* what){
 }
 
 namespace {
-// (the reason of the note, written once by the thread that prints it, before notedBy says so)
+// (the reason of the note, written once by the thread that prints it, before notedBy says so; never destroyed, like ctxs)
 std::atomic<long> notedBy{0}, printedBy{0};
-std::string notedWhy;
+std::string &notedWhy = *new std::string;
 long thisProcess(){
 #if defined(_WIN32)
     return 1;

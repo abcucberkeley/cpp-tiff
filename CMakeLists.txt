@@ -441,6 +441,13 @@ if(BUILD_TESTS)
         target_link_libraries(forkUnloadTest PRIVATE ${CMAKE_DL_LIBS})
         add_dependencies(forkUnloadTest cppTiff_shared)
         add_test(NAME forkunload COMMAND forkUnloadTest $<TARGET_FILE:cppTiff_shared>)
+        # programs that end while other threads read and write (not Windows: there exit() ends those threads first)
+        add_executable(exitBesideTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/exitbeside.cpp)
+        set_target_properties(exitBesideTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(exitBesideTest PRIVATE ${SRC_DIR})
+        target_link_libraries(exitBesideTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
+        add_test(NAME exitbeside COMMAND exitBesideTest ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(exitbeside PROPERTIES TIMEOUT 300)
     endif()
     # Linux: GPU reads and writes in a child made by fork() (tests/gpufork.cpp): after a parent that never used CUDA
     # they work, after one that did they fail and say why (both skipped without a GPU), and in a child that can start

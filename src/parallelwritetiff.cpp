@@ -325,7 +325,8 @@ struct NfsKnown {
     std::vector<std::pair<dev_t, bool> > known;
     NfsKnown(){ cpptiff_fork::guardAcrossFork(m); }
 };
-static NfsKnown nfsKnown;
+// (never destroyed: as the process ends through exit(), writes in other threads may still run)
+static NfsKnown &nfsKnown = *new NfsKnown;
 static bool onNfs(dev_t dev){
     // A filesystem on a disk (a block device) is not NFS, and needs no lookup:
     // NFS, like tmpfs and FUSE, has an anonymous device number (major 0).

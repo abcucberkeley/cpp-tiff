@@ -57,8 +57,10 @@ struct Caller {
     }
 };
 
-// A thread of a child for the parallel regions of the thread that forked
+// A thread of a child for the parallel regions of the thread that forked (started by its first call). Never destroyed: as
+// the child ends through exit(), called by another of its threads, the forking thread may be in a call, or make one after
 class RegionThread {
+    std::mutex calls;   // (held for a whole call, and to end the thread)
     std::mutex m;
     std::condition_variable cv;
     const std::function<void()>* job = nullptr;
@@ -87,18 +89,35 @@ class RegionThread {
         }
     }
 public:
-    RegionThread() : t(&RegionThread::work, this) {}
+    RegionThread() = default;
     RegionThread(const RegionThread&) = delete;
     RegionThread& operator=(const RegionThread&) = delete;
-    ~RegionThread(){
+    // Ends the thread, for the library's unload (its code goes with it), unless it is in a call: then the process is
+    // ending, and the thread with it. The next call, if there is one, starts another
+    void end(){
+        std::unique_lock<std::mutex> c(calls, std::try_to_lock);
+        if(!c || !t.joinable()) return;
         {
             std::lock_guard<std::mutex> g(m);
             stop = true;
         }
         cv.notify_all();
-        if(t.joinable()) t.join();
+        t.join();
+        stop = false;
     }
-    void run(const std::function<void()> &f, const Caller &who){
+    // false, with the reason in why: no thread to be had, f not run (the call fails, as a read or write does when it
+    // cannot get what it needs)
+    bool run(const std::function<void()> &f, const Caller &who, std::string* why){
+        std::lock_guard<std::mutex> c(calls);
+        if(!t.joinable()){
+            try{
+                t = std::thread(&RegionThread::work, this);
+            }
+            catch(const std::exception &e){
+                if(why) *why = std::string("could not start a thread for the call in this child made by fork() (")+e.what()+")";
+                return false;
+            }
+        }
         std::unique_lock<std::mutex> lk(m);
         job = &f;
         caller = &who;
@@ -111,6 +130,7 @@ public:
             error = nullptr;
             std::rethrow_exception(e);
         }
+        return true;
     }
 };
 
@@ -120,8 +140,7 @@ struct State {
     std::mutex* guarded[8];
     std::atomic<int> nGuarded{0};
     pthread_t forker;
-    std::mutex regionMutex;
-    std::atomic<RegionThread*> regions{nullptr};
+    RegionThread region;
     State(){ pthread_atfork(&State::prepare, &State::parent, &State::child); }
     static State& get(){
         static State* s = new State();
@@ -138,9 +157,8 @@ struct State {
     static void child(){
         State &s = get();
         for(int i = s.nGuarded.load(std::memory_order_acquire)-1; i >= 0; i--) s.guarded[i]->unlock();
-        // (the parent's region thread, if any, is not in the child: left alone)
-        new (&s.regionMutex) std::mutex();
-        s.regions.store(nullptr, std::memory_order_relaxed);
+        // (the parent's region thread, if any, is not in the child: made anew, the old one not destroyed)
+        new (&s.region) RegionThread();
         s.forker = pthread_self();
         forked.fetch_add(1, std::memory_order_release);
     }
@@ -169,7 +187,7 @@ struct Owner {
             dlopen(self.dli_fname, RTLD_NOW | RTLD_NODELETE);
 #endif
     }
-    ~Owner(){ delete State::get().regions.exchange(nullptr); }
+    ~Owner(){ State::get().region.end(); }
 } owner;
 
 }
@@ -185,26 +203,7 @@ bool forkerNeedsRegionThreadFor(int team){
 }
 
 bool onRegionThread(const std::function<void()> &f, std::string* why){
-    State &s = State::get();
-    const Caller caller;
-    RegionThread* r = s.regions.load(std::memory_order_acquire);
-    if(!r){
-        std::lock_guard<std::mutex> g(s.regionMutex);
-        r = s.regions.load(std::memory_order_acquire);
-        if(!r){
-            // (no thread to be had: the call fails, as a read or write does when it cannot get what it needs)
-            try{
-                r = new RegionThread();
-            }
-            catch(const std::exception &e){
-                if(why) *why = std::string("could not start a thread for the call in this child made by fork() (")+e.what()+")";
-                return false;
-            }
-            s.regions.store(r, std::memory_order_release);
-        }
-    }
-    r->run(f, caller);
-    return true;
+    return State::get().region.run(f, Caller(), why);
 }
 
 void onRegionThread(const std::function<void()> &f){
