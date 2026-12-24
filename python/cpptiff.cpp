@@ -3,11 +3,10 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <mutex>
+#include <memory>
 #if defined(__linux__) && defined(__GLIBCXX__)
 #include <cxxabi.h>
 #include <unistd.h>
@@ -24,7 +23,6 @@
 #include <windows.h>
 #endif
 #include <string>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -38,6 +36,7 @@
 #define GILRELEASE_NAMESPACE cpptiff_gil
 #include "gilrelease.h"
 using cpptiff_gil::GilReleased;
+#include "lender.h"
 
 // Rethrows glibc's forced unwinding (pthread_cancel, pthread_exit) ahead of a catch(...), which must not swallow it
 #if defined(__linux__) && defined(__GLIBCXX__)
@@ -45,14 +44,6 @@ using cpptiff_gil::GilReleased;
 #else
 #define CPPTIFF_RETHROW_FORCED_UNWIND
 #endif
-
-static bool pythonIsEnding(){
-#if PY_VERSION_HEX >= 0x030D0000
-    return Py_IsFinalizing();
-#else
-    return _Py_IsFinalizing();
-#endif
-}
 
 // Runs f, which runs Python code: that lets go of the GIL now and then and takes it back. Where Python ends the thread as it asks
 // (see gilrelease.h), the unwinding stops here and the thread sleeps, as GilReleased's do: going on, it would give back
@@ -161,7 +152,8 @@ static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool wh
 // tuple the wrapper passes, (outcome, keep, kept, calls): outcome a list of one item, None until the library is called,
 // False from then until its outcome is stored (unknown: the wrapper keeps), then True (it worked) or its error's text
 // (a list of three items: also the call's needed and used, see GpuTiffScratch, set as the call ends, before its outcome;
-// of four: also its startShort, or for a read told to say where it is short, the seconds until it said so);
+// of four: also its startShort, or for a read told to say where it is short, the seconds until it said so;
+// of five: also what became of its question to its lender, see PyLender::outcome);
 // keep the objects its GPU work may use; kept the wrapper's _kept_after_lost_work, to which keep is added when the error
 // says that work may still run; calls the wrapper's _in_gpu_calls, from which the call's entry (keyed by id(outcome))
 // is removed once that is settled, and when the binding's own checks refuse the call before the library runs.
@@ -170,9 +162,9 @@ struct GpuBook {
     explicit GpuBook(const pybind11::tuple &book){
         if(book.size() != 4) throw pybind11::value_error("book must be (outcome, keep, kept, calls)");
         outcome = book[0].ptr(); keep = book[1].ptr(); kept = book[2].ptr(); calls = book[3].ptr();
-        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3 && PyList_Size(outcome) != 4) ||
+        if(!PyList_Check(outcome) || (PyList_Size(outcome) != 1 && PyList_Size(outcome) != 3 && PyList_Size(outcome) != 4 && PyList_Size(outcome) != 5) ||
            !PyList_Check(keep) || !PyList_Check(kept) || !PyDict_Check(calls))
-            throw pybind11::value_error("book must be (a list of one, three or four items, a list, a list, a dict)");
+            throw pybind11::value_error("book must be (a list of one, three, four or five items, a list, a list, a dict)");
     }
     // The call's entry removed (a missing one, or a failure, ignored), any error being raised kept as it is
     void leave() const {
@@ -187,6 +179,10 @@ struct GpuBook {
     void started() const {
         Py_INCREF(Py_False);
         PyList_SetItem(outcome, 0, Py_False);   // (steals the reference; the list has its one item, so this cannot fail)
+    }
+    // What became of a read's question to its lender (PyLender::outcome), in an outcome of five items: before end
+    void asked(const pybind11::tuple &t) const {
+        if(PyList_Size(outcome) == 5) PyList_SetItem(outcome, 4, pybind11::object(t).release().ptr());   // (steals the reference)
     }
     // The end of the library's call: its needed and used stored (an outcome of three items; a failure to make one is
     // cleared and the item left as it was), its outcome stored, keep added to kept when the error contains phrase (its
@@ -204,7 +200,7 @@ struct GpuBook {
         // (an outcome of four items: also whether the call did its codec work on the CPU for want of GPU memory for
         // nvCOMP's start, GpuTiffScratch::startShort; shortIn, not 0: the seconds the call took to say isShort,
         // without those for its pinned buffers, which the call that follows needs, lent a block or not)
-        if(PyList_Size(outcome) == 4){
+        if(PyList_Size(outcome) >= 4){
             PyObject* v = shortIn > 0 ? PyFloat_FromDouble(shortIn) : nullptr;
             if(!v){
                 PyErr_Clear();
@@ -512,13 +508,16 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
 // the device's free memory (fromDevice), 16 to be told where the read is short (askShort), 32 more where its parts are planned
 // for the block (fillBlock); its needed and used (its least, where the read is short) go to the
 // outcome's items 1 and 2, and its startShort, or how long it took to say isShort, to item 3 (an outcome of four items).
+// lender, box: who may lend the read memory in the middle of the call, see lender.h; None: nobody
 void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint64_t, std::string, std::vector<uint64_t>>> &requests,
                             const std::string &order, const int64_t numThreads, const uint64_t stream, const pybind11::tuple &book,
-                            const int lend = -1, const uint64_t scratchPtr = 0, const uint64_t scratchBytes = 0){
+                            const int lend = -1, const uint64_t scratchPtr = 0, const uint64_t scratchBytes = 0,
+                            const pybind11::object &lender = pybind11::none(), const pybind11::object &box = pybind11::none()){
     const GpuBook b(book);
     const bool fortran = order == "F";
     std::vector<GpuTiffRead> reads;
     std::vector<uint64_t> outBytes;   // (for a file that is changed before the library looks at it)
+    std::unique_ptr<PyLender<GpuTiffScratch>> who;
     try{
     if(numThreads < 0) throw pybind11::value_error("num_threads must be at least 1");
     if(order != "C" && order != "F") throw pybind11::value_error("order must be 'C' or 'F', not '" + order + "'");
@@ -553,6 +552,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         for(const uint64_t n : shape) outBytes.back() *= n;
         reads.push_back(GpuTiffRead{fileName, zRange, (void*)(uintptr_t)std::get<2>(r)});
     }
+    if(!lender.is_none()) who.reset(new PyLender<GpuTiffScratch>(lender, box, book[1], book[2]));
     }
     // (refused before the library runs: nothing queued, nothing to keep)
     CPPTIFF_RETHROW_FORCED_UNWIND
@@ -569,15 +569,22 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     scratch.fromDevice = lend >= 0 && (lend & 8);
     scratch.askShort = lend >= 0 && (lend & 16);
     scratch.fillBlock = lend >= 0 && (lend & 32);
+    scratch.lender = who ? who->lender() : nullptr;
     double shortIn = 0;
     b.started();
     {
         GilReleased release;
         const auto t0 = std::chrono::steady_clock::now();
-        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr, &outBytes); }
+        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 || scratch.lender ? &scratch : nullptr, &outBytes); }
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read; its work may still write into out"; }
         if(scratch.isShort) shortIn = 1e-9 + std::max(0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() - scratch.pinning);
+    }
+    if(who){
+        who->settle();
+        // (no memory for it: the wrapper is told nothing)
+        try{ b.asked(who->outcome()); }
+        catch(const std::exception&){ PyErr_Clear(); }
     }
     b.end(bad, err, lost, "its work may still write into out", scratch.needed, scratch.isShort ? scratch.least : scratch.used, scratch.startShort, shortIn);
 }
@@ -676,7 +683,10 @@ PYBIND11_MODULE(cpptiff, m) {
 
 	m.def("pybind11_read_tiff_gpu", &pybind11_read_tiff_gpu, pybind11::arg("requests"), pybind11::arg("order"),
 	      pybind11::arg("numThreads"), pybind11::arg("stream"), pybind11::arg("book"), pybind11::arg("lend") = -1,
-	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, "Read tiff files into GPU memory");
+	      pybind11::arg("scratchPtr") = 0, pybind11::arg("scratchBytes") = 0, pybind11::arg("lender") = pybind11::none(),
+	      pybind11::arg("box") = pybind11::none(), "Read tiff files into GPU memory");
+	LenderPython::get().find();
+	m.def("pybind11_gpu_lender_forked", [](){ LenderPython::get().forked(); }, "In a forked child: no question of the parent's is under way here");
 
 	m.def("pybind11_gpu_available", &pybind11_gpu_available, "Whether GPU reads can run here, and if not, why");
 	m.def("pybind11_gpu_nvcomp_version", &pybind11_gpu_nvcomp_version, "The nvCOMP GPU reads and writes use, and if none, why");
@@ -743,58 +753,6 @@ PYBIND11_MODULE(cpptiff, m) {
 		if(!got) throw pybind11::error_already_set();
 		return pybind11::reinterpret_steal<pybind11::object>(got);
 	}, pybind11::arg("f"), "Call f() with the calling thread's CUDA stream capture mode relaxed, and set it back: returns what it returned, or raises");
-
-	// (no signal handler of Python runs before it returns. As Python ends, in the finalizers that its last garbage collection
-	// runs, a thread that asks for the GIL is ended there (before 3.13.8) or waits for it for good (newer): none is started then)
-	m.def("pybind11_on_new_thread", [](const pybind11::function &f){
-		if(pythonIsEnding()) throw std::runtime_error("no new thread: Python is ending");
-		pybind11::object got;
-		std::exception_ptr error;
-		PyInterpreterState* const interpreter = PyInterpreterState_Get();
-		std::mutex m;
-		std::condition_variable cv;
-		bool known = false;
-		std::thread thread([&]{
-			// (as Python ends, 3.14 and newer stop the threads known to it by then. One that came later could run on into an
-			// interpreter that is gone, which crashes or aborts: so this one is made known while the caller still holds the GIL,
-			// without which Python cannot end. Where it goes no further, the caller sleeps as it asks for the GIL again)
-			PyThreadState* const own = pythonIsEnding() ? nullptr : PyThreadState_New(interpreter);
-			{
-				std::lock_guard<std::mutex> g(m);
-				known = true;
-				cv.notify_one();
-			}
-			if(!own) return;
-			orSleepAsPythonEnds([&]{
-				PyEval_AcquireThread(own);
-				try{
-					PyObject* const o = PyObject_CallObject(f.ptr(), nullptr);
-					if(!o) throw pybind11::error_already_set();
-					got = pybind11::reinterpret_steal<pybind11::object>(o);
-				}
-				CPPTIFF_RETHROW_FORCED_UNWIND
-				catch(...){ error = std::current_exception(); }
-				PyThreadState_Clear(own);
-				PyThreadState_DeleteCurrent();
-			});
-		});
-		{
-			// (0.1 s at most: with tracemalloc on, PyThreadState_New asks for the GIL, and without a GIL it may stop the other
-			// threads, this one too. Once that ran out, 1 ms, until a wait ends in time again: with tracemalloc on, a thread
-			// started as Python ends can still come too late)
-			static std::atomic<int> longest{100};
-			std::unique_lock<std::mutex> g(m);
-			longest = cv.wait_for(g, std::chrono::milliseconds(longest.load()), [&]{ return known; }) ? 100 : 1;
-		}
-		{
-			GilReleased release;
-			thread.join();
-		}
-		if(error) std::rethrow_exception(error);
-		if(!got) throw std::runtime_error("the new thread was ended before it could run");
-		return got;
-	}, pybind11::arg("f"), "Call f() on a new thread and wait for it: returns what it returned, or raises what it raised (a RuntimeError, with no "
-	                       "thread started, while Python is ending)");
 
 	m.def("pybind11_default_threads", &callThreads,
 	      "The threads a call uses by default from the calling thread (OMP_NUM_THREADS, or every CPU)");

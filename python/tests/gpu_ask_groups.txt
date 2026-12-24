@@ -1,0 +1,12 @@
+back 9
+binding 7
+conditions 21
+ends 2
+errors 23
+gc 6
+loop 4
+lost 6
+never 4
+text 5
+threads 2
+values 12

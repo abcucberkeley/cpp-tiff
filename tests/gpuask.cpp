@@ -617,6 +617,17 @@ static void slowLook(){
         if(slow) check(d.ok && d.number("buffers ") >= 45, "a slow look is not counted with the buffers: "+d.line);
     }
     check(took[1] < took[0] + 25, "a slow look is in the time taught: "+std::to_string(took[0])+" and "+std::to_string(took[1])+" ms; "+d.line);
+    // (the same where the library gives up its own kept buffers, those of a smaller read with room, and looks again)
+    for(int k = 0; k < 5; k++) for(int slow = 0; slow < 2; slow++){
+        fake_free(4096*MiB);
+        std::string e;
+        if(gpuReadTiff({GpuTiffRead{path, {1, 8}, (void*)(uintptr_t)out}}, false, nullptr, 2, e)) check(false, "a small read before: "+e);
+        d = read(&l, slow ? "borrow:2,sayslend:0,freeslow:0" : "borrow:2,sayslend:0");
+        const double t = d.number("took ") - d.number("buffers ");
+        took[slow] = k ? std::min(took[slow], t) : t;
+        if(slow) check(d.ok && d.number("buffers ") >= 95, "the slow look after the library's own buffers were freed is not counted with the buffers: "+d.line);
+    }
+    check(took[1] < took[0] + 25, "the slow look after the library's own buffers were freed is in the time taught: "+std::to_string(took[0])+" and "+std::to_string(took[1])+" ms; "+d.line);
 }
 // (the system calls that count a thread's waits: seen here on their way)
 static std::atomic<long> looks{0};
@@ -1638,7 +1649,7 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"slowlook", slowLook, 6}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 14}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};

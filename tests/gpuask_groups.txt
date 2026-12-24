@@ -28,7 +28,7 @@ refused 17
 sameoffers 2
 serve 16
 shortlast 10
-slowlook 6
+slowlook 12
 storage 9
 strict 14
 taken 9

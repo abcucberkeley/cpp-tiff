@@ -89,7 +89,7 @@ int main(){
 | `CPPTIFF_GPU_STRICT` | `1`: GPU calls fail instead of doing zstd/deflate, or a read, on the CPU for want of nvCOMP or GPU memory |
 | `CPPTIFF_GPU_TIMEOUT` | seconds a GPU call waits for each part's GPU work, and for other calls (default 30 + 1 per 50 MB; `0`: no limit, but the default for some waits for other calls: `docs/gpu-memory.md`) |
 | `CPPTIFF_GPU_PART_MAX_MB`, `CPPTIFF_GPU_WRITE_PART_MB` | most a GPU read or write sends at once (default sized to the GPU; smaller when GPU memory is short) |
-| `CPPTIFF_GPU_KEEP_MB` | most pinned staging a host-decoding GPU read keeps (default min(1024, memory/8); 0: none); set: borrowing only with `CPPTIFF_GPU_LEND=1`: `docs/gpu-memory.md` |
+| `CPPTIFF_GPU_KEEP_MB` | most pinned staging a host-decoding GPU read keeps (default min(1024, memory/8); 0: none): `docs/gpu-memory.md` |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | any value but `0`: print where each GPU read's or write's time went (stderr) |
 | `CPPTIFF_GPU_LEND` | unset: as `0` (the library's switch for reads short of GPU memory is off for now); `1`: all GPU calls borrow what PyTorch/CuPy hold idle, whose own allocations can then fail; `0`: none |
@@ -133,7 +133,7 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 
 ```text
 src/            the library; src/gpu/: GPU code (CUDA driver API, kernels)
-python/         setup.py, pyproject.toml (cibuildwheel), the module cpptiff.cpp, gilrelease.h, package, tests
+python/         setup.py, pyproject.toml (cibuildwheel), the module cpptiff.cpp, gilrelease.h, lender.h, package, tests
 mexSrc/         MEX sources and compile_<name>.m scripts for the release builds
 tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=ON, see benchmarks/README.md
 ```
@@ -202,6 +202,7 @@ script is run as `PYTHONPATH=python python <script>`; run them again with `CPPTI
 |---|---|---|
 | C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
+| the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |
 | reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
 | pinned memory GPU reads keep | CuPy | `python/tests/gpu_pinned_trim.py <dir>` |

@@ -294,6 +294,9 @@ X R cuCtxSetCurrent(void* c){ calls++; cur = c; return 0; }
 X R cuDeviceGet(int* d, int){ calls++; *d = 0; return 0; }
 X R cuDeviceGetCount(int* n){ calls++; *n = 1; return 0; }
 X R cuDevicePrimaryCtxRetain(void** c, int){ calls++; *c = &ctxObj; return 0; }
+// (these two only by the Python wrapper)
+X R cuDevicePrimaryCtxGetState(int, unsigned* flags, int* active){ calls++; *flags = 0; *active = 1; return 0; }
+X R cuDevicePrimaryCtxRelease(int){ calls++; return 0; }
 static thread_local void* st[64]; static thread_local int sp = 0;
 X R cuCtxPushCurrent_v2(void* c){ calls++; st[sp++] = cur; cur = c; return 0; }
 X R cuCtxPopCurrent_v2(void** c){ calls++; if(c) *c = cur; cur = st[--sp]; return 0; }

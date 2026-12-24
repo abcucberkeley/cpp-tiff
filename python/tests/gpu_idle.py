@@ -1,5 +1,6 @@
-"""Reads that borrow idle memory while CPPTIFF_GPU_LEND is not set (_idle_read in cpptiffwrappers.py), without a GPU: PyTorch,
-CuPy and the binding are stand-ins, the first two with a model of their allocators over a device of a few GiB. Run by
+"""Reads that borrow idle memory while CPPTIFF_GPU_LEND is not set (_idle_lend in cpptiffwrappers.py), without a GPU: PyTorch,
+CuPy and the binding are stand-ins, the first two with a model of their allocators over a device of a few GiB, the last with the
+library's question in the middle of a read (gpu_ask.py has the real binding and library). Run by
 test_python.py, or by hand: PYTHONPATH=python python python/tests/gpu_idle.py [programs]. With a GPU, the random programs of 3
 run on the real allocators: ... gpu_idle.py real torch|cupy [programs], for PyTorch also with
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The checks without a GPU:
@@ -10,17 +11,16 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The checks without a GPU:
    read: none has a request refused that CPPTIFF_GPU_LEND=0 serves, nor finds other memory free at any step until a request of its
    goes otherwise
  4 what forbids borrowing: whatever could run the program's code meanwhile (_idle_alone: other threads, shown or not, a call from
-   one, backward(), Qt, trace functions, signal handlers), a memory history, settings, captures, allocators, pools and hooks of the
-   program's, a small piece; and what does not
+   one, backward(), Qt), a memory history, settings, captures, allocators and pools of the program's, a small piece; and what does
+   not, as signal handlers, trace functions and hooks of CuPy's, which are the calling thread's
  5 a block that is not from an idle piece: given back, borrowing ends on that GPU, said once; a plain "no" says nothing; memory of
    another stream that has come back beside the piece meanwhile changes nothing
- 6 a look in vain, or one that took long, is not repeated at once, but a read that failed looks all the same; a read with room
-   runs nothing of the rule
+ 6 a read with room asks no allocator (how often a short one asks that found nothing is the library's: tests/gpuask.cpp)
  7 after an error that says work may still run the block is kept until the library says that work ended; after an interrupt or
    another error it is back, though the program keeps the exception; no garbage collection and no line on stderr while it is out,
    and collections as the program has them otherwise. An interrupt at any moment leaves no block out, collections on and the
-   capture mode as it was, also where no thread can be started
- 8 CPPTIFF_GPU_LEND=0, and any other value but 1, borrows nothing; nor, not set, with CPPTIFF_GPU_KEEP_MB set
+   capture mode as it was
+ 8 CPPTIFF_GPU_LEND=0, and any other value but 1, borrows nothing; not set, reads borrow, with CPPTIFF_GPU_KEEP_MB set too
  9 a read keeps no reference to its output
 10 as Python ends, in processes of their own (gpu_idle.py end ...): a read in an exit function borrows as before; one in a finalizer
    that Python's last garbage collection runs, when other threads no longer go on, borrows nothing, and with CPPTIFF_GPU_LEND=1
@@ -163,8 +163,11 @@ class Real:
         library = wr.pybind11_read_tiff_gpu
 
         def noting(reqs, order, threads, handle, book, lend=-1, *rest):
-            self.calls.append(lend)
-            return library(reqs, order, threads, handle, book, lend, *rest)
+            try:
+                return library(reqs, order, threads, handle, book, lend, *rest)
+            finally:
+                # (36: the read ran in what it had borrowed)
+                self.calls.append(36 if len(book[0]) == 5 and book[0][4] and book[0][4][0] == 3 else lend)
         wr.pybind11_read_tiff_gpu = noting
         for codec, mb in (('zstd', 32), ('lzw', 96), ('none', 128), ('zstd', 160), ('zstd', 256)):
             n = np.arange(mb * M, dtype=np.uint32)
@@ -203,7 +206,6 @@ class Real:
         if value is not None:
             os.environ['CPPTIFF_GPU_LEND'] = value
         self.wr._lend_off = None
-        self.wr._idle_next.clear()
         self.log, self.borrows = [], []
         self.note('start')
 
@@ -303,7 +305,7 @@ def real(name, n):
 
 
 # (the library's switch, which as shipped says that nothing is borrowed, at the question tested here)
-os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'borrow:3'
+os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'borrow:1'
 if sys.argv[1:2] == ['real']:
     sys.exit(not real(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 300))
 
@@ -523,18 +525,32 @@ class OutOfMemory(Exception):
     __module__ = 'cupy'
 
 
+class Hooks(threading.local):
+    def __init__(self):
+        self.d = {}
+
+    def __getattr__(self, name):
+        return getattr(self.d, name)
+
+    def __len__(self):
+        return len(self.d)
+
+    def __contains__(self, name):
+        return name in self.d
+
+
 class MemoryHook:
     # (as CuPy's: the thread's own dict, by the hooks' names)
-    name, active = 'MemoryHook', {}
+    name, active = 'MemoryHook', Hooks()
 
     def __enter__(self):
         if self.name in MemoryHook.active:
             raise KeyError(f'memory hook {self.name} already exists')
-        MemoryHook.active[self.name] = self
+        MemoryHook.active.d[self.name] = self
         return self
 
     def __exit__(self, *a):
-        del MemoryHook.active[self.name]
+        del MemoryHook.active.d[self.name]
 
 
 class Maker:
@@ -742,11 +758,11 @@ from cpptiff import cpptiffwrappers as wr               # noqa: E402
 wr._find_nvcomp = lambda: None
 # (the driver, which the wrapper asks for the thread's context beside PyTorch)
 def interrupt(number, frame):
-    # (a signal handler: as no handler of Python's runs in the driver, one that comes in retain is raised after it. Python can run it
+    # (a signal handler: as no handler of Python's runs in the driver or the library, one that comes in retain or in the binding is raised after it. Python can run it
     # some time after the alarm, also when the call that the alarm was for is over: it raises only while armed, and once each time)
     if not armed[0]:
         return
-    if frame.f_code is retain.__code__:
+    if frame.f_code is retain.__code__ or in_library(frame):
         signal.setitimer(signal.ITIMER_REAL, 1e-5)
     else:
         armed[0] = False
@@ -761,6 +777,12 @@ def alarms_end(before):
     signal.setitimer(signal.ITIMER_REAL, 0)
     signal.signal(signal.SIGALRM, signal.SIG_IGN)
     signal.signal(signal.SIGALRM, before)
+
+
+def in_library(frame):
+    while frame is not None and not isinstance(frame.f_locals.get('self'), Library):
+        frame = frame.f_back
+    return frame is not None
 
 
 def retain(context, d):
@@ -840,58 +862,178 @@ check_named_stream = wr._check_named_stream
 wr._check_named_stream = lambda *a, **k: None
 
 
-class Library:
-    # The library's reads: need bytes with plenty of memory, least for the smallest parts. Its own buffers taken from the device and kept
-    def __init__(self, dev, need, least=40 * M):
-        self.dev, self.need, self.least, self.own, self.calls, self.fail, self.set_aside, self.slow, self.out = dev, need, least, 0, [], None, 0, 0, []
-        # (worth: the smallest block that is worth borrowing, where that is more than a quarter more than it has; itself, not None: a
-        # read that is short goes on by itself, not said to be short, and ends with this in its needed)
-        self.worth, self.itself = 0, None
-        # (what else happens in a call, by its lend)
-        self.meanwhile, self.unknown = {}, False
-        # (what it says that this took, where that is less than its time: it does not count the opening of the files)
-        self.said = 0
+# ---- the library's own thread: Python runs no signal handler while the calling thread waits for it, as in C++, and neither _thread nor threading counts it
+free = ctypes.CDLL('python', handle=ctypes.pythonapi._handle)
+free.PyThread_allocate_lock.restype = ctypes.c_void_p
+free.PyThread_acquire_lock.argtypes, free.PyThread_release_lock.argtypes, free.PyThread_free_lock.argtypes = [ctypes.c_void_p, ctypes.c_int], [ctypes.c_void_p], [ctypes.c_void_p]
+asking = set()
+wr._thread = types.SimpleNamespace(**dict(vars(_thread), _count=lambda: _thread._count() - len(asking)))
 
-    def __call__(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
-        outcome, keep, kept, held = book
-        self.calls.append((lend, nbytes))
+
+def on_another(f):
+    # f() on a thread that is there only for it, and what it returned
+    lock, got, count = free.PyThread_allocate_lock(), [], _thread._count()
+    free.PyThread_acquire_lock(lock, 1)
+
+    def run():
+        me = threading.get_ident()
+        asking.add(me)
+        try:
+            got.append((f(), None))
+        except BaseException as e:
+            got.append((None, e))
+        finally:
+            asking.discard(me)
+            free.PyThread_release_lock(lock)
+    _thread.start_new_thread(run, ())
+    free.PyThread_acquire_lock(lock, 1)
+    until = time.monotonic() + 5
+    while _thread._count() > count and time.monotonic() < until:
+        time.sleep(0)
+    free.PyThread_free_lock(lock)
+    value, error = got.pop()
+    if error is not None:
+        raise error
+    return value
+
+
+class Library:
+    # The library's reads: need bytes with plenty of memory, least for the smallest parts. Its own buffers taken from the device and kept.
+    # calls: 16 a read with a lender, -1 one that goes by itself (after 16: that asked and got nothing, or could not use it), 36 one that runs in
+    # the block it borrowed, with its bytes; the rest CPPTIFF_GPU_LEND=1's
+    def __init__(self, dev, need, least=40 * M):
+        self.dev, self.need, self.least, self.own, self.calls, self.fail, self.set_aside, self.out = dev, need, least, 0, [], None, 0, []
+        # (worth: the smallest block that is worth borrowing, where that is more than a quarter more than it has; itself: a read that is
+        # short goes on by itself and asks nobody. own_fail: how one ends that goes by itself: an error's text, or 'unknown', an interrupt before
+        # its outcome is stored; reached: it did)
+        self.worth, self.itself, self.own_fail, self.reached = 0, False, None, False
+        # (what else happens in a call, by its number above; goes_back: as the block is to go back, on the asking thread)
+        self.meanwhile, self.goes_back = {}, lambda: None
+
+    def offers(self, room):
+        # What it asks for: its need, and up to three less, down to what is worth it
+        most = (self.need + 2 * M - 1) // (2 * M)
+        low = min(most, (max(self.worth, room + room // 4, 16 * M) + 2 * M - 1) // (2 * M))
+        return [n * 2 * M for n in sorted({most, most - (most - low) // 3, most - 2 * (most - low) // 3, low}, reverse=True)]
+
+    def step(self, what, nbytes=0):
+        self.calls.append((what, nbytes))
         # (blocks out, whether a garbage collection could run, and whether the thread's capture mode is left relaxed)
-        self.out.append((len(world.A.used), gc.isenabled(), len(world.relaxed)))
-        clock.sleep(max(1e-3, self.slow) if lend == 16 else 0)
-        held.pop(id(outcome), None)
-        self.meanwhile.get(lend, lambda: None)()
+        self.out.append((len(world.A.used), gc.isenabled() and gc.get_threshold()[0] > 0, len(world.relaxed)))
+        self.meanwhile.get(what, lambda: None)()
+
+    def __call__(self, *a, **k):
+        # (Ctrl+C meanwhile: raised as it returns)
+        if threading.get_ident() != threading.main_thread().ident or signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+            return self.run(*a, **k)
+        came = []
+        signal.signal(signal.SIGINT, lambda *a: came.append(True))
+        try:
+            return self.run(*a, **k)
+        finally:
+            time.sleep(0)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            if came:
+                signal.raise_signal(signal.SIGINT)
+
+    def run(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0, who=None, box=None):
+        outcome, keep, kept, held = book
+        clock.sleep(1e-3)
+        self.step(16 if who is not None else lend, nbytes)
 
         def fails(text, needed=0, used=0, said=False):
-            # (said: the seconds until the library said that the read is short)
-            outcome[:] = [text, needed, used, said]
+            outcome[:4] = [text, needed, used, said]
             if 'may still' in text:
                 kept.extend(keep)
+            held.pop(id(outcome), None)
             raise RuntimeError(text)
-        if lend == 36:
-            A = world.A if ptr in world.A.used else world.B
-            assert ptr in A.used and A.used[ptr].n >= nbytes and nbytes <= self.need + 2 * M, 'the block is not the allocator\'s'
-            if self.fail is not None:
-                if isinstance(self.fail, BaseException):
-                    # (unknown: as it comes before the call's outcome is stored)
-                    outcome[0] = not self.unknown
-                    raise type(self.fail)(*self.fail.args)
-                fails(self.fail)
-        elif self.own < self.need:
+        if self.own < self.need:
             if self.dev.free >= self.need - self.own:
                 self.dev.free -= self.need - self.own
                 self.own = self.need
-            else:
-                room = self.dev.free + self.own
-                if lend == 16 and self.itself is not None:
-                    outcome[:] = [True, self.itself, room, False]
-                    return
+            elif not self.itself:
                 # (short: the buffers it kept go, and it keeps none)
+                room = self.dev.free + self.own
                 self.dev.free, self.own = room, 0
-                if lend == 16:
-                    fails('GPU: the parts of this read as planned need more GPU memory than is free', self.need, max(self.worth, room + room // 4), self.said or max(1e-3, self.slow))
+                if who is not None and self.asks(who, box, keep, kept, outcome, reqs, handle, self.offers(room), fails):
+                    held.pop(id(outcome), None)
+                    outcome[0] = True
+                    return
+                if who is not None:
+                    self.step(-1)
                 if room < self.least:
                     fails('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free, for its smallest part)')
+        if self.own_fail:
+            self.reached = True
+            if self.own_fail == 'unknown':
+                # (the call's entry stays, which holds the output)
+                outcome[0] = False
+                raise KeyboardInterrupt('at work')
+            fails(self.own_fail)
+        held.pop(id(outcome), None)
         outcome[0] = True
+
+    def asks(self, who, box, keep, kept, outcome, reqs, handle, offers, fails):
+        # As lender.h and the library: whether the read ran in a block of the lender's
+        if sys.is_finalizing() or threading.get_ident() != threading.main_thread().ident:
+            return False
+        outs, asked, main, now = keep, [0, 0, 0, 0, 0.0, 0.0, None, False, False], threading.get_ident(), current.context
+        # (the output's: the primary one of its device, where the program did not make another. made: the process's, not a thread's)
+        device, made = outs[0].device, current.made
+        context = memory.get(reqs[0][2]) or (device.index if hasattr(device, 'index') else device.id) + 1
+
+        def on_library_thread(f):
+            def g():
+                current.made = made
+                current.set_context(context)
+                mode = relax()
+                try:
+                    return f()
+                except Exception as e:
+                    asked[6], asked[8] = f'{type(e).__name__}: {e}', isinstance(e, (TypeError, AttributeError, NameError, LookupError))
+                finally:
+                    restore(mode)
+            return on_another(g)
+
+        def give(state, reason):
+            asked[0:2] = [state, reason]
+            self.goes_back()
+            for _ in range(2):
+                if box:
+                    on_library_thread(lambda: who[1](box, state, reason))
+            if box:
+                asked[7] = asked[8] = True
+                kept.extend(box)
+                del box[:]
+        collects = gc.get_threshold()
+        gc.set_threshold(0)
+        try:
+            got = on_library_thread(lambda: who[0](box, keep, handle, context, now, tuple((n, 1, 1.0) for n in offers), 0, 1, 0, main))
+            if not got:
+                if box:
+                    give(2, 8)
+                asked[0:2] = [1, 0]
+                return False
+            k, ((ptr, nbytes),) = got
+            A = world.A if ptr in world.A.used else world.B
+            assert ptr in A.used and A.used[ptr].n >= nbytes == offers[k - 1], 'the block is not the allocator\'s'
+            self.step(36, nbytes)
+            if self.fail is None:
+                give(3, 0)
+                return True
+            if isinstance(self.fail, BaseException):
+                give(3, 0)
+                raise type(self.fail)(*self.fail.args)
+            if 'not on the GPU' in self.fail or 'Not enough' in self.fail:
+                # (of no use to it: it goes on by itself)
+                give(2, 2 if 'not on' in self.fail else 3)
+                return False
+            self.reached = True
+            give(5 if 'may still' in self.fail else 4, 0)
+            fails(self.fail)
+        finally:
+            gc.set_threshold(*collects)
+            outcome[4] = tuple(asked)
 
 
 def new(free, need, value=None, cls=Allocator):
@@ -911,19 +1053,13 @@ def new(free, need, value=None, cls=Allocator):
         os.environ['CPPTIFF_GPU_LEND'] = value
     wr._lend_off = None
     wr._idle_off.clear()
-    wr._idle_next.clear()
+    wr._idle_shut.clear()
+    del wr._idle_notes[:]
     wr._lend_lost.clear()
     wr._lend_unlendable.clear()
     wr._lend_torch_native.clear()
     del wr._lend_kept[:], wr._kept_after_lost_work[:]
     return dev, world.A, lib
-
-
-def pause(seconds):
-    # (as after a look in vain of the reads that read() makes)
-    for lib in ('torch', 'cupy'):
-        wr._idle_next[(lib, 0), (64).bit_length()] = clock.now + seconds
-    wr._idle_lend = 0
 
 
 def read(out, stream=None):
@@ -979,7 +1115,7 @@ class Reports(Library):
 def as_python_ends(how, value, name):
     # A program whose last read is made as Python ends. how: 'exit', in an exit function; 'garbage', by the finalizer of an object in a
     # reference cycle that it let go; 'line', the same, while a call of a daemon thread has the memory; 'local', by the finalizer of an
-    # object in such a thread's own storage; 'thread', a thread is asked for in such a finalizer
+    # object in such a thread's own storage
     wr.time = time
     dev, A, lib = new(1088 * M, 600 * M, None if value == 'unset' else value)
     idle(A, 1024 * M)
@@ -1010,18 +1146,6 @@ def as_python_ends(how, value, name):
     elif how in ('garbage', 'line'):
         last = Last(out)
         last.me = last
-    elif how == 'thread':
-        class Asks:
-            def __del__(self):
-                try:
-                    said = wr.pybind11_on_new_thread(lambda: 'it ran')
-                except RuntimeError as e:
-                    said = f'RuntimeError: {e}'
-                os.write(1, f'ending {sys.is_finalizing()}, {said}\n'.encode())
-        last = Asks()
-        last.me = last
-
-
 if sys.argv[1:2] == ['end']:
     as_python_ends(*sys.argv[2:])
     sys.exit()
@@ -1034,8 +1158,7 @@ for how, value, name, want in (('exit', 'unset', 'PyTorch', borrowed), ('exit', 
                                ('garbage', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once'),
                                ('garbage', '1', 'CuPy', 'ending True, lend [0], blocks left 0, at once'),
                                ('line', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once'),
-                               ('local', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once'),
-                               ('thread', 'unset', 'PyTorch', 'ending True, RuntimeError: no new thread: Python is ending')):
+                               ('local', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once')):
     try:
         got = subprocess.run([sys.executable, os.path.abspath(__file__), 'end', how, value, name], capture_output=True, text=True, timeout=90)
         # (a free-threaded Python says once that it turns its GIL on for a module that does not declare it can do without)
@@ -1055,14 +1178,15 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     got = [read(out) for _ in range(2)]
     check(got == [([(16, 0)], '')] * 2 and not world.asks, f'1 {name}, a read with room: {got}, asked {world.asks}')
     # 2
-    for need, pieces, want in ((600 * M, (2048 * M,), 600 * M), (2474 * M, (2048 * M,), 2048 * M), (600 * M + 5, (100 * M, 656 * M, 656 * M), 602 * M),
-                               (1200 * M, (100 * M, 658 * M, 30 * M), 658 * M), (300 * M, (290 * M,), 290 * M)):
+    for need, pieces in ((600 * M, (2048 * M,)), (2474 * M, (2048 * M,)), (600 * M + 5, (100 * M, 656 * M, 656 * M)), (1200 * M, (100 * M, 658 * M, 30 * M)), (300 * M, (290 * M,))):
         dev, A, lib = new(sum(pieces) + 24 * M + 40 * M, need)
         idle(A, *pieces)
         before, asked = A.state(), dev.asked
         got = [read(out) for _ in range(2)]
         sizes = [c[1] for g in got for c in g[0] if c[0] == 36]
-        near = all(s == want or name == 'CuPy' and want * 7 // 8 <= s <= want for s in sizes)
+        # (the first of its offers that the largest piece holds)
+        want = next(n for n in lib.offers(dev.free) if n <= max(pieces))
+        near = all(s == want for s in sizes)
         check(all(e == '' for _, e in got) and [c[0] for g in got for c in g[0]] == [16, 36] * 2 and near and A.state() == before and dev.asked == asked and
               not A.emptied, f'2 {name}, {need / M:.0f} MiB needed, {dev.free >> 20} free, idle {[p >> 20 for p in pieces]}: {got}, the device asked '
               f'{dev.asked - asked} times, blocks out {len(A.used)}, its pieces and the device\'s free memory {"as before" if A.state() == before else "CHANGED"}')
@@ -1084,36 +1208,36 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     lib.worth = 640 * M
     got = read(out)
     check([c[0] for c in got[0]] == [16, 36] and not A.used, f'2 {name}, 600 MiB needed, said to be worth borrowing from 640, 602 idle: {got}')
-    # 2: a short read that the library finishes in the call that asks, whatever its needed says then: made once, no allocator asked, and
-    # the next short read asks at once
+    # 2: a short read that the library finishes by itself, asking nobody: made once, no allocator asked, and the next short read asks
     dev, A, lib = new((300 + 64) * M, 600 * M)
     idle(A, 300 * M)
     asked, before, got, asks = dev.asked, A.state(), [], []
-    for lib.itself in (-1, 0, 600 * M):
+    for lib.itself in (True, True):
         got.append(read(out))
         asks += world.asks
     same = A.state() == before and dev.asked == asked and not A.used and not asks
-    left, lib.itself = (wr._idle_lend, not wr._idle_next), None
+    lib.itself = False
     got.append(read(out))
-    check([[c[0] for c in g[0]] for g in got] == [[16]] * 3 + [[16, 36]] and all(e == '' for _, e in got) and same and left == (16, True),
-          f'2 {name}, short reads that the library finishes by itself, 300 MiB idle, then one it does not: {got}, before that to say {left}')
+    check([[c[0] for c in g[0]] for g in got] == [[16]] * 2 + [[16, 36]] and all(e == '' for _, e in got) and same,
+          f'2 {name}, short reads that the library finishes by itself, 300 MiB idle, then one it does not: {got}')
     # 2: from this library nothing is to be borrowed (_IDLE_FROM): the read goes as with 0, and its allocator is not asked
     dev, A, lib = new((300 + 64) * M, 600 * M)
     idle(A, 300 * M)
     asked, before, wr._IDLE_FROM = dev.asked, A.state()[1:], ('cupy' if name == 'PyTorch' else 'torch',)
     got = read(out)
     wr._IDLE_FROM = ('torch', 'cupy')
-    check([c[0] for c in got[0]] == [16, -1] and got[1] == '' and A.state()[1:] == before and dev.asked == asked and not A.used,
+    check([c[0] for c in got[0]] == [-1] and got[1] == '' and A.state()[1:] == before and dev.asked == asked and not A.used,
           f'2 {name}, switched off for it, 300 MiB idle: {got}, the device asked {dev.asked - asked} times')
     # 5
     dev, A, lib = new(600 * M + 64 * M, 2000 * M)
     idle(A, 300 * M, 300 * M)
+    if name == 'CuPy':
+        # (whose pool is asked only for what it says is idle in all, more than its largest piece)
+        lib.need, lib.worth = 540 * M, 400 * M
     world.elsewhere, err = True, io.StringIO()
     got, behind = [], []
     with contextlib.redirect_stderr(err):
         for _ in range(3):
-            # (no pause between the looks)
-            wr._idle_next.clear()
             got.append(read(out))
             # (blocks out as the read without one begins)
             behind.append([o[0] for c, o in zip(lib.calls, lib.out) if c[0] == -1])
@@ -1121,14 +1245,6 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     check(all(e == '' for _, e in got) and not A.used and said.count('\n') == 1 and f'no longer borrow idle memory from {name}' in said and not world.asks and
           all(c[0] != 36 for g in got for c in g[0]) and all(b and not any(b) for b in behind),
           f'5 {name}, a block from elsewhere: {[[c[0] for c in g[0]] for g in got]}, blocks out {len(A.used)}, as the read without one began {behind}, said {said!r}')
-    # 6
-    dev, A, lib = new(200 * M + 400 * M, 600 * M)
-    idle(A, 200 * M)
-    first, second = read(out)[0], read(out)[0]
-    lib.least = 1000 * M
-    third = read(out)
-    check([c[0] for c in first] == [16, -1] and [c[0] for c in second] == [-1] and [c[0] for c in third[0]] == [-1, 16, 36] and not third[1],
-          f'6 {name}, looks in vain: {first}, at once again {second}, a read that failed {third}')
     # 7
     for fail, kept in (('GPU: the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (1 s); its work may still write into out', True),
                        ('GPU: nvCOMP could not decompress strip 3', False), (KeyboardInterrupt('now'), False)):
@@ -1143,40 +1259,18 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         read(out)
         check((str(fail) in got[1]) and out_now == int(kept) and all(c[0] != 36 for c in paused) and bool(paused) == kept and A.state()[1:] == before[1:],
               f'7 {name}, {str(fail)[:40]!r}: blocks out {out_now}, meanwhile {paused}, then {"as before" if A.state()[1:] == before[1:] else "CHANGED"}')
-    # 7: an interrupt that comes while the GPU works, so that the call's outcome is not known: the block stays out, and nothing is borrowed
-    # as long as the library says that work may still run there
-    dev, A, lib = new(1088 * M, 600 * M)
-    idle(A, 1024 * M)
-    lib.fail, lib.unknown, lib.set_aside = KeyboardInterrupt('at work'), True, 1
-    got, out_now = read(out), len(A.used)
-    lib.fail = None
-    wr._idle_next.clear()
-    paused = read(out)
-    # (once that work has ended, short reads borrow again)
-    lib.set_aside, lib.own, dev.free = 0, 0, 64 * M
-    wr._idle_next.clear()
-    after = [c[0] for c in read(out)[0]]
-    check([c[0] for c in got[0]] == [16, 36] and 'at work' in got[1] and out_now == 1 and [c[0] for c in paused[0]] == [16, -1] and not paused[1] and gc.isenabled() and
-          after == [16, 36], f'7 {name}, an interrupt while the GPU works: {got}, blocks out {out_now}, the next short read {paused}, and once that work has ended {after}')
     # 7: the block given back before the read without it; an output that the library does not take a block for; an exception kept
     for fail, again in (('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free, for its smallest part)', [16, 36, -1]),
-                        ('GPU: the memory passed is not on the GPU of this read (GpuTiffScratch)', [16, -1])):
+                        ('GPU: the memory passed is not on the GPU of this read (GpuTiffScratch)', [-1])):
         dev, A, lib = new(1088 * M, 600 * M)
         idle(A, 1024 * M)
         lib.fail = fail
         got = read(out)
         blocks = list(lib.out)
-        # (the next ones do not try again before the pause is over: such a read costs two)
-        lib.slow = 1.0
-        wr._idle_next.clear()
-        tried = [[c[0] for c in read(out)[0]] for _ in range(3)]
-        left = max(wr._idle_next.values()) - wr.time.monotonic()
-        wr._idle_next.clear()
+        # (the next one asks again, but where the library took no block for such an output)
         second = [c[0] for c in read(out)[0]]
-        check([c[0] for c in got[0]] == [16, 36, -1] and not got[1] and [b[0] for b in blocks] == [0, 1, 0] and second == again and
-              tried == [again, [-1], [-1]] and left > 4,
-              f'7 {name}, a block of no use ({fail[5:40]}): {[c[0] for c in got[0]]}, blocks out {[b[0] for b in blocks]}, then {tried} and, '
-              f'{left:.1f} s later, {second}')
+        check([c[0] for c in got[0]] == [16, 36, -1] and not got[1] and [b[0] for b in blocks] == [0, 1, 0] and second == again and not A.used,
+              f'7 {name}, a block of no use ({fail[5:40]}): {[c[0] for c in got[0]]}, blocks out {[b[0] for b in blocks]}, then {second}')
     for fail in (KeyboardInterrupt('now'), TimeoutError('late'), 'GPU: nvCOMP could not decompress strip 3'):
         dev, A, lib = new(1088 * M, 600 * M)
         idle(A, 1024 * M)
@@ -1220,6 +1314,8 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
             dev, A, lib = new(664 * M, 2000 * M) if off else new(1088 * M, 600 * M)
             idle(A, *((300 * M, 300 * M) if off else (1024 * M,)))
             Err.out[:] = []
+            if off and name == 'CuPy':
+                lib.need, lib.worth = 540 * M, 400 * M
             if off:
                 world.elsewhere = True
             else:
@@ -1246,23 +1342,23 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         del world.asks[:]
         got = read(out)
         del os.environ['CPPTIFF_GPU_KEEP_MB']
-        none = got == ([(-1, 0)], '') and not world.asks
-        check((not none and not got[1]) if lend == '1' or not mb else none,
+        check(not got[1] and [c[0] for c in got[0]] == ([0] if lend == '1' else [16, 36]) and bool(world.asks) == (lend != '1'),
               f'8 {name}, CPPTIFF_GPU_KEEP_MB={mb!r}, CPPTIFF_GPU_LEND {lend!r}: {got}, asked {world.asks}')
 
 # 4
-def forbidden(what, setup, out=Tensor, calls=(16, -1), stream=None):
-    # (calls: the binding's; 16 first where the library was asked whether the read is short)
+def forbidden(what, setup, out=Tensor, calls=(16, -1), stream=None, warned=0):
+    # (calls: see Library; a lender is given where nothing on the calling thread forbids it. warned: how many warnings)
     dev, A, lib = new(1088 * M, 600 * M)
     idle(A, 1024 * M)
     before, err = A.state(), io.StringIO()
     undo = setup() or (lambda: None)
     try:
-        with contextlib.redirect_stderr(err):
+        with contextlib.redirect_stderr(err), warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter('always')
             got = read(out(), stream)
     finally:
         undo()
-    check(got[1] == '' and [c[0] for c in got[0]] == list(calls) and not err.getvalue() and A.state()[1:] == before[1:], f"4 {what}: {[c[0] for c in got[0]]} {err.getvalue()}")
+    check(got[1] == '' and len(said) == warned and [c[0] for c in got[0]] == list(calls) and not err.getvalue() and A.state()[1:] == before[1:], f"4 {what}: {[c[0] for c in got[0]]} {err.getvalue()}")
 
 
 def with_thread(make):
@@ -1364,22 +1460,6 @@ def handler(number, f):
     return lambda: (lambda was: lambda: signal.signal(number, was))(signal.signal(number, f))
 
 
-# (PyTorch's module, with the handler as it makes it)
-workers = sys.modules['torch.utils.data._utils.signal_handling'] = types.ModuleType('torch.utils.data._utils.signal_handling')
-exec('''def workers_handler(previous_handler):
-    def handler(signum, frame):
-        if previous_handler is not None:
-            previous_handler(signum, frame)
-    return handler
-''', workers.__dict__)
-workers_handler, workers.leaves = workers.workers_handler, workers.workers_handler(None)
-
-
-@functools.wraps(workers.leaves)
-def around(signum, frame):
-    workers.leaves(signum, frame)
-
-
 def raw_thread():
     go, up = threading.Event(), threading.Event()
     _thread.start_new_thread(lambda: (up.set(), go.wait(5)), ())
@@ -1448,25 +1528,21 @@ def sibling(says):
     return setup
 
 
-forbidden('GPU work of a cpp-zarr call that may still run', sibling(True))
-forbidden('a trace function', lambda: (sys.settrace(lambda *a: None), lambda: sys.settrace(None))[1], calls=(16, -1))
-forbidden('a profile function', lambda: (sys.setprofile(lambda *a: None), lambda: sys.setprofile(None))[1], calls=(16, -1))
+forbidden('GPU work of a cpp-zarr call that may still run', sibling(True), calls=(-1,))
+forbidden('a trace function', lambda: (sys.settrace(lambda *a: None), lambda: sys.settrace(None))[1], calls=(16, 36))
+forbidden('a profile function', lambda: (sys.setprofile(lambda *a: None), lambda: sys.setprofile(None))[1], calls=(16, 36))
 if hasattr(sys, 'monitoring'):
     forbidden('a tool of sys.monitoring', lambda: (sys.monitoring.use_tool_id(4, 'a tool'), lambda: sys.monitoring.free_tool_id(4))[1], calls=(16, -1))
-forbidden('a signal handler', handler(signal.SIGTERM, lambda *a: None), calls=(16, -1))
-forbidden('a handler for Ctrl+C', handler(signal.SIGINT, lambda *a: None), calls=(16, -1))
-forbidden('a signal ignored', handler(signal.SIGTERM, signal.SIG_IGN), calls=(16, 36))
-forbidden("the handler that a DataLoader's workers leave", handler(signal.SIGTERM, workers_handler(None)), calls=(16, 36))
-forbidden('the same, set over one of the program', handler(signal.SIGTERM, workers_handler(lambda *a: None)), calls=(16, -1))
-forbidden("a handler of the program's made with functools.wraps from it", handler(signal.SIGTERM, around), calls=(16, -1))
-forbidden('a read on another stream than the current one, which is being captured', put(world, 'capturing', 0), calls=(16, -1), stream=OTHER)
-forbidden('the same, CuPy', put(world, 'capturing', 0), Array, (16, -1), OTHER)
+forbidden('a signal handler', handler(signal.SIGTERM, lambda *a: None), calls=(16, 36))
+forbidden('a handler for Ctrl+C', handler(signal.SIGINT, lambda *a: None), calls=(16, 36))
+forbidden('a read on another stream than the current one, which is being captured', put(world, 'capturing', 0), calls=(-1,), stream=OTHER)
+forbidden('the same, CuPy', put(world, 'capturing', 0), Array, (-1,), OTHER)
 for h in (0, 1, 2, 77):
-    forbidden(f'a CuPy read on stream {h}', lambda: None, Array, (16, 36 if h < 3 else -1), h)
+    forbidden(f'a CuPy read on stream {h}', lambda: None, Array, (16, 36 if h < 2 else -1), h)
 forbidden('another allocator', put(world, 'backend', 'cudaMallocAsync'), calls=(16, -1))
 forbidden("another allocator of CuPy's", put(cupy.cuda, 'get_allocator', lambda: print), Array, (16, -1))
-forbidden('inside backward()', put(world, 'node', object()))
-forbidden("a PyTorch that cannot say so", put(torch, '_C', types.SimpleNamespace()))
+forbidden('inside backward()', put(world, 'node', object()), calls=(-1,))
+forbidden("a PyTorch that cannot say so", put(torch, '_C', types.SimpleNamespace()), warned=1)
 forbidden('a memory history', put(world, 'history', True), calls=(16, -1))
 forbidden('max_split_size_mb in force', put(world, 'settings', dict(plain, max_split_size=128 * M)), calls=(16, -1))
 forbidden('roundup_power2_divisions in force', put(world, 'settings', dict(plain, roundup_power2_divisions={1: 0, 64 * M: 4})), calls=(16, -1))
@@ -1491,7 +1567,7 @@ for version in ('12 and 13', '14'):
                                                              lambda: (setattr(other, 'A', world.A), lambda: None)[1]), Array, (16, got))
     MemoryPool.before14 = False
 forbidden("a CuPy pool that does not say what it is over", put(pool, 'over', 0), Array, (16, -1))
-forbidden("a CuPy pool with the caller's hook", lambda: (lambda h: (h.__enter__(), lambda: h.__exit__())[1])(type('H', (MemoryHook,), {'alloc_preprocess': lambda s, **k: None})()), Array, (16, -1))
+forbidden("a CuPy pool with the caller's hook", lambda: (lambda h: (h.__enter__(), lambda: h.__exit__())[1])(type('H', (MemoryHook,), {'alloc_preprocess': lambda s, **k: None})()), Array, (16, 36))
 dev, A, lib = new(1088 * M, 600 * M)
 idle(A, 1024 * M)
 got = []
@@ -1502,10 +1578,10 @@ check([c[0] for c in got[0][0]] == [16, -1] and not got[0][1], f'4 a read made o
 dev, A, lib = new(1088 * M, 600 * M)
 idle(A, 1024 * M)
 got = []
-t = type('TMonitor', (threading.Thread,), {'__module__': 'tqdm._monitor', 'run': lambda self: got.extend((read(Tensor()), wr._idle_alone(False)))})()
+t = type('TMonitor', (threading.Thread,), {'__module__': 'tqdm._monitor', 'run': lambda self: got.append(read(Tensor()))})()
 t.start()
 t.join()
-check([c[0] for c in got[0][0]] == [16, -1] and not got[0][1] and got[1] == 'the read was not made on the main thread', f"4 a read made on tqdm's own thread: {got}")
+check([c[0] for c in got[0][0]] == [16, -1] and not got[0][1], f"4 a read made on tqdm's own thread: {got}")
 for stream, where in ((1, 'A'), (OTHER, 'B')):
     dev, A, lib = new(1088 * M, 600 * M)
     idle(A, 1024 * M)
@@ -1522,75 +1598,6 @@ idle(A, 200 * M)
 got = read(Tensor())
 check([c[0] for c in got[0]] == [16, -1] and not got[1], f'4 200 MiB idle, 180 free, no quarter more: {got[0]}')
 
-# (the pause: ended by the clock, and not kept to where the program asked to be told why; a read that fails in it and may not borrow)
-dev, A, lib = new(1088 * M, 600 * M)
-idle(A, 1024 * M)
-wr._lend_env()
-pause(0.2)
-got = [[c[0] for c in read(Tensor())[0]]]
-os.environ['CPPTIFF_GPU_PROFILE'] = '1'
-wr._idle_told = True
-with contextlib.redirect_stderr(io.StringIO()):
-    got.append([c[0] for c in read(Tensor())[0]])
-del os.environ['CPPTIFF_GPU_PROFILE']
-wr._idle_told = False
-clock.sleep(0.25)
-got += [[c[0] for c in read(Tensor())[0]] for _ in range(2)]
-check(got == [[-1], [16, 36], [16, 36], [16, 36]], f'6 a pause, a read in it that is to say why, and after it: {got}')
-dev, A, lib = new(30 * M, 600 * M)
-first = read(Tensor())
-# (inside backward())
-world.node = object()
-got = read(Tensor())
-world.node = None
-check([c[0] for c in first[0]] == [16, -1] and [c[0] for c in got[0]] == [-1] and 'Not enough GPU memory' in got[1],
-      f'6 a read that fails in the pause and may not borrow is not made again: {got}')
-
-# (reads in turn with a step of the program's, a block idle that is too small: as each look costs a read of 3 ms once more, they look
-# again 50 times as long after the read began, from before it was planned to the end of the look; those of another size borrow meanwhile
-# what those cannot, and are not asked about where they have looked in vain themselves. A few sizes are remembered)
-class Sized(Tensor):
-    __module__ = 'torch'
-
-    def __init__(self, n):
-        self.at, self.shape = 1 << 30, (n, 8, 8)
-
-
-dev, A, lib = new(664 * M, 600 * M)
-idle(A, 200 * M)
-lib.slow, lib.said, asked, borrowed, start = 0.003, 0.0005, 0, 0, clock.now
-for i in range(100):
-    lib.need, lib.worth = 600 * M, 400 * M
-    asked += [c[0] for c in read(Sized(9))[0]][0] == 16
-    lib.need, lib.worth, lib.own, dev.free = 180 * M, 0, 0, 64 * M
-    borrowed += 36 in [c[0] for c in read(Sized(1))[0]]
-    lib.own, dev.free = 0, 64 * M
-    clock.sleep(0.02)
-took = clock.now - start
-# (after 0.15, 0.3, 0.6 and 1.2 s)
-check(3 <= asked <= 5 and borrowed == 100, f'6 100 reads that find too small a block, in turn with a step and with reads that find one: they looked {asked} times in '
-      f'{took:.2f} s, the others borrowed in {borrowed}')
-# (with steps that outlast the first pause, looks in vain are as many as doublings until the pause is 5 s, not as many as steps: then one
-# in 5 s. Also where the size varies by 10% from read to read. A read of about that size that borrows ends that)
-def looks(sizes, step=0.2):
-    wr._lend_env()
-    got = []
-    for n in sizes:
-        lib.need, lib.worth = 600 * M, 400 * M
-        got.append([c[0] for c in read(Sized(n))[0]][0] == 16)
-        clock.sleep(step)
-    return [i for i, x in enumerate(got) if x]
-
-
-dev, A, lib = new(664 * M, 600 * M)
-idle(A, 200 * M)
-lib.slow, lib.said = 0.003, 0.0005
-one, varied = looks([100] * 100), looks([100 + 7 * i % 11 for i in range(100)])
-lib.need, lib.worth, lib.own, dev.free = 180 * M, 0, 0, 64 * M
-wr._idle_next.clear()
-known, back = len(wr._idle_times), [c[0] for c in read(Sized(100))[0]]
-check(len(one) <= 9 and one[:3] == [0, 1, 3] and all(20 <= b - a <= 27 for a, b in zip(one[6:], one[7:])) and len(varied) <= 9 and known == 1 and back == [16, 36] and not wr._idle_times,
-      f'6 100 reads in vain, steps of 0.2 s: they looked at {one}, with varied sizes at {varied}; then one that borrows: {back}, after which {wr._idle_times} is remembered')
 # (and what a look in CuPy's pool leaves: nothing that waits for a garbage collection)
 dev, A, lib = new(1088 * M, 600 * M)
 idle(A, 1024 * M)
@@ -1602,13 +1609,7 @@ del out, lib.calls[:]
 left = gc.collect()
 gc.enable()
 check(got == [16, 36] and gone() is None and not left, f"6 a read into a CuPy array that borrows: {got}, the array {'kept' if gone() else 'gone'} without a collection, which finds {left}")
-for i in range(40):
-    wr._idle_pause((('torch', 0), i), 1)
-check(len(wr._idle_next) == wr._IDLE_SIZES and (('torch', 0), 39) in wr._idle_next and (('torch', 0), 0) not in wr._idle_next and len(wr._idle_times) == wr._IDLE_SIZES, f'6 the sizes remembered: {len(wr._idle_next)}')
-wr._lend_env()
-check(not wr._idle_next and not wr._idle_times, '6 and none once CPPTIFF_GPU_LEND is read again')
-
-# (a read with room: nothing of all this runs, before the call or after it)
+# (a read with room: only who may lend is looked up, before the call, and no allocator is asked)
 dev, A, lib = new(1088 * M, 600 * M)
 wr._lend_env()
 looks, were = [], {k: v for k, v in vars(wr).items() if k.startswith('_idle_') and callable(v)}
@@ -1620,21 +1621,8 @@ idle(A, 1088 * M - lib.own)
 lib.need = 1500 * M
 got.append(read(Tensor()))
 vars(wr).update(were)
-check(not quiet and '_idle_why_not' in looks and [[c[0] for c in g[0]] for g in got] == [[16], [16], [16, -1]] and not any(g[1] for g in got),
-      f'6 a read with room looks at nothing: {quiet}, a short one at {len(looks)} things')
-
-dev, A, lib = new(1088 * M, 600 * M)
-idle(A, 1024 * M)
-world.slow = 0.02
-got = [[c[0] for c in read(Tensor())[0]] for _ in range(2)]
-check(got == [[16, 36], [-1]] and 0.9 < max(wr._idle_next.values()) - clock.now < 5, f'6 a look of 20 ms is not repeated for a while: {got}')
-
-dev, A, lib = new(664 * M, 600 * M)
-idle(A, 200 * M)
-lib.slow = 0.12
-got = [c[0] for c in read(Tensor())[0]]
-check(got == [16, -1] and 4 < max(wr._idle_next.values()) - clock.now <= 5, f'6 after a look in vain that took 120 ms the pause is 5 s: {got}, {max(wr._idle_next.values()) - clock.now:.1f} s')
-
+check(set(quiet) <= {'_idle_lender', '_idle_traced'} and '_idle_alone' in looks and [[c[0] for c in g[0]] for g in got] == [[16], [16], [16, -1]] and not any(g[1] for g in got),
+      f'6 a read with room looks at {quiet}, a short one at {len(looks)} things')
 
 # 5
 class Pending(Allocator):
@@ -1668,50 +1656,20 @@ for served in (False, True):
     with contextlib.redirect_stderr(err):
         got.append(read(Tensor()))
         out_now, asked = dict(world.uncached), dev.asked
-        # (the next read at once: within the pause, so nothing is asked)
-        paused = read(Tensor())
-        asked = [asked, dev.asked]
         world.uncached, dev.free, lib.own = None, 64 * M, 0
-        wr._idle_next.clear()
         got.append(read(Tensor()))
     check([[c[0] for c in g[0]] for g in got] == [[16, -1], [16, 36]] and not any(g[1] for g in got) and not out_now and not err.getvalue() and
-          [c[0] for c in paused[0]] == [-1] and asked[0] == asked[1] and A.state()[1:] == before[1:], f"5 PyTorch's cache switched off, the device {'serves' if served else 'refuses'} the request: {got}, the next at once {paused}, the device asked {asked} times, blocks out {len(out_now)}, said {err.getvalue()!r}")
-
-# 5: no thread can be started: no refusal of the allocator's; and where the block is out, it goes back all the same
-start = wr.pybind11_on_new_thread
-for nth, want in ((1, [16, -1]), (2, [16, 36])):
-    dev, A, lib = new(1088 * M, 600 * M)
-    idle(A, 1024 * M)
-    before, err, count = A.state(), io.StringIO(), []
-
-    def starts(f):
-        count.append(f)
-        if len(count) == nth:
-            raise RuntimeError('Resource temporarily unavailable')
-        return start(f)
-    wr.pybind11_on_new_thread = starts
-    os.environ['CPPTIFF_GPU_PROFILE'] = '1'
-    with contextlib.redirect_stderr(err):
-        got = [read(Tensor())]
-        blocks = len(A.used)
-        wr.pybind11_on_new_thread = start
-        wr._idle_next.clear()
-        got.append(read(Tensor()))
-    del os.environ['CPPTIFF_GPU_PROFILE']
-    count, said = None, err.getvalue()
-    check([[c[0] for c in g[0]] for g in got] == [want, [16, 36]] and not any(g[1] for g in got) and not blocks and gc.isenabled() and
-          A.state()[1:] == before[1:] and ('no thread could be started' in said) == (nth == 1) and 'no longer' not in said,
-          f'5 thread {nth} of a read cannot be started: {got}, blocks out {blocks}, said {said!r}')
+          A.state()[1:] == before[1:], f"5 PyTorch's cache switched off, the device {'serves' if served else 'refuses'} the request: {got}, the device asked {asked} times, blocks out {len(out_now)}, said {err.getvalue()!r}")
 
 # 6: a damaged file, read while nvCOMP's start was short (its item 3 True, no seconds): the library's error, and no second read
 dev, A, lib = new(4096 * M, 600 * M)
 idle(A, 1024 * M)
 
 
-def damaged(reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
-    lib.calls.append((lend, nbytes))
+def damaged(reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0, who=None, box=None):
+    lib.calls.append((16 if who else lend, nbytes))
     book[3].pop(id(book[0]), None)
-    book[0][:] = ['GPU read: strip 3 is damaged', 0, 0, True]
+    book[0][:4] = ['GPU read: strip 3 is damaged', 0, 0, True]
     raise RuntimeError(book[0][0])
 
 
@@ -1734,32 +1692,20 @@ for what, setup, want in (('nothing may be borrowed', put(sys.modules, 'PyQt5', 
         check([c[0] for c in got[0]] == want and all(o[1] == (c[0] != 36) for o, c in zip(lib.out, got[0])) and on != off, f'7 {what}: collections on in each call '
               f"{[o[1] for o in lib.out]}, {'turned off by the program in the last, ' if off else ''}then {'on' if on else 'off'}")
 
-dev, A, lib = new(30 * M, 600 * M)
-A.dev.free += 1024 * M
-idle(A, 1024 * M)
-wr._lend_env()
-lib.meanwhile[16] = gc.disable
-pause(9)
-got, on = read(Tensor()), gc.isenabled()
-gc.enable()
-check([c[0] for c in got[0]] == [-1, 16, 36] and not got[1] and not on, f"7 collections turned off by the program as a read that failed asks again: {got}, then {'ON' if on else 'off'}")
-
 # 7: Ctrl+C. As the block goes back, as the capture mode has been relaxed, and at random moments
 for what in ('as the block goes back', 'as the capture mode is relaxed'):
     for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         dev, A, lib = new(1088 * M, 600 * M)
         idle(A, 1024 * M)
-        before, forget, keep = A.state(), wr._kept_forget, None
+        before, keep = A.state(), None
         if 'back' in what:
-            # (_kept_forget: the first thing the give-back does)
-            wr._kept_forget = lambda *a: (signal.raise_signal(signal.SIGINT), forget(*a))[1]
+            lib.goes_back = lambda: signal.raise_signal(signal.SIGINT)
         else:
             lib.meanwhile[16] = lambda: setattr(world, 'hit', True)
         try:
             wr._read_gpu([('a.tif', [], out)], 'C', 1, None)
         except KeyboardInterrupt as e:
             keep = e
-        wr._kept_forget = forget
         # (without the GIL, an object let go on another thread ends at this one's next call)
         time.sleep(0)
         check(keep is not None and not A.used and gc.isenabled() and not world.relaxed and A.state()[1:] == before[1:],
@@ -1892,18 +1838,13 @@ class Stderr:
 
 
 for error in (TimeoutError('alarm'), Alarm('alarm')):
-    for name, where, attr, then in (('whether to borrow', wr, '_idle_alone', wr._idle_alone), ('the driver for the current context', wr, '_gpu_driver', wr._gpu_driver),
-                                    ('the memory for its context', wr, '_lend_crossed', wr._lend_crossed), ('for a thread to give the block back on', wr, 'pybind11_on_new_thread', None)):
+    for name, where, attr, then in (('whether to borrow', wr, '_idle_lender', wr._idle_lender), ('the driver for the current context', wr, '_gpu_driver', wr._gpu_driver),
+                                    ('the memory for its context', wr, '_lend_crossed', wr._lend_crossed)):
         lend = '1' if attr == '_lend_crossed' else None
         dev, A, lib = new(1088 * M, 600 * M, lend)
         idle(A, 1024 * M)
         was, caught = getattr(where, attr), None
-        if then is None:
-            # (the first is the request for the block, the second the one that gives it back)
-            calls = []
-            stand = lambda f: (calls.append(1), raising_once(error)() if len(calls) == 2 else was(f))[1]
-        else:
-            stand = raising_once(error, then)
+        stand = raising_once(error, then)
         setattr(where, attr, stand)
         try:
             if attr == '_gpu_driver':
@@ -2017,7 +1958,7 @@ def interrupted(k, out, pieces, fail, value):
     if value:
         lib = wr.pybind11_read_tiff_gpu = Lent(dev, 600 * M)
     # (CuPy's current stream as use() sets it)
-    mine = (Stream(77, 0) if value else Stream.ptds).use()
+    mine = Stream(77 if value else 0, 0).use()
     lib.fail, n, came, keep, before = fail, 0, [], None, (A.state()[1:], current.state())
 
     def prof(frame, event, arg):
@@ -2028,9 +1969,9 @@ def interrupted(k, out, pieces, fail, value):
         if n == k:
             came.append((frame.f_code.co_name, event if event != 'c_return' else getattr(arg, '__name__', '')))
             raise KeyboardInterrupt(f'point {k}')
-    # (the wrapper borrows nothing where it sees a profile function. Python drops an interrupt that comes as it closes a generator
+    # (Python drops an interrupt that comes as it closes a generator
     # that was not run to its end, as any()'s, with a line on stderr)
-    seen, sys.getprofile, hook, sys.unraisablehook = sys.getprofile, lambda: None, sys.unraisablehook, lambda u: None
+    hook, sys.unraisablehook = sys.unraisablehook, lambda u: None
     sys.setprofile(prof)
     try:
         wr._read_gpu([('a.tif', [], out)], 'C', 1, None)
@@ -2038,7 +1979,7 @@ def interrupted(k, out, pieces, fail, value):
         keep = e
     finally:
         sys.setprofile(None)
-        sys.getprofile, sys.unraisablehook = seen, hook
+        sys.unraisablehook = hook
     # (without the GIL, an object let go on another thread ends at this one's next call)
     time.sleep(0)
     fine = gc.isenabled() and not world.relaxed and (value or A.state()[1:] == before[0]) and current.state() == before[1] and current.streams[0] is mine
@@ -2055,51 +1996,27 @@ interrupted_cases = [('a block of the whole need', (1024 * M,), None, None), ('t
                      ('CPPTIFF_GPU_LEND=1', (1024 * M,), None, '1')]
 
 
-# 7: the same where no thread can be started as the read ends, so that what it leaves is put in order on the program's own thread, and where
-# the read's work may still run: also at each instruction there. No block is out but one that such work may use, collections are on, the
+# 7: the same where the read's work may still run: also at each instruction there. No block is out but one that such work may use, collections are on, the
 # GPU is paused, the output is kept once and entered for release once; and all of it goes once that work has ended
 LOST = 'GPU: the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (1 s); its work may still write into out'
 
 
 class Ends(Library):
-    # (how the read's calls end, by lend: with an error, or 'unknown', an interrupt before the outcome is stored; reached: such a call was made)
-    ends, reached = {}, False
-
-    def __call__(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
-        end = self.ends.get(lend)
-        if lend == 36 or end:
-            wr.pybind11_on_new_thread = no_thread
-        if not end:
-            return super().__call__(reqs, order, threads, handle, book, lend, ptr, nbytes)
-        self.calls.append((lend, nbytes))
-        self.reached = 'room' not in end
-        if end == 'unknown':
-            # (the call's entry stays, which holds the output)
-            book[0][0] = False
-            raise KeyboardInterrupt('at work')
-        book[3].pop(id(book[0]), None)
-        book[0][:] = [end, 0, 0, False]
-        if self.reached:
-            book[2].extend(book[1])
-        raise RuntimeError(end)
+    # (how the read's calls end, by their number: with an error, or 'unknown', an interrupt before the outcome is stored)
+    def ending(self, ends):
+        self.fail, self.own_fail = ends.get(36), ends.get(-1)
 
 
-def no_thread(f):
-    raise RuntimeError('Resource temporarily unavailable')
-
-
-def ended(k, out, pieces, ends, failed, each):
+def ended(k, out, pieces, ends, each):
     # (one read with an interrupt at its k-th point, or as each at the k-th instruction of its end: where, and what is not as it should be)
     dev, A, _ = new((1088 if pieces else 64) * M, 600 * M)
     idle(A, *pieces)
-    dev.free = (30 if failed else 64) * M
+    dev.free = 64 * M
     lib = wr.pybind11_read_tiff_gpu = Ends(dev, 600 * M)
-    lib.ends, lib.set_aside = ends, 1
+    lib.ending(ends)
+    lib.set_aside = 1
     wr.pybind11_gpu_set_aside_on = lambda device: lib.set_aside
     wr._lend_env()
-    if failed:
-        # (a read that failed in the pause after a look in vain, and asks again)
-        pause(9)
     n, came = 0, []
 
     def hit(name, what):
@@ -2114,14 +2031,13 @@ def ended(k, out, pieces, ends, failed, each):
             hit(frame.f_code.co_name, event if event != 'c_return' else getattr(arg, '__name__', ''))
 
     def step(frame, event, arg):
-        if came or frame.f_code.co_filename != wr.__file__ or frame.f_code.co_name not in ('over', 'finish', '_lend_kept_memory', 'give', 'put_back', '_lend_lose_mem', '_kept_forget'):
+        if came or frame.f_code.co_filename != wr.__file__ or frame.f_code.co_name not in ('over', 'finish', '_lend_kept_memory', '_gpu_call_lost', 'give', 'put_back', '_lend_lose_mem', '_kept_forget', '_idle_after', '_idle_heard'):
             return None
         frame.f_trace_opcodes = True
         if event == 'opcode':
             hit(frame.f_code.co_name, frame.f_lineno)
         return step
-    seen, hook, keep = (sys.getprofile, sys.gettrace), sys.unraisablehook, None
-    sys.getprofile = sys.gettrace = lambda: None
+    hook, keep = sys.unraisablehook, None
     sys.unraisablehook = lambda u: None
     (sys.settrace if each else sys.setprofile)(step if each else prof)
     try:
@@ -2131,7 +2047,7 @@ def ended(k, out, pieces, ends, failed, each):
     finally:
         sys.settrace(None)
         sys.setprofile(None)
-        (sys.getprofile, sys.gettrace), sys.unraisablehook, wr.pybind11_on_new_thread = seen, hook, start
+        sys.unraisablehook = hook
     time.sleep(0)
     said, block, wrong = 'unknown' not in ends.values(), int(lib.reached and 36 in ends), []
     got = len(A.used), gc.isenabled(), bool(wr._lend_lost_on(0)), sum(x is out for x in wr._kept_after_lost_work) or sum(x is out for _, c in wr._in_gpu_calls.values() for x in c), sum(e[3] is out for e in wr._lend_kept), len(wr._lend_kept)
@@ -2145,10 +2061,9 @@ def ended(k, out, pieces, ends, failed, each):
     wr._in_gpu_calls.clear()
     if lib.reached and said:
         # (the work has ended: the next read there asks)
-        lib.ends, lib.set_aside, lib.own, dev.free = {}, 0, 0, 64 * M
-        wr._idle_next.clear()
+        lib.ending({})
+        lib.set_aside, lib.own, dev.free = 0, 0, 64 * M
         read(out)
-        wr.pybind11_on_new_thread = start
         got = len(A.used), len(wr._lend_kept), len(wr._lend_lost), sum(x is not None for x in wr._kept_after_lost_work)
         if any(got):
             wrong.append(('blocks out, entered, paused, kept once the work has ended', got))
@@ -2159,43 +2074,20 @@ loaded = sys.modules.get('cupy')
 for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     sys.modules['cupy'] = cupy
     # (Python 3.12 tells a process's first trace function of no instructions)
-    ended(0, out, (1024 * M,), {}, False, True)
-    for what, pieces, ends, failed in (('a borrowed block', (1024 * M,), {}, False), ('a block of no use', (1024 * M,), {36: 'GPU: Not enough GPU memory for this read (9 MiB more needed, no room)'}, False),
-                                       ('a borrowed block, its work may still run', (1024 * M,), {36: LOST}, False), ('a borrowed block, its outcome not known', (1024 * M,), {36: 'unknown'}, False),
-                                       ('nothing borrowed, its work may still run', (), {-1: LOST}, False), ('nothing borrowed, its outcome not known', (), {-1: 'unknown'}, False),
-                                       ('a read that failed and asked again, its work may still run', (1024 * M,), {16: LOST}, True)):
+    ended(0, out, (1024 * M,), {}, True)
+    for what, pieces, ends in (('a borrowed block', (1024 * M,), {}), ('a block of no use', (1024 * M,), {36: 'GPU: Not enough GPU memory for this read (9 MiB more needed, no room)'}),
+                                       ('a borrowed block, its work may still run', (1024 * M,), {36: LOST}),
+                                       ('nothing borrowed, its work may still run', (), {-1: LOST}), ('nothing borrowed, its outcome not known', (), {-1: 'unknown'})):
         wrong, points = [], [0, 0]
         for each in (False, True):
             for k in range(1, 2000):
-                came, _, no = ended(k, out, pieces, ends, failed, each)
+                came, _, no = ended(k, out, pieces, ends, each)
                 wrong += [(*(came[0] if came else ('no interrupt', k)), *x) for x in no]
                 if not came:
                     break
                 points[each] = k
-        check(not wrong and points[0] > 30 and points[1] > 30, f'7 {name}, no thread can be started, {what}: Ctrl+C at each of {points[0]} points and {points[1]} instructions of its end: '
+        check(not wrong and points[0] > 30 and points[1] > 30, f'7 {name}, {what}: Ctrl+C at each of {points[0]} points and {points[1]} instructions of its end: '
               f'not as it should be after {len(wrong)} {wrong[:3]}')
-# 7: an interrupt as the thread that gives a block back is to start, before it does: the block goes back on a new thread all the same,
-# where a second one does not reach it
-dev, A, lib = new(1088 * M, 600 * M)
-idle(A, 1024 * M)
-gave, tries, give = [], [], wr._Idle.give
-
-
-def interrupted_start(f):
-    tries.append(f.__name__)
-    if tries.count('finish') == 1 and f.__name__ == 'finish':
-        raise KeyboardInterrupt('before the thread starts')
-    return start(f)
-wr._Idle.give = lambda *a: gave.append(threading.get_ident()) or give(*a)
-wr.pybind11_on_new_thread = interrupted_start
-try:
-    got = read(Tensor())
-except KeyboardInterrupt:
-    got = 'KeyboardInterrupt'
-finally:
-    wr._Idle.give, wr.pybind11_on_new_thread = give, start
-check(tries.count('finish') == 2 and len(gave) == 1 and gave[0] != threading.get_ident() and not A.used and gc.isenabled() and 'KeyboardInterrupt' in str(got),
-      f'7 Ctrl+C before the thread that gives a block back starts: given back {len(gave)} times, on another thread {[g != threading.get_ident() for g in gave]}, blocks out {len(A.used)}, {got}')
 # 7: a call that timed out on GPU 1: reads borrow nothing on GPU 0 either, until its work has ended and one more call has run on GPU 1
 TensorThere = type('Tensor', (Tensor,), dict(device=types.SimpleNamespace(index=1), __module__='torch'))
 ArrayThere = type('Array', (Array,), dict(device=CupyDevice(1), __module__='cupy'))
@@ -2208,7 +2100,8 @@ for name, here, there in (('PyTorch', Tensor(), TensorThere()), ('CuPy', Array()
         idle(A, 1024 * M)
         # (GPU 1: its own memory, with room for the read)
         far = Ends(Device(1024 * M, 700), 600 * M)
-        far.ends, far.set_aside = {16: LOST}, 1
+        far.ending({-1: LOST})
+        far.set_aside = 1
         wr.pybind11_read_tiff_gpu = lambda reqs, order, threads, handle, book, *a: (far if book[1][0] is there else lib)(reqs, order, threads, handle, book, *a)
         wr.pybind11_read_tiff_gpu.calls, wr.pybind11_read_tiff_gpu.out = [], []
         wr.pybind11_gpu_set_aside_on = lambda device: far.set_aside if device == 1 else 0
@@ -2216,19 +2109,18 @@ for name, here, there in (('PyTorch', Tensor(), TensorThere()), ('CuPy', Array()
         def short():
             # (a short read on GPU 0: how its calls went)
             lib.own, dev.free = 0, 64 * M
-            wr._idle_next.clear()
             del lib.calls[:]
             error = read(here)[1]
             return [c[0] for c in lib.calls], error
         said = [short(), read(there)[1], short()]
-        wr.pybind11_on_new_thread = start
-        far.ends, far.set_aside = {}, 0
+        far.ending({})
+        far.set_aside = 0
         # (the work has ended, which no call has asked yet)
         said.append(short())
         if called:
             said.append(read(there)[1])
         got[called] = [*said, short(), len(A.used)]
-    lost, borrows, none = 'GpuError: ' + LOST, ([16, 36], ''), ([16, -1], '')
+    lost, borrows, none = 'GpuError: ' + LOST, ([16, 36], ''), ([-1], '')
     check(got == {True: [borrows, lost, none, none, '', borrows, 0], False: [borrows, lost, none, none, none, 0]},
           f'7 {name}, a call timed out on GPU 1: reads on GPU 0 before it, after it, after its work has ended, and with one more call on GPU 1: {got[True]}; without that call: {got[False]}')
 
@@ -2244,9 +2136,9 @@ class Lent(Library):
     # (a read lent a block, CPPTIFF_GPU_LEND=1. short: threads whose next one has too little memory)
     short = {}
 
-    def __call__(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
-        if lend in (-1, 16, 36):
-            return super().__call__(reqs, order, threads, handle, book, lend, ptr, nbytes)
+    def run(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0, who=None, box=None):
+        if lend == -1:
+            return super().run(reqs, order, threads, handle, book, lend, ptr, nbytes, who, box)
         outcome, keep, kept, held = book
         self.calls.append((lend, nbytes))
         held.pop(id(outcome), None)
@@ -2510,10 +2402,11 @@ sys.modules['cupy'] = cupy
 for value in (None, '1'):
     for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         A, lib = lent(value, 1)
-        kept, bound = [], wr._gpu_bound
-        wr._gpu_bound = lambda run, keep, *a: (kept.extend(keep), bound(run, keep, *a))[1]
+        kept, alloc = [], wr._lend_alloc
+        wr._lend_alloc = lambda *a: (kept.append(alloc(*a)), kept[-1])[1]
         got = read(out)
-        wr._gpu_bound = bound
+        wr._lend_alloc = alloc
+        kept = [held for held, _ in kept]
         blocks = [k for k in kept if isinstance(k, (Chunk, wr._TorchBlock))]
         now, state = len(A.used), A.state()
         del kept[:]
@@ -2528,35 +2421,6 @@ for value in (None, '1'):
     sys.modules['cupy.cuda.memory'].PooledMemory = PooledMemory
     check(not got[1] and got[0][-1][1] == 600 * M and not A.used, f"7 CuPy, CPPTIFF_GPU_LEND {value or 'unset'}, a block with no free() of its own: blocks out {len(A.used)}")
 
-
-# 7: an interrupt between the entry of the hook that keeps CuPy's pool to its idle memory and the block it is entered for, which leaves
-# the hook among the thread's: the program's own requests still get new memory, and the next read borrows as before
-A, lib = lent(None, 1)
-want = read(Array())
-A, lib = lent(None, 1)
-whole_enter = MemoryHook.__enter__
-
-
-def interrupted_enter(self):
-    whole_enter(self)
-    raise KeyboardInterrupt('as the hook has been entered')
-
-
-MemoryHook.__enter__ = interrupted_enter
-first = read(Array())
-MemoryHook.__enter__ = whole_enter
-stays, before = len(MemoryHook.active), len(A.used)
-# (more than any piece that the pool holds idle: only such a request asks the hooks)
-A.dev.free += 1200 * M
-try:
-    own, error = pool.malloc(1200 * M), ''
-except BaseException as e:
-    own, error = None, type(e).__name__
-second = read(Array())
-check('as the hook has been entered' in first[1] and stays == 1 and not before and not error and second == want and want[0][-1][1] == 600 * M and
-      not MemoryHook.active, f"7 CuPy, Ctrl+C as the idle memory's hook has been entered: {first}, hooks left {stays}, blocks out {before}; the program's own request for "
-      f"new memory: {error or 'served'}; the next read {second}, without an interrupt {want}, hooks left {len(MemoryHook.active)}")
-del own
 
 # 7: a read that an allocator's own work makes, as a program's memory hook can: it borrows nothing, and the read it came in goes on
 A, lib = lent(None, 1)
@@ -2574,7 +2438,7 @@ def malloc_reads(self, n):
 world.lib, MemoryPool.malloc = wr.pybind11_read_tiff_gpu, malloc_reads
 got = read(Array())
 MemoryPool.malloc = whole_malloc
-check(inner == [16, -1] and not got[1] and not A.used and gc.isenabled(), f"7 CuPy, a read inside the pool's own work: {inner}; the read around it {got}")
+check(inner == [-1] and not got[1] and not A.used and gc.isenabled(), f"7 CuPy, a read inside the pool's own work: {inner}; the read around it {got}")
 
 
 # 7: CPPTIFF_GPU_LEND=1, a read under way on a thread that the raw _thread module or C++ code started, whose block another read
@@ -2665,7 +2529,6 @@ for value in ('0', None):
     other.start()
     until, reads = time.monotonic() + 1.0, 0
     while time.monotonic() < until or count[0] < 200:
-        wr._idle_next.clear()
         got = read(Tensor())
         reads += 1
         assert not got[1] and all(c[0] != 36 for c in got[0]), got
@@ -2847,7 +2710,7 @@ for what, how in (('no stream chosen', ()), ('s.use()', [('use', None)]), ('with
                     if out.device.id == device and CupyDevice.made_current:
                         wrong.append((device, value, pieces, own, 'the current device made current again'))
                     # (not beside a context of the program's own on the output's device, and by default on the default streams alone)
-                    lends = pieces and value != '0' and not (own and out.device.id == device) and (value == '1' or current.streams[out.device.id].ptr < 3)
+                    lends = pieces and value != '0' and not (own and out.device.id == device) and (value == '1' or current.streams[out.device.id].ptr < 2)
                     if any(n for _, n in got[0]) != bool(lends):
                         wrong.append((device, out.device.id, value, pieces, own, 'borrowed' if not lends else 'nothing borrowed', got))
                     borrowed += bool(lends)
@@ -3446,7 +3309,6 @@ check(not found, f'11 the wrapper makes a device current in its helpers alone, n
 
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 300
-wr._idle_next = type('Never', (dict,), {'__setitem__': lambda *a: None})()
 for name in ('CuPy', 'PyTorch'):
     if name == 'PyTorch':
         del sys.modules['cupy']
@@ -3476,7 +3338,7 @@ for what, a, b, want in (('two blocks of one size', steps(False), steps(True), (
 
 # 8: the threads that read_tiff_batch keeps are none of the program's: beside them a short read borrows, but not while a batch runs, nor ever after
 # one was interrupted, whose requests go on there, and run code of the program's. What the requests held is let go of by the caller's thread
-sys.modules['cupy'], wr.time, wr._idle_next = cupy, clock, {}
+sys.modules['cupy'], wr.time = cupy, clock
 let_go, go, inside, on_host = [], threading.Event(), threading.Event(), wr.read_tiff
 
 

@@ -2273,9 +2273,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(takes(room) + start > freeUsed && freesNow(c) && (room.held || holdsIdle(c))){
                 dropDevice(*slots[0], laterDev);
                 dropDevice(*slots[1], laterDev);
-                { const Lending::Making making(lending); freedIdle = makeRoom(a, c, laterDev, laterHost); }
-                memChanged = true;
-                noteFree(askFreeMemory(a, c));
+                {
+                    const Lending::Making making(lending);
+                    freedIdle = makeRoom(a, c, laterDev, laterHost);
+                    memChanged = true;
+                    noteFree(askFreeMemory(a, c));
+                }
                 room = roomFor();
             }
         }
