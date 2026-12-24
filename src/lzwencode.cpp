@@ -262,7 +262,9 @@ struct TablePool {
     LzwTable* idle = nullptr;
     TablePool(){ cpptiff_fork::guardAcrossFork(m); }
 };
+#ifndef _WIN32   // (MinGW's std::mutex has a destructor; there a DLL's static objects end once the other threads are gone)
 static_assert(std::is_trivially_destructible<TablePool>::value, "the pool outlives the static objects");
+#endif
 TablePool pool;
 
 // Frees the idle tables as the library is unloaded, and as the process ends: the pool, now empty, goes on working for a
