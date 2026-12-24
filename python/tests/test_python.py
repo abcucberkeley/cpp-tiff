@@ -281,6 +281,32 @@ def write_imagej_crafted(path, arr, big, images, offset=0, pad=0):
         f.write(body + b"\x00" * (pix_off - len(body)) + arr.astype("<u2").tobytes())
 
 
+def test_two_copies(tmp):
+    """A second copy of the package in one process, under another name: it imports, and both read. (pybind11's types are
+    known to the whole process unless they are module_local: the second copy's import failed at one that was not.)"""
+    import shutil
+    import subprocess
+    path, second = os.path.join(tmp, "two_copies.tif"), os.path.join(tmp, "two_copies", "cpptiff_again")
+    cpptiff.write_tiff(path, make((3, 20, 30), np.uint16, np.random.default_rng(5)), "zstd")
+    # (files of their own: a module loaded twice from one file is one module)
+    shutil.copytree(os.path.dirname(cpptiff.__file__), second, ignore=shutil.ignore_patterns("__pycache__"))
+    child = """
+import sys
+import numpy as np
+import cpptiff
+sys.path.insert(0, sys.argv[1])
+import cpptiff_again
+one, two = (m.read_tiff(sys.argv[2]) for m in (cpptiff, cpptiff_again))
+assert one.shape == (3, 20, 30) and np.array_equal(one, two)
+for m in (cpptiff, cpptiff_again):
+    w = m.cpptiffwrappers
+    assert tuple(w.pybind11_read_shape(sys.argv[2], [], "C", w.TiffInfos())[0]) == (3, 20, 30), m.__name__
+print("both read")
+"""
+    done = subprocess.run([sys.executable, "-c", child, os.path.dirname(second), path], capture_output=True, text=True, timeout=300)
+    check(done.returncode == 0 and "both read" in done.stdout, f"two copies of cpptiff in one process: {done.stderr[-600:]}")
+
+
 def check_imagej_crafted(tmp):
     """ImageJ stacks whose data cannot be in the file, where the end of the data asked for overflowed 64 bits in the
     ImageJ reader's check and wrapped to a place inside the file: each read must raise, the library must say that the
@@ -10493,6 +10519,8 @@ def main():
     # ImageJ stacks whose data cannot be in the file (see check_imagej_crafted)
     check_imagej_crafted(tmp)
 
+    test_two_copies(tmp)
+
     # A directory whose samples would read wrong (see check_odd_directories)
     check_odd_directories(tmp)
 
@@ -10981,6 +11009,72 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         want = [cpptiff.read_tiff(gpu_files[3]), cpptiff.read_tiff(gpu_files[2], [1, 4]), ij_g16]
         check(len(got) == 3 and all(np.array_equal(cupy.asnumpy(g, order="A"), w) for g, w in zip(got, want)) and got[2] is reqs[2][2],
               "GPU batch read")
+        # A batch looks at each file once, however many of its reads name it: a GPU call opens a file once for the arrays it
+        # makes, once for the ranges and once in the library, where it did so for each read (16 looks, 24 with arrays to make).
+        # Besides, it opens each read's file to plan it and once more to read it, as a thread keeps 4 open (inotify counts opens
+        # with no close between them as one: 13 for these 8 reads, at most 16). Its values, and its errors, are those of single reads
+        crop = [(gpu_files[2], [k % 4, k % 4 + 1 + (k > 3)]) for k in range(8)]
+        import ctypes
+        inotify = getattr(ctypes.CDLL(None), "inotify_init1", None) if sys.platform.startswith("linux") else None
+        for given in (False, True):
+            outs = [cupy.empty(cpptiff.read_tiff(f, z).shape, dtype=np.uint16) if given else None for f, z in crop]
+            watch = inotify(os.O_NONBLOCK) if inotify else -1
+            if watch < 0 or ctypes.CDLL(None).inotify_add_watch(watch, os.fsencode(gpu_files[2]), 0x20 | 0x8 | 0x10) < 0:   # (IN_OPEN, IN_CLOSE_WRITE, IN_CLOSE_NOWRITE)
+                print("GPU batch of 8 crops of one file: how often it is opened SKIPPED (no inotify here)")
+            got = cpptiff.read_tiff_batch([(f, z, o) for (f, z), o in zip(crop, outs)], num_threads=1, gpu=True)
+            if watch >= 0:
+                try:
+                    seen = os.read(watch, 1 << 16)
+                except BlockingIOError:   # (no event: the watch was refused, said above)
+                    seen = None
+                os.close(watch)
+                if seen is not None:
+                    opens = sum(struct.unpack_from("iIII", seen, at)[1] == 0x20 for at in range(0, len(seen), 16))
+                    check(2 + (not given) < opens <= 18 + (not given), f"GPU batch of 8 crops of one file, outs {'given' if given else 'made'}: the file opened {opens} times")
+            check(all(np.array_equal(cupy.asnumpy(g), cpptiff.read_tiff(f, z)) for g, (f, z) in zip(got, crop)), "GPU batch of 8 crops of one file: values")
+        # (one name with and without a range, two names of one file, and other files between)
+        other = os.path.join(os.path.dirname(gpu_files[2]), ".", os.path.basename(gpu_files[2]))
+        mixed = [(gpu_files[2], [1, 3]), gpu_files[3], gpu_files[2], (other, [2]), (gpu_files[3], [0]), other, (gpu_files[2], [4])]
+        got = cpptiff.read_tiff_batch(mixed, gpu=True)
+        want = [cpptiff.read_tiff(*(r if isinstance(r, tuple) else (r,))) for r in mixed]
+        check(all(np.array_equal(cupy.asnumpy(g, order="A"), w) and g.dtype == w.dtype for g, w in zip(got, want)), "GPU batch naming files again: values")
+        raises(IndexError, lambda: cpptiff.read_tiff_batch([(gpu_files[2], [1, 3]), (gpu_files[2], [4, 6])], gpu=True), "GPU batch: a range past the end of a file named before")
+        # (one object that names another file each time it is asked)
+        class Turns:
+            names = [gpu_files[2], gpu_files[3], gpu_files[2]]
+
+            def __fspath__(self):
+                return self.names.pop(0)
+
+        turns = Turns()
+        got = cpptiff.read_tiff_batch([(turns, [1]), (turns, [0]), (turns, [2, 4])], gpu=True)
+        want = [cpptiff.read_tiff(gpu_files[2], [1]), cpptiff.read_tiff(gpu_files[3], [0]), cpptiff.read_tiff(gpu_files[2], [2, 4])]
+        check(not turns.names and all(np.array_equal(cupy.asnumpy(g, order="A"), w) for g, w in zip(got, want)), "GPU batch of a path that names another file each time")
+        # (a file cut short: its good slices by a range, and the error for the whole of it, whichever is asked first)
+        cutp = os.path.join(tmp, "gpu_cut.tif")
+        data = np.arange(6*40*50, dtype=np.uint16).reshape(6, 40, 50)
+        cpptiff.write_tiff(cutp, data, "lzw")
+        with open(cutp, "r+b") as fh:
+            head = fh.read(16)
+            big = head[2] == 43
+            at = struct.unpack("<Q", head[8:16])[0] if big else struct.unpack("<I", head[4:8])[0]
+            for k in range(4):
+                fh.seek(at)
+                link = at + (8 + struct.unpack("<Q", fh.read(8))[0]*20 if big else 2 + struct.unpack("<H", fh.read(2))[0]*12)
+                fh.seek(link)
+                at = struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<I", fh.read(4))[0]
+            fh.seek(link)
+            fh.write(struct.pack("<Q" if big else "<I", os.path.getsize(cutp) + 1000))
+        got = cpptiff.read_tiff_batch([(cutp, [0]), (cutp, [0, 4])], gpu=True)
+        check(np.array_equal(cupy.asnumpy(got[1]), data[:4]), "GPU batch of a file cut short: the slices there are")
+        texts = []
+        for read in (lambda: cpptiff.read_tiff(cutp), lambda: cpptiff.read_tiff_batch([(cutp, [0]), cutp], gpu=True), lambda: cpptiff.read_tiff_batch([cutp, (cutp, [0])], gpu=True)):
+            try:
+                read()
+                check(False, "GPU batch of a file cut short did not raise")
+            except cpptiff.CutShortError as e:
+                texts.append((e.slices, str(e)))
+        check(len(texts) == 3 and texts[0][0] == 4 and len(set(texts)) == 1, f"GPU batch of a file cut short: its errors {texts}")
         # Planar color (a fixture the writer cannot make)
         pp = os.path.join(tmp, "gpu_planar.tif")
         plan = (rng_g.random((3, 16, 20, 3))*60000).astype(np.uint16)

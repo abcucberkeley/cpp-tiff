@@ -95,15 +95,20 @@ static PyObject* cutShortError = nullptr;
 
 // A file's metadata, from one open and one walk of its directories, without the GIL. whole: the call is for every slice,
 // so that a file whose list of directories breaks off raises CutShortError, slices the number that can be read.
-static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool whole){
+// infos: the files the call has looked at already.
+static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool whole, TiffInfos &infos){
     uint8_t bad = 0;
     {
         pybind11::gil_scoped_release release;
-        bad = getTiffInfo(fileName.c_str(), tinfo);
+        bad = infos.get(fileName, tinfo);
     }
     if(bad == 1) raiseRuntimeError("Could not open \"" + fileName + "\" as a TIFF");
     if(bad && (whole || !tinfo.z))
         raiseError(cutShortError, tiffCutShort(fileName, tinfo, "z_range=(0, " + std::to_string(tinfo.z) + ")"), "slices", tinfo.z);
+}
+static void openInfo(const std::string &fileName, TiffInfo &tinfo, const bool whole){
+    TiffInfos infos;
+    openInfo(fileName, tinfo, whole, infos);
 }
 
 // A GPU read's or write's bookkeeping, done here while the GIL is held, with no Python bytecode between it and the
@@ -413,10 +418,10 @@ static std::pair<uint64_t, uint64_t> sliceRange(const std::string &fileName, con
 }
 
 // What read_tiff returns for a file's slices, for new GPU arrays: (shape, NumPy data type name), the shape in
-// order's layout without the z axis of a single slice, as read_tiff gives NumPy arrays
-pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vector<uint64_t> &zRange, const std::string &order){
+// order's layout without the z axis of a single slice, as read_tiff gives NumPy arrays. infos: the call's, for a batch
+pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vector<uint64_t> &zRange, const std::string &order, TiffInfos &infos){
     TiffInfo tinfo;
-    openInfo(fileName, tinfo, zRange.empty());
+    openInfo(fileName, tinfo, zRange.empty(), infos);
     const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
     if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
         raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
@@ -479,11 +484,12 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     try{
     if(numThreads < 0) throw pybind11::value_error("num_threads must be at least 1");
     if(order != "C" && order != "F") throw pybind11::value_error("order must be 'C' or 'F', not '" + order + "'");
+    TiffInfos infos;
     for(const auto &r : requests){
         const std::string &fileName = std::get<0>(r);
         const std::vector<uint64_t> &zRange = std::get<1>(r);
         TiffInfo tinfo;
-        openInfo(fileName, tinfo, zRange.empty());
+        openInfo(fileName, tinfo, zRange.empty(), infos);
         const uint64_t z = sliceRange(fileName, tinfo, zRange).second;
         if(tinfo.bits != 8 && tinfo.bits != 16 && tinfo.bits != 32 && tinfo.bits != 64)
             raiseRuntimeError("\"" + fileName + "\" has " + std::to_string(tinfo.bits) + "-bit samples, which cannot be read");
@@ -622,6 +628,8 @@ PYBIND11_MODULE(cpptiff, m) {
 
 	m.def("pybind11_get_image_shape", &pybind11_get_image_shape, "Get the image shape without reading the entire image");
 
+	// (module_local: a second copy of the package in the process, under another name, registers its own)
+	pybind11::class_<TiffInfos>(m, "TiffInfos", pybind11::module_local(), "What a call has read of its files so far, each once").def(pybind11::init<>());
 	m.def("pybind11_read_shape", &pybind11_read_shape, "The shape and data type read_tiff returns for a file's slices");
 
 	m.def("pybind11_read_tiff_gpu", &pybind11_read_tiff_gpu, pybind11::arg("requests"), pybind11::arg("order"),

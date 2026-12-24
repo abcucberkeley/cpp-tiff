@@ -15,7 +15,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from .cpptiff import CutShortError
 from .cpptiff import pybind11_read_tiff, pybind11_write_tiff, pybind11_get_image_shape, pybind11_default_threads
-from .cpptiff import pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
+from .cpptiff import TiffInfos, pybind11_read_shape, pybind11_read_tiff_gpu, pybind11_gpu_available, pybind11_gpu_set_nvcomp
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
 from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode, pybind11_gpu_relaxed, pybind11_on_new_thread
 from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back
@@ -3984,12 +3984,13 @@ def _read_gpu(requests, order, num_threads, stream):
     for i, (file_name, z_range, out) in enumerate(requests):
         if out is None:
             if cupy is None:
+                infos = TiffInfos()
                 try:
                     import cupy
                 except ImportError:
                     raise ImportError('gpu=True makes CuPy arrays, and CuPy is not installed (pip install cupy-cuda12x); or '
                                       'pass GPU memory to read into as out= (a PyTorch tensor on a CUDA device, for one)') from None
-            new.append((i, pybind11_read_shape(file_name, z_range or [], order)))
+            new.append((i, pybind11_read_shape(file_name, z_range or [], order, infos)))
         else:
             # (every refusal of an out before any GPU work: the capture check, gpu=True's arrays, the batch's waits)
             got = arrs[i] = _cuda_array(out)

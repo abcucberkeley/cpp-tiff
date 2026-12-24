@@ -1058,10 +1058,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // What each file is, and its slices
         auto t0 = std::chrono::steady_clock::now();
         std::vector<ReadState> rs(reads.size());
+        TiffInfos infos;
         for(size_t i = 0; i < reads.size(); i++){
             ReadState &q = rs[i];
             q.r = &reads[i];
-            const uint8_t bad = getTiffInfo(reads[i].fileName.c_str(), q.info);
+            const uint8_t bad = infos.get(reads[i].fileName, q.info);
             if(bad == 1) throw Fail("File \""+reads[i].fileName+"\" cannot be opened");
             if(bad && reads[i].zRange.empty())
                 throw Fail(tiffCutShort(reads[i].fileName, q.info, "the slice range {0, "+std::to_string(q.info.z)+"}"));

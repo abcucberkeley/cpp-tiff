@@ -1,8 +1,10 @@
 #ifndef CPPTIFF_HELPERFUNCTIONS_H
 #define CPPTIFF_HELPERFUNCTIONS_H
 #include <cstdint>
+#include <map>
 #include <stdarg.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -70,6 +72,27 @@ struct TiffInfo {
 // the file (0: none). A read with a slice range within them works, and one
 // without fails. It prints nothing: tiffCutShort gives the text.
 uint8_t getTiffInfo(const char* fileName, TiffInfo &info);
+
+// getTiffInfo for the files of one call, each looked at once however often the call names it. (By the name as it is
+// given: a file named in two ways is looked at twice. A file that is replaced during the call fails, or is read as the
+// new one.) Hidden: not exported from the library; .github/scripts/check_exports.sh
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility push(hidden)
+#endif
+class TiffInfos {
+    std::map<std::string, std::pair<uint8_t, TiffInfo>> seen;
+public:
+    uint8_t get(const std::string &fileName, TiffInfo &info){
+        const auto had = seen.find(fileName);
+        if(had != seen.end()){ info = had->second.second; return had->second.first; }
+        const uint8_t bad = getTiffInfo(fileName.c_str(), info);
+        seen.emplace(fileName, std::make_pair(bad, info));
+        return bad;
+    }
+};
+#if defined(__GNUC__) && !defined(_WIN32)
+#pragma GCC visibility pop
+#endif
 
 // What is wrong with a file whose getTiffInfo returned 2, how many slices can be
 // read, and how: range is the argument that reads them, in the caller's words.

@@ -23,7 +23,11 @@
 //   P11 the more memory is free, the bigger the parts, and two at a time from some amount on, with nothing in between: up to where a read has room as planned
 //      and keeps its buffers, as without all this. But for two narrow ranges, where the driver refuses such a read a buffer although there is room for its
 //      parts by what it reports free: there one part at a time, as with CPPTIFF_GPU_STRICT=1
+//   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
+//      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
+#include <atomic>
+#include <cstdarg>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +36,7 @@
 #include <vector>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "gpureadtiff.h"
 #include "gpu/gpucommon.h"
@@ -47,6 +52,16 @@ static void check(const bool ok, const std::string &what){
     std::fflush(stdout);
     alarm(600);
 }
+// (the library's opens of one file, counted on their way to the C library)
+static std::string counted;
+static std::atomic<long> opens{0};
+static int opened(const char* path, const int flags, const mode_t mode){
+    static const auto next = (int(*)(const char*, int, ...))dlsym(RTLD_NEXT, "open64");
+    if(!counted.empty() && counted == path) opens++;
+    return next(path, flags, mode);
+}
+extern "C" int open(const char* path, int flags, ...){ va_list a; va_start(a, flags); const mode_t mode = flags & (O_CREAT | O_TMPFILE) ? va_arg(a, mode_t) : 0; va_end(a); return opened(path, flags, mode); }
+extern "C" int open64(const char* path, int flags, ...){ va_list a; va_start(a, flags); const mode_t mode = flags & (O_CREAT | O_TMPFILE) ? va_arg(a, mode_t) : 0; va_end(a); return opened(path, flags, mode); }
 static char reading[160] = "";
 static void endless(int){
     const char t[] = "FAIL the check after the last line above does not end";
@@ -416,6 +431,60 @@ int main(int argc, char** argv){
         starts(0);
         shown("P10 zstd with 220 MiB free, parts", " " + how(first) + " as nvCOMP starts, then " + how(then) + "; tiles of deflate, two threads, " + how(cold) + (also ? " by nvCOMP" : " by the CPUs"), also && by && first.one && !first.two && then.two && !then.kept);
         for(const Rows* f : {&zstd, &deflate, &tiles}) unlink(f->path.c_str());
+        release(out);
+    }
+    early += freedInUse();
+    {
+        for(const char* folder : {"/one", "/two"}) mkdir((dir + folder).c_str(), 0700);
+        // (one name for two files that differ in codec, values and slices)
+        const Rows crops = rowFile("one/same", COMPRESSION_ZSTD, 9, 64), same = rowFile("two/same", COMPRESSION_LZW, 4, 128), cut = rowFile("one/cut", COMPRESSION_ZSTD, 6, 64);
+        const Rows other = rowFile("two/other", COMPRESSION_LZW, 5, 64);
+        struct stat is;
+        if(stat(cut.path.c_str(), &is) || truncate(cut.path.c_str(), is.st_size*2/3)){ std::printf("FAIL no file cut short\n"); return 1; }
+        TiffInfo info;
+        const bool isCut = getTiffInfo(cut.path.c_str(), info) == 2 && info.z > 1 && info.z < 6;
+        struct Ask { const Rows* f; uint64_t from, to; };
+        std::vector<Ask> asks;
+        for(uint64_t k = 0; k < 8; k++){
+            asks.push_back({&crops, k, k + 1 + k%2});
+            if(k == 1) asks.push_back({&same, 1, 3});
+            if(k == 3) asks.push_back({&cut, 0, info.z});
+            if(k == 5) asks.push_back({&other, 0, 5});
+            if(k == 6) asks.push_back({&cut, info.z - 1, info.z});
+            if(k == 6) asks.push_back({&same, 0, 4});
+        }
+        Ptr out = 0;
+        output(out, 40*MiB);
+        auto batch = [&](const std::vector<Ask> &a, const bool wholeCut, const bool first){
+            std::vector<GpuTiffRead> reads;
+            uint64_t at = 0;
+            for(const Ask &q : a){ reads.push_back(GpuTiffRead{q.f->path, {q.from, q.to}, (void*)(uintptr_t)(out + at)}); at += (q.to - q.from)*x*y*2; }
+            if(wholeCut) reads.insert(first ? reads.begin() : reads.end(), GpuTiffRead{cut.path, {}, (void*)(uintptr_t)(out + at)});
+            std::memset((void*)out, 1, 40*MiB);
+            e.clear();
+            if(gpuReadTiff(reads, false, nullptr, 1, e)) return false;
+            at = 0;
+            for(const Ask &q : a){ const size_t n = (q.to - q.from)*x*y*2; if(std::memcmp((void*)(uintptr_t)(out + at), q.f->v.data() + q.from*x*y, n)) wrong += " read " + std::to_string(&q - a.data()) + " wrong"; at += n; }
+            return true;
+        };
+        // (each read's file is opened to plan it and to read it; besides, once in all. It was once more for each read)
+        std::string seen;
+        bool once1 = true;
+        for(const auto &q : {std::make_pair(&crops, 8), std::make_pair(&same, 2), std::make_pair(&cut, 2), std::make_pair(&other, 1)}){
+            counted = q.first->path;
+            opens = 0;
+            if(!batch(asks, false, false)) wrong += " failed: " + e;
+            seen += (seen.empty() ? " " : ", ") + std::to_string(opens) + " for " + std::to_string(q.second);
+            once1 = once1 && opens > 0 && opens <= 2*q.second + 1;
+        }
+        counted.clear();
+        shown("P0 a batch of 13 reads of 4 files, opens of each for its reads", seen, once1 && isCut);
+        std::string says;
+        bool refusedBoth = true;
+        for(const bool first : {true, false}){ refusedBoth = !batch(asks, true, first) && e.find("cut short") != std::string::npos && refusedBoth; says += " " + e.substr(0, 200); }
+        shown("P0 the same with a read of the whole of the file cut short, first or last, fails", refusedBoth ? "" : says, refusedBoth);
+        for(const Rows* f : {&crops, &same, &cut, &other}) unlink(f->path.c_str());
+        for(const char* folder : {"/one", "/two"}) rmdir((dir + folder).c_str());
         release(out);
     }
     early += freedInUse();
