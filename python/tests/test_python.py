@@ -167,6 +167,53 @@ def strip_location(path, page, strip):
     return found[273], found[279]
 
 
+def set_tag_value(path, page, tag, value):
+    """Set the value of a tag of one directory that holds one SHORT.
+
+    Little-endian classic and BigTIFF, as written by this library.
+    """
+    with open(path, "r+b") as fh:
+        head = fh.read(16)
+        big = head[2] == 43
+        cnt_sz, ent, off_sz = (8, 20, 8) if big else (2, 12, 4)
+
+        def at(pos, n):
+            fh.seek(pos)
+            return int.from_bytes(fh.read(n), "little")
+        ifd = at(off_sz, off_sz)
+        for _ in range(page):
+            ifd = at(ifd + cnt_sz + at(ifd, cnt_sz) * ent, off_sz)
+        found = [e for e in (ifd + cnt_sz + i * ent for i in range(at(ifd, cnt_sz))) if at(e, 2) == tag]
+        assert len(found) == 1 and at(found[0] + 2, 2) == 3, (tag, found)
+        fh.seek(found[0] + 4 + off_sz)
+        fh.write(struct.pack("<H", value))
+
+
+def check_odd_directories(tmp):
+    """A directory cpp-tiff would read wrong fails the reads that hold it, with a RuntimeError that names it and says what it holds."""
+    vol = np.random.default_rng(8).integers(0, 60000, (7, 32, 48), dtype=np.uint16)
+    rgb = np.random.default_rng(9).integers(0, 255, (7, 32, 48, 3), dtype=np.uint8)
+    path = os.path.join(tmp, "odd.tif")
+    for data, tag, value, says in ((vol.astype(np.uint32), 339, 5, "complex samples"), (vol, 339, 3, "samples of another type"),
+                                   (rgb, 262, 6, "subsampled chroma")):
+        for kw in ({}, {"tile": 16}):
+            cpptiff.write_tiff(path, data, **kw)
+            set_tag_value(path, 3, tag, value)
+            for threads in (1, 4):
+                for order in "CF":
+                    for zr in ([], [3, 4], [2, 5]):
+                        try:
+                            cpptiff.read_tiff(path, zr, order=order, num_threads=threads)
+                            said = "read"
+                        except RuntimeError as e:
+                            said = str(e)
+                        check(f'"{path}"' in said and "Directory 3 holds" in said and says in said and "does not read" in said,
+                              f"odd directory: {says}, {kw}, slices {zr}: {said}")
+                    got = cpptiff.read_tiff(path, [4, 7], order=order, num_threads=threads)
+                    check(np.array_equal(got if order == "C" else np.moveaxis(got, -1, 0), data[4:7]), f"odd directory: {says}, {kw}: the slices after it")
+    os.remove(path)
+
+
 def make(shape, dt, rng):
     n = int(np.prod(shape))
     if np.issubdtype(dt, np.integer):
@@ -10306,6 +10353,9 @@ def main():
 
     # ImageJ stacks whose data cannot be in the file (see check_imagej_crafted)
     check_imagej_crafted(tmp)
+
+    # A directory whose samples would read wrong (see check_odd_directories)
+    check_odd_directories(tmp)
 
     # Writes that cannot succeed raise instead of returning normally (the path
     # runs through a regular file, so its folder can never be created).

@@ -9,6 +9,7 @@
 #include "helperfunctions.h"
 #include "pathutil.h"
 #include "tiffdirs.h"
+#include "stripdecode.h"
 #include "apiexport.h"
 #ifdef __linux__
 #include <fcntl.h>
@@ -228,6 +229,9 @@ CPPTIFF_API uint8_t getTiffInfo(const char* fileName, TiffInfo &info){
             // 2^31 - 1 was held to it, so that a crafted count read differently there)
             info.imageJImages = strtoull(images+7, &end, 10);
         }
+        // (one image that the ImageJ reader would read wrong, such as one whose strips a program that kept the
+        // description stored apart, is the other readers'; of a stack of several only the first has strips: refused)
+        if(info.imageJImages <= 1 && compression == COMPRESSION_NONE && !info.tiled && !info.planar) imageJDescription = imageJStored(tif, fileName);
     }
     info.directories = countDirectories(tif);
     // The walk went through every directory, so the handle's map has them all

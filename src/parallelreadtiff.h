@@ -2,6 +2,7 @@
 #define READTIFFPARALLEL_H
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // compression is the file's TIFF compression, or 0 if the caller does not know it.
@@ -26,6 +27,12 @@ void* readTiffParallelInfo(const char* fileName, const TiffInfo &info, void* tif
 // slice read. Returns true when every slice was read; false, after printing
 // why, when not (a slice may then be partly written).
 bool readTiffParallelInfo(const char* fileName, const TiffInfo &info, const std::vector<void*> &slices, uint8_t flipXY, const std::vector<uint64_t> &zRange = {});
+
+// Why a read of those slices that failed cannot work, for an error's text: the first directory of them that cannot be
+// read, does not fit the first one's size and type, or holds what cpp-tiff does not read ("Directory 3 holds ...";
+// directories count from 0), into why; false, and why empty, when none is such a directory. Looks at the directories,
+// not at the pixels.
+bool readTiffRefusal(const char* fileName, const TiffInfo &info, std::string &why, const std::vector<uint64_t> &zRange = {});
 
 void* readTiffParallelWrapper(const char* fileName, const std::vector<uint64_t> &zRange = {});
 

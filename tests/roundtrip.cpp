@@ -37,6 +37,7 @@ extern char** environ;
 #include "parallelwritetiff.h"
 #include "helperfunctions.h"
 #include "tiffio.h"
+#include "tifftag.h"
 #ifdef _WIN32
 #include <codecvt>
 #include <locale>
@@ -604,6 +605,23 @@ static bool fallbackMatches(bool twoD, const std::string& path, uint64_t x, uint
     for(size_t i = expected.size(); i < out.size(); i++) guardOK = guardOK && out[i] == 0xA5;
     (void)spp;
     return !err && guardOK && std::memcmp(out.data(), expected.data(), expected.size()) == 0;
+}
+
+// Reads slices [z0, z1) (z0 -1: all) of path into a poisoned buffer: 1 as expected (the whole stack, (z, y, x, c)), 0 other
+// values, -1 an error
+static int readsAs(const std::string& path, const std::vector<uint8_t>& whole, uint64_t x, uint64_t y, uint64_t z, uint64_t spp,
+                   uint64_t es, int64_t z0, int64_t z1, bool flip, int threads){
+    const uint64_t slice = x*y*spp*es, first = z0 < 0 ? 0 : (uint64_t)z0, n = z0 < 0 ? z : (uint64_t)(z1 - z0);
+    std::vector<uint8_t> want(whole.begin() + first*slice, whole.begin() + (first + n)*slice), out(n*slice, 0xA5);
+    if(flip) want = flipped(want.data(), x, y, n, spp, es);
+    std::vector<uint64_t> range;
+    if(z0 >= 0) range = {(uint64_t)z0, (uint64_t)z1};
+    TiffInfo info;
+    const int before = omp_get_max_threads();
+    omp_set_num_threads(threads);
+    const bool ok = !getTiffInfo(path.c_str(), info) && info.z == z && readTiffParallelInfo(path.c_str(), info, out.data(), flip, range);
+    omp_set_num_threads(before);
+    return !ok ? -1 : out == want;
 }
 
 #ifndef _WIN32
@@ -2969,6 +2987,120 @@ int main(int argc, char** argv){
         std::remove(fp.c_str());
     }
 #endif
+
+    // ---- What libtiff opens but the readers would read wrong, without an error: an error that names the directory and says
+    // what it holds, for every read that holds that directory; the other slices still read. (They gave the bytes of the
+    // compressed data's layout, samples left unwritten, the file's header or a neighbour's values.)
+    {
+        const uint64_t ux = 40, uy = 32, uz = 7;
+        struct Odd { const char* name; uint64_t spp, bits; uint16_t tag, to; int type; uint64_t value; int64_t k; int tiled; const char* says; uint64_t bad = 3; };
+        const Odd odd[] = {      // (tiled: 0 strips, 1 tiles, -1 both; says: null where the file reads right; bad: the odd directory)
+            {"complex",       1, 32, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLEFORMAT, 3, SAMPLEFORMAT_COMPLEXINT, -1, -1, "complex samples"},
+            {"other type",    1, 16, TIFFTAG_SAMPLEFORMAT, TIFFTAG_SAMPLEFORMAT, 3, SAMPLEFORMAT_IEEEFP, -1, -1, "samples of another type"},
+            {"subsampled",    3,  8, TIFFTAG_PHOTOMETRIC, TIFFTAG_PHOTOMETRIC, 3, PHOTOMETRIC_YCBCR, -1, -1, "subsampled chroma"},
+            // (the others' tiles were read by the size of the first's, half of theirs)
+            {"subsampled first", 3, 8, TIFFTAG_PHOTOMETRIC, TIFFTAG_PHOTOMETRIC, 3, PHOTOMETRIC_YCBCR, -1, -1, "subsampled chroma", 0},
+            {"ImageDepth",    1, 16, TIFFTAG_SAMPLEFORMAT, TIFFTAG_IMAGEDEPTH, 4, 2, -1, -1, "a volume (ImageDepth"},
+            {"TileDepth",     1, 16, TIFFTAG_SAMPLEFORMAT, TIFFTAG_TILEDEPTH, 4, 2, -1, 1, "a volume (TileDepth"},
+            {"PixarLog",      1, 16, TIFFTAG_COMPRESSION, TIFFTAG_COMPRESSION, 3, COMPRESSION_PIXARLOG, -1, 1, "PixarLog tiles"},
+            {"no offsets",    1, 16, TIFFTAG_STRIPOFFSETS, 65000, 0, 0, -1, 0, "cannot be read"},
+            {"no offsets",    1, 16, TIFFTAG_TILEOFFSETS, 65000, 0, 0, -1, 1, "cannot be read"},
+            {"offset 0",      1, 16, TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPOFFSETS, 0, 0, 2, 0, "never written"},
+            {"offset 0",      1, 16, TIFFTAG_TILEOFFSETS, TIFFTAG_TILEOFFSETS, 0, 0, 2, 1, "never written"},
+            {"short count",   1, 16, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPBYTECOUNTS, 0, 100, 2, 0, nullptr}};
+        const std::string path = dir + "/odd.tif";
+        for(const Odd& o : odd) for(const bool tiled : {false, true}) for(const uint16_t comp : {(uint16_t)COMPRESSION_NONE, (uint16_t)COMPRESSION_LZW}){
+            if(o.tiled >= 0 && tiled != (o.tiled == 1)) continue;
+            const uint64_t bad = o.bad;
+            const bool pixar = std::strcmp(o.name, "PixarLog") == 0;
+            if((pixar || !o.says) && comp != COMPRESSION_NONE) continue;
+            total++;
+            char what[96];
+            std::snprintf(what, sizeof what, "%s, %s, %s", o.name, tiled ? "tiles" : "strips", pixar ? "pixarlog" : comp == COMPRESSION_NONE ? "none" : "lzw");
+            step("odd directory", what, "write, damage and read");
+            const uint64_t es = o.bits/8, n = ux*uy*uz*o.spp;
+            std::vector<uint8_t> data(n*es);
+            for(uint64_t i = 0; i < data.size(); i++) data[i] = (uint8_t)((i*37 + i/211) % (es == 2 && i % 2 ? 7 : 251));
+            bool ok = writeLibtiff(path, data.data(), ux, uy, uz, o.spp, o.bits, SAMPLEFORMAT_UINT, pixar ? (uint16_t)COMPRESSION_ADOBE_DEFLATE : comp,
+                                   8, tiled ? 16 : 0, false) &&
+                      patchTag(path, bad, o.tag, o.to, o.type, o.value, o.k);
+            std::string why;
+            if(!ok) why = "no file";
+            for(const bool flip : {false, true}) for(const int threads : {1, 4}){
+                const int64_t ranges[][2] = {{-1, -1}, {3, 4}, {2, 5}, {0, 3}, {4, 7}, {5, 6}};
+                for(const auto& r : ranges){
+                    const bool holds = o.says && (r[0] < 0 || (r[0] <= (int64_t)bad && (int64_t)bad < r[1]));
+                    const int got = ok ? readsAs(path, data, ux, uy, uz, o.spp, es, r[0], r[1], flip, threads) : 1;
+                    if(got != (holds ? -1 : 1) && why.empty())
+                        why = "slices " + std::to_string(r[0]) + " to " + std::to_string(r[1]) + ", " + std::to_string(threads) + " threads: " + (got < 0 ? "an error" : got ? "read right" : "WRONG VALUES");
+                }
+                if(!tiled && o.says){     // (by scanlines)
+                    std::vector<uint8_t> out(3*ux*uy*o.spp*es);
+                    if(ok && why.empty() && (!readTiffParallelBak(ux, uy, 3, path.c_str(), out.data(), o.bits, bad ? bad - 1 : 0, flip) ||
+                                             !readTiffParallel2DBak(ux, uy, 1, path.c_str(), out.data(), o.bits, bad, flip))) why = "read by scanlines";
+                }
+            }
+            TiffInfo info;
+            std::string text;
+            if(ok && !getTiffInfo(path.c_str(), info)){
+                const bool told = readTiffRefusal(path.c_str(), info, text);
+                if(why.empty() && told != (o.says != nullptr)) why = "the reason: \"" + text + "\"";
+                if(why.empty() && told && (text.find("Directory " + std::to_string(bad) + " ") != 0 || text.find(o.says) == std::string::npos)) why = "the reason: \"" + text + "\"";
+                if(why.empty() && readTiffRefusal(path.c_str(), info, text, {4, 7})) why = "a reason for slices that read";
+            }
+            if(why.empty()) std::printf("PASS  %-14s %s\n", "odd directory", what);
+            else { std::printf("FAIL  %-14s %s: %s\n", "odd directory", what, why.c_str()); failures++; }
+        }
+        // ImageJ's description on a file whose strips its reader, which reads from the first strip on, would read wrong: one
+        // image is read by its strips, a stack of several, whose other slices have none, fails; wrong byte counts matter to
+        // neither
+        for(const int images : {1, 4}) for(const char* fault : {"none", "FillOrder 2", "strips stored apart", "offset 0", "wrong byte counts"}){
+            total++;
+            char what[96];
+            std::snprintf(what, sizeof what, "%d image%s, %s", images, images == 1 ? "" : "s", fault);
+            step("odd ImageJ", what, "write, damage and read");
+            std::vector<uint8_t> data(ux*uy*2);
+            for(uint64_t i = 0; i < data.size(); i++) data[i] = (uint8_t)((i*37 + i/211) % 251);
+            const std::string desc = "ImageJ=1.53t\nimages=" + std::to_string(images) + "\nslices=" + std::to_string(images) + "\n";
+            const bool fill = fault[0] == 'F', apart = fault[0] == 's', zero = fault[0] == 'o', counts = fault[0] == 'w';
+            bool ok = writeLibtiff(path, data.data(), ux, uy, 1, 1, 16, SAMPLEFORMAT_UINT, COMPRESSION_NONE, 8, 0, false, false, PREDICTOR_NONE,
+                                   fill ? FILLORDER_LSB2MSB : FILLORDER_MSB2LSB, 0, desc.c_str());
+            uint64_t at1 = 0, at2 = 0, cnt = 0;
+            ok = ok && stripLocation(path, 0, 1, &at1, &cnt) && stripLocation(path, 0, 2, &at2, &cnt);
+            if(apart){                    // (strips 1 and 2 change places: so do their rows)
+                ok = ok && patchTag(path, 0, TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPOFFSETS, 0, at2, 1) && patchTag(path, 0, TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPOFFSETS, 0, at1, 2);
+                std::swap_ranges(data.begin() + 8*ux*2, data.begin() + 16*ux*2, data.begin() + 16*ux*2);
+            }
+            if(zero) ok = ok && patchTag(path, 0, TIFFTAG_STRIPOFFSETS, TIFFTAG_STRIPOFFSETS, 0, 0, 2);
+            if(counts) ok = ok && patchTag(path, 0, TIFFTAG_STRIPBYTECOUNTS, TIFFTAG_STRIPBYTECOUNTS, 0, 100, 2);
+            if(images > 1){               // (room for the other slices, whose values are not compared)
+                FILE* f = std::fopen(path.c_str(), "ab");
+                const std::vector<uint8_t> more(images*data.size());
+                ok = f && std::fwrite(more.data(), 1, more.size(), f) == more.size() && ok;
+                if(f) std::fclose(f);
+            }
+            const bool reads = images == 1 ? !zero : !(fill || apart || zero);
+            std::string why;
+            for(const bool flip : {false, true}) for(const int threads : {1, 4}){
+                int got = 0;
+                if(ok && images == 1) got = readsAs(path, data, ux, uy, 1, 1, 2, -1, -1, flip, threads);
+                else if(ok){
+                    TiffInfo info;
+                    std::vector<uint8_t> out(images*data.size());
+                    omp_set_num_threads(threads);
+                    const bool read = !getTiffInfo(path.c_str(), info) && info.z == (uint64_t)images && readTiffParallelInfo(path.c_str(), info, out.data(), flip);
+                    omp_set_num_threads(omp_get_num_procs());
+                    got = !read ? -1 : flip || !std::memcmp(out.data(), data.data(), data.size());
+                    std::string text;
+                    if(!read && !readTiffRefusal(path.c_str(), info, text)) got = 0;
+                }
+                if(got != (reads ? 1 : -1) && why.empty()) why = got < 0 ? "an error" : got ? "read" : "WRONG VALUES or no file";
+            }
+            if(why.empty()) std::printf("PASS  %-14s %s\n", "odd ImageJ", what);
+            else { std::printf("FAIL  %-14s %s: %s\n", "odd ImageJ", what, why.c_str()); failures++; }
+        }
+        std::remove(path.c_str());
+    }
 
     std::printf("\n%d/%d round trips passed\n", total - failures, total);
     return failures ? 1 : 0;

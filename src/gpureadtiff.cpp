@@ -466,7 +466,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
         // of whole rows of at most 64 MB, so that a big slice spreads over parts
         TIFF* tif = hs.get(0, ri);
         uint64_t* offsets = nullptr;
-        if(!tif || !TIFFGetField(tif, TIFFTAG_STRIPOFFSETS, &offsets) || !offsets) return false;
+        if(!tif || unreadable(tif, info.sampleFormat, rs.r->fileName.c_str()) || !TIFFGetField(tif, TIFFTAG_STRIPOFFSETS, &offsets) || !offsets) return false;
         const bool swap = es > 1 && TIFFIsByteSwapped(tif);
         const uint64_t data = offsets[0];
         // (rows of more elements than a unit holds in 32 bits: the CPU reader's)
@@ -515,7 +515,7 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
         TIFFGetFieldDefaulted(tif, TIFFTAG_FILLORDER, &fill);
         TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &pc);
         // (a directory of another size or type: the CPU reader's to report)
-        if(w != x || h != y || b != bits || s != spp){ bad = 1; continue; }
+        if(w != x || h != y || b != bits || s != spp || unreadable(tif, info.sampleFormat)){ bad = 1; continue; }
         const bool planar = spp > 1 && pc == PLANARCONFIG_SEPARATE, tiled = TIFFIsTiled(tif);
         const bool byteSwapped = es > 1 && TIFFIsByteSwapped(tif);
         How gpuHow = Host;
@@ -2803,7 +2803,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             std::vector<uint64_t> zr;
             if(q.r->zRange.size()) zr = {q.start, q.start + q.z};
             if(!readTiffParallelInfo(q.r->fileName.c_str(), q.info, buf.data(), flipXY ? 1 : 0, zr))
-                throw Fail("File \""+q.r->fileName+"\" could not be read");
+                {
+                std::string why;
+                throw Fail("File \""+q.r->fileName+"\" could not be read"+(readTiffRefusal(q.r->fileName.c_str(), q.info, why, zr) ? ": "+why : ""));
+            }
             callerCopy = true;
             // (a copy the driver refuses (cuMemcpyHtoDAsync fails: as when a capture began on the caller's stream during
             // the read, 900 or 906, or out is not valid) queued nothing, and the earlier copies were each waited for, so

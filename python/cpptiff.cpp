@@ -238,6 +238,15 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
     const uint64_t y = tinfo.y, x = tinfo.x, bits = tinfo.bits, samples = tinfo.samples, fmt = tinfo.sampleFormat;
     const std::string readError = "Failed to read \"" + fileName + "\": the file is damaged or uses an unsupported layout, such as samples that are not 8, 16, 32 or 64 bits";
     if(bits != 8 && bits != 16 && bits != 32 && bits != 64) raiseRuntimeError(readError);
+    // (which directory it was and what it holds, where that is why)
+    auto raiseReadError = [&]{
+        std::string why;
+        {
+            pybind11::gil_scoped_release release;
+            readTiffRefusal(fileName.c_str(), tinfo, why, zRange);
+        }
+        raiseRuntimeError(why.empty() ? readError : "Failed to read \"" + fileName + "\": " + why);
+    };
     const pybind11::dtype dt = numpyDtype(bits, fmt);
 
     // Into the caller's array (out): the shape read_tiff returns, with or
@@ -281,7 +290,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
             pybind11::gil_scoped_release release;
             data = readTiffParallelInfo(fileName.c_str(), tinfo, ptr, fortran ? 1 : 0, zRange);
         }
-        if(!data) raiseRuntimeError(readError);
+        if(!data) raiseReadError();
         return a;
     }
 
@@ -290,7 +299,7 @@ pybind11::array pybind11_read_tiff(const std::string& fileName, const std::vecto
         pybind11::gil_scoped_release release;
         data = readTiffParallelInfo(fileName.c_str(), tinfo, NULL, fortran ? 1 : 0, zRange);
     }
-    if(!data) raiseRuntimeError(readError);
+    if(!data) raiseReadError();
     return wrapBuffer(data, dt, y, x, z, samples, fortran);
 }
 

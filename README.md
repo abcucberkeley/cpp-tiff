@@ -52,6 +52,8 @@ The reader returns a zyx numpy array for the given tiff file (zyxc for RGB/RGBA 
 - Every page of the file becomes one slice, in the file's order, so all pages must have the same size and data type. An ImageJ or OME hyperstack comes back as one z axis: reshape it to its channels and times yourself.
 - Only the pixels, as they are stored (a color-mapped image gives its indices). Axes, pixel sizes and other metadata are neither returned nor written.
 
+A page that does not fit the first one, or that it would read wrong, raises an error that names it by its number, from 0 ("Directory 3 holds ..."): complex numbers (complex128 gives a more general error), YCbCr colors with subsampled chroma, a volume in one page (ImageDepth or TileDepth above 1), another data type than the first page's, or strips or tiles that were never written (offset 0, as in sparse files). Reads of other slices still work.
+
 **What it writes:** a zyx (or yx) array of integers of 8, 16, 32 or 64 bits or floats of 16, 32 or 64 bits. Convert masks first: `mask.astype('uint8')`. A zyxc array is written as RGB or RGBA (3 or 4 colors last); a single yxc color image needs rgb=True, since a 3D array is otherwise written as a stack of grayscale images. It always makes a new file (a BigTIFF, which can pass 4 GB): a file of that name is replaced, and folders that are missing are made.
 
 The compression is 'lzw' by default, or 'zstd' or 'none' (in any case) as the third argument. Not every program reads zstd files: MATLAB's imread does not. Passing a tile size (a multiple of 16) writes square tiles instead of strips
@@ -370,6 +372,7 @@ im = parallelReadTiff('path/to/file.tif',[1 10]);
 % Read slice 5 alone
 im = parallelReadTiff('path/to/file.tif',[5 5]);
 ````
+It reads and refuses what the Python reader does (see "What it reads" in the Python section).
 
 #### parallelReadTiffGPU - Read a Tiff image into a gpuArray
 For data needed on the GPU anyway: parallelReadTiff's values, read straight into GPU memory (see "Read straight into GPU memory" in the Python section). Needs Linux, the Parallel Computing Toolbox and an NVIDIA GPU. zstd and deflate are decompressed on the GPU with nvCOMP (pip install "nvidia-libnvcomp-cu12>=5,<7"), whose library file CPPTIFF_NVCOMP_LIBRARY names, and on the CPU without it, which the warning tiff:noNvcomp says once in a MATLAB session.

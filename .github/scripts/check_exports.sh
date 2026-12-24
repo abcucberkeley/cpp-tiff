@@ -64,7 +64,7 @@ own_api='DummyHandler callThreads folderExists folderExistsPath getDataType getI
          getSamplesPerPixel getTiffInfo gpuReadTiff gpuReadTiffAvailable gpuReadTiffSetNvcompLibrary gpuReleaseTiffBuffers
          gpuTiffGaveBack gpuTiffNothingSetAside gpuTiffNvcompVersion gpuTiffSetAsideOn gpuTiffRelaxCaptureMode gpuTiffRestoreCaptureMode gpuWriteTiff gpuWriteTiffAvailable
          imageJImGetZ isImageJIm lzwDecode lzwEncode mkdirPath mkdirRecursive readTiffParallel readTiffParallel2D
-         readTiffParallel2DBak readTiffParallelBak readTiffParallelImageJ readTiffParallelInfo readTiffParallelWrapper
+         readTiffParallel2DBak readTiffParallelBak readTiffParallelImageJ readTiffParallelInfo readTiffRefusal readTiffParallelWrapper
          readTiffParallelWrapperHelper readTiffParallelWrapperNoXYFlip readTiffParallelWrapperSet setCallThreads
          tiffOpenPath writeTiffParallel writeTiffParallelHelper writeTiffParallelWrapper writeTiffSingle'
 [ "$kind" = pe ] || own_api="$own_api expandTilde"

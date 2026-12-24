@@ -123,8 +123,9 @@ Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRI
 
 ### Limits and pitfalls
 
-- Python raises `FileNotFoundError` (missing file), `RuntimeError` (damaged), and `ValueError`/`TypeError`/`IndexError`
-  (input); MATLAB errors carry identifiers such as `tiff:tiffError`.
+- Python raises `FileNotFoundError` (missing file), `RuntimeError` (damaged, or a page it would read wrong: README
+  "What it reads"), and `ValueError`/`TypeError`/`IndexError` (input); MATLAB errors carry identifiers such as
+  `tiff:tiffError`.
 - Windows: once a MEX file has run, `libcppTiff.dll` and the GCC runtime DLLs stay loaded until MATLAB exits.
 - No wheels for Intel Macs, Linux on ARM or free-threaded Python on Windows (elsewhere: with the GIL).
 

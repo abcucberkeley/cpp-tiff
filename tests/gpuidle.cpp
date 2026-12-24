@@ -19,6 +19,8 @@
 //   F1 fillBlock with 2 MiB free and blocks of 24 MiB up to what the read needs: right, no device memory made, the block's use
 //      growing with it
 //   F2 after a read at ease, whose buffers the library keeps: right, and none of them kept after it
+//   U  a directory that would read wrong (samples of another type, an offset of 0): an error that names it for the slices that
+//      hold it, and the others right
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +36,7 @@
 #include "parallelwritetiff.h"
 #include "helperfunctions.h"
 #include "tiffio.h"
+#include "tifftag.h"
 typedef unsigned long long Ptr;
 static int total_ = 0, failures = 0;
 static void check(const bool ok, const std::string &what){
@@ -365,6 +368,25 @@ int main(int argc, char** argv){
         check(wrote && ease_ && (hook[0] ? !done && t.isShort : done && !t.isShort), std::string("L3 deflate") + (flip ? ", MATLAB layout" : "") + (hook[0] ? ", every part taken as worth it" : "") + ", 16 MiB free: " +
               (t.isShort ? "a block worth lending from " + mb(t.least) + " MiB" : done ? "read, no block worth lending" : "WRONG: " + e.substr(0, 160)));
         gpuReleaseTiffBuffers();
+        release(out);
+        unlink(path.c_str());
+    }
+    for(const char* codec : {"zstd", "lzw", "none"}) for(const uint64_t tile : {0, 64}) for(const bool offset : {false, true}){
+        const std::string path = dir + "/gpuidle_odd.tif", name = std::string(codec) + (tile ? ", tiles" : ", strips") + (offset ? ", an offset of 0" : ", samples of another type");
+        std::vector<uint16_t> v(x*y*7);
+        for(size_t i = 0; i < v.size(); i++) v[i] = (uint16_t)((i/3 + i%13)*2654435761u >> 20);
+        const uint16_t offsets = tile ? 324 : 273;
+        const bool made = !writeTiffParallelHelper(path.c_str(), v.data(), 16, "w", x, y, 7, 0, false, codec, 1, tile, 1) &&
+                          (offset ? patchTag(path, 3, offsets, offsets, 0, 0, 1) : patchTag(path, 3, 339, 339, 3, 3));
+        setFree(ease);
+        Ptr out = 0;
+        alloc(&out, v.size()*2);
+        const uint8_t whole = gpuReadTiff({GpuTiffRead{path, {}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
+        const std::string said = e;
+        const uint8_t one = gpuReadTiff({GpuTiffRead{path, {3, 4}, (void*)(uintptr_t)out}}, false, nullptr, 2, e);
+        const bool rest = !gpuReadTiff({GpuTiffRead{path, {4, 7}, (void*)(uintptr_t)out}}, false, nullptr, 2, e) && !std::memcmp((void*)out, v.data() + x*y*4, x*y*3*2);
+        check(made && whole && one && rest && said.find("Directory 3 holds") != std::string::npos,
+              "U  " + name + ": " + (whole ? said.substr(0, 300) : "READ") + (one ? "" : ", that slice READ") + (rest ? "" : ", the others FAILED: " + e.substr(0, 200)));
         release(out);
         unlink(path.c_str());
     }

@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <atomic>
 #include <memory>
@@ -648,7 +649,95 @@ struct DirPlan {
     uint64_t x, y, bits, samples, rowsPerStrip;   // (rowsPerStrip limited to the height)
     uint32_t tileWidth, tileLength;
     bool tiled, planar;
+    uint16_t format;   // the first directory's SampleFormat
 };
+
+// The SampleFormat of a handle's directory (asked of the first, before the handle is moved to another)
+static uint16_t formatOf(TIFF* tif){
+    uint16_t format = SAMPLEFORMAT_UINT;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &format);
+    return format;
+}
+
+bool imageJStored(TIFF* tif, const char* fileName){
+    uint32_t w = 0, rps = 0;
+    uint16_t b = 1, spp = 1, fillOrder = FILLORDER_MSB2LSB;
+    uint64_t* offsets = nullptr;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_FILLORDER, &fillOrder);
+    if(fillOrder != FILLORDER_MSB2LSB || !TIFFGetField(tif, TIFFTAG_STRIPOFFSETS, &offsets) || !offsets || !offsets[0]) return false;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &b);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rps);
+    const uint64_t stripBytes = (uint64_t)w*spp*(b/8)*rps;
+    const uint32_t strips = TIFFNumberOfStrips(tif);
+    uint32_t s = 1;
+    // (by where they start, not by their byte counts, which this reader never needed right)
+    while(s < strips && offsets[s] == offsets[0] + s*stripBytes) s++;
+    if(s >= strips) return true;
+    // (libtiff cuts one big strip into many, those past its byte count at offset 0: one strip whose count is too small
+    // is read right all the same. "c": not cut)
+    TiffPtr whole(tiffOpenPath(fileName, "rmc"));
+    return whole && TIFFNumberOfStrips(whole.get()) == 1;
+}
+
+// Whether strips or tiles of the current directory have no place in the file (offset 0, as programs that write sparse
+// files leave them): libtiff read uncompressed ones of a file that is not memory-mapped from the file's start, header
+// and all, without an error
+static bool neverWritten(TIFF* tif){
+    uint64_t* offsets = nullptr;
+    const bool tiled = TIFFIsTiled(tif) != 0;
+    if(!TIFFGetField(tif, tiled ? TIFFTAG_TILEOFFSETS : TIFFTAG_STRIPOFFSETS, &offsets) || !offsets) return false;
+    const uint32_t n = tiled ? TIFFNumberOfTiles(tif) : TIFFNumberOfStrips(tif);
+    return std::find(offsets, offsets + n, (uint64_t)0) != offsets + n;
+}
+
+// Whether tiles of the current directory, compressed with PixarLog, lose samples of the image: libtiff decodes a tile
+// by rows of the image's width, and leaves what is over at its end unwritten
+static bool pixarLogLoses(TIFF* tif){
+    uint32_t w = 0, h = 0, tw = 0, tl = 0;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    TIFFGetField(tif, TIFFTAG_TILEWIDTH, &tw);
+    TIFFGetField(tif, TIFFTAG_TILELENGTH, &tl);
+    if(!w || !tw || !tl) return true;
+    const uint64_t lost = (uint64_t)tw*tl % w;
+    // (none of the image where they are all in the padding below it, or, with one column of tiles, right of it)
+    return lost && !(h + (lost + tw - 1)/tw <= tl) && !(w + lost <= tw);
+}
+
+const char* unreadable(TIFF* tif, uint16_t format, const char* imageJ){
+    // The output's types: signed, float from 16 bits up, and unsigned for the rest
+    uint16_t own = format, photometric = PHOTOMETRIC_MINISBLACK;
+    if(!TIFFGetField(tif, TIFFTAG_SAMPLEFORMAT, &own) || own == SAMPLEFORMAT_VOID) own = format;
+    if(own == SAMPLEFORMAT_COMPLEXINT || own == SAMPLEFORMAT_COMPLEXIEEEFP) return "complex samples (SampleFormat 5 or 6)";
+    if(own != format){
+        uint16_t bits = 8;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bits);
+        auto kind = [&](uint16_t f){ return f == SAMPLEFORMAT_INT ? 1 : f == SAMPLEFORMAT_IEEEFP && bits > 8 ? 2 : 0; };
+        if(kind(own) != kind(format)) return "samples of another type (SampleFormat) than the first directory's";
+    }
+    // (stored in fewer bytes a row than their samples, so that the rest of the output was never written. Without the tag
+    // the subsampling is 2 x 2. Separate planes are all of the image's size to libtiff.)
+    TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &photometric);
+    if(photometric == PHOTOMETRIC_YCBCR && planesOf(tif) == 1){
+        uint16_t h = 2, v = 2;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_YCBCRSUBSAMPLING, &h, &v);
+        if(h != 1 || v != 1) return "YCbCr colors with subsampled chroma (YCbCrSubSampling, 2 x 2 without that tag)";
+    }
+    // (only the first plane was read)
+    const bool tiled = TIFFIsTiled(tif) != 0;
+    uint32_t depth = 1;
+    if(TIFFGetField(tif, TIFFTAG_IMAGEDEPTH, &depth) && depth > 1) return "a volume (ImageDepth above 1)";
+    if(tiled){
+        uint16_t compression = COMPRESSION_NONE;
+        if(TIFFGetField(tif, TIFFTAG_TILEDEPTH, &depth) && depth > 1) return "a volume (TileDepth above 1)";
+        TIFFGetFieldDefaulted(tif, TIFFTAG_COMPRESSION, &compression);
+        if(compression == COMPRESSION_PIXARLOG && pixarLogLoses(tif)) return "PixarLog tiles of a size that libtiff does not decode whole";
+    }
+    if(imageJ) return imageJStored(tif, imageJ) ? nullptr : "an ImageJ stack whose strips are not back to back, or whose bits are in reverse order (FillOrder 2)";
+    return neverWritten(tif) ? "strips or tiles that were never written (offset 0)" : nullptr;
+}
 
 enum class DirFit { same, otherLayout, none };
 
@@ -661,7 +750,7 @@ static DirFit compareDirectory(TIFF* tif, const DirPlan& p){
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
     TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &b);
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
-    if(w != p.x || h != p.y || b != p.bits || spp != p.samples) return DirFit::none;
+    if(w != p.x || h != p.y || b != p.bits || spp != p.samples || unreadable(tif, p.format)) return DirFit::none;
     const bool tiled = TIFFIsTiled(tif) != 0;
     if(tiled != p.tiled || (planesOf(tif) > 1) != p.planar) return DirFit::otherLayout;
     if(tiled){
@@ -683,6 +772,10 @@ static void describeMisfit(char* s, size_t n, TIFF* tif, uint64_t dir, const Dir
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
     TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &b);
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    if(const char* what = w == p.x && h == p.y && b == p.bits && spp == p.samples ? unreadable(tif, p.format) : nullptr){
+        snprintf(s, n, "Directory %llu holds %s, which cpp-tiff does not read\n", (unsigned long long)dir, what);
+        return;
+    }
     snprintf(s, n, "Directory %llu is %u x %u with %u-bit samples, %u per pixel, where the first is %llu x %llu with %llu-bit samples, %llu per pixel: they cannot be read as one stack\n",
              (unsigned long long)dir, (unsigned)w, (unsigned)h, (unsigned)b, (unsigned)spp, (unsigned long long)p.x,
              (unsigned long long)p.y, (unsigned long long)p.bits, (unsigned long long)p.samples);
@@ -783,7 +876,7 @@ static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const c
         std::unique_ptr<uint8_t[]> line(new uint8_t[x*spp*bytes]);
         const uint64_t sliceBytes = x*y*spp*bytes;
         // (the first directory's size and pixels; scanlines suit any rows per strip)
-        const DirPlan plan{x, y, bits, spp, 1, 0, 0, false, false};
+        const DirPlan plan{x, y, bits, spp, 1, 0, 0, false, false, formatOf(tif.get())};
         std::vector<uint8_t> lzwRaw;
         for(int64_t dir = first; dir < last && !err; dir++){
             uint8_t* const slice = out.at((uint64_t)(dir - (int64_t)startSlice), sliceBytes);
@@ -791,7 +884,7 @@ static uint8_t readTiffParallelBakAt(uint64_t x, uint64_t y, uint64_t z, const c
                 #pragma omp critical
                 {
                     err = 1;
-                    sprintf(errString,"Thread %d: TIFFSetDirectory(%ld) failed\n",w,(long)dir);
+                    sprintf(errString,"Thread %d: Directory %ld cannot be read\n",w,(long)dir);
                 }
                 break;
             }
@@ -973,7 +1066,11 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
         if(tiled){
             TIFFGetField(tif.get(), TIFFTAG_TILEWIDTH, &tw);
             TIFFGetField(tif.get(), TIFFTAG_TILELENGTH, &tl);
-            const int64_t tileBytes = (int64_t)TIFFTileSize(tif.get());
+            // (by its tags, not TIFFTileSize: the other directories' tiles are read by it too, and a first directory of
+            // YCbCr colors with subsampled chroma, which only a read without it gets past, gives half of theirs)
+            uint64_t whole = 0;
+            const bool fits = !__builtin_mul_overflow((uint64_t)tw*tl, (planar ? 1 : samples)*bytes, &whole) && whole <= (uint64_t)INT64_MAX;
+            const int64_t tileBytes = fits ? (int64_t)whole : 0;
             // Bail out rather than divide by zero below or read nothing at all.
             if(!tw || !tl || tileBytes <= 0){
                 #pragma omp critical
@@ -1018,7 +1115,7 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
         // range of them.
         const int64_t units = tiled ? (int64_t)(tilesAcross*tilesDown) : nStrips;
         // What every directory read is compared with (see DirPlan)
-        const DirPlan plan{x, y, bits, samples, stripSize, tw, tl, tiled, planar};
+        const DirPlan plan{x, y, bits, samples, stripSize, tw, tl, tiled, planar, tif ? formatOf(tif.get()) : (uint16_t)SAMPLEFORMAT_UINT};
 
         // Read strips (or tiles) [uBegin, uEnd) of one slice into their place
         // in the output.
@@ -1037,18 +1134,16 @@ static uint8_t readTiffParallelAt(uint64_t x, uint64_t y, uint64_t z, const char
             // (this slice's output)
             uint8_t* const slice = out.at((uint64_t)(dir - (int64_t)startSlice), sliceBytes);
             // A fresh handle is already on directory 0, and TIFFSetDirectory
-            // would read it again.
-            uint8_t counter = 0;
-            knowDirectory(tif.get(), (uint64_t)dir, offsets);
-            while(TIFFCurrentDirectory(tif.get()) != (tdir_t)dir && !TIFFSetDirectory(tif.get(), (uint64_t)dir)){
-                if(++counter == 3){
-                    #pragma omp critical
-                    {
-                        err = 1;
-                        sprintf(errString,"Thread %d: TIFFSetDirectory(%ld) failed\n",w,(long)dir);
-                    }
-                    return;
+            // would read it again. (A TIFFSetDirectory that fails leaves the handle
+            // on the directory it could not read, half read: the current directory
+            // says nothing then, and the read fails.)
+            if(TIFFCurrentDirectory(tif.get()) != (tdir_t)dir && !setDirectoryWithRetry(tif.get(), (uint64_t)dir, offsets)){
+                #pragma omp critical
+                {
+                    err = 1;
+                    sprintf(errString,"Thread %d: Directory %ld cannot be read\n",w,(long)dir);
                 }
+                return;
             }
             // A directory unlike the first: one that does not fit the output
             // fails the read, and one laid out otherwise is read by its own
@@ -1300,11 +1395,12 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
         TiffPtr probe(openReaderTiff(fileName));
         uint16_t spp0 = 1;
         if(probe) TIFFGetFieldDefaulted(probe.get(), TIFFTAG_SAMPLESPERPIXEL, &spp0);
+        const uint16_t format0 = probe ? formatOf(probe.get()) : (uint16_t)SAMPLEFORMAT_UINT;
         if(probe && setDirectoryWithRetry(probe.get(), startSlice, offsets)){
             // A directory that does not fit the output (the first's size and
             // pixels) fails the read: its scanlines would overflow the line
             // below, or the output.
-            const DirPlan first{x, y, bits, spp0, 1, 0, 0, false, false};
+            const DirPlan first{x, y, bits, spp0, 1, 0, 0, false, false, format0};
             if(compareDirectory(probe.get(), first) == DirFit::none){
                 char why[512];
                 describeMisfit(why, sizeof why, probe.get(), startSlice, first);
@@ -1344,7 +1440,7 @@ static uint8_t readTiffParallel2DBakAt(uint64_t x, uint64_t y, uint64_t z, const
             #pragma omp critical
             {
                 err = 1;
-                sprintf(errString,"Thread %d: TIFFSetDirectory(%lu) failed\n",w,(unsigned long)startSlice);
+                sprintf(errString,"Thread %d: Directory %lu cannot be read\n",w,(unsigned long)startSlice);
             }
             continue;
         }
@@ -1401,6 +1497,7 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     uint16_t spp = 1;
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
     const uint64_t samples = spp;          // 1=grayscale, 3=RGB, 4=RGBA (the first directory's, as the output's)
+    const uint16_t format = formatOf(tif);
     // The directory read, which must fit the output (the first directory's size
     // and pixels), is read by its own layout: the tags below, and the caller's
     // stripSize, were the first directory's, which read another laid out
@@ -1408,13 +1505,13 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
     if(startSlice){
         knowDirectory(tif, startSlice, offsets);
         if(!TIFFSetDirectory(tif, (tdir_t)startSlice)){
-            printf("File \"%s\": TIFFSetDirectory(%llu) failed\n", fileName, (unsigned long long)startSlice);
+            printf("File \"%s\": directory %llu cannot be read\n", fileName, (unsigned long long)startSlice);
             TIFFClose(tif);
             return 1;
         }
     }
     {
-        const DirPlan first{x, y, bits, samples, 1, 0, 0, false, false};
+        const DirPlan first{x, y, bits, samples, 1, 0, 0, false, false, format};
         if(compareDirectory(tif, first) == DirFit::none){
             char why[512];
             describeMisfit(why, sizeof why, tif, startSlice, first);
@@ -1493,17 +1590,12 @@ static uint8_t readTiffParallel2DAt(uint64_t x, uint64_t y, uint64_t z, const ch
         const int64_t run = (!tiled && buffered) ? std::max<int64_t>(1, std::min<int64_t>(stripsPerTranspose(stripSize, stripRowBytes), sEnd - sBegin)) : 1;
         // A fresh handle is already on directory 0, and TIFFSetDirectory would
         // read it again.
-        uint8_t counter = 0;
-        knowDirectory(tif, startSlice, offsets);
-        while(TIFFCurrentDirectory(tif) != (tdir_t)startSlice && !TIFFSetDirectory(tif, startSlice) && counter<3){
-            printf("Thread %d: File \"%s\" Directory \"%llu\" failed to open. Try %d\n",w,fileName,(unsigned long long)startSlice,counter+1);
-            counter++;
-            if(counter == 3){
-                #pragma omp critical
-                {
-                    err = 1;
-                    sprintf(errString,"Thread %d: File \"%s\" cannot be opened\n",w,fileName);
-                }
+        // (one that fails leaves the handle on that directory, half read)
+        if(TIFFCurrentDirectory(tif) != (tdir_t)startSlice && !setDirectoryWithRetry(tif, startSlice, offsets)){
+            #pragma omp critical
+            {
+                err = 1;
+                sprintf(errString,"Thread %d: Directory %lu cannot be read\n",w,(unsigned long)startSlice);
             }
         }
         // An uncompressed image reads this worker's strips with one call
@@ -1690,6 +1782,10 @@ static uint8_t readTiffParallelImageJAt(uint64_t x, uint64_t y, uint64_t z, cons
     TIFFGetField(tif.get(), TIFFTAG_STRIPOFFSETS, &offsets);
     if(!offsets){
         printf("Could not get offsets from the tiff file\n");
+        return 1;
+    }
+    if(const char* what = unreadable(tif.get(), formatOf(tif.get()), fileName)){
+        printf("Directory 0 holds %s, which cpp-tiff does not read\n", what);
         return 1;
     }
     const uint64_t dataOffset = offsets[0];
@@ -1934,6 +2030,33 @@ CPPTIFF_API bool readTiffParallelInfo(const char* fileName, const TiffInfo &info
 		}
 	}
 	return !readTiffParallelInfoRegions(fileName, info, SliceOut{nullptr, slices.data()}, flipXY, startSlice, z);
+}
+
+CPPTIFF_API bool readTiffRefusal(const char* fileName, const TiffInfo &info, std::string &why, const std::vector<uint64_t> &zRange)
+{
+	why.clear();
+	const uint64_t first = zRange.size() ? zRange[0] : 0;
+	const uint64_t end = std::min<uint64_t>(info.directories, zRange.size() == 2 ? zRange[1] : zRange.size() ? first + 1 : info.directories);
+	TiffPtr tif(openReaderTiff(fileName));
+	if(!tif) return false;
+	if(info.imageJ){
+		const char* what = unreadable(tif.get(), info.sampleFormat, fileName);
+		if(what) why = std::string("Directory 0 holds ") + what + ", which cpp-tiff does not read";
+		return what != nullptr;
+	}
+	const std::vector<uint64_t>* offsets = info.offsets.size() == info.directories ? &info.offsets : nullptr;
+	const DirPlan plan{info.x, info.y, info.bits, info.samples, 1, 0, 0, false, false, info.sampleFormat};
+	for(uint64_t dir = first; dir < end; dir++){
+		if(!setDirectoryWithRetry(tif.get(), dir, offsets)) why = "Directory " + std::to_string(dir) + " cannot be read";
+		else if(compareDirectory(tif.get(), plan) == DirFit::none){
+			char text[512];
+			describeMisfit(text, sizeof text, tif.get(), dir, plan);
+			why = text;
+			while(!why.empty() && why.back() == '\n') why.pop_back();
+		}
+		if(!why.empty()) return true;
+	}
+	return false;
 }
 
 // One open and one walk of the directories for everything the read needs (it
