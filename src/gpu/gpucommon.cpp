@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <thread>
 #include "kernels_ptx.h"
+#include <array>
 #include <atomic>
 #include <new>
+#include <random>
 #include <limits>
 #include <string>
 #include <vector>
@@ -218,6 +220,7 @@ Ctx& context(const Api* a, CUcontext c){
         }
         fn(x->unpredict, "ct_unpredict");
         fn(x->check, "ct_check");
+        fn(x->mark, "ct_mark");
         fn(x->adler, "ct_adler");
         fn(x->lzw, "ct_lzw");
         for(int i = 0; i < 4; i++) fn(x->gatherF[i], std::string("ct_gather_f")+names[i]);
@@ -1266,12 +1269,13 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
     // (a context marked "cannot tell", where nothing let go is ever freed: nothing let go before the new buffers are
     // made, and each grows to at least twice its size, exactly or with its quarter as elsewhere)
     const bool marked = c.cannotTell.load();
+    auto exactOf = [](const Want &x){ return (size_t)alignUp(grownBytes(x.need, true), x.whole); };
     auto sizeOf = [&](const Want &x){
-        const size_t b = exact ? grownBytes(x.need, true) : std::max(x.make, x.need);
+        const size_t b = exact ? exactOf(x) : std::max(x.make, x.need);
         return marked ? std::max(b, 2*(size_t)*x.have) : b;
     };
     auto leastOf = [&](const Want &x){
-        return marked ? std::max(grownBytes(x.need, true), 2*(size_t)*x.have) : grownBytes(x.need, true);
+        return marked ? std::max(exactOf(x), 2*(size_t)*x.have) : exactOf(x);
     };
     if(tight && marked) exact = true;
     if(tight && !marked){
@@ -1417,7 +1421,8 @@ bool kernelsHere(const Api* a, Ctx &c, const CUstream s){
     // (ct_check over no statuses: it reads and writes nothing)
     CUdeviceptr none = 0;
     uint32_t n = 0;
-    void* args[] = {&none, &none, &none, &n, &none, &none, &none};
+    uint64_t zero = 0;
+    void* args[] = {&none, &none, &none, &n, &none, &none, &none, &n, &none, &zero, &zero, &none};
     const CUresult r = a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
     if(!r) queuedBeside(s);
     return r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
@@ -1911,6 +1916,19 @@ void noteHostForMemory(const uint64_t need, const uint64_t freeB){
 
 void clearNvReports(const Api* a, const CUdeviceptr at, const size_t bytes, const CUstream s){
     ckKernel(a, a->cuMemsetD8Async(at, 0xFF, bytes, s), "cuMemsetD8Async");
+}
+
+void markKeys(uint64_t &a, uint64_t &b){
+    static const std::array<uint64_t, 2> random = []{
+        std::random_device source;
+        std::array<uint64_t, 2> r{};
+        for(uint64_t &v : r) v = (uint64_t)source() << 32 | (uint32_t)source();
+        return r;
+    }();
+    static std::atomic<uint64_t> parts{0};
+    const uint64_t n = parts.fetch_add(1)*0xD1B54A32D192ED03ull;
+    a = random[0] ^ n;
+    b = random[1] + n;
 }
 
 static const char* const nvNothingRun = "written although it returned success: its work on the GPU did not run, as where that found no GPU memory";

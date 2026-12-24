@@ -173,7 +173,7 @@ ones on Linux with the Parallel Computing Toolbox), linked to `install` by RPATH
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 2 to 10 min, 20 to 25 on CI's Linux (skipped GPU tests show "Passed")
+ctest --test-dir build --output-on-failure              # C++: 13 to 22 min on 8 cores, more on CI's Linux (skipped GPU tests show "Passed")
 PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
@@ -202,7 +202,7 @@ ones again with `CPPTIFF_GPU_LEND=1`.
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuidle`, `gpushort`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `PYTHONPATH=python python python/tests/gpu_lost_work.py <dir>` |
 | reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `PYTHONPATH=python python python/tests/gpu_idle.py real torch` (and `real cupy`) |
@@ -214,7 +214,7 @@ ones again with `CPPTIFF_GPU_LEND=1`.
 Run the GPU rows before a release and after changes to GPU code (`src/gpu*`, `*gpumex.cpp`, the wrappers' GPU parts).
 
 ### CI
-- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; about 30 minutes. Jobs: license
+- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 30 to 60 minutes. Jobs: license
   copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.12, 3.15, 3.14t, 3.15t), macos-15,
   windows-2025 (build, build-path and export checks, both suites); C++ and the export check with the release's
   Windows GCC 12.2; MATLAB R2024b tests on the three systems. Every job gates; it builds no release.

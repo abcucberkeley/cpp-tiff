@@ -61,6 +61,12 @@ std::string nvReportWhy(int status, uint64_t bytes, uint64_t most);
 void noteNoReport();
 // (the most room between the strips and the end mark of a part planned by the count of their temporary memory, see tempAsk in gpureadtiff.cpp)
 const uint64_t reserveMost = (uint64_t)4 << 20;
+// (nvCOMP's output is checked before it is used: kernels.cu's ct_mark and ct_check)
+// (endGap: the least room between a part's strips and the end mark, since nvCOMP's output is checked before it is used)
+const uint64_t markBytes = 16, endGap = (uint64_t)1 << 20;
+void markKeys(uint64_t &a, uint64_t &b);
+// What a read's error ends with where that check failed
+const char* const startAnewText = "Don't rely on what this process holds on the GPU any more: start a new process.";
 
 // A part of a GPU read's reusable buffers
 struct Slot {
@@ -155,7 +161,7 @@ struct Ctx {
     CUmodule mod = nullptr;
     CUfunction placeC[4] = {nullptr, nullptr, nullptr, nullptr};   // (by element size: 1, 2, 4, 8 bytes)
     CUfunction placeF[4] = {nullptr, nullptr, nullptr, nullptr};
-    CUfunction unpredict = nullptr, check = nullptr, lzw = nullptr, adler = nullptr;
+    CUfunction unpredict = nullptr, check = nullptr, mark = nullptr, lzw = nullptr, adler = nullptr;
     CUfunction gatherF[4] = {nullptr, nullptr, nullptr, nullptr};   // (GPU writes)
     CUfunction scan = nullptr, pack = nullptr;
     int sms = 1;
@@ -901,7 +907,11 @@ bool atEase(const Ctx &c, const FreeCount &fc, uint64_t bytes);
 
 // A GPU buffer a part needs: p of *have bytes, need of them asked (0: not needed), made of make bytes when it must
 // grow and memory is at ease (a call short of memory makes it of need bytes, 16 at least)
-struct Want { CUdeviceptr* p; size_t* have; size_t need; size_t make; };
+// whole: a buffer made of the bytes asked is made in whole ones of this size (0: of the bytes)
+struct Want {
+    CUdeviceptr* p; size_t* have; size_t need; size_t make; size_t whole;
+    Want(CUdeviceptr* p_, size_t* have_, size_t need_, size_t make_, size_t whole_ = 0) : p(p_), have(have_), need(need_), make(make_), whole(whole_) {}
+};
 
 // Whether the frees of freeOrKeep and makeRoom in c would be made now: no slot of c is set aside and no other call
 // is under way in c (calls that wait for the others' end for want of GPU memory do not count: see RoomTurn). Only a
@@ -1350,7 +1360,7 @@ void testFailure(const char* where, uint64_t n);
 // a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0;
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
 // "nvcount:1", every zstd frame taken for one whose need is not known;
-// "countestimate:<percent>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp)
+// "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0" or ":1", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp)
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is
 uint64_t testHookNumber(const char* where, uint64_t dflt);

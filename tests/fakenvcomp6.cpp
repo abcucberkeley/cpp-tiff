@@ -28,9 +28,14 @@ X long fake_decodes(){ const long n = decodes; decodes = 0; return n; }
 X int nvcompGetProperties(uint32_t* p){ p[0] = 6100; p[1] = 12090; return 0; }
 X int nvcompBatchedZstdDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
 X int nvcompBatchedZstdDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){ *t = (size_t)(3.05*(double)total); return 0; }
-// (for tests: a result otherwise than it should be, in one batch, counted from this call on, or in every one (-1))
+// (for tests/gpuchecks.cpp: a result otherwise than it should be, in one batch, counted from this call on, or in every one (-1))
 static struct { long batch = -1, which = -1, from = -1; size_t at = 0, n = 0, size = 0; int status = 0; } result;
 static long batches = 0;
+// (at counted back from the end of the memory that holds the output, its last multiple of 16 bytes; and how big that memory was in the last batch)
+static bool resultBack = false;
+static size_t outBuffer = 0;
+X void fake_resultback(int on){ resultBack = on != 0; }
+X size_t fake_outbuffer(){ return outBuffer; }
 X void fake_result(long batch, long which, size_t at, size_t n, size_t size, int status, long from){ result = {batch, which, from, at, n, size, status}; batches = 0; }
 // (the least room that a batch had between its last strip and the end of the memory that holds the output, since last asked; ~0: no batch)
 static std::atomic<size_t> leastRoom{~(size_t)0};
@@ -52,12 +57,13 @@ template<class F> static int batch(long &in_, const size_t* cap, size_t* got, si
     const long now = batches++;
     if(result.which >= 0 && (size_t)result.which < n && (result.batch < 0 || result.batch == now)){
         const size_t i = (size_t)result.which;
-        char* const to = (char*)out[i] + cap[i] + result.at;
+        char* const to = resultBack ? (char*)base + size/16*16 - result.at : (char*)out[i] + cap[i] + result.at;
         if(result.from >= 0 && (size_t)result.from < n) std::memcpy(to, (const char*)out[result.from] + cap[result.from], result.n);
         else for(size_t k = 0; k < result.n; k++) to[k] = (char)(to[k] ^ 0x5A);
         if(result.size) got[i] = result.size;
         if(result.status) st[i] = result.status;
     }
+    outBuffer = size;
     char* last = nullptr;
     for(size_t i = 0; i < n; i++) last = std::max(last, (char*)out[i] + cap[i]);
     if(size) leastRoom = std::min<size_t>(leastRoom, (size_t)((char*)base + size - last));

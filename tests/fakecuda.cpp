@@ -351,6 +351,30 @@ static bool lzw(const uint8_t* in, const uint64_t n, uint8_t* out, const uint64_
     got = o;
     return o == cap;
 }
+// (for the check of nvCOMP's output: kernels.cu's ct_mark and ct_check. Marks outside the memory allocated count as frees of it do,
+// see fake_strays; keys that an earlier part had, or none, count here)
+static std::set<std::pair<uint64_t, uint64_t>> keysSeen;
+static std::atomic<long> keysAgain{0};
+X long fake_keysagain(){ return keysAgain.exchange(0); }
+// (whether a mark at p lies inside the bytes asked for; else it is counted, and neither written nor read)
+static bool inMemory(const uint64_t p){
+    std::lock_guard<std::mutex> g(M);
+    auto it = mem.upper_bound((P)p);
+    if(it == mem.begin() || (--it, (uint64_t)it->first + it->second.n < p + 16)){ strays++; return false; }
+    return true;
+}
+static bool mark(uint8_t* p, const uint64_t ka, const uint64_t kb, const uint32_t i, const bool write){
+    uint8_t m[16];
+    for(int k = 0; k < 2; k++){
+        uint64_t v = (k ? kb : ka) + (i + 1ull)*0x9E3779B97F4A7C15ull;
+        v = (v ^ (v >> 30))*0xBF58476D1CE4E5B9ull;
+        v = (v ^ (v >> 27))*0x94D049BB133111EBull;
+        v ^= v >> 31;
+        std::memcpy(m + 8*k, &v, 8);
+    }
+    if(write) std::memcpy(p, m, 16);
+    return !std::memcmp(p, m, 16);
+}
 X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){
     if(gone(q) || ((F*)f)->born != resets) return 400;
     if(holdHere == 1) holdHere = 2;
@@ -378,6 +402,13 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
             if(u.es == 1) unpred<uint8_t>(u, d); else if(u.es == 2) unpred<uint16_t>(u, d); else if(u.es == 4) unpred<uint32_t>(u, d); else unpred<uint64_t>(u, d); }
         return 0;
     }
+    if(n == "ct_mark"){
+        const uint64_t *out = *(const uint64_t**)a[0], *size = *(const uint64_t**)a[1], ka = *(uint64_t*)a[4], kb = *(uint64_t*)a[5];
+        { std::lock_guard<std::mutex> g(M); if(!ka || !kb || !keysSeen.insert({ka, kb}).second) keysAgain++; }
+        for(uint32_t i = 0; i < *(uint32_t*)a[2]; i++) if(inMemory(out[i] + size[i])) mark((uint8_t*)(out[i] + size[i]), ka, kb, i, true);
+        if(inMemory(*(uint64_t*)a[3])) mark((uint8_t*)*(uint64_t*)a[3], ka, kb, 0xFFFFFFFFu, true);
+        return 0;
+    }
     if(n == "ct_adler"){
         const uint8_t **in = *(const uint8_t***)a[0], **out = *(const uint8_t***)a[3]; const uint64_t *nin = *(const uint64_t**)a[1], *room = *(const uint64_t**)a[2], *nout = *(const uint64_t**)a[6];
         for(uint32_t i = 0; i < *(uint32_t*)a[4]; i++){
@@ -389,9 +420,11 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
         return 0;
     }
     if(n == "ct_check"){
-        // (without work the big copies are not made either, and what least holds is not known)
-        const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5]; const uint64_t* least = *(const uint64_t**)a[6];
-        for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++) if(s[i] || (works && g[i] < least[i]) || g[i] > w[i]){ ++*bad; if(i < *first) *first = i; }
+        const int* s = *(const int**)a[0]; const uint64_t *g = *(const uint64_t**)a[1], *w = *(const uint64_t**)a[2]; uint32_t *bad = *(uint32_t**)a[4], *first = *(uint32_t**)a[5];
+        const uint64_t *out = *(const uint64_t**)a[6], ka = *(uint64_t*)a[9], kb = *(uint64_t*)a[10], *least = *(const uint64_t**)a[11]; const uint32_t marked = works ? *(uint32_t*)a[7] : 0;     // (without work nothing was marked, and the big copies are not made either: what least holds is not known)
+        for(uint32_t i = 0; i < *(uint32_t*)a[3]; i++)
+            if(s[i] || (works && g[i] < least[i]) || g[i] > w[i] || (i < marked && inMemory(out[i] + w[i]) && !mark((uint8_t*)(out[i] + w[i]), ka, kb, i, false))){ ++*bad; if(i < *first) *first = i; if(i < marked && s[i] != -1 && g[i] > *(uint64_t*)a[8] - out[i]) *bad |= 0x80000000u; }
+        if(marked && inMemory(*(uint64_t*)a[8]) && !mark((uint8_t*)*(uint64_t*)a[8], ka, kb, 0xFFFFFFFFu, false)) *bad |= 0x80000000u;
         return 0;
     }
     if(std::getenv("FAKE_LOUD")) std::fprintf(stderr, "stand-in: kernel %s does nothing\n", n.c_str());

@@ -326,10 +326,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
     return s < end && end[-1] != 0;
 }
 
-// Whether a zstd stream is one whole frame that decodes to `least` to `room` bytes (the same but for a short last strip, see
-// Planned), as far as its structure
-// tells: nvCOMP decodes what it is given without checking it, and damaged frames made it read and
-// write outside its buffers (which ends the process's CUDA context) or never finish. Checked: the
+// Whether a zstd stream is one whole frame that decodes to `least` to `room` bytes (the same but for a short last strip,
+// see Planned), as far as its structure tells: nvCOMP does not check its input, so frames are checked first. Checked: the
 // magic number, the header (reserved bits, no dictionary, a window of at most 128 MiB, the content
 // size when it is there), every block's type and size and a compressed block's layout
 // (zstdBlockOk), and that the blocks end where the stream does. (Damage inside entropy-coded data
@@ -658,7 +656,8 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
 struct Part {
     size_t begin = 0, end = 0;
     uint64_t staging = 0, decoded = 0;
-    uint64_t behind = 0;                              // (the room between its last strip and the end mark, for a part planned by the count: see tempAsk)
+    uint64_t behind = 0;                              // (the room between its last strip and the end mark that comes on top of endGap, for a part planned by the count: see tempAsk)
+    uint64_t endMark = 0;                             // (for the check of nvCOMP's output; 0: none)
     uint64_t unitsAt = 0, listAt = 0, arraysAt = 0;   // (offsets in the staging: the unit table, the predictor list, nvCOMP's arrays)
     uint32_t nGpu[NKinds] = {0, 0, 0}, nList = 0;
     uint64_t maxChunk[NKinds] = {0, 0, 0}, total[NKinds] = {0, 0, 0};
@@ -714,7 +713,7 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
             if(codec >= 0){
                 dec = alignUp(dec, codec == LzwKind ? 16 : std::max<uint64_t>(c.align[codec].output, 16));
                 q.decOff = dec;
-                dec += q.decoded;
+                dec += q.decoded + (codec == LzwKind ? 0 : markBytes);
                 p.nGpu[codec]++;
                 p.maxChunk[codec] = std::max(p.maxChunk[codec], q.decoded);
                 p.total[codec] += q.decoded;
@@ -743,6 +742,9 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
     // sizes, output pointers, and the bytes of the image's rows
     off += 5*8*(uint64_t)(p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind]);
     p.staging = off;
+    // (for the check of nvCOMP's output. Never less room than endGap, in the smallest part too: one that has no room for it does not go to the GPU)
+    p.endMark = p.nGpu[Zstd] + p.nGpu[Deflate] ? alignUp(dec, 16) + endGap : 0;
+    if(p.endMark) dec = p.endMark + markBytes;
     p.decoded = dec;
 }
 
@@ -1187,6 +1189,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     // (whether strips of the read go to the host as nvCOMP's start is short of GPU memory, set as that is decided:
     // the profile line, and GpuTiffScratch's point 11, also where the read then fails)
     bool startShortAny = false;
+    bool checkFailed = false;                 // (whether the check of nvCOMP's output found a strip wrong, see ct_check)
     // (whether parts of it had no GPU buffers, see toPinned)
     bool pinnedRoute = false;
     // (whether it was planned to go two parts at a time through what little memory is free, see ownStreams)
@@ -1697,12 +1700,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // each decoded byte, see zstdNeedPerByte. A part's temporary memory: that, but a quarter of the named size at least, so that a part whose strips
         // are all unlike those looked at goes in four or five calls of nvCOMP at most, and room for the biggest strip alone as nvCOMP names it; never
         // more than the named size. Of what that saves, up to reserveMost is room between the strips and the end mark, since nvCOMP's output is checked before it is used.
-        // So behind and decoded grow as a part is asked for: read them after, see needsOf.
+        // So behind, endMark and decoded grow as a part is asked for: read them after, see needsOf.
         // A part that was asked for before keeps the named size: the parts are planned anew once counted is set.
-        // For tests, CPPTIFF_GPU_TEST_FAIL=countestimate:<percent> of the estimate, without the quarter)
+        // For tests, CPPTIFF_GPU_TEST_FAIL=countestimate:<percent> of the estimate, without the quarter; countreserve:<KiB> in place of reserveMost)
         bool counted = false;
         NeedPerByte needPerByte;
-        const uint64_t hookEstimate = testHookNumber("countestimate", 0);
+        const uint64_t hookEstimate = testHookNumber("countestimate", 0), hookReserve = testHookNumber("countreserve", 0) << 10;
         uint64_t oneChunk = 0;
         size_t oneNamed = 0;
         auto tempAsk = [&](Part &p, const Slot &sl, size_t &most) -> int {
@@ -1725,7 +1728,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         }
                         const double thought = needPerByte.of(p.total[Zstd], p.cutRoom)*(hookEstimate ? (double)hookEstimate/100 : 1);
                         const uint64_t named = temp, planned = std::min(named, countGiven(std::max<uint64_t>({(uint64_t)thought, hookEstimate ? 0 : named/4, oneNamed})));
-                        const uint64_t behind = std::min<uint64_t>(reserveMost, (named - planned)/4096*4096);
+                        const uint64_t behind = std::max(endGap, std::min(hookReserve ? hookReserve : reserveMost, (named - planned)/4096*4096)) - endGap;
+                        if(p.endMark) p.endMark += behind - p.behind;
                         p.decoded += behind - p.behind;
                         p.behind = behind;
                         p.tempNamed = temp;
@@ -2093,7 +2097,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // parts are planned by the count, since it can be MiBs there)
         auto behindMost = [&](){
             uint64_t most = 0;
-            for(const Part &p : parts) most = std::max(most, p.behind);
+            for(const Part &p : parts) most = std::max(most, p.behind + (p.endMark ? endGap + markBytes : 0));
             return most;
         };
         // (how much of its biggest part has room, one in flight)
@@ -2172,7 +2176,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     st += (onGpu ? q.stored : q.decoded) + 64;
                     de += onGpu ? q.decoded + 64 : 0;
                 }
-                part = std::max(part, (double)p.lentNeed*std::min(1.0, (double)smallest/(double)std::max(st, de)));
+                // (what a part takes whatever its size, see layOut)
+                const double fixed = p.endMark ? (double)(endGap + markBytes) : 0;
+                part = std::max(part, fixed + ((double)p.lentNeed - fixed)*std::min(1.0, (double)smallest/(double)std::max(st, de)));
             }
             const uint64_t own = freeUsed + room.held, least = std::max(own + own/4, (uint64_t)part + 8192);
             if(!orCpu || !codecBytes) return least;
@@ -2291,6 +2297,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         CUdeviceptr checkOf[2] = {0, 0};
         // (and where the statuses of its streams are)
         CUdeviceptr statusOf[2] = {0, 0};
+        // (a file whose check failed otherwise than by a strip's status, size or values, see ct_check)
+        std::string endFile;
         auto checkSlot = [&](int k){
             if(inSlot[k] < 0) return;
             Slot &sl = *slots[k];
@@ -2329,12 +2337,23 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint32_t bad = checkOf[k] ? found[0] : 0;
             checkOf[k] = 0;
             if(bad){
-                if(noReport && strict) throw GpuFail("nvCOMP could not decompress a strip ("+nvReportWhy(nvNoReport, 0, 0)+") (CPPTIFF_GPU_STRICT)");
+                const bool endFailed = bad >> 31;
+                if(noReport && !endFailed && strict) throw GpuFail("nvCOMP could not decompress a strip ("+nvReportWhy(nvNoReport, 0, 0)+") (CPPTIFF_GPU_STRICT)");
                 if(noReport) noteNoReport();
-                // (streams nvCOMP could not decompress whole, or whose checksum differs: each read with a unit in that
-                // part is read again on the CPU)
-                const Part &p = parts[(size_t)inSlot[k]];
-                for(size_t i = p.begin; i < p.end; i++) rs[units[i].read].cpu = true;
+                // (streams that could not be decompressed whole, or whose check failed: every read of the call is read again on the
+                // CPU, whichever part and slot its strips were in)
+                for(auto &q : rs) q.cpu = true;
+                // (what an error then advises: not for a part with none of nvCOMP's strips, nor where nvCOMP found no memory to run in)
+                checkFailed = checkFailed || endFailed || (parts[(size_t)inSlot[k]].endMark && !noReport);
+                if(endFailed){
+                    // (the file whose strip is the last in the part's decode buffer)
+                    const Part &p = parts[(size_t)inSlot[k]];
+                    size_t last = p.begin;
+                    uint64_t at = 0;
+                    for(size_t i = p.begin; i < p.end; i++)
+                        if((units[i].how == GpuZstd || units[i].how == GpuDeflate) && units[i].decOff >= at){ last = i; at = units[i].decOff; }
+                    endFile = rs[units[last].read].r->fileName;
+                }
             }
             inSlot[k] = -1;
         };
@@ -2344,6 +2363,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             needsOf(p, sl, need);
             return need[0] <= sl.compBytes && need[1] <= sl.decBytes && need[2] <= sl.workBytes && need[3] <= sl.tempBytes;
         };
+        // (the decoded strips' buffer, where it is made of the bytes asked, in whole pages of the driver's, 2 MiB: what they hold on top of these is
+        // room between the strips and the end mark, since nvCOMP's output is checked before it is used)
+        auto decWhole = [](const Part &p){ return p.endMark ? (size_t)2 << 20 : (size_t)0; };
         // (part p's GPU buffers, all of them, before any of its GPU work is queued, see partBuffers: the conditions
         // of partFits, so that a warm read's parts grow none and ask nothing)
         auto reservePart = [&](Part &p, Slot &sl){
@@ -2351,7 +2373,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             needsOf(p, sl, need);
             for(int i = 0; i < 4; i++) need[i] = std::max<size_t>(need[i], slotMost[&sl == slots[1]][i]);
             const Want w[4] = {{&sl.comp, &sl.compBytes, need[0], grownBytes(need[0], false)},
-                               {&sl.dec, &sl.decBytes, need[1], grownBytes(need[1], false)},
+                               {&sl.dec, &sl.decBytes, need[1], grownBytes(need[1], false), decWhole(p)},
                                {&sl.work, &sl.workBytes, need[2], grownBytes(need[2], false)},
                                {&sl.temp, &sl.tempBytes, need[3], need[3] ? grownBytes(need[3], false) : 0}};
             // (a context's first use of nvCOMP's decompressor: with nvStartNeed free beyond the part's buffers, else
@@ -2444,7 +2466,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             PartBufs &m = mine[k];
             const Want w[4] = {{&m.p[0], &m.b[0], need[0], grownBytes(need[0], false)},
-                               {&m.p[1], &m.b[1], need[1], grownBytes(need[1], false)},
+                               {&m.p[1], &m.b[1], need[1], grownBytes(need[1], false), decWhole(p)},
                                {&m.p[2], &m.b[2], need[2], grownBytes(need[2], false)},
                                {&m.p[3], &m.b[3], need[3], need[3] ? grownBytes(need[3], false) : 0}};
             memChanged |= reserveDevice(a, c, sl.stream, w, 4, tight, exact, fc, laterDev, laterHost, freedIdle, extra);
@@ -2941,8 +2963,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     if(ok && q.how == GpuDeflate)
                         ok = (dst[0] & 0x0F) == 8 && (dst[0] >> 4) <= 7 && !(dst[1] & 0x20) && ((dst[0] << 8) | dst[1]) % 31 == 0;
                     // (a zstd frame laid out as zstd decodes it, as far as its headers tell, and of the strip's size:
-                    // nvCOMP decodes what it is given unchecked, and on damaged frames it read and wrote outside its
-                    // buffers, which ends the context, or never finished, in cpp-zarr's tests)
+                    // nvCOMP does not check its input, so frames are checked first)
                     if(ok && q.how == GpuZstd) {
                         cpptiff_forecast::Work w;
                         ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w);
@@ -3213,6 +3234,17 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(!fromPinned) ckKernel(a, a->cuMemsetD8Async(checkAt, 0, 4, ss), "cuMemsetD8Async");
                 // (the first bad stream's index and, after it, what nvCOMP will report of each stream)
                 if(!fromPinned) clearNvReports(a, checkAt + 4, nCodecStreams ? (size_t)(statusAt + 4*(uint64_t)nCodecStreams - checkAt - 4) : 4, ss);
+                // (for the check of nvCOMP's output)
+                uint32_t nMarked = nActive[Zstd] + nActive[Deflate];
+                // (at the end of the buffer where that is our own, however big it is, and in lent memory at the end of the part's room)
+                CUdeviceptr endMark = !nMarked ? 0 : pb.p[1] + (pb.from == 1 ? p.endMark : pb.b[1]/16*16 - markBytes);
+                uint64_t keyA = 0, keyB = 0;
+                if(nMarked){
+                    markKeys(keyA, keyB);
+                    CUdeviceptr op = pb.p[0] + p.arraysAt + 8*3*(uint64_t)nCodecStreams, ob = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
+                    void* args[] = {&op, &ob, &nMarked, &endMark, &keyA, &keyB};
+                    launch(a, c.mark, std::min<uint32_t>(1024, (nMarked + 255)/256), 1, 256, 1, ss, args);
+                }
                 uint32_t base = 0;
                 for(int codec = 0; codec < NCodecs; codec++) for(size_t call = 0; call < (codec == Zstd && !zstdParts.empty() ? zstdParts.size() : 1); call++){
                     const bool byCount = codec == Zstd && !zstdParts.empty();
@@ -3274,8 +3306,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     CUdeviceptr st = statusAt, got = gotAt, want = pb.p[0] + p.arraysAt + 8*2*(uint64_t)nCodecStreams;
                     CUdeviceptr badp = checkAt, firstp = checkAt + 4;
                     uint32_t n = nCodecStreams;
-                    CUdeviceptr least = want + 8*2*(uint64_t)nCodecStreams;
-                    void* args[] = {&st, &got, &want, &n, &badp, &firstp, &least};
+                    CUdeviceptr op = pb.p[0] + p.arraysAt + 8*3*(uint64_t)nCodecStreams, least = op + 8*(uint64_t)nCodecStreams;
+                    void* args[] = {&st, &got, &want, &n, &badp, &firstp, &op, &nMarked, &endMark, &keyA, &keyB, &least};
                     launch(a, c.check, std::min<uint32_t>(1024, (n + 255)/256), 1, 256, 1, ss, args);
                 }
                 // (what the check found, copied to the host here, behind the decompression and before the placing. Keep it here:
@@ -3377,7 +3409,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!readTiffParallelInfo(q.r->fileName.c_str(), q.info, buf.data(), flipXY ? 1 : 0, zr))
                 {
                 std::string why;
-                throw Fail("File \""+q.r->fileName+"\" could not be read"+(readTiffRefusal(q.r->fileName.c_str(), q.info, why, zr) ? ": "+why : ""));
+                why = "File \""+q.r->fileName+"\" could not be read"+(readTiffRefusal(q.r->fileName.c_str(), q.info, why, zr) ? ": "+why : "");
+                if(checkFailed) why += (why.back() == '.' ? " The file " : ". The file ")+std::string("is damaged. ")+startAnewText;
+                throw Fail(why);
             }
             callerCopy = true;
             // (a copy the driver refuses (cuMemcpyHtoDAsync fails: as when a capture began on the caller's stream during
@@ -3398,6 +3432,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 throw GpuFail(lostWhy);
             }
         }
+        if(!endFile.empty())
+            throw GpuFail("The GPU decoder failed on \""+endFile+"\""+(rs.size() > 1 ? " or another file of this call. " : ". ")+startAnewText);
         tCpu = secondsSince(t0);
         tAll = secondsSince(tStart);
         // (what its slots hold, for CPPTIFF_GPU_PROFILE's lent part: before they are given back)
@@ -3447,6 +3483,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                          tight && tightCap ? (" (down to "+std::to_string(tightCap)+" bytes)").c_str() : "",
                          (std::string(tGate > 0 ? (" | waited "+std::to_string(tGate).substr(0, 5)+" s at entry for a call short of GPU memory").c_str() : "")+
                           (startShortAny ? " | nvCOMP's start short of GPU memory: its strips decoded on the host" : "")+
+                          (checkFailed ? " | a check of nvCOMP "+a->nvcompVersion+"'s output failed" : "")+
                           (zstdGiven ? " | nvCOMP's memory for zstd: "+std::to_string(zstdNamed)+" bytes named, "+std::to_string(zstdCounted)+" counted ("+
                                        (zstdAs ? "as version "+std::to_string(zstdAs) : std::string("carefully"))+"), up to "+std::to_string(zstdGiven)+" given"+
                                        (zstdCalls ? " a call, planned by the count, up to "+std::to_string(zstdCalls)+" calls a part" : std::string()) : std::string())+

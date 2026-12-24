@@ -2446,6 +2446,162 @@ $L__BB8_21:
 	ret;
 
 }
+	// .globl	ct_mark
+.visible .entry ct_mark(
+	.param .u64 ct_mark_param_0,
+	.param .u64 ct_mark_param_1,
+	.param .u32 ct_mark_param_2,
+	.param .u64 ct_mark_param_3,
+	.param .u64 ct_mark_param_4,
+	.param .u64 ct_mark_param_5
+)
+{
+	.reg .pred 	%p<4>;
+	.reg .b32 	%r<11>;
+	.reg .b64 	%rd<83>;
+
+
+	ld.param.u64 	%rd5, [ct_mark_param_0];
+	ld.param.u64 	%rd6, [ct_mark_param_1];
+	ld.param.u32 	%r6, [ct_mark_param_2];
+	ld.param.u64 	%rd7, [ct_mark_param_3];
+	ld.param.u64 	%rd8, [ct_mark_param_4];
+	ld.param.u64 	%rd9, [ct_mark_param_5];
+	mov.u32 	%r1, %ntid.x;
+	mov.u32 	%r7, %ctaid.x;
+	mov.u32 	%r8, %tid.x;
+	mad.lo.s32 	%r2, %r7, %r1, %r8;
+	setp.ge.u32 	%p1, %r2, %r6;
+	@%p1 bra 	$L__BB9_3;
+
+	mov.u32 	%r9, %nctaid.x;
+	mul.lo.s32 	%r3, %r9, %r1;
+	add.s64 	%rd1, %rd8, -7046029254386353131;
+	add.s64 	%rd2, %rd9, -7046029254386353131;
+	cvta.to.global.u64 	%rd3, %rd5;
+	cvta.to.global.u64 	%rd4, %rd6;
+	mov.u32 	%r10, %r2;
+
+$L__BB9_2:
+	cvt.u64.u32 	%rd10, %r10;
+	mul.wide.u32 	%rd11, %r10, 8;
+	add.s64 	%rd12, %rd3, %rd11;
+	add.s64 	%rd13, %rd4, %rd11;
+	ld.global.nc.u64 	%rd14, [%rd13];
+	ld.global.nc.u64 	%rd15, [%rd12];
+	add.s64 	%rd16, %rd14, %rd15;
+	mul.lo.s64 	%rd17, %rd10, -7046029254386353131;
+	add.s64 	%rd18, %rd1, %rd17;
+	shr.u64 	%rd19, %rd18, 30;
+	xor.b64  	%rd20, %rd19, %rd18;
+	mul.lo.s64 	%rd21, %rd20, -4658895280553007687;
+	shr.u64 	%rd22, %rd21, 27;
+	xor.b64  	%rd23, %rd22, %rd21;
+	mul.lo.s64 	%rd24, %rd23, -7723592293110705685;
+	shr.u64 	%rd25, %rd24, 31;
+	xor.b64  	%rd26, %rd25, %rd24;
+	add.s64 	%rd27, %rd2, %rd17;
+	shr.u64 	%rd28, %rd27, 30;
+	xor.b64  	%rd29, %rd28, %rd27;
+	mul.lo.s64 	%rd30, %rd29, -4658895280553007687;
+	shr.u64 	%rd31, %rd30, 27;
+	xor.b64  	%rd32, %rd31, %rd30;
+	mul.lo.s64 	%rd33, %rd32, -7723592293110705685;
+	shr.u64 	%rd34, %rd33, 31;
+	xor.b64  	%rd35, %rd34, %rd33;
+	st.u8 	[%rd16], %rd26;
+	st.u8 	[%rd16+8], %rd35;
+	shr.u64 	%rd36, %rd26, 8;
+	st.u8 	[%rd16+1], %rd36;
+	shr.u64 	%rd37, %rd35, 8;
+	st.u8 	[%rd16+9], %rd37;
+	shr.u64 	%rd38, %rd26, 16;
+	st.u8 	[%rd16+2], %rd38;
+	shr.u64 	%rd39, %rd35, 16;
+	st.u8 	[%rd16+10], %rd39;
+	shr.u64 	%rd40, %rd26, 24;
+	st.u8 	[%rd16+3], %rd40;
+	shr.u64 	%rd41, %rd35, 24;
+	st.u8 	[%rd16+11], %rd41;
+	shr.u64 	%rd42, %rd26, 32;
+	st.u8 	[%rd16+4], %rd42;
+	shr.u64 	%rd43, %rd35, 32;
+)CTPTX",
+R"CTPTX(	st.u8 	[%rd16+12], %rd43;
+	shr.u64 	%rd44, %rd24, 40;
+	st.u8 	[%rd16+5], %rd44;
+	shr.u64 	%rd45, %rd33, 40;
+	st.u8 	[%rd16+13], %rd45;
+	shr.u64 	%rd46, %rd24, 48;
+	st.u8 	[%rd16+6], %rd46;
+	shr.u64 	%rd47, %rd33, 48;
+	st.u8 	[%rd16+14], %rd47;
+	shr.u64 	%rd48, %rd24, 56;
+	st.u8 	[%rd16+7], %rd48;
+	shr.u64 	%rd49, %rd33, 56;
+	st.u8 	[%rd16+15], %rd49;
+	add.s32 	%r10, %r10, %r3;
+	setp.lt.u32 	%p2, %r10, %r6;
+	@%p2 bra 	$L__BB9_2;
+
+$L__BB9_3:
+	setp.ne.s32 	%p3, %r2, 0;
+	@%p3 bra 	$L__BB9_5;
+
+	cvta.to.global.u64 	%rd50, %rd7;
+	add.s64 	%rd51, %rd8, 9172280020729593856;
+	shr.u64 	%rd52, %rd51, 30;
+	xor.b64  	%rd53, %rd52, %rd51;
+	mul.lo.s64 	%rd54, %rd53, -4658895280553007687;
+	shr.u64 	%rd55, %rd54, 27;
+	xor.b64  	%rd56, %rd55, %rd54;
+	mul.lo.s64 	%rd57, %rd56, -7723592293110705685;
+	shr.u64 	%rd58, %rd57, 31;
+	xor.b64  	%rd59, %rd58, %rd57;
+	add.s64 	%rd60, %rd9, 9172280020729593856;
+	shr.u64 	%rd61, %rd60, 30;
+	xor.b64  	%rd62, %rd61, %rd60;
+	mul.lo.s64 	%rd63, %rd62, -4658895280553007687;
+	shr.u64 	%rd64, %rd63, 27;
+	xor.b64  	%rd65, %rd64, %rd63;
+	mul.lo.s64 	%rd66, %rd65, -7723592293110705685;
+	shr.u64 	%rd67, %rd66, 31;
+	xor.b64  	%rd68, %rd67, %rd66;
+	st.global.u8 	[%rd50], %rd59;
+	st.global.u8 	[%rd50+8], %rd68;
+	shr.u64 	%rd69, %rd59, 8;
+	st.global.u8 	[%rd50+1], %rd69;
+	shr.u64 	%rd70, %rd68, 8;
+	st.global.u8 	[%rd50+9], %rd70;
+	shr.u64 	%rd71, %rd59, 16;
+	st.global.u8 	[%rd50+2], %rd71;
+	shr.u64 	%rd72, %rd68, 16;
+	st.global.u8 	[%rd50+10], %rd72;
+	shr.u64 	%rd73, %rd59, 24;
+	st.global.u8 	[%rd50+3], %rd73;
+	shr.u64 	%rd74, %rd68, 24;
+	st.global.u8 	[%rd50+11], %rd74;
+	shr.u64 	%rd75, %rd59, 32;
+	st.global.u8 	[%rd50+4], %rd75;
+	shr.u64 	%rd76, %rd68, 32;
+	st.global.u8 	[%rd50+12], %rd76;
+	shr.u64 	%rd77, %rd57, 40;
+	st.global.u8 	[%rd50+5], %rd77;
+	shr.u64 	%rd78, %rd66, 40;
+	st.global.u8 	[%rd50+13], %rd78;
+	shr.u64 	%rd79, %rd57, 48;
+	st.global.u8 	[%rd50+6], %rd79;
+	shr.u64 	%rd80, %rd66, 48;
+	st.global.u8 	[%rd50+14], %rd80;
+	shr.u64 	%rd81, %rd57, 56;
+	st.global.u8 	[%rd50+7], %rd81;
+	shr.u64 	%rd82, %rd66, 56;
+	st.global.u8 	[%rd50+15], %rd82;
+
+$L__BB9_5:
+	ret;
+
+}
 	// .globl	ct_check
 .visible .entry ct_check(
 	.param .u64 ct_check_param_0,
@@ -2454,70 +2610,243 @@ $L__BB8_21:
 	.param .u32 ct_check_param_3,
 	.param .u64 ct_check_param_4,
 	.param .u64 ct_check_param_5,
-	.param .u64 ct_check_param_6
+	.param .u64 ct_check_param_6,
+	.param .u32 ct_check_param_7,
+	.param .u64 ct_check_param_8,
+	.param .u64 ct_check_param_9,
+	.param .u64 ct_check_param_10,
+	.param .u64 ct_check_param_11
 )
 {
-	.reg .pred 	%p<6>;
-	.reg .b32 	%r<16>;
-	.reg .b64 	%rd<24>;
+	.reg .pred 	%p<19>;
+	.reg .b16 	%rs<5>;
+	.reg .b32 	%r<24>;
+	.reg .b64 	%rd<144>;
 
 
-	ld.param.u64 	%rd9, [ct_check_param_0];
-	ld.param.u64 	%rd10, [ct_check_param_1];
-	ld.param.u64 	%rd11, [ct_check_param_2];
-	ld.param.u32 	%r6, [ct_check_param_3];
-	ld.param.u64 	%rd12, [ct_check_param_4];
-	ld.param.u64 	%rd13, [ct_check_param_5];
-	ld.param.u64 	%rd14, [ct_check_param_6];
+	ld.param.u64 	%rd18, [ct_check_param_0];
+	ld.param.u64 	%rd19, [ct_check_param_1];
+	ld.param.u64 	%rd20, [ct_check_param_2];
+	ld.param.u32 	%r7, [ct_check_param_3];
+	ld.param.u64 	%rd27, [ct_check_param_4];
+	ld.param.u64 	%rd21, [ct_check_param_5];
+	ld.param.u64 	%rd22, [ct_check_param_6];
+	ld.param.u32 	%r8, [ct_check_param_7];
+	ld.param.u64 	%rd23, [ct_check_param_8];
+	ld.param.u64 	%rd24, [ct_check_param_9];
+	ld.param.u64 	%rd25, [ct_check_param_10];
+	ld.param.u64 	%rd26, [ct_check_param_11];
+	cvta.to.global.u64 	%rd1, %rd27;
 	mov.u32 	%r1, %ntid.x;
-	mov.u32 	%r7, %ctaid.x;
-	mov.u32 	%r8, %tid.x;
-	mad.lo.s32 	%r15, %r7, %r1, %r8;
-	setp.ge.u32 	%p1, %r15, %r6;
-	@%p1 bra 	$L__BB9_7;
+	mov.u32 	%r9, %ctaid.x;
+	mov.u32 	%r10, %tid.x;
+	mad.lo.s32 	%r2, %r9, %r1, %r10;
+	setp.ge.u32 	%p1, %r2, %r7;
+	@%p1 bra 	$L__BB10_13;
 
-	mov.u32 	%r9, %nctaid.x;
-	mul.lo.s32 	%r3, %r9, %r1;
-	cvta.to.global.u64 	%rd1, %rd9;
-	cvta.to.global.u64 	%rd2, %rd10;
-	cvta.to.global.u64 	%rd3, %rd14;
-	cvta.to.global.u64 	%rd4, %rd11;
-	cvta.to.global.u64 	%rd5, %rd12;
-	cvta.to.global.u64 	%rd6, %rd13;
+	mov.u32 	%r11, %nctaid.x;
+	mul.lo.s32 	%r3, %r11, %r1;
+	add.s64 	%rd2, %rd24, -7046029254386353131;
+	add.s64 	%rd3, %rd25, -7046029254386353131;
+	cvta.to.global.u64 	%rd4, %rd18;
+	cvta.to.global.u64 	%rd5, %rd19;
+	cvta.to.global.u64 	%rd6, %rd26;
+	cvta.to.global.u64 	%rd7, %rd20;
+	cvta.to.global.u64 	%rd8, %rd22;
+	cvta.to.global.u64 	%rd9, %rd21;
+	mov.u32 	%r23, %r2;
 
-$L__BB9_2:
-	cvt.u64.u32 	%rd7, %r15;
-	mul.wide.u32 	%rd15, %r15, 4;
-	add.s64 	%rd16, %rd1, %rd15;
-	ld.global.nc.u32 	%r10, [%rd16];
-	setp.ne.s32 	%p2, %r10, 0;
-	@%p2 bra 	$L__BB9_5;
+$L__BB10_2:
+	cvt.u64.u32 	%rd10, %r23;
+	mul.wide.u32 	%rd28, %r23, 4;
+	add.s64 	%rd29, %rd4, %rd28;
+	ld.global.nc.u32 	%r5, [%rd29];
+	setp.ne.s32 	%p2, %r5, 0;
+	mul.wide.u32 	%rd30, %r23, 8;
+	add.s64 	%rd11, %rd5, %rd30;
+	add.s64 	%rd12, %rd8, %rd30;
+	@%p2 bra 	$L__BB10_9;
 
-	shl.b64 	%rd17, %rd7, 3;
-	add.s64 	%rd18, %rd2, %rd17;
-	add.s64 	%rd19, %rd3, %rd17;
-	ld.global.nc.u64 	%rd20, [%rd19];
-	ld.global.nc.u64 	%rd8, [%rd18];
-	setp.lt.u64 	%p3, %rd8, %rd20;
-	@%p3 bra 	$L__BB9_5;
+)CTPTX",
+R"CTPTX(	ld.global.nc.u64 	%rd13, [%rd11];
+	shl.b64 	%rd31, %rd10, 3;
+	add.s64 	%rd32, %rd6, %rd31;
+	ld.global.nc.u64 	%rd33, [%rd32];
+	setp.lt.u64 	%p3, %rd13, %rd33;
+	@%p3 bra 	$L__BB10_9;
 
-	add.s64 	%rd22, %rd4, %rd17;
-	ld.global.nc.u64 	%rd23, [%rd22];
-	setp.le.u64 	%p4, %rd8, %rd23;
-	@%p4 bra 	$L__BB9_6;
+	add.s64 	%rd35, %rd7, %rd31;
+	ld.global.nc.u64 	%rd14, [%rd35];
+	setp.gt.u64 	%p4, %rd13, %rd14;
+	@%p4 bra 	$L__BB10_9;
 
-$L__BB9_5:
-	cvt.u32.u64 	%r11, %rd7;
-	red.global.add.u32 	[%rd5], 1;
-	red.global.min.u32 	[%rd6], %r11;
+	cvt.u32.u64 	%r12, %rd10;
+	setp.ge.u32 	%p5, %r12, %r8;
+	@%p5 bra 	$L__BB10_12;
 
-$L__BB9_6:
-	cvt.u32.u64 	%r14, %rd7;
-	add.s32 	%r15, %r14, %r3;
-	setp.lt.u32 	%p5, %r15, %r6;
-	@%p5 bra 	$L__BB9_2;
+	ld.global.nc.u64 	%rd36, [%rd12];
+	add.s64 	%rd15, %rd14, %rd36;
+	ld.u8 	%rd37, [%rd15];
+	ld.u8 	%rd38, [%rd15+1];
+	bfi.b64 	%rd39, %rd38, %rd37, 8, 8;
+	ld.u8 	%r13, [%rd15+2];
+	mul.wide.u32 	%rd40, %r13, 65536;
+	or.b64  	%rd41, %rd40, %rd39;
+	ld.u8 	%r14, [%rd15+3];
+	mul.wide.u32 	%rd42, %r14, 16777216;
+	or.b64  	%rd43, %rd42, %rd41;
+	ld.u8 	%rd44, [%rd15+4];
+	shl.b64 	%rd45, %rd44, 32;
+	or.b64  	%rd46, %rd45, %rd43;
+	ld.u8 	%rd47, [%rd15+5];
+	shl.b64 	%rd48, %rd47, 40;
+	or.b64  	%rd49, %rd48, %rd46;
+	ld.u8 	%rd50, [%rd15+6];
+	shl.b64 	%rd51, %rd50, 48;
+	or.b64  	%rd52, %rd51, %rd49;
+	ld.u8 	%rd53, [%rd15+7];
+	shl.b64 	%rd54, %rd53, 56;
+	or.b64  	%rd55, %rd54, %rd52;
+	mul.lo.s64 	%rd16, %rd10, -7046029254386353131;
+	add.s64 	%rd56, %rd2, %rd16;
+	shr.u64 	%rd57, %rd56, 30;
+	xor.b64  	%rd58, %rd57, %rd56;
+	mul.lo.s64 	%rd59, %rd58, -4658895280553007687;
+	shr.u64 	%rd60, %rd59, 27;
+	xor.b64  	%rd61, %rd60, %rd59;
+	mul.lo.s64 	%rd62, %rd61, -7723592293110705685;
+	shr.u64 	%rd63, %rd62, 31;
+	xor.b64  	%rd64, %rd63, %rd62;
+	setp.ne.s64 	%p6, %rd55, %rd64;
+	mov.u16 	%rs4, 1;
+	@%p6 bra 	$L__BB10_8;
 
-$L__BB9_7:
+	ld.u8 	%rd65, [%rd15+8];
+	ld.u8 	%rd66, [%rd15+9];
+	ld.u8 	%rd67, [%rd15+10];
+	ld.u8 	%rd68, [%rd15+11];
+	ld.u8 	%rd69, [%rd15+12];
+	ld.u8 	%rd70, [%rd15+13];
+	ld.u8 	%rd71, [%rd15+14];
+	ld.u8 	%rd72, [%rd15+15];
+	add.s64 	%rd73, %rd3, %rd16;
+	shr.u64 	%rd74, %rd73, 30;
+	xor.b64  	%rd75, %rd74, %rd73;
+	mul.lo.s64 	%rd76, %rd75, -4658895280553007687;
+	shr.u64 	%rd77, %rd76, 27;
+	xor.b64  	%rd78, %rd77, %rd76;
+	mul.lo.s64 	%rd79, %rd78, -7723592293110705685;
+	shr.u64 	%rd80, %rd79, 31;
+	xor.b64  	%rd81, %rd80, %rd79;
+	bfi.b64 	%rd82, %rd66, %rd65, 8, 8;
+	bfi.b64 	%rd83, %rd67, %rd82, 16, 8;
+	bfi.b64 	%rd84, %rd68, %rd83, 24, 8;
+	bfi.b64 	%rd85, %rd69, %rd84, 32, 8;
+	bfi.b64 	%rd86, %rd70, %rd85, 40, 8;
+	bfi.b64 	%rd87, %rd71, %rd86, 48, 8;
+	bfi.b64 	%rd88, %rd72, %rd87, 56, 8;
+	setp.ne.s64 	%p7, %rd88, %rd81;
+	selp.u16 	%rs4, 1, 0, %p7;
+
+$L__BB10_8:
+	setp.eq.s16 	%p8, %rs4, 0;
+	@%p8 bra 	$L__BB10_12;
+
+$L__BB10_9:
+	cvt.u32.u64 	%r15, %rd10;
+	red.global.add.u32 	[%rd1], 1;
+	red.global.min.u32 	[%rd9], %r15;
+	setp.ge.u32 	%p9, %r15, %r8;
+	setp.eq.s32 	%p10, %r5, -1;
+	or.pred  	%p11, %p9, %p10;
+	@%p11 bra 	$L__BB10_12;
+
+	ld.global.nc.u64 	%rd89, [%rd11];
+	ld.global.nc.u64 	%rd90, [%rd12];
+	sub.s64 	%rd91, %rd23, %rd90;
+	setp.le.u64 	%p12, %rd89, %rd91;
+	@%p12 bra 	$L__BB10_12;
+
+	red.global.or.b32 	[%rd1], -2147483648;
+
+$L__BB10_12:
+	cvt.u32.u64 	%r19, %rd10;
+	add.s32 	%r23, %r19, %r3;
+	setp.lt.u32 	%p13, %r23, %r7;
+	@%p13 bra 	$L__BB10_2;
+
+$L__BB10_13:
+	setp.ne.s32 	%p14, %r2, 0;
+	setp.eq.s32 	%p15, %r8, 0;
+	or.pred  	%p16, %p14, %p15;
+	@%p16 bra 	$L__BB10_17;
+
+	cvta.to.global.u64 	%rd17, %rd23;
+	ld.global.u8 	%rd92, [%rd17];
+	ld.global.u8 	%rd93, [%rd17+1];
+	bfi.b64 	%rd94, %rd93, %rd92, 8, 8;
+	ld.global.u8 	%r20, [%rd17+2];
+	mul.wide.u32 	%rd95, %r20, 65536;
+	or.b64  	%rd96, %rd95, %rd94;
+	ld.global.u8 	%r21, [%rd17+3];
+	mul.wide.u32 	%rd97, %r21, 16777216;
+	or.b64  	%rd98, %rd97, %rd96;
+	ld.global.u8 	%rd99, [%rd17+4];
+	shl.b64 	%rd100, %rd99, 32;
+	or.b64  	%rd101, %rd100, %rd98;
+	ld.global.u8 	%rd102, [%rd17+5];
+	shl.b64 	%rd103, %rd102, 40;
+	or.b64  	%rd104, %rd103, %rd101;
+	ld.global.u8 	%rd105, [%rd17+6];
+	shl.b64 	%rd106, %rd105, 48;
+	or.b64  	%rd107, %rd106, %rd104;
+	ld.global.u8 	%rd108, [%rd17+7];
+	shl.b64 	%rd109, %rd108, 56;
+	or.b64  	%rd110, %rd109, %rd107;
+	add.s64 	%rd111, %rd24, 9172280020729593856;
+	shr.u64 	%rd112, %rd111, 30;
+	xor.b64  	%rd113, %rd112, %rd111;
+	mul.lo.s64 	%rd114, %rd113, -4658895280553007687;
+	shr.u64 	%rd115, %rd114, 27;
+)CTPTX",
+R"CTPTX(	xor.b64  	%rd116, %rd115, %rd114;
+	mul.lo.s64 	%rd117, %rd116, -7723592293110705685;
+	shr.u64 	%rd118, %rd117, 31;
+	xor.b64  	%rd119, %rd118, %rd117;
+	setp.ne.s64 	%p17, %rd110, %rd119;
+	@%p17 bra 	$L__BB10_16;
+
+	ld.global.u8 	%rd120, [%rd17+8];
+	ld.global.u8 	%rd121, [%rd17+9];
+	ld.global.u8 	%rd122, [%rd17+10];
+	ld.global.u8 	%rd123, [%rd17+11];
+	ld.global.u8 	%rd124, [%rd17+12];
+	ld.global.u8 	%rd125, [%rd17+13];
+	ld.global.u8 	%rd126, [%rd17+14];
+	ld.global.u8 	%rd127, [%rd17+15];
+	add.s64 	%rd128, %rd25, 9172280020729593856;
+	shr.u64 	%rd129, %rd128, 30;
+	xor.b64  	%rd130, %rd129, %rd128;
+	mul.lo.s64 	%rd131, %rd130, -4658895280553007687;
+	shr.u64 	%rd132, %rd131, 27;
+	xor.b64  	%rd133, %rd132, %rd131;
+	mul.lo.s64 	%rd134, %rd133, -7723592293110705685;
+	shr.u64 	%rd135, %rd134, 31;
+	xor.b64  	%rd136, %rd135, %rd134;
+	bfi.b64 	%rd137, %rd121, %rd120, 8, 8;
+	bfi.b64 	%rd138, %rd122, %rd137, 16, 8;
+	bfi.b64 	%rd139, %rd123, %rd138, 24, 8;
+	bfi.b64 	%rd140, %rd124, %rd139, 32, 8;
+	bfi.b64 	%rd141, %rd125, %rd140, 40, 8;
+	bfi.b64 	%rd142, %rd126, %rd141, 48, 8;
+	bfi.b64 	%rd143, %rd127, %rd142, 56, 8;
+	setp.eq.s64 	%p18, %rd143, %rd136;
+	@%p18 bra 	$L__BB10_17;
+
+$L__BB10_16:
+	red.global.or.b32 	[%rd1], -2147483648;
+
+$L__BB10_17:
 	ret;
 
 }
@@ -2540,8 +2869,7 @@ $L__BB9_7:
 	// demoted variable
 	.shared .align 8 .b8 _ZZ8ct_adlerE2sa[2048];
 	// demoted variable
-)CTPTX",
-R"CTPTX(	.shared .align 8 .b8 _ZZ8ct_adlerE2sc[2048];
+	.shared .align 8 .b8 _ZZ8ct_adlerE2sc[2048];
 
 	ld.param.u64 	%rd44, [ct_adler_param_0];
 	ld.param.u64 	%rd45, [ct_adler_param_1];
@@ -2552,7 +2880,7 @@ R"CTPTX(	.shared .align 8 .b8 _ZZ8ct_adlerE2sc[2048];
 	ld.param.u64 	%rd49, [ct_adler_param_6];
 	mov.u32 	%r58, %ctaid.x;
 	setp.ge.u32 	%p1, %r58, %r7;
-	@%p1 bra 	$L__BB10_37;
+	@%p1 bra 	$L__BB11_37;
 
 	mov.u32 	%r8, %tid.x;
 	cvt.u64.u32 	%rd1, %r8;
@@ -2568,7 +2896,7 @@ R"CTPTX(	.shared .align 8 .b8 _ZZ8ct_adlerE2sc[2048];
 	cvta.to.global.u64 	%rd259, %rd45;
 	cvta.to.global.u64 	%rd264, %rd48;
 
-$L__BB10_2:
+$L__BB11_2:
 	cvt.u64.u32 	%rd4, %r58;
 	mul.wide.u32 	%rd53, %r58, 8;
 	add.s64 	%rd54, %rd52, %rd53;
@@ -2579,19 +2907,19 @@ $L__BB10_2:
 	add.s64 	%rd58, %rd57, %rd53;
 	ld.global.nc.u64 	%rd59, [%rd58];
 	setp.gt.u64 	%p2, %rd6, %rd59;
-	@%p2 bra 	$L__BB10_36;
+	@%p2 bra 	$L__BB11_36;
 
 	setp.le.u64 	%p3, %rd7, %rd1;
 	mov.u64 	%rd267, 0;
 	mov.u64 	%rd281, %rd267;
-	@%p3 bra 	$L__BB10_8;
+	@%p3 bra 	$L__BB11_8;
 
 	mov.u64 	%rd281, 0;
 	mov.u32 	%r59, 0;
 	mov.u64 	%rd265, %rd1;
 	mov.u64 	%rd267, %rd281;
 
-$L__BB10_5:
+$L__BB11_5:
 	shl.b64 	%rd65, %rd265, 2;
 	add.s64 	%rd64, %rd5, %rd65;
 	// begin inline asm
@@ -2622,9 +2950,10 @@ $L__BB10_5:
 	add.s64 	%rd281, %rd74, %rd68;
 	add.s32 	%r59, %r59, 1;
 	setp.ne.s32 	%p4, %r59, 4096;
-	@%p4 bra 	$L__BB10_7;
+	@%p4 bra 	$L__BB11_7;
 
-	mul.hi.u64 	%rd75, %rd267, 4223091239536077;
+)CTPTX",
+R"CTPTX(	mul.hi.u64 	%rd75, %rd267, 4223091239536077;
 	sub.s64 	%rd76, %rd267, %rd75;
 	shr.u64 	%rd77, %rd76, 1;
 	add.s64 	%rd78, %rd77, %rd75;
@@ -2640,26 +2969,26 @@ $L__BB10_5:
 	sub.s64 	%rd281, %rd281, %rd86;
 	mov.u32 	%r59, 0;
 
-$L__BB10_7:
+$L__BB11_7:
 	add.s64 	%rd265, %rd265, %rd2;
 	setp.lt.u64 	%p5, %rd265, %rd7;
-	@%p5 bra 	$L__BB10_5;
+	@%p5 bra 	$L__BB11_5;
 
-$L__BB10_8:
+$L__BB11_8:
 	cvt.u32.u64 	%r25, %rd1;
 	setp.ne.s32 	%p6, %r25, 0;
 	mov.u64 	%rd280, %rd267;
-	@%p6 bra 	$L__BB10_16;
+	@%p6 bra 	$L__BB11_16;
 
 	and.b64  	%rd272, %rd6, -4;
 	setp.le.u64 	%p7, %rd6, %rd272;
 	mov.u64 	%rd280, %rd267;
-	@%p7 bra 	$L__BB10_16;
+	@%p7 bra 	$L__BB11_16;
 
 	and.b64  	%rd88, %rd6, 3;
 	setp.eq.s64 	%p8, %rd88, 0;
 	mov.u64 	%rd280, %rd267;
-	@%p8 bra 	$L__BB10_14;
+	@%p8 bra 	$L__BB11_14;
 
 	and.b64  	%rd89, %rd6, -4;
 	add.s64 	%rd21, %rd5, %rd89;
@@ -2671,7 +3000,7 @@ $L__BB10_8:
 	add.s64 	%rd281, %rd92, %rd281;
 	setp.eq.s64 	%p9, %rd88, 1;
 	or.b64  	%rd272, %rd89, 1;
-	@%p9 bra 	$L__BB10_14;
+	@%p9 bra 	$L__BB11_14;
 
 	ld.u8 	%rd94, [%rd21+1];
 	add.s64 	%rd97, %rd267, %rd91;
@@ -2681,7 +3010,7 @@ $L__BB10_8:
 	add.s64 	%rd281, %rd100, %rd281;
 	or.b64  	%rd272, %rd89, 2;
 	setp.eq.s64 	%p10, %rd88, 2;
-	@%p10 bra 	$L__BB10_14;
+	@%p10 bra 	$L__BB11_14;
 
 	ld.u8 	%rd102, [%rd21+2];
 	add.s64 	%rd280, %rd280, %rd102;
@@ -2690,15 +3019,14 @@ $L__BB10_8:
 	add.s64 	%rd281, %rd105, %rd281;
 	or.b64  	%rd272, %rd89, 3;
 
-$L__BB10_14:
+$L__BB11_14:
 	not.b64 	%rd106, %rd6;
-)CTPTX",
-R"CTPTX(	or.b64  	%rd107, %rd106, 3;
+	or.b64  	%rd107, %rd106, 3;
 	add.s64 	%rd108, %rd6, %rd107;
 	setp.lt.u64 	%p11, %rd108, 3;
-	@%p11 bra 	$L__BB10_16;
+	@%p11 bra 	$L__BB11_16;
 
-$L__BB10_15:
+$L__BB11_15:
 	add.s64 	%rd109, %rd5, %rd272;
 	ld.u8 	%rd110, [%rd109];
 	add.s64 	%rd111, %rd280, %rd110;
@@ -2721,9 +3049,9 @@ $L__BB10_15:
 	add.s64 	%rd281, %rd126, %rd123;
 	add.s64 	%rd272, %rd272, 4;
 	setp.lt.u64 	%p12, %rd272, %rd6;
-	@%p12 bra 	$L__BB10_15;
+	@%p12 bra 	$L__BB11_15;
 
-$L__BB10_16:
+$L__BB11_16:
 	setp.gt.u32 	%p13, %r25, 127;
 	shl.b64 	%rd127, %rd1, 3;
 	mov.u64 	%rd128, _ZZ8ct_adlerE2sa;
@@ -2745,7 +3073,7 @@ $L__BB10_16:
 	sub.s64 	%rd143, %rd281, %rd142;
 	st.shared.u64 	[%rd3], %rd143;
 	bar.sync 	0;
-	@%p13 bra 	$L__BB10_18;
+	@%p13 bra 	$L__BB11_18;
 
 	ld.shared.u64 	%rd147, [%rd129];
 	ld.shared.u64 	%rd148, [%rd129+1024];
@@ -2756,10 +3084,10 @@ $L__BB10_16:
 	add.s64 	%rd152, %rd151, %rd150;
 	st.shared.u64 	[%rd3], %rd152;
 
-$L__BB10_18:
+$L__BB11_18:
 	setp.gt.u32 	%p14, %r25, 63;
 	bar.sync 	0;
-	@%p14 bra 	$L__BB10_20;
+	@%p14 bra 	$L__BB11_20;
 
 	ld.shared.u64 	%rd156, [%rd129];
 	ld.shared.u64 	%rd157, [%rd129+512];
@@ -2770,10 +3098,11 @@ $L__BB10_18:
 	add.s64 	%rd161, %rd160, %rd159;
 	st.shared.u64 	[%rd3], %rd161;
 
-$L__BB10_20:
-	setp.gt.u32 	%p15, %r25, 31;
+$L__BB11_20:
+)CTPTX",
+R"CTPTX(	setp.gt.u32 	%p15, %r25, 31;
 	bar.sync 	0;
-	@%p15 bra 	$L__BB10_22;
+	@%p15 bra 	$L__BB11_22;
 
 	ld.shared.u64 	%rd165, [%rd129];
 	ld.shared.u64 	%rd166, [%rd129+256];
@@ -2784,10 +3113,10 @@ $L__BB10_20:
 	add.s64 	%rd170, %rd169, %rd168;
 	st.shared.u64 	[%rd3], %rd170;
 
-$L__BB10_22:
+$L__BB11_22:
 	setp.gt.u32 	%p16, %r25, 15;
 	bar.sync 	0;
-	@%p16 bra 	$L__BB10_24;
+	@%p16 bra 	$L__BB11_24;
 
 	ld.shared.u64 	%rd174, [%rd129];
 	ld.shared.u64 	%rd175, [%rd129+128];
@@ -2798,10 +3127,10 @@ $L__BB10_22:
 	add.s64 	%rd179, %rd178, %rd177;
 	st.shared.u64 	[%rd3], %rd179;
 
-$L__BB10_24:
+$L__BB11_24:
 	setp.gt.u32 	%p17, %r25, 7;
 	bar.sync 	0;
-	@%p17 bra 	$L__BB10_26;
+	@%p17 bra 	$L__BB11_26;
 
 	ld.shared.u64 	%rd183, [%rd129];
 	ld.shared.u64 	%rd184, [%rd129+64];
@@ -2812,10 +3141,10 @@ $L__BB10_24:
 	add.s64 	%rd188, %rd187, %rd186;
 	st.shared.u64 	[%rd3], %rd188;
 
-$L__BB10_26:
+$L__BB11_26:
 	setp.gt.u32 	%p18, %r25, 3;
 	bar.sync 	0;
-	@%p18 bra 	$L__BB10_28;
+	@%p18 bra 	$L__BB11_28;
 
 	ld.shared.u64 	%rd192, [%rd129];
 	ld.shared.u64 	%rd193, [%rd129+32];
@@ -2826,10 +3155,10 @@ $L__BB10_26:
 	add.s64 	%rd197, %rd196, %rd195;
 	st.shared.u64 	[%rd3], %rd197;
 
-$L__BB10_28:
+$L__BB11_28:
 	setp.gt.u32 	%p19, %r25, 1;
 	bar.sync 	0;
-	@%p19 bra 	$L__BB10_30;
+	@%p19 bra 	$L__BB11_30;
 
 	ld.shared.u64 	%rd201, [%rd129];
 	ld.shared.u64 	%rd202, [%rd129+16];
@@ -2838,12 +3167,11 @@ $L__BB10_28:
 	ld.shared.u64 	%rd204, [%rd3+16];
 	ld.shared.u64 	%rd205, [%rd3];
 	add.s64 	%rd206, %rd205, %rd204;
-)CTPTX",
-R"CTPTX(	st.shared.u64 	[%rd3], %rd206;
+	st.shared.u64 	[%rd3], %rd206;
 
-$L__BB10_30:
+$L__BB11_30:
 	bar.sync 	0;
-	@%p6 bra 	$L__BB10_32;
+	@%p6 bra 	$L__BB11_32;
 
 	ld.shared.u64 	%rd207, [_ZZ8ct_adlerE2sa+8];
 	ld.shared.u64 	%rd211, [%rd129];
@@ -2854,9 +3182,9 @@ $L__BB10_30:
 	add.s64 	%rd215, %rd213, %rd214;
 	st.shared.u64 	[%rd3], %rd215;
 
-$L__BB10_32:
+$L__BB11_32:
 	bar.sync 	0;
-	@%p6 bra 	$L__BB10_35;
+	@%p6 bra 	$L__BB11_35;
 
 	ld.shared.u64 	%rd216, [_ZZ8ct_adlerE2sa];
 	mul.hi.u64 	%rd217, %rd216, 4223091239536077;
@@ -2912,7 +3240,8 @@ $L__BB10_32:
 	ld.global.nc.u64 	%rd261, [%rd260];
 	ld.global.nc.u64 	%rd262, [%rd258];
 	add.s64 	%rd263, %rd261, %rd262;
-	ld.u8 	%r43, [%rd263];
+)CTPTX",
+R"CTPTX(	ld.u8 	%r43, [%rd263];
 	shl.b32 	%r44, %r43, 24;
 	ld.u8 	%r45, [%rd263+1];
 	shl.b32 	%r46, %r45, 16;
@@ -2926,21 +3255,21 @@ $L__BB10_32:
 	shl.b32 	%r53, %r52, 16;
 	or.b32  	%r54, %r53, %r38;
 	setp.eq.s32 	%p22, %r51, %r54;
-	@%p22 bra 	$L__BB10_35;
+	@%p22 bra 	$L__BB11_35;
 
 	red.global.add.u32 	[%rd264], 1;
 
-$L__BB10_35:
+$L__BB11_35:
 	bar.sync 	0;
 
-$L__BB10_36:
+$L__BB11_36:
 	cvt.u32.u64 	%r56, %rd4;
 	mov.u32 	%r57, %nctaid.x;
 	add.s32 	%r58, %r56, %r57;
 	setp.lt.u32 	%p23, %r58, %r7;
-	@%p23 bra 	$L__BB10_2;
+	@%p23 bra 	$L__BB11_2;
 
-$L__BB10_37:
+$L__BB11_37:
 	ret;
 
 }
@@ -2977,17 +3306,16 @@ $L__BB10_37:
 	mov.u32 	%r1, %tid.x;
 	mov.u32 	%r258, %ctaid.x;
 	setp.ge.u32 	%p6, %r258, %r76;
-	@%p6 bra 	$L__BB11_78;
+	@%p6 bra 	$L__BB12_78;
 
 	cvta.to.global.u64 	%rd1, %rd24;
 	cvta.to.global.u64 	%rd32, %rd25;
 	cvta.to.global.u64 	%rd34, %rd26;
 	cvta.to.global.u64 	%rd36, %rd27;
-)CTPTX",
-R"CTPTX(	cvta.to.global.u64 	%rd109, %rd29;
+	cvta.to.global.u64 	%rd109, %rd29;
 	cvta.to.global.u64 	%rd113, %rd28;
 
-$L__BB11_2:
+$L__BB12_2:
 	cvt.u64.u32 	%rd2, %r258;
 	mul.wide.u32 	%rd30, %r258, 8;
 	add.s64 	%rd31, %rd1, %rd30;
@@ -3000,31 +3328,31 @@ $L__BB11_2:
 	ld.global.nc.u64 	%rd7, [%rd35];
 	setp.lt.u64 	%p8, %rd4, 2;
 	mov.pred 	%p113, -1;
-	@%p8 bra 	$L__BB11_5;
+	@%p8 bra 	$L__BB12_5;
 
 	ld.u8 	%rs8, [%rd3];
 	setp.ne.s16 	%p10, %rs8, 0;
 	mov.pred 	%p113, 0;
-	@%p10 bra 	$L__BB11_5;
+	@%p10 bra 	$L__BB12_5;
 
 	ld.u8 	%rs9, [%rd3+1];
 	and.b16  	%rs10, %rs9, 1;
 	setp.eq.b16 	%p113, %rs10, 1;
 
-$L__BB11_5:
+$L__BB12_5:
 	add.s64 	%rd39, %rd7, -1;
 	setp.gt.u64 	%p11, %rd39, 4294836223;
 	or.pred  	%p12, %p11, %p113;
 	mov.u32 	%r286, 2;
 	mov.u64 	%rd122, 0;
-	@%p12 bra 	$L__BB11_11;
+	@%p12 bra 	$L__BB12_11;
 
 	// begin inline asm
 	ld.global.nc.u8 %r78, [%rd3];
 	// end inline asm
 	shl.b32 	%r79, %r78, 16;
 	and.b32  	%r260, %r79, 16711680;
-	@%p8 bra 	$L__BB11_8;
+	@%p8 bra 	$L__BB12_8;
 
 	add.s64 	%rd41, %rd3, 1;
 	// begin inline asm
@@ -3034,9 +3362,9 @@ $L__BB11_5:
 	and.b32  	%r82, %r81, 65280;
 	or.b32  	%r260, %r82, %r260;
 
-$L__BB11_8:
+$L__BB12_8:
 	setp.lt.u64 	%p14, %rd4, 3;
-	@%p14 bra 	$L__BB11_10;
+	@%p14 bra 	$L__BB12_10;
 
 	add.s64 	%rd42, %rd3, 2;
 	// begin inline asm
@@ -3045,27 +3373,27 @@ $L__BB11_8:
 	and.b32  	%r84, %r83, 255;
 	or.b32  	%r260, %r84, %r260;
 
-$L__BB11_10:
+$L__BB12_10:
 	and.b32  	%r85, %r260, 16744448;
 	setp.ne.s32 	%p15, %r85, 8388608;
 	selp.b64 	%rd122, 0, 9, %p15;
 	selp.b32 	%r286, 2, 0, %p15;
 
-$L__BB11_11:
+$L__BB12_11:
 	setp.ne.s32 	%p16, %r286, 0;
-	@%p16 bra 	$L__BB11_75;
+	@%p16 bra 	$L__BB12_75;
 
 	mov.u32 	%r287, 0;
 
-$L__BB11_13:
+$L__BB12_13:
 	mov.u64 	%rd121, %rd122;
 
-$L__BB11_14:
+$L__BB12_14:
 	mov.u64 	%rd122, %rd121;
 	shl.b64 	%rd116, %rd4, 3;
 	add.s64 	%rd121, %rd122, 9;
 	setp.gt.u64 	%p17, %rd121, %rd116;
-	@%p17 bra 	$L__BB11_20;
+	@%p17 bra 	$L__BB12_20;
 
 	shr.u64 	%rd12, %rd122, 3;
 	add.s64 	%rd44, %rd3, %rd12;
@@ -3076,7 +3404,7 @@ $L__BB11_14:
 	and.b32  	%r264, %r88, 16711680;
 	add.s64 	%rd45, %rd12, 1;
 	setp.ge.u64 	%p18, %rd45, %rd4;
-	@%p18 bra 	$L__BB11_17;
+	@%p18 bra 	$L__BB12_17;
 
 	add.s64 	%rd46, %rd44, 1;
 	// begin inline asm
@@ -3084,12 +3412,13 @@ $L__BB11_14:
 	// end inline asm
 	shl.b32 	%r90, %r89, 8;
 	and.b32  	%r91, %r90, 65280;
-	or.b32  	%r264, %r91, %r264;
+)CTPTX",
+R"CTPTX(	or.b32  	%r264, %r91, %r264;
 
-$L__BB11_17:
+$L__BB12_17:
 	add.s64 	%rd47, %rd12, 2;
 	setp.ge.u64 	%p19, %rd47, %rd4;
-	@%p19 bra 	$L__BB11_19;
+	@%p19 bra 	$L__BB12_19;
 
 	add.s64 	%rd48, %rd44, 2;
 	// begin inline asm
@@ -3098,32 +3427,32 @@ $L__BB11_17:
 	and.b32  	%r93, %r92, 255;
 	or.b32  	%r264, %r93, %r264;
 
-$L__BB11_19:
+$L__BB12_19:
 	cvt.u32.u64 	%r94, %rd122;
 	and.b32  	%r95, %r94, 7;
 	xor.b32  	%r96, %r95, 15;
 	shr.u32 	%r97, %r264, %r96;
 	and.b32  	%r98, %r97, 511;
 	setp.eq.s32 	%p20, %r98, 256;
-	@%p20 bra 	$L__BB11_14;
+	@%p20 bra 	$L__BB12_14;
 
-$L__BB11_20:
+$L__BB12_20:
 	mov.u32 	%r265, 0;
-	bra.uni 	$L__BB11_21;
+	bra.uni 	$L__BB12_21;
 
-$L__BB11_30:
+$L__BB12_30:
 	setp.gt.u32 	%p38, %r27, 255;
 	mov.u32 	%r268, %r100;
-	@%p38 bra 	$L__BB11_32;
-	bra.uni 	$L__BB11_31;
+	@%p38 bra 	$L__BB12_32;
+	bra.uni 	$L__BB12_31;
 
-$L__BB11_42:
+$L__BB12_42:
 	setp.gt.u32 	%p59, %r38, 255;
 	mov.u32 	%r268, %r139;
-	@%p59 bra 	$L__BB11_44;
-	bra.uni 	$L__BB11_43;
+	@%p59 bra 	$L__BB12_44;
+	bra.uni 	$L__BB12_43;
 
-$L__BB11_21:
+$L__BB12_21:
 	shl.b64 	%rd117, %rd4, 3;
 	add.s32 	%r20, %r265, %r1;
 	setp.lt.u32 	%p21, %r20, 254;
@@ -3153,10 +3482,9 @@ $L__BB11_21:
 	cvt.u64.u32 	%rd50, %r21;
 	add.s64 	%rd51, %rd15, %rd50;
 	setp.gt.u64 	%p27, %rd51, %rd117;
-)CTPTX",
-R"CTPTX(	mov.u32 	%r100, 2;
+	mov.u32 	%r100, 2;
 	mov.u32 	%r268, %r100;
-	@%p27 bra 	$L__BB11_32;
+	@%p27 bra 	$L__BB12_32;
 
 	shr.u64 	%rd16, %rd15, 3;
 	add.s64 	%rd52, %rd3, %rd16;
@@ -3167,7 +3495,7 @@ R"CTPTX(	mov.u32 	%r100, 2;
 	and.b32  	%r267, %r117, 16711680;
 	add.s64 	%rd53, %rd16, 1;
 	setp.ge.u64 	%p28, %rd53, %rd4;
-	@%p28 bra 	$L__BB11_24;
+	@%p28 bra 	$L__BB12_24;
 
 	add.s64 	%rd54, %rd52, 1;
 	// begin inline asm
@@ -3177,10 +3505,10 @@ R"CTPTX(	mov.u32 	%r100, 2;
 	and.b32  	%r120, %r119, 65280;
 	or.b32  	%r267, %r120, %r267;
 
-$L__BB11_24:
+$L__BB12_24:
 	add.s64 	%rd55, %rd16, 2;
 	setp.ge.u64 	%p29, %rd55, %rd4;
-	@%p29 bra 	$L__BB11_26;
+	@%p29 bra 	$L__BB12_26;
 
 	add.s64 	%rd56, %rd52, 2;
 	// begin inline asm
@@ -3189,7 +3517,7 @@ $L__BB11_24:
 	and.b32  	%r122, %r121, 255;
 	or.b32  	%r267, %r122, %r267;
 
-$L__BB11_26:
+$L__BB12_26:
 	cvt.u32.u64 	%r124, %rd15;
 	and.b32  	%r125, %r124, 7;
 	mov.u32 	%r126, 24;
@@ -3202,38 +3530,38 @@ $L__BB11_26:
 	and.b32  	%r27, %r129, %r132;
 	setp.eq.s32 	%p30, %r27, 256;
 	mov.u32 	%r268, 1;
-	@%p30 bra 	$L__BB11_32;
+	@%p30 bra 	$L__BB12_32;
 
 	setp.eq.s32 	%p31, %r27, 257;
 	setp.gt.u32 	%p32, %r20, 3838;
 	or.pred  	%p33, %p32, %p31;
 	mov.u32 	%r268, %r100;
-	@%p33 bra 	$L__BB11_32;
+	@%p33 bra 	$L__BB12_32;
 
 	setp.eq.s32 	%p34, %r20, 0;
-	@%p34 bra 	$L__BB11_30;
+	@%p34 bra 	$L__BB12_30;
 
 	setp.gt.u32 	%p35, %r27, 257;
 	add.s32 	%r135, %r20, 257;
 	setp.gt.u32 	%p36, %r27, %r135;
 	and.pred  	%p37, %p35, %p36;
 	mov.u32 	%r268, %r100;
-	@%p37 bra 	$L__BB11_32;
+	@%p37 bra 	$L__BB12_32;
 
-$L__BB11_31:
+$L__BB12_31:
 	mul.wide.u32 	%rd57, %r20, 2;
 	mov.u64 	%rd58, _ZZ6ct_lzwE5codes;
 	add.s64 	%rd59, %rd58, %rd57;
 	st.shared.u16 	[%rd59], %r27;
 	mov.u32 	%r268, 0;
 
-$L__BB11_32:
+$L__BB12_32:
 	setp.ne.s32 	%p39, %r268, 0;
 	mov.u32 	%r138, -1;
 	vote.sync.ballot.b32 	%r272, %p39, %r138;
 	setp.ne.s32 	%p41, %r272, 0;
 	mov.u32 	%r274, %r265;
-	@%p41 bra 	$L__BB11_45;
+	@%p41 bra 	$L__BB12_45;
 
 	shl.b64 	%rd118, %rd4, 3;
 	add.s32 	%r274, %r265, 32;
@@ -3247,7 +3575,8 @@ $L__BB11_32:
 	mul.lo.s32 	%r142, %r31, 9;
 	selp.b32 	%r143, %r142, 2286, %p42;
 	setp.gt.u32 	%p45, %r31, 254;
-	add.s32 	%r144, %r31, -254;
+)CTPTX",
+R"CTPTX(	add.s32 	%r144, %r31, -254;
 	min.u32 	%r145, %r144, 512;
 	mad.lo.s32 	%r146, %r145, 10, %r143;
 	selp.b32 	%r147, %r146, %r143, %p45;
@@ -3267,7 +3596,7 @@ $L__BB11_32:
 	setp.gt.u64 	%p48, %rd62, %rd118;
 	mov.u32 	%r139, 2;
 	mov.u32 	%r268, %r139;
-	@%p48 bra 	$L__BB11_44;
+	@%p48 bra 	$L__BB12_44;
 
 	shr.u64 	%rd19, %rd18, 3;
 	add.s64 	%rd63, %rd3, %rd19;
@@ -3278,7 +3607,7 @@ $L__BB11_32:
 	and.b32  	%r270, %r156, 16711680;
 	add.s64 	%rd64, %rd19, 1;
 	setp.ge.u64 	%p49, %rd64, %rd4;
-	@%p49 bra 	$L__BB11_36;
+	@%p49 bra 	$L__BB12_36;
 
 	add.s64 	%rd65, %rd63, 1;
 	// begin inline asm
@@ -3288,10 +3617,10 @@ $L__BB11_32:
 	and.b32  	%r159, %r158, 65280;
 	or.b32  	%r270, %r159, %r270;
 
-$L__BB11_36:
+$L__BB12_36:
 	add.s64 	%rd66, %rd19, 2;
 	setp.ge.u64 	%p50, %rd66, %rd4;
-	@%p50 bra 	$L__BB11_38;
+	@%p50 bra 	$L__BB12_38;
 
 	add.s64 	%rd67, %rd63, 2;
 	// begin inline asm
@@ -3300,7 +3629,7 @@ $L__BB11_36:
 	and.b32  	%r161, %r160, 255;
 	or.b32  	%r270, %r161, %r270;
 
-$L__BB11_38:
+$L__BB12_38:
 	cvt.u32.u64 	%r163, %rd18;
 	and.b32  	%r164, %r163, 7;
 	mov.u32 	%r165, 24;
@@ -3313,63 +3642,62 @@ $L__BB11_38:
 	and.b32  	%r38, %r168, %r171;
 	setp.eq.s32 	%p51, %r38, 256;
 	mov.u32 	%r268, 1;
-)CTPTX",
-R"CTPTX(	@%p51 bra 	$L__BB11_44;
+	@%p51 bra 	$L__BB12_44;
 
 	setp.eq.s32 	%p52, %r38, 257;
 	setp.gt.u32 	%p53, %r31, 3838;
 	or.pred  	%p54, %p53, %p52;
 	mov.u32 	%r268, %r139;
-	@%p54 bra 	$L__BB11_44;
+	@%p54 bra 	$L__BB12_44;
 
 	setp.eq.s32 	%p55, %r31, 0;
-	@%p55 bra 	$L__BB11_42;
+	@%p55 bra 	$L__BB12_42;
 
 	setp.gt.u32 	%p56, %r38, 257;
 	add.s32 	%r174, %r31, 257;
 	setp.gt.u32 	%p57, %r38, %r174;
 	and.pred  	%p58, %p56, %p57;
 	mov.u32 	%r268, %r139;
-	@%p58 bra 	$L__BB11_44;
+	@%p58 bra 	$L__BB12_44;
 
-$L__BB11_43:
+$L__BB12_43:
 	mul.wide.u32 	%rd68, %r31, 2;
 	mov.u64 	%rd69, _ZZ6ct_lzwE5codes;
 	add.s64 	%rd70, %rd69, %rd68;
 	st.shared.u16 	[%rd70], %r38;
 	mov.u32 	%r268, 0;
 
-$L__BB11_44:
+$L__BB12_44:
 	setp.ne.s32 	%p60, %r268, 0;
 	mov.u32 	%r177, -1;
 	vote.sync.ballot.b32 	%r272, %p60, %r177;
 	setp.eq.s32 	%p62, %r272, 0;
-	@%p62 bra 	$L__BB11_46;
-	bra.uni 	$L__BB11_45;
+	@%p62 bra 	$L__BB12_46;
+	bra.uni 	$L__BB12_45;
 
-$L__BB11_46:
+$L__BB12_46:
 	add.s32 	%r265, %r265, 64;
 	setp.lt.u32 	%p64, %r265, 3840;
 	mov.u32 	%r276, 2;
 	mov.u32 	%r275, 0;
-	@%p64 bra 	$L__BB11_21;
-	bra.uni 	$L__BB11_47;
+	@%p64 bra 	$L__BB12_21;
+	bra.uni 	$L__BB12_47;
 
-$L__BB11_45:
+$L__BB12_45:
 	brev.b32 	%r178, %r272;
 	bfind.shiftamt.u32 	%r179, %r178;
 	add.s32 	%r275, %r179, %r274;
 	mov.u32 	%r180, 31;
 	shfl.sync.idx.b32 	%r276|%p63, %r268, %r179, %r180, %r138;
 
-$L__BB11_47:
+$L__BB12_47:
 	bar.warp.sync 	-1;
 	setp.ge.u32 	%p65, %r1, %r275;
-	@%p65 bra 	$L__BB11_50;
+	@%p65 bra 	$L__BB12_50;
 
 	mov.u32 	%r277, %r1;
 
-$L__BB11_49:
+$L__BB12_49:
 	mul.wide.u32 	%rd71, %r277, 2;
 	mov.u64 	%rd72, _ZZ6ct_lzwE5codes;
 	add.s64 	%rd73, %rd72, %rd71;
@@ -3384,20 +3712,20 @@ $L__BB11_49:
 	st.shared.u32 	[%rd76], %r187;
 	add.s32 	%r277, %r277, 32;
 	setp.lt.u32 	%p67, %r277, %r275;
-	@%p67 bra 	$L__BB11_49;
+	@%p67 bra 	$L__BB12_49;
 
-$L__BB11_50:
+$L__BB12_50:
 	bar.warp.sync 	-1;
 	mov.u32 	%r278, 0;
 
-$L__BB11_51:
+$L__BB12_51:
 	mov.u16 	%rs18, 0;
-	@%p65 bra 	$L__BB11_56;
+	@%p65 bra 	$L__BB12_56;
 
 	mov.u16 	%rs18, 0;
 	mov.u32 	%r279, %r1;
 
-$L__BB11_53:
+$L__BB12_53:
 	mul.wide.u32 	%rd77, %r279, 4;
 	mov.u64 	%rd78, _ZZ6ct_lzwE4jump;
 	add.s64 	%rd21, %rd78, %rd77;
@@ -3409,19 +3737,20 @@ $L__BB11_53:
 	ld.volatile.shared.u32 	%r54, [%rd81];
 	and.b32  	%r190, %r54, -65536;
 	setp.eq.s32 	%p69, %r190, 0;
-	@%p69 bra 	$L__BB11_55;
+	@%p69 bra 	$L__BB12_55;
 
-	and.b32  	%r191, %r53, -65536;
+)CTPTX",
+R"CTPTX(	and.b32  	%r191, %r53, -65536;
 	add.s32 	%r192, %r191, %r54;
 	st.volatile.shared.u32 	[%rd21], %r192;
 	mov.u16 	%rs18, 1;
 
-$L__BB11_55:
+$L__BB12_55:
 	add.s32 	%r279, %r279, 32;
 	setp.lt.u32 	%p70, %r279, %r275;
-	@%p70 bra 	$L__BB11_53;
+	@%p70 bra 	$L__BB12_53;
 
-$L__BB11_56:
+$L__BB12_56:
 	mov.u32 	%r193, -1;
 	bar.warp.sync 	-1;
 	and.b16  	%rs14, %rs18, 255;
@@ -3430,13 +3759,13 @@ $L__BB11_56:
 	add.s32 	%r278, %r278, 1;
 	setp.lt.u32 	%p73, %r278, 13;
 	and.pred  	%p74, %p72, %p73;
-	@%p74 bra 	$L__BB11_51;
+	@%p74 bra 	$L__BB12_51;
 
-	@%p65 bra 	$L__BB11_60;
+	@%p65 bra 	$L__BB12_60;
 
 	mov.u32 	%r280, %r1;
 
-$L__BB11_59:
+$L__BB12_59:
 	cvt.u64.u32 	%rd82, %r280;
 	mul.wide.u32 	%rd83, %r280, 4;
 	mov.u64 	%rd84, _ZZ6ct_lzwE4jump;
@@ -3453,9 +3782,9 @@ $L__BB11_59:
 	st.shared.u8 	[%rd91], %rs15;
 	add.s32 	%r280, %r280, 32;
 	setp.lt.u32 	%p76, %r280, %r275;
-	@%p76 bra 	$L__BB11_59;
+	@%p76 bra 	$L__BB12_59;
 
-$L__BB11_60:
+$L__BB12_60:
 	cvt.u32.u64 	%r252, %rd7;
 	bar.warp.sync 	-1;
 	setp.lt.u32 	%p114, %r287, %r252;
@@ -3463,16 +3792,16 @@ $L__BB11_60:
 	setp.eq.s32 	%p78, %r275, 0;
 	or.pred  	%p79, %p77, %p78;
 	mov.u32 	%r285, %r287;
-	@%p79 bra 	$L__BB11_71;
+	@%p79 bra 	$L__BB12_71;
 
 	mov.u32 	%r281, 0;
 	mov.u32 	%r285, %r287;
 
-$L__BB11_62:
+$L__BB12_62:
 	mov.u32 	%r284, 0;
 	add.s32 	%r61, %r281, %r1;
 	setp.ge.u32 	%p80, %r61, %r275;
-	@%p80 bra 	$L__BB11_64;
+	@%p80 bra 	$L__BB12_64;
 
 	add.s32 	%r255, %r281, %r1;
 	mul.wide.u32 	%rd92, %r255, 4;
@@ -3481,11 +3810,10 @@ $L__BB11_62:
 	ld.shared.u16 	%r199, [%rd94+2];
 	add.s32 	%r284, %r199, 1;
 
-$L__BB11_64:
+$L__BB12_64:
 	cvt.u32.u64 	%r254, %rd7;
 	mov.u32 	%r200, 0;
-)CTPTX",
-R"CTPTX(	mov.u32 	%r201, 1;
+	mov.u32 	%r201, 1;
 	mov.u32 	%r202, -1;
 	shfl.sync.up.b32 	%r203|%p81, %r284, %r201, %r200, %r202;
 	setp.eq.s32 	%p82, %r1, 0;
@@ -3518,7 +3846,7 @@ R"CTPTX(	mov.u32 	%r201, 1;
 	add.s32 	%r285, %r224, %r285;
 	setp.ge.u32 	%p92, %r64, %r254;
 	or.pred  	%p94, %p80, %p92;
-	@%p94 bra 	$L__BB11_70;
+	@%p94 bra 	$L__BB12_70;
 
 	add.s32 	%r256, %r281, %r1;
 	mul.wide.u32 	%rd95, %r256, 2;
@@ -3526,15 +3854,15 @@ R"CTPTX(	mov.u32 	%r201, 1;
 	add.s64 	%rd97, %rd96, %rd95;
 	ld.shared.u16 	%rs21, [%rd97];
 	setp.lt.u16 	%p95, %rs21, 256;
-	@%p95 bra 	$L__BB11_69;
+	@%p95 bra 	$L__BB12_69;
 
-$L__BB11_66:
+$L__BB12_66:
 	cvt.u32.u64 	%r257, %rd7;
 	cvt.u32.u16 	%r67, %rs21;
 	add.s32 	%r284, %r284, -1;
 	add.s32 	%r69, %r284, %r64;
 	setp.ge.u32 	%p96, %r69, %r257;
-	@%p96 bra 	$L__BB11_68;
+	@%p96 bra 	$L__BB12_68;
 
 	add.s32 	%r225, %r67, -257;
 	cvt.u64.u32 	%rd98, %r225;
@@ -3545,36 +3873,37 @@ $L__BB11_66:
 	add.s64 	%rd102, %rd6, %rd101;
 	st.u8 	[%rd102], %rs16;
 
-$L__BB11_68:
+$L__BB12_68:
 	add.s32 	%r226, %r67, -258;
 	mul.wide.u32 	%rd103, %r226, 2;
 	add.s64 	%rd105, %rd96, %rd103;
 	ld.shared.u16 	%rs21, [%rd105];
 	setp.gt.u16 	%p97, %rs21, 255;
-	@%p97 bra 	$L__BB11_66;
+	@%p97 bra 	$L__BB12_66;
 
-$L__BB11_69:
+$L__BB12_69:
 	cvt.u64.u32 	%rd106, %r64;
 	add.s64 	%rd107, %rd6, %rd106;
 	st.u8 	[%rd107], %rs21;
 
-$L__BB11_70:
+$L__BB12_70:
 	cvt.u32.u64 	%r249, %rd7;
 	add.s32 	%r281, %r281, 32;
 	setp.lt.u32 	%p98, %r281, %r275;
 	setp.lt.u32 	%p114, %r285, %r249;
 	and.pred  	%p99, %p114, %p98;
-	@%p99 bra 	$L__BB11_62;
+)CTPTX",
+R"CTPTX(	@%p99 bra 	$L__BB12_62;
 
-$L__BB11_71:
+$L__BB12_71:
 	bar.warp.sync 	-1;
 	mov.u32 	%r286, 1;
 	not.pred 	%p100, %p114;
-	@%p100 bra 	$L__BB11_74;
+	@%p100 bra 	$L__BB12_74;
 
 	setp.ne.s32 	%p101, %r276, 1;
 	mov.u32 	%r286, 2;
-	@%p101 bra 	$L__BB11_74;
+	@%p101 bra 	$L__BB12_74;
 
 	setp.lt.u32 	%p102, %r275, 254;
 	mul.lo.s32 	%r230, %r275, 9;
@@ -3604,13 +3933,13 @@ $L__BB11_71:
 	add.s64 	%rd122, %rd122, %rd108;
 	mov.u32 	%r287, %r285;
 
-$L__BB11_74:
+$L__BB12_74:
 	setp.eq.s32 	%p108, %r286, 0;
-	@%p108 bra 	$L__BB11_13;
+	@%p108 bra 	$L__BB12_13;
 
-$L__BB11_75:
+$L__BB12_75:
 	setp.ne.s32 	%p109, %r1, 0;
-	@%p109 bra 	$L__BB11_77;
+	@%p109 bra 	$L__BB12_77;
 
 	setp.ne.s32 	%p110, %r286, 1;
 	selp.u32 	%r247, 1, 0, %p110;
@@ -3623,17 +3952,16 @@ $L__BB11_75:
 	add.s64 	%rd115, %rd113, %rd114;
 	st.global.u64 	[%rd115], %rd112;
 
-$L__BB11_77:
+$L__BB12_77:
 	ld.param.u32 	%r251, [ct_lzw_param_6];
 	mov.u32 	%r250, %nctaid.x;
 	cvt.u32.u64 	%r248, %rd2;
 	bar.warp.sync 	-1;
 	add.s32 	%r258, %r248, %r250;
-)CTPTX",
-R"CTPTX(	setp.lt.u32 	%p112, %r258, %r251;
-	@%p112 bra 	$L__BB11_2;
+	setp.lt.u32 	%p112, %r258, %r251;
+	@%p112 bra 	$L__BB12_2;
 
-$L__BB11_78:
+$L__BB12_78:
 	ret;
 
 }
@@ -3662,159 +3990,6 @@ $L__BB11_78:
 	ld.param.u32 	%r21, [ct_gather_f8_param_4];
 	ld.param.u32 	%r22, [ct_gather_f8_param_5];
 	ld.param.u32 	%r23, [ct_gather_f8_param_6];
-	mov.u32 	%r1, %ctaid.x;
-	setp.ge.u32 	%p1, %r1, %r24;
-	@%p1 bra 	$L__BB12_14;
-
-	shl.b32 	%r25, %r1, 2;
-	cvta.to.global.u64 	%rd19, %rd16;
-	mul.wide.u32 	%rd20, %r25, 8;
-	add.s64 	%rd1, %rd19, %rd20;
-	ld.global.nc.u64 	%rd21, [%rd1+16];
-	cvt.u32.u64 	%r2, %rd21;
-	cvt.u64.u32 	%rd2, %r21;
-	add.s32 	%r26, %r21, 31;
-	shr.u32 	%r3, %r26, 5;
-	add.s32 	%r27, %r2, 31;
-	shr.u32 	%r28, %r27, 5;
-	mul.lo.s32 	%r4, %r28, %r3;
-	mul.lo.s32 	%r5, %r4, %r23;
-	mov.u32 	%r40, %ctaid.y;
-	setp.ge.u32 	%p2, %r40, %r5;
-	@%p2 bra 	$L__BB12_14;
-
-	ld.global.nc.u64 	%rd3, [%rd1+8];
-	ld.global.nc.u64 	%rd4, [%rd1+24];
-	ld.global.nc.u64 	%rd22, [%rd1];
-	cvt.u64.u32 	%rd5, %r23;
-	mul.lo.s64 	%rd6, %rd22, %rd5;
-	mov.u32 	%r7, %tid.y;
-	mov.u32 	%r29, %tid.x;
-	cvt.u64.u32 	%rd7, %r29;
-	mov.u32 	%r8, %ntid.y;
-	mov.u32 	%r9, %nctaid.y;
-	cvta.to.global.u64 	%rd8, %rd17;
-	cvta.to.global.u64 	%rd9, %rd18;
-	cvt.u64.u32 	%rd10, %r22;
-
-$L__BB12_3:
-	div.u32 	%r30, %r40, %r4;
-	mul.lo.s32 	%r31, %r30, %r4;
-	sub.s32 	%r32, %r40, %r31;
-	div.u32 	%r33, %r32, %r3;
-	mul.lo.s32 	%r34, %r33, %r3;
-	sub.s32 	%r35, %r32, %r34;
-	shl.b32 	%r11, %r35, 5;
-	shl.b32 	%r12, %r33, 5;
-	cvt.u64.u32 	%rd11, %r30;
-	setp.gt.u32 	%p3, %r7, 31;
-	@%p3 bra 	$L__BB12_8;
-
-	cvt.u32.u64 	%r36, %rd7;
-	add.s32 	%r13, %r12, %r36;
-	cvt.u64.u32 	%rd23, %r13;
-	add.s64 	%rd24, %rd6, %rd11;
-	mul.lo.s64 	%rd12, %rd24, %rd2;
-	add.s64 	%rd13, %rd3, %rd23;
-	mov.u32 	%r41, %r7;
-
-$L__BB12_5:
-	add.s32 	%r15, %r41, %r11;
-	setp.ge.u32 	%p4, %r15, %r21;
-	setp.ge.u32 	%p5, %r13, %r2;
-	or.pred  	%p6, %p5, %p4;
-	@%p6 bra 	$L__BB12_7;
-
-	cvt.u64.u32 	%rd25, %r15;
-	add.s64 	%rd26, %rd12, %rd25;
-	mul.lo.s64 	%rd27, %rd26, %rd10;
-	add.s64 	%rd28, %rd13, %rd27;
-	add.s64 	%rd29, %rd8, %rd28;
-	ld.global.nc.u8 	%rs1, [%rd29];
-	mul.wide.u32 	%rd30, %r41, 33;
-	mov.u64 	%rd31, _ZZ12ct_gather_f8E4tile;
-	add.s64 	%rd32, %rd31, %rd30;
-	add.s64 	%rd33, %rd32, %rd7;
-	st.shared.u8 	[%rd33], %rs1;
-
-$L__BB12_7:
-	add.s32 	%r41, %r41, %r8;
-	setp.lt.u32 	%p7, %r41, 32;
-	@%p7 bra 	$L__BB12_5;
-
-$L__BB12_8:
-	bar.sync 	0;
-	@%p3 bra 	$L__BB12_13;
-
-	cvt.u32.u64 	%r37, %rd7;
-	add.s32 	%r38, %r11, %r37;
-	cvt.u64.u32 	%rd14, %r38;
-	add.s64 	%rd15, %rd4, %rd11;
-	mov.u32 	%r42, %r7;
-
-$L__BB12_10:
-	cvt.u32.u64 	%r39, %rd14;
-	setp.ge.u32 	%p9, %r39, %r21;
-	add.s32 	%r18, %r42, %r12;
-	setp.ge.u32 	%p10, %r18, %r2;
-	or.pred  	%p11, %p9, %p10;
-	@%p11 bra 	$L__BB12_12;
-
-	cvt.u64.u32 	%rd34, %r42;
-	mul.lo.s64 	%rd35, %rd7, 33;
-	mov.u64 	%rd36, _ZZ12ct_gather_f8E4tile;
-	add.s64 	%rd37, %rd36, %rd35;
-	add.s64 	%rd38, %rd37, %rd34;
-	ld.shared.u8 	%rs2, [%rd38];
-	cvt.u64.u32 	%rd39, %r18;
-	mul.lo.s64 	%rd40, %rd39, %rd2;
-	add.s64 	%rd41, %rd40, %rd14;
-	mul.lo.s64 	%rd42, %rd41, %rd5;
-	add.s64 	%rd43, %rd15, %rd42;
-	add.s64 	%rd44, %rd9, %rd43;
-	st.global.u8 	[%rd44], %rs2;
-
-$L__BB12_12:
-	add.s32 	%r42, %r42, %r8;
-	setp.lt.u32 	%p12, %r42, 32;
-	@%p12 bra 	$L__BB12_10;
-
-$L__BB12_13:
-	bar.sync 	0;
-	add.s32 	%r40, %r40, %r9;
-	setp.lt.u32 	%p13, %r40, %r5;
-	@%p13 bra 	$L__BB12_3;
-
-$L__BB12_14:
-	ret;
-
-}
-	// .globl	ct_gather_f16
-.visible .entry ct_gather_f16(
-	.param .u64 ct_gather_f16_param_0,
-)CTPTX",
-R"CTPTX(	.param .u32 ct_gather_f16_param_1,
-	.param .u64 ct_gather_f16_param_2,
-	.param .u64 ct_gather_f16_param_3,
-	.param .u32 ct_gather_f16_param_4,
-	.param .u32 ct_gather_f16_param_5,
-	.param .u32 ct_gather_f16_param_6
-)
-{
-	.reg .pred 	%p<14>;
-	.reg .b16 	%rs<3>;
-	.reg .b32 	%r<43>;
-	.reg .b64 	%rd<48>;
-	// demoted variable
-	.shared .align 2 .b8 _ZZ13ct_gather_f16E4tile[2112];
-
-	ld.param.u64 	%rd16, [ct_gather_f16_param_0];
-	ld.param.u32 	%r24, [ct_gather_f16_param_1];
-	ld.param.u64 	%rd17, [ct_gather_f16_param_2];
-	ld.param.u64 	%rd18, [ct_gather_f16_param_3];
-	ld.param.u32 	%r21, [ct_gather_f16_param_4];
-	ld.param.u32 	%r22, [ct_gather_f16_param_5];
-	ld.param.u32 	%r23, [ct_gather_f16_param_6];
 	mov.u32 	%r1, %ctaid.x;
 	setp.ge.u32 	%p1, %r1, %r24;
 	@%p1 bra 	$L__BB13_14;
@@ -3871,7 +4046,8 @@ $L__BB13_3:
 	add.s64 	%rd13, %rd3, %rd23;
 	mov.u32 	%r41, %r7;
 
-$L__BB13_5:
+)CTPTX",
+R"CTPTX($L__BB13_5:
 	add.s32 	%r15, %r41, %r11;
 	setp.ge.u32 	%p4, %r15, %r21;
 	setp.ge.u32 	%p5, %r13, %r2;
@@ -3882,15 +4058,13 @@ $L__BB13_5:
 	add.s64 	%rd26, %rd12, %rd25;
 	mul.lo.s64 	%rd27, %rd26, %rd10;
 	add.s64 	%rd28, %rd13, %rd27;
-	shl.b64 	%rd29, %rd28, 1;
-	add.s64 	%rd30, %rd8, %rd29;
-	ld.global.nc.u16 	%rs1, [%rd30];
-	mul.wide.u32 	%rd31, %r41, 66;
-	mov.u64 	%rd32, _ZZ13ct_gather_f16E4tile;
-	add.s64 	%rd33, %rd32, %rd31;
-	shl.b64 	%rd34, %rd7, 1;
-	add.s64 	%rd35, %rd33, %rd34;
-	st.shared.u16 	[%rd35], %rs1;
+	add.s64 	%rd29, %rd8, %rd28;
+	ld.global.nc.u8 	%rs1, [%rd29];
+	mul.wide.u32 	%rd30, %r41, 33;
+	mov.u64 	%rd31, _ZZ12ct_gather_f8E4tile;
+	add.s64 	%rd32, %rd31, %rd30;
+	add.s64 	%rd33, %rd32, %rd7;
+	st.shared.u8 	[%rd33], %rs1;
 
 $L__BB13_7:
 	add.s32 	%r41, %r41, %r8;
@@ -3915,20 +4089,19 @@ $L__BB13_10:
 	or.pred  	%p11, %p9, %p10;
 	@%p11 bra 	$L__BB13_12;
 
-	mul.lo.s64 	%rd36, %rd7, 66;
-	mov.u64 	%rd37, _ZZ13ct_gather_f16E4tile;
-	add.s64 	%rd38, %rd37, %rd36;
-	mul.wide.u32 	%rd39, %r42, 2;
-	add.s64 	%rd40, %rd38, %rd39;
-	ld.shared.u16 	%rs2, [%rd40];
-	cvt.u64.u32 	%rd41, %r18;
-	mul.lo.s64 	%rd42, %rd41, %rd2;
-	add.s64 	%rd43, %rd42, %rd14;
-	mul.lo.s64 	%rd44, %rd43, %rd5;
-	add.s64 	%rd45, %rd15, %rd44;
-	shl.b64 	%rd46, %rd45, 1;
-	add.s64 	%rd47, %rd9, %rd46;
-	st.global.u16 	[%rd47], %rs2;
+	cvt.u64.u32 	%rd34, %r42;
+	mul.lo.s64 	%rd35, %rd7, 33;
+	mov.u64 	%rd36, _ZZ12ct_gather_f8E4tile;
+	add.s64 	%rd37, %rd36, %rd35;
+	add.s64 	%rd38, %rd37, %rd34;
+	ld.shared.u8 	%rs2, [%rd38];
+	cvt.u64.u32 	%rd39, %r18;
+	mul.lo.s64 	%rd40, %rd39, %rd2;
+	add.s64 	%rd41, %rd40, %rd14;
+	mul.lo.s64 	%rd42, %rd41, %rd5;
+	add.s64 	%rd43, %rd15, %rd42;
+	add.s64 	%rd44, %rd9, %rd43;
+	st.global.u8 	[%rd44], %rs2;
 
 $L__BB13_12:
 	add.s32 	%r42, %r42, %r8;
@@ -3945,13 +4118,168 @@ $L__BB13_14:
 	ret;
 
 }
+	// .globl	ct_gather_f16
+.visible .entry ct_gather_f16(
+	.param .u64 ct_gather_f16_param_0,
+	.param .u32 ct_gather_f16_param_1,
+	.param .u64 ct_gather_f16_param_2,
+	.param .u64 ct_gather_f16_param_3,
+	.param .u32 ct_gather_f16_param_4,
+	.param .u32 ct_gather_f16_param_5,
+	.param .u32 ct_gather_f16_param_6
+)
+{
+	.reg .pred 	%p<14>;
+	.reg .b16 	%rs<3>;
+	.reg .b32 	%r<43>;
+	.reg .b64 	%rd<48>;
+	// demoted variable
+	.shared .align 2 .b8 _ZZ13ct_gather_f16E4tile[2112];
+
+	ld.param.u64 	%rd16, [ct_gather_f16_param_0];
+	ld.param.u32 	%r24, [ct_gather_f16_param_1];
+	ld.param.u64 	%rd17, [ct_gather_f16_param_2];
+	ld.param.u64 	%rd18, [ct_gather_f16_param_3];
+	ld.param.u32 	%r21, [ct_gather_f16_param_4];
+	ld.param.u32 	%r22, [ct_gather_f16_param_5];
+	ld.param.u32 	%r23, [ct_gather_f16_param_6];
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r24;
+	@%p1 bra 	$L__BB14_14;
+
+	shl.b32 	%r25, %r1, 2;
+	cvta.to.global.u64 	%rd19, %rd16;
+	mul.wide.u32 	%rd20, %r25, 8;
+	add.s64 	%rd1, %rd19, %rd20;
+	ld.global.nc.u64 	%rd21, [%rd1+16];
+	cvt.u32.u64 	%r2, %rd21;
+	cvt.u64.u32 	%rd2, %r21;
+	add.s32 	%r26, %r21, 31;
+	shr.u32 	%r3, %r26, 5;
+	add.s32 	%r27, %r2, 31;
+	shr.u32 	%r28, %r27, 5;
+	mul.lo.s32 	%r4, %r28, %r3;
+	mul.lo.s32 	%r5, %r4, %r23;
+	mov.u32 	%r40, %ctaid.y;
+	setp.ge.u32 	%p2, %r40, %r5;
+	@%p2 bra 	$L__BB14_14;
+
+	ld.global.nc.u64 	%rd3, [%rd1+8];
+	ld.global.nc.u64 	%rd4, [%rd1+24];
+	ld.global.nc.u64 	%rd22, [%rd1];
+	cvt.u64.u32 	%rd5, %r23;
+	mul.lo.s64 	%rd6, %rd22, %rd5;
+	mov.u32 	%r7, %tid.y;
+	mov.u32 	%r29, %tid.x;
+	cvt.u64.u32 	%rd7, %r29;
+	mov.u32 	%r8, %ntid.y;
+	mov.u32 	%r9, %nctaid.y;
+	cvta.to.global.u64 	%rd8, %rd17;
+	cvta.to.global.u64 	%rd9, %rd18;
+	cvt.u64.u32 	%rd10, %r22;
+
+$L__BB14_3:
+	div.u32 	%r30, %r40, %r4;
+	mul.lo.s32 	%r31, %r30, %r4;
+	sub.s32 	%r32, %r40, %r31;
+	div.u32 	%r33, %r32, %r3;
+	mul.lo.s32 	%r34, %r33, %r3;
+	sub.s32 	%r35, %r32, %r34;
+	shl.b32 	%r11, %r35, 5;
+	shl.b32 	%r12, %r33, 5;
+	cvt.u64.u32 	%rd11, %r30;
+	setp.gt.u32 	%p3, %r7, 31;
+	@%p3 bra 	$L__BB14_8;
+
+	cvt.u32.u64 	%r36, %rd7;
+	add.s32 	%r13, %r12, %r36;
+	cvt.u64.u32 	%rd23, %r13;
+	add.s64 	%rd24, %rd6, %rd11;
+	mul.lo.s64 	%rd12, %rd24, %rd2;
+	add.s64 	%rd13, %rd3, %rd23;
+	mov.u32 	%r41, %r7;
+
+$L__BB14_5:
+	add.s32 	%r15, %r41, %r11;
+	setp.ge.u32 	%p4, %r15, %r21;
+	setp.ge.u32 	%p5, %r13, %r2;
+	or.pred  	%p6, %p5, %p4;
+	@%p6 bra 	$L__BB14_7;
+
+	cvt.u64.u32 	%rd25, %r15;
+)CTPTX",
+R"CTPTX(	add.s64 	%rd26, %rd12, %rd25;
+	mul.lo.s64 	%rd27, %rd26, %rd10;
+	add.s64 	%rd28, %rd13, %rd27;
+	shl.b64 	%rd29, %rd28, 1;
+	add.s64 	%rd30, %rd8, %rd29;
+	ld.global.nc.u16 	%rs1, [%rd30];
+	mul.wide.u32 	%rd31, %r41, 66;
+	mov.u64 	%rd32, _ZZ13ct_gather_f16E4tile;
+	add.s64 	%rd33, %rd32, %rd31;
+	shl.b64 	%rd34, %rd7, 1;
+	add.s64 	%rd35, %rd33, %rd34;
+	st.shared.u16 	[%rd35], %rs1;
+
+$L__BB14_7:
+	add.s32 	%r41, %r41, %r8;
+	setp.lt.u32 	%p7, %r41, 32;
+	@%p7 bra 	$L__BB14_5;
+
+$L__BB14_8:
+	bar.sync 	0;
+	@%p3 bra 	$L__BB14_13;
+
+	cvt.u32.u64 	%r37, %rd7;
+	add.s32 	%r38, %r11, %r37;
+	cvt.u64.u32 	%rd14, %r38;
+	add.s64 	%rd15, %rd4, %rd11;
+	mov.u32 	%r42, %r7;
+
+$L__BB14_10:
+	cvt.u32.u64 	%r39, %rd14;
+	setp.ge.u32 	%p9, %r39, %r21;
+	add.s32 	%r18, %r42, %r12;
+	setp.ge.u32 	%p10, %r18, %r2;
+	or.pred  	%p11, %p9, %p10;
+	@%p11 bra 	$L__BB14_12;
+
+	mul.lo.s64 	%rd36, %rd7, 66;
+	mov.u64 	%rd37, _ZZ13ct_gather_f16E4tile;
+	add.s64 	%rd38, %rd37, %rd36;
+	mul.wide.u32 	%rd39, %r42, 2;
+	add.s64 	%rd40, %rd38, %rd39;
+	ld.shared.u16 	%rs2, [%rd40];
+	cvt.u64.u32 	%rd41, %r18;
+	mul.lo.s64 	%rd42, %rd41, %rd2;
+	add.s64 	%rd43, %rd42, %rd14;
+	mul.lo.s64 	%rd44, %rd43, %rd5;
+	add.s64 	%rd45, %rd15, %rd44;
+	shl.b64 	%rd46, %rd45, 1;
+	add.s64 	%rd47, %rd9, %rd46;
+	st.global.u16 	[%rd47], %rs2;
+
+$L__BB14_12:
+	add.s32 	%r42, %r42, %r8;
+	setp.lt.u32 	%p12, %r42, 32;
+	@%p12 bra 	$L__BB14_10;
+
+$L__BB14_13:
+	bar.sync 	0;
+	add.s32 	%r40, %r40, %r9;
+	setp.lt.u32 	%p13, %r40, %r5;
+	@%p13 bra 	$L__BB14_3;
+
+$L__BB14_14:
+	ret;
+
+}
 	// .globl	ct_gather_f32
 .visible .entry ct_gather_f32(
 	.param .u64 ct_gather_f32_param_0,
 	.param .u32 ct_gather_f32_param_1,
 	.param .u64 ct_gather_f32_param_2,
-)CTPTX",
-R"CTPTX(	.param .u64 ct_gather_f32_param_3,
+	.param .u64 ct_gather_f32_param_3,
 	.param .u32 ct_gather_f32_param_4,
 	.param .u32 ct_gather_f32_param_5,
 	.param .u32 ct_gather_f32_param_6
@@ -3972,7 +4300,7 @@ R"CTPTX(	.param .u64 ct_gather_f32_param_3,
 	ld.param.u32 	%r23, [ct_gather_f32_param_6];
 	mov.u32 	%r1, %ctaid.x;
 	setp.ge.u32 	%p1, %r1, %r24;
-	@%p1 bra 	$L__BB14_14;
+	@%p1 bra 	$L__BB15_14;
 
 	shl.b32 	%r25, %r1, 2;
 	cvta.to.global.u64 	%rd19, %rd16;
@@ -3989,161 +4317,6 @@ R"CTPTX(	.param .u64 ct_gather_f32_param_3,
 	mul.lo.s32 	%r5, %r4, %r23;
 	mov.u32 	%r42, %ctaid.y;
 	setp.ge.u32 	%p2, %r42, %r5;
-	@%p2 bra 	$L__BB14_14;
-
-	ld.global.nc.u64 	%rd3, [%rd1+8];
-	ld.global.nc.u64 	%rd4, [%rd1+24];
-	ld.global.nc.u64 	%rd22, [%rd1];
-	cvt.u64.u32 	%rd5, %r23;
-	mul.lo.s64 	%rd6, %rd22, %rd5;
-	mov.u32 	%r7, %tid.y;
-	mov.u32 	%r29, %tid.x;
-	cvt.u64.u32 	%rd7, %r29;
-	mov.u32 	%r8, %ntid.y;
-	mov.u32 	%r9, %nctaid.y;
-	cvta.to.global.u64 	%rd8, %rd17;
-	cvta.to.global.u64 	%rd9, %rd18;
-	cvt.u64.u32 	%rd10, %r22;
-
-$L__BB14_3:
-	div.u32 	%r30, %r42, %r4;
-	mul.lo.s32 	%r31, %r30, %r4;
-	sub.s32 	%r32, %r42, %r31;
-	div.u32 	%r33, %r32, %r3;
-	mul.lo.s32 	%r34, %r33, %r3;
-	sub.s32 	%r35, %r32, %r34;
-	shl.b32 	%r11, %r35, 5;
-	shl.b32 	%r12, %r33, 5;
-	cvt.u64.u32 	%rd11, %r30;
-	setp.gt.u32 	%p3, %r7, 31;
-	@%p3 bra 	$L__BB14_8;
-
-	cvt.u32.u64 	%r36, %rd7;
-	add.s32 	%r13, %r12, %r36;
-	cvt.u64.u32 	%rd23, %r13;
-	add.s64 	%rd24, %rd6, %rd11;
-	mul.lo.s64 	%rd12, %rd24, %rd2;
-	add.s64 	%rd13, %rd3, %rd23;
-	mov.u32 	%r43, %r7;
-
-$L__BB14_5:
-	add.s32 	%r15, %r43, %r11;
-	setp.ge.u32 	%p4, %r15, %r21;
-	setp.ge.u32 	%p5, %r13, %r2;
-	or.pred  	%p6, %p5, %p4;
-	@%p6 bra 	$L__BB14_7;
-
-	cvt.u64.u32 	%rd25, %r15;
-	add.s64 	%rd26, %rd12, %rd25;
-	mul.lo.s64 	%rd27, %rd26, %rd10;
-	add.s64 	%rd28, %rd13, %rd27;
-	shl.b64 	%rd29, %rd28, 2;
-	add.s64 	%rd30, %rd8, %rd29;
-	ld.global.nc.u32 	%r37, [%rd30];
-	mul.wide.u32 	%rd31, %r43, 132;
-	mov.u64 	%rd32, _ZZ13ct_gather_f32E4tile;
-	add.s64 	%rd33, %rd32, %rd31;
-	shl.b64 	%rd34, %rd7, 2;
-	add.s64 	%rd35, %rd33, %rd34;
-	st.shared.u32 	[%rd35], %r37;
-
-$L__BB14_7:
-	add.s32 	%r43, %r43, %r8;
-	setp.lt.u32 	%p7, %r43, 32;
-	@%p7 bra 	$L__BB14_5;
-
-$L__BB14_8:
-	bar.sync 	0;
-	@%p3 bra 	$L__BB14_13;
-
-	cvt.u32.u64 	%r38, %rd7;
-	add.s32 	%r39, %r11, %r38;
-	cvt.u64.u32 	%rd14, %r39;
-	add.s64 	%rd15, %rd4, %rd11;
-	mov.u32 	%r44, %r7;
-
-$L__BB14_10:
-	cvt.u32.u64 	%r40, %rd14;
-	setp.ge.u32 	%p9, %r40, %r21;
-	add.s32 	%r18, %r44, %r12;
-	setp.ge.u32 	%p10, %r18, %r2;
-	or.pred  	%p11, %p9, %p10;
-	@%p11 bra 	$L__BB14_12;
-
-	mul.lo.s64 	%rd36, %rd7, 132;
-	mov.u64 	%rd37, _ZZ13ct_gather_f32E4tile;
-	add.s64 	%rd38, %rd37, %rd36;
-	mul.wide.u32 	%rd39, %r44, 4;
-	add.s64 	%rd40, %rd38, %rd39;
-	ld.shared.u32 	%r41, [%rd40];
-	cvt.u64.u32 	%rd41, %r18;
-	mul.lo.s64 	%rd42, %rd41, %rd2;
-	add.s64 	%rd43, %rd42, %rd14;
-	mul.lo.s64 	%rd44, %rd43, %rd5;
-	add.s64 	%rd45, %rd15, %rd44;
-	shl.b64 	%rd46, %rd45, 2;
-	add.s64 	%rd47, %rd9, %rd46;
-	st.global.u32 	[%rd47], %r41;
-
-$L__BB14_12:
-	add.s32 	%r44, %r44, %r8;
-	setp.lt.u32 	%p12, %r44, 32;
-	@%p12 bra 	$L__BB14_10;
-
-$L__BB14_13:
-	bar.sync 	0;
-	add.s32 	%r42, %r42, %r9;
-	setp.lt.u32 	%p13, %r42, %r5;
-	@%p13 bra 	$L__BB14_3;
-
-$L__BB14_14:
-	ret;
-
-}
-	// .globl	ct_gather_f64
-.visible .entry ct_gather_f64(
-	.param .u64 ct_gather_f64_param_0,
-	.param .u32 ct_gather_f64_param_1,
-	.param .u64 ct_gather_f64_param_2,
-	.param .u64 ct_gather_f64_param_3,
-	.param .u32 ct_gather_f64_param_4,
-	.param .u32 ct_gather_f64_param_5,
-)CTPTX",
-R"CTPTX(	.param .u32 ct_gather_f64_param_6
-)
-{
-	.reg .pred 	%p<14>;
-	.reg .b32 	%r<43>;
-	.reg .b64 	%rd<50>;
-	// demoted variable
-	.shared .align 8 .b8 _ZZ13ct_gather_f64E4tile[8448];
-
-	ld.param.u64 	%rd16, [ct_gather_f64_param_0];
-	ld.param.u32 	%r24, [ct_gather_f64_param_1];
-	ld.param.u64 	%rd17, [ct_gather_f64_param_2];
-	ld.param.u64 	%rd18, [ct_gather_f64_param_3];
-	ld.param.u32 	%r21, [ct_gather_f64_param_4];
-	ld.param.u32 	%r22, [ct_gather_f64_param_5];
-	ld.param.u32 	%r23, [ct_gather_f64_param_6];
-	mov.u32 	%r1, %ctaid.x;
-	setp.ge.u32 	%p1, %r1, %r24;
-	@%p1 bra 	$L__BB15_14;
-
-	shl.b32 	%r25, %r1, 2;
-	cvta.to.global.u64 	%rd19, %rd16;
-	mul.wide.u32 	%rd20, %r25, 8;
-	add.s64 	%rd1, %rd19, %rd20;
-	ld.global.nc.u64 	%rd21, [%rd1+16];
-	cvt.u32.u64 	%r2, %rd21;
-	cvt.u64.u32 	%rd2, %r21;
-	add.s32 	%r26, %r21, 31;
-	shr.u32 	%r3, %r26, 5;
-	add.s32 	%r27, %r2, 31;
-	shr.u32 	%r28, %r27, 5;
-	mul.lo.s32 	%r4, %r28, %r3;
-	mul.lo.s32 	%r5, %r4, %r23;
-	mov.u32 	%r40, %ctaid.y;
-	setp.ge.u32 	%p2, %r40, %r5;
 	@%p2 bra 	$L__BB15_14;
 
 	ld.global.nc.u64 	%rd3, [%rd1+8];
@@ -4161,9 +4334,9 @@ R"CTPTX(	.param .u32 ct_gather_f64_param_6
 	cvt.u64.u32 	%rd10, %r22;
 
 $L__BB15_3:
-	div.u32 	%r30, %r40, %r4;
+	div.u32 	%r30, %r42, %r4;
 	mul.lo.s32 	%r31, %r30, %r4;
-	sub.s32 	%r32, %r40, %r31;
+	sub.s32 	%r32, %r42, %r31;
 	div.u32 	%r33, %r32, %r3;
 	mul.lo.s32 	%r34, %r33, %r3;
 	sub.s32 	%r35, %r32, %r34;
@@ -4179,10 +4352,10 @@ $L__BB15_3:
 	add.s64 	%rd24, %rd6, %rd11;
 	mul.lo.s64 	%rd12, %rd24, %rd2;
 	add.s64 	%rd13, %rd3, %rd23;
-	mov.u32 	%r41, %r7;
+	mov.u32 	%r43, %r7;
 
 $L__BB15_5:
-	add.s32 	%r15, %r41, %r11;
+	add.s32 	%r15, %r43, %r11;
 	setp.ge.u32 	%p4, %r15, %r21;
 	setp.ge.u32 	%p5, %r13, %r2;
 	or.pred  	%p6, %p5, %p4;
@@ -4192,24 +4365,180 @@ $L__BB15_5:
 	add.s64 	%rd26, %rd12, %rd25;
 	mul.lo.s64 	%rd27, %rd26, %rd10;
 	add.s64 	%rd28, %rd13, %rd27;
+)CTPTX",
+R"CTPTX(	shl.b64 	%rd29, %rd28, 2;
+	add.s64 	%rd30, %rd8, %rd29;
+	ld.global.nc.u32 	%r37, [%rd30];
+	mul.wide.u32 	%rd31, %r43, 132;
+	mov.u64 	%rd32, _ZZ13ct_gather_f32E4tile;
+	add.s64 	%rd33, %rd32, %rd31;
+	shl.b64 	%rd34, %rd7, 2;
+	add.s64 	%rd35, %rd33, %rd34;
+	st.shared.u32 	[%rd35], %r37;
+
+$L__BB15_7:
+	add.s32 	%r43, %r43, %r8;
+	setp.lt.u32 	%p7, %r43, 32;
+	@%p7 bra 	$L__BB15_5;
+
+$L__BB15_8:
+	bar.sync 	0;
+	@%p3 bra 	$L__BB15_13;
+
+	cvt.u32.u64 	%r38, %rd7;
+	add.s32 	%r39, %r11, %r38;
+	cvt.u64.u32 	%rd14, %r39;
+	add.s64 	%rd15, %rd4, %rd11;
+	mov.u32 	%r44, %r7;
+
+$L__BB15_10:
+	cvt.u32.u64 	%r40, %rd14;
+	setp.ge.u32 	%p9, %r40, %r21;
+	add.s32 	%r18, %r44, %r12;
+	setp.ge.u32 	%p10, %r18, %r2;
+	or.pred  	%p11, %p9, %p10;
+	@%p11 bra 	$L__BB15_12;
+
+	mul.lo.s64 	%rd36, %rd7, 132;
+	mov.u64 	%rd37, _ZZ13ct_gather_f32E4tile;
+	add.s64 	%rd38, %rd37, %rd36;
+	mul.wide.u32 	%rd39, %r44, 4;
+	add.s64 	%rd40, %rd38, %rd39;
+	ld.shared.u32 	%r41, [%rd40];
+	cvt.u64.u32 	%rd41, %r18;
+	mul.lo.s64 	%rd42, %rd41, %rd2;
+	add.s64 	%rd43, %rd42, %rd14;
+	mul.lo.s64 	%rd44, %rd43, %rd5;
+	add.s64 	%rd45, %rd15, %rd44;
+	shl.b64 	%rd46, %rd45, 2;
+	add.s64 	%rd47, %rd9, %rd46;
+	st.global.u32 	[%rd47], %r41;
+
+$L__BB15_12:
+	add.s32 	%r44, %r44, %r8;
+	setp.lt.u32 	%p12, %r44, 32;
+	@%p12 bra 	$L__BB15_10;
+
+$L__BB15_13:
+	bar.sync 	0;
+	add.s32 	%r42, %r42, %r9;
+	setp.lt.u32 	%p13, %r42, %r5;
+	@%p13 bra 	$L__BB15_3;
+
+$L__BB15_14:
+	ret;
+
+}
+	// .globl	ct_gather_f64
+.visible .entry ct_gather_f64(
+	.param .u64 ct_gather_f64_param_0,
+	.param .u32 ct_gather_f64_param_1,
+	.param .u64 ct_gather_f64_param_2,
+	.param .u64 ct_gather_f64_param_3,
+	.param .u32 ct_gather_f64_param_4,
+	.param .u32 ct_gather_f64_param_5,
+	.param .u32 ct_gather_f64_param_6
+)
+{
+	.reg .pred 	%p<14>;
+	.reg .b32 	%r<43>;
+	.reg .b64 	%rd<50>;
+	// demoted variable
+	.shared .align 8 .b8 _ZZ13ct_gather_f64E4tile[8448];
+
+	ld.param.u64 	%rd16, [ct_gather_f64_param_0];
+	ld.param.u32 	%r24, [ct_gather_f64_param_1];
+	ld.param.u64 	%rd17, [ct_gather_f64_param_2];
+	ld.param.u64 	%rd18, [ct_gather_f64_param_3];
+	ld.param.u32 	%r21, [ct_gather_f64_param_4];
+	ld.param.u32 	%r22, [ct_gather_f64_param_5];
+	ld.param.u32 	%r23, [ct_gather_f64_param_6];
+	mov.u32 	%r1, %ctaid.x;
+	setp.ge.u32 	%p1, %r1, %r24;
+	@%p1 bra 	$L__BB16_14;
+
+	shl.b32 	%r25, %r1, 2;
+	cvta.to.global.u64 	%rd19, %rd16;
+	mul.wide.u32 	%rd20, %r25, 8;
+	add.s64 	%rd1, %rd19, %rd20;
+	ld.global.nc.u64 	%rd21, [%rd1+16];
+	cvt.u32.u64 	%r2, %rd21;
+	cvt.u64.u32 	%rd2, %r21;
+	add.s32 	%r26, %r21, 31;
+	shr.u32 	%r3, %r26, 5;
+	add.s32 	%r27, %r2, 31;
+	shr.u32 	%r28, %r27, 5;
+	mul.lo.s32 	%r4, %r28, %r3;
+	mul.lo.s32 	%r5, %r4, %r23;
+	mov.u32 	%r40, %ctaid.y;
+	setp.ge.u32 	%p2, %r40, %r5;
+	@%p2 bra 	$L__BB16_14;
+
+	ld.global.nc.u64 	%rd3, [%rd1+8];
+	ld.global.nc.u64 	%rd4, [%rd1+24];
+	ld.global.nc.u64 	%rd22, [%rd1];
+	cvt.u64.u32 	%rd5, %r23;
+	mul.lo.s64 	%rd6, %rd22, %rd5;
+	mov.u32 	%r7, %tid.y;
+	mov.u32 	%r29, %tid.x;
+	cvt.u64.u32 	%rd7, %r29;
+	mov.u32 	%r8, %ntid.y;
+	mov.u32 	%r9, %nctaid.y;
+	cvta.to.global.u64 	%rd8, %rd17;
+	cvta.to.global.u64 	%rd9, %rd18;
+	cvt.u64.u32 	%rd10, %r22;
+
+$L__BB16_3:
+	div.u32 	%r30, %r40, %r4;
+	mul.lo.s32 	%r31, %r30, %r4;
+	sub.s32 	%r32, %r40, %r31;
+	div.u32 	%r33, %r32, %r3;
+	mul.lo.s32 	%r34, %r33, %r3;
+	sub.s32 	%r35, %r32, %r34;
+	shl.b32 	%r11, %r35, 5;
+	shl.b32 	%r12, %r33, 5;
+	cvt.u64.u32 	%rd11, %r30;
+	setp.gt.u32 	%p3, %r7, 31;
+	@%p3 bra 	$L__BB16_8;
+
+	cvt.u32.u64 	%r36, %rd7;
+	add.s32 	%r13, %r12, %r36;
+	cvt.u64.u32 	%rd23, %r13;
+	add.s64 	%rd24, %rd6, %rd11;
+	mul.lo.s64 	%rd12, %rd24, %rd2;
+	add.s64 	%rd13, %rd3, %rd23;
+	mov.u32 	%r41, %r7;
+
+$L__BB16_5:
+	add.s32 	%r15, %r41, %r11;
+	setp.ge.u32 	%p4, %r15, %r21;
+	setp.ge.u32 	%p5, %r13, %r2;
+	or.pred  	%p6, %p5, %p4;
+	@%p6 bra 	$L__BB16_7;
+
+	cvt.u64.u32 	%rd25, %r15;
+	add.s64 	%rd26, %rd12, %rd25;
+	mul.lo.s64 	%rd27, %rd26, %rd10;
+	add.s64 	%rd28, %rd13, %rd27;
 	shl.b64 	%rd29, %rd28, 3;
 	add.s64 	%rd30, %rd8, %rd29;
 	ld.global.nc.u64 	%rd31, [%rd30];
-	mul.wide.u32 	%rd32, %r41, 264;
+)CTPTX",
+R"CTPTX(	mul.wide.u32 	%rd32, %r41, 264;
 	mov.u64 	%rd33, _ZZ13ct_gather_f64E4tile;
 	add.s64 	%rd34, %rd33, %rd32;
 	shl.b64 	%rd35, %rd7, 3;
 	add.s64 	%rd36, %rd34, %rd35;
 	st.shared.u64 	[%rd36], %rd31;
 
-$L__BB15_7:
+$L__BB16_7:
 	add.s32 	%r41, %r41, %r8;
 	setp.lt.u32 	%p7, %r41, 32;
-	@%p7 bra 	$L__BB15_5;
+	@%p7 bra 	$L__BB16_5;
 
-$L__BB15_8:
+$L__BB16_8:
 	bar.sync 	0;
-	@%p3 bra 	$L__BB15_13;
+	@%p3 bra 	$L__BB16_13;
 
 	cvt.u32.u64 	%r37, %rd7;
 	add.s32 	%r38, %r11, %r37;
@@ -4217,13 +4546,13 @@ $L__BB15_8:
 	add.s64 	%rd15, %rd4, %rd11;
 	mov.u32 	%r42, %r7;
 
-$L__BB15_10:
+$L__BB16_10:
 	cvt.u32.u64 	%r39, %rd14;
 	setp.ge.u32 	%p9, %r39, %r21;
 	add.s32 	%r18, %r42, %r12;
 	setp.ge.u32 	%p10, %r18, %r2;
 	or.pred  	%p11, %p9, %p10;
-	@%p11 bra 	$L__BB15_12;
+	@%p11 bra 	$L__BB16_12;
 
 	mul.lo.s64 	%rd37, %rd7, 264;
 	mov.u64 	%rd38, _ZZ13ct_gather_f64E4tile;
@@ -4240,18 +4569,18 @@ $L__BB15_10:
 	add.s64 	%rd49, %rd9, %rd48;
 	st.global.u64 	[%rd49], %rd42;
 
-$L__BB15_12:
+$L__BB16_12:
 	add.s32 	%r42, %r42, %r8;
 	setp.lt.u32 	%p12, %r42, 32;
-	@%p12 bra 	$L__BB15_10;
+	@%p12 bra 	$L__BB16_10;
 
-$L__BB15_13:
+$L__BB16_13:
 	bar.sync 	0;
 	add.s32 	%r40, %r40, %r9;
 	setp.lt.u32 	%p13, %r40, %r5;
-	@%p13 bra 	$L__BB15_3;
+	@%p13 bra 	$L__BB16_3;
 
-$L__BB15_14:
+$L__BB16_14:
 	ret;
 
 }
@@ -4271,8 +4600,7 @@ $L__BB15_14:
 
 	ld.param.u64 	%rd24, [ct_scan_param_0];
 	ld.param.u64 	%rd21, [ct_scan_param_1];
-)CTPTX",
-R"CTPTX(	ld.param.u32 	%r27, [ct_scan_param_2];
+	ld.param.u32 	%r27, [ct_scan_param_2];
 	ld.param.u64 	%rd22, [ct_scan_param_3];
 	cvta.to.global.u64 	%rd1, %rd24;
 	mov.u32 	%r28, %ntid.x;
@@ -4285,7 +4613,7 @@ R"CTPTX(	ld.param.u32 	%r27, [ct_scan_param_2];
 	min.u32 	%r3, %r32, %r27;
 	setp.le.u32 	%p1, %r3, %r2;
 	mov.u64 	%rd107, 0;
-	@%p1 bra 	$L__BB16_6;
+	@%p1 bra 	$L__BB17_6;
 
 	not.b32 	%r33, %r3;
 	mov.u32 	%r34, -2;
@@ -4296,13 +4624,13 @@ R"CTPTX(	ld.param.u32 	%r27, [ct_scan_param_2];
 	setp.lt.u32 	%p2, %r36, 3;
 	mov.u64 	%rd107, 0;
 	mov.u32 	%r55, %r2;
-	@%p2 bra 	$L__BB16_4;
+	@%p2 bra 	$L__BB17_4;
 
 	sub.s32 	%r54, %r4, %r57;
 	mov.u64 	%rd107, 0;
 	mov.u32 	%r55, %r2;
 
-$L__BB16_3:
+$L__BB17_3:
 	mul.wide.u32 	%rd28, %r55, 8;
 	add.s64 	%rd29, %rd1, %rd28;
 	ld.global.nc.u64 	%rd30, [%rd29];
@@ -4333,13 +4661,13 @@ $L__BB16_3:
 	add.s32 	%r55, %r55, 4;
 	add.s32 	%r54, %r54, -4;
 	setp.ne.s32 	%p3, %r54, 0;
-	@%p3 bra 	$L__BB16_3;
+	@%p3 bra 	$L__BB17_3;
 
-$L__BB16_4:
+$L__BB17_4:
 	setp.eq.s32 	%p4, %r57, 0;
-	@%p4 bra 	$L__BB16_6;
+	@%p4 bra 	$L__BB17_6;
 
-$L__BB16_5:
+$L__BB17_5:
 	.pragma "nounroll";
 	mul.wide.u32 	%rd51, %r55, 8;
 	add.s64 	%rd52, %rd1, %rd51;
@@ -4350,30 +4678,31 @@ $L__BB16_5:
 	add.s32 	%r55, %r55, 1;
 	add.s32 	%r57, %r57, -1;
 	setp.ne.s32 	%p5, %r57, 0;
-	@%p5 bra 	$L__BB16_5;
+	@%p5 bra 	$L__BB17_5;
 
-$L__BB16_6:
+$L__BB17_6:
 	mul.wide.u32 	%rd56, %r1, 8;
 	mov.u64 	%rd57, _ZZ7ct_scanE4sums;
 	add.s64 	%rd9, %rd57, %rd56;
 	st.shared.u64 	[%rd9], %rd107;
 	bar.sync 	0;
 	setp.lt.u32 	%p6, %r28, 2;
-	@%p6 bra 	$L__BB16_11;
+	@%p6 bra 	$L__BB17_11;
 
 	mov.u32 	%r58, 1;
 
-$L__BB16_8:
-	setp.lt.u32 	%p7, %r1, %r58;
+$L__BB17_8:
+)CTPTX",
+R"CTPTX(	setp.lt.u32 	%p7, %r1, %r58;
 	mov.u64 	%rd108, 0;
-	@%p7 bra 	$L__BB16_10;
+	@%p7 bra 	$L__BB17_10;
 
 	sub.s32 	%r41, %r1, %r58;
 	mul.wide.u32 	%rd59, %r41, 8;
 	add.s64 	%rd61, %rd57, %rd59;
 	ld.shared.u64 	%rd108, [%rd61];
 
-$L__BB16_10:
+$L__BB17_10:
 	bar.sync 	0;
 	ld.shared.u64 	%rd62, [%rd9];
 	add.s64 	%rd63, %rd62, %rd108;
@@ -4381,31 +4710,31 @@ $L__BB16_10:
 	bar.sync 	0;
 	shl.b32 	%r58, %r58, 1;
 	setp.lt.u32 	%p8, %r58, %r28;
-	@%p8 bra 	$L__BB16_8;
+	@%p8 bra 	$L__BB17_8;
 
-$L__BB16_11:
+$L__BB17_11:
 	setp.eq.s32 	%p9, %r1, 0;
 	mov.u64 	%rd111, 0;
-	@%p9 bra 	$L__BB16_13;
+	@%p9 bra 	$L__BB17_13;
 
 	add.s32 	%r42, %r1, -1;
 	mul.wide.u32 	%rd65, %r42, 8;
 	add.s64 	%rd67, %rd57, %rd65;
 	ld.shared.u64 	%rd111, [%rd67];
 
-$L__BB16_13:
-	@%p1 bra 	$L__BB16_20;
+$L__BB17_13:
+	@%p1 bra 	$L__BB17_20;
 
 	sub.s32 	%r43, %r3, %r2;
 	and.b32  	%r60, %r43, 3;
 	setp.eq.s32 	%p11, %r60, 0;
 	mov.u32 	%r61, %r2;
-	@%p11 bra 	$L__BB16_17;
+	@%p11 bra 	$L__BB17_17;
 
 	cvta.to.global.u64 	%rd14, %rd21;
 	mov.u32 	%r61, %r2;
 
-$L__BB16_16:
+$L__BB17_16:
 	.pragma "nounroll";
 	mul.wide.u32 	%rd68, %r61, 8;
 	add.s64 	%rd69, %rd14, %rd68;
@@ -4418,19 +4747,19 @@ $L__BB16_16:
 	add.s32 	%r61, %r61, 1;
 	add.s32 	%r60, %r60, -1;
 	setp.ne.s32 	%p12, %r60, 0;
-	@%p12 bra 	$L__BB16_16;
+	@%p12 bra 	$L__BB17_16;
 
-$L__BB16_17:
+$L__BB17_17:
 	mov.u32 	%r44, -2;
 	sub.s32 	%r45, %r44, %r2;
 	not.b32 	%r46, %r3;
 	sub.s32 	%r47, %r45, %r46;
 	setp.lt.u32 	%p13, %r47, 3;
-	@%p13 bra 	$L__BB16_20;
+	@%p13 bra 	$L__BB17_20;
 
 	cvta.to.global.u64 	%rd18, %rd21;
 
-$L__BB16_19:
+$L__BB17_19:
 	mul.wide.u32 	%rd74, %r61, 8;
 	add.s64 	%rd75, %rd18, %rd74;
 	st.global.u64 	[%rd75], %rd111;
@@ -4440,8 +4769,7 @@ $L__BB16_19:
 	and.b64  	%rd79, %rd78, -16;
 	add.s64 	%rd80, %rd79, %rd111;
 	add.s32 	%r48, %r61, 1;
-)CTPTX",
-R"CTPTX(	mul.wide.u32 	%rd81, %r48, 8;
+	mul.wide.u32 	%rd81, %r48, 8;
 	add.s64 	%rd82, %rd18, %rd81;
 	st.global.u64 	[%rd82], %rd80;
 	add.s64 	%rd83, %rd1, %rd81;
@@ -4469,18 +4797,18 @@ R"CTPTX(	mul.wide.u32 	%rd81, %r48, 8;
 	add.s64 	%rd111, %rd100, %rd94;
 	add.s32 	%r61, %r61, 4;
 	setp.lt.u32 	%p14, %r61, %r3;
-	@%p14 bra 	$L__BB16_19;
+	@%p14 bra 	$L__BB17_19;
 
-$L__BB16_20:
+$L__BB17_20:
 	add.s32 	%r52, %r28, -1;
 	setp.ne.s32 	%p15, %r1, %r52;
-	@%p15 bra 	$L__BB16_22;
+	@%p15 bra 	$L__BB17_22;
 
 	ld.shared.u64 	%rd101, [%rd9];
 	cvta.to.global.u64 	%rd102, %rd22;
 	st.global.u64 	[%rd102], %rd101;
 
-$L__BB16_22:
+$L__BB17_22:
 	ret;
 
 }
@@ -4506,7 +4834,7 @@ $L__BB16_22:
 	ld.param.u64 	%rd19, [ct_pack_param_4];
 	mov.u32 	%r16, %ctaid.x;
 	setp.ge.u32 	%p1, %r16, %r5;
-	@%p1 bra 	$L__BB17_8;
+	@%p1 bra 	$L__BB18_8;
 
 	mov.u32 	%r6, %tid.x;
 	cvt.u64.u32 	%rd1, %r6;
@@ -4518,7 +4846,7 @@ $L__BB16_22:
 	cvta.to.global.u64 	%rd5, %rd17;
 	cvta.to.global.u64 	%rd6, %rd19;
 
-$L__BB17_2:
+$L__BB18_2:
 	mul.wide.u32 	%rd20, %r16, 8;
 	add.s64 	%rd21, %rd3, %rd20;
 	add.s64 	%rd22, %rd4, %rd20;
@@ -4530,15 +4858,16 @@ $L__BB17_2:
 	or.b64  	%rd26, %rd24, %rd8;
 	and.b64  	%rd27, %rd26, 15;
 	setp.eq.s64 	%p2, %rd27, 0;
-	ld.global.nc.u64 	%rd9, [%rd25];
+)CTPTX",
+R"CTPTX(	ld.global.nc.u64 	%rd9, [%rd25];
 	shr.u64 	%rd28, %rd9, 4;
 	selp.b64 	%rd10, %rd28, 0, %p2;
 	setp.le.u64 	%p3, %rd10, %rd1;
-	@%p3 bra 	$L__BB17_5;
+	@%p3 bra 	$L__BB18_5;
 
 	mov.u64 	%rd35, %rd1;
 
-$L__BB17_4:
+$L__BB18_4:
 	shl.b64 	%rd29, %rd35, 4;
 	add.s64 	%rd30, %rd7, %rd29;
 	add.s64 	%rd31, %rd8, %rd29;
@@ -4546,29 +4875,29 @@ $L__BB17_4:
 	st.global.v4.u32 	[%rd30], {%r8, %r9, %r10, %r11};
 	add.s64 	%rd35, %rd35, %rd2;
 	setp.lt.u64 	%p4, %rd35, %rd10;
-	@%p4 bra 	$L__BB17_4;
+	@%p4 bra 	$L__BB18_4;
 
-$L__BB17_5:
+$L__BB18_5:
 	shl.b64 	%rd32, %rd10, 4;
 	add.s64 	%rd36, %rd32, %rd1;
 	setp.ge.u64 	%p5, %rd36, %rd9;
-	@%p5 bra 	$L__BB17_7;
+	@%p5 bra 	$L__BB18_7;
 
-$L__BB17_6:
+$L__BB18_6:
 	add.s64 	%rd33, %rd8, %rd36;
 	ld.u8 	%rs1, [%rd33];
 	add.s64 	%rd34, %rd7, %rd36;
 	st.global.u8 	[%rd34], %rs1;
 	add.s64 	%rd36, %rd36, %rd2;
 	setp.lt.u64 	%p6, %rd36, %rd9;
-	@%p6 bra 	$L__BB17_6;
+	@%p6 bra 	$L__BB18_6;
 
-$L__BB17_7:
+$L__BB18_7:
 	add.s32 	%r16, %r16, %r2;
 	setp.lt.u32 	%p7, %r16, %r5;
-	@%p7 bra 	$L__BB17_2;
+	@%p7 bra 	$L__BB18_2;
 
-$L__BB17_8:
+$L__BB18_8:
 	ret;
 
 }

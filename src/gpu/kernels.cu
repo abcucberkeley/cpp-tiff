@@ -160,18 +160,53 @@ PLACEF(ct_place_f16, u16, bswap16)
 PLACEF(ct_place_f32, u32, bswap32)
 PLACEF(ct_place_f64, u64, bswap64)
 
-// Whether every stream nvCOMP decompressed came out whole: counts those whose status is not 0, or whose size is below least or above
-// want (the same but for a slice's short last strip, which may be stored with all its rows), into *bad, and keeps the first such
+// nvCOMP's output is checked before it is used: ct_mark runs before nvCOMP, ct_check after it
+#define END_MARK 0xFFFFFFFFu
+__device__ __forceinline__ u64 markWord(u64 key, u32 i){
+    u64 v = key + (i + 1ull)*0x9E3779B97F4A7C15ull;
+    v = (v ^ (v >> 30))*0xBF58476D1CE4E5B9ull;
+    v = (v ^ (v >> 27))*0x94D049BB133111EBull;
+    return v ^ (v >> 31);
+}
+
+__device__ __forceinline__ void writeMark(u8* p, u64 keyA, u64 keyB, u32 i){
+    const u64 a = markWord(keyA, i), b = markWord(keyB, i);
+    for(int k = 0; k < 8; k++){ p[k] = (u8)(a >> (8*k)); p[8 + k] = (u8)(b >> (8*k)); }
+}
+
+__device__ __forceinline__ bool markChanged(const u8* p, u64 keyA, u64 keyB, u32 i){
+    u64 a = 0, b = 0;
+    for(int k = 0; k < 8; k++){ a |= (u64)p[k] << (8*k); b |= (u64)p[8 + k] << (8*k); }
+    return a != markWord(keyA, i) || b != markWord(keyB, i);
+}
+
+extern "C" __global__ void ct_mark(const u64* __restrict__ outPtr, const u64* __restrict__ outBytes, u32 n, u64 endMark,
+                                   u64 keyA, u64 keyB){
+    const u32 t = blockIdx.x * blockDim.x + threadIdx.x;
+    for(u32 i = t; i < n; i += gridDim.x * blockDim.x) writeMark((u8*)(outPtr[i] + outBytes[i]), keyA, keyB, i);
+    if(t == 0) writeMark((u8*)endMark, keyA, keyB, END_MARK);
+}
+
+// Whether every stream came out whole: counts those whose status is not 0, whose size is below least or above want (the same but
+// for a slice's short last strip, which may be stored with all its rows) or whose check failed into *bad, and keeps the first such
 // stream's index in *first
+#define END_CHANGED 0x80000000u
+#define NO_REPORT (-1)     // (nvNoReport)
 extern "C" __global__ void ct_check(const int* __restrict__ status, const u64* __restrict__ got,
                                     const u64* __restrict__ want, u32 n, u32* bad, u32* first,
+                                    const u64* __restrict__ outPtr, u32 marked, u64 endMark, u64 keyA, u64 keyB,
                                     const u64* __restrict__ least){
-    for(u32 i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x){
-        if(status[i] != 0 || got[i] < least[i] || got[i] > want[i]){
+    const u32 t = blockIdx.x * blockDim.x + threadIdx.x;
+    for(u32 i = t; i < n; i += gridDim.x * blockDim.x){
+        if(status[i] != 0 || got[i] < least[i] || got[i] > want[i] || (i < marked && markChanged((const u8*)(outPtr[i] + want[i]), keyA, keyB, i))){
             atomicAdd(bad, 1u);
             atomicMin(first, i);
+            // (a size that reaches from its strip's start into the end mark counts as a changed end mark. Not where nvCOMP left no report,
+            // status and size as clearNvReports set them)
+            if(i < marked && status[i] != NO_REPORT && got[i] > endMark - outPtr[i]) atomicOr(bad, END_CHANGED);
         }
     }
+    if(t == 0 && marked && markChanged((const u8*)endMark, keyA, keyB, END_MARK)) atomicOr(bad, END_CHANGED);
 }
 
 // Adler-32 of each deflate stream's decoded bytes against the one its zlib stream ends with (4 bytes, big-endian, right

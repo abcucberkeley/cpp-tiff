@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 #include "gpu/cudaapi.h"
+#include "gpu/kernels_ptx.h"
+#include "outputchecks.h"
 #pragma GCC visibility push(hidden)
 #define ZSTDWORK_NAMESPACE cpptiff_forecast
 #include "gpu/zstdwork.h"
@@ -901,6 +903,35 @@ static void blockLimit(){
     }
 }
 
+// The check of nvCOMP's output (kernels.cu's ct_mark and ct_check), the library's own PTX on this GPU
+struct OnGpu {
+    CUdeviceptr base = 0;
+    CUfunction markFn = nullptr, checkFn = nullptr;
+    void drop(){ if(base) A->cuMemFree(base); base = 0; }
+    bool room(const uint64_t bytes){ drop(); ck(A->cuMemAlloc(&base, bytes), "cuMemAlloc"); return true; }
+    void put(const uint64_t at, const void* from, const size_t n){ if(n) ck(A->cuMemcpyHtoDAsync(base + at, from, n, nullptr), "cuMemcpyHtoDAsync"); ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize"); }
+    void get(void* to, const uint64_t at, const size_t n){ ck(A->cuMemcpyDtoHAsync(to, base + at, n, nullptr), "cuMemcpyDtoHAsync"); ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize"); }
+    void run(CUfunction f, const uint32_t n, void** args){ ck(A->cuLaunchKernel(f, outputCheckBlocks(n), 1, 1, 256, 1, 1, 0, nullptr, args, nullptr), "cuLaunchKernel"); }
+    void mark(OutputCheck c){ void* args[] = {&c.outPtr, &c.outBytes, &c.marked, &c.endMark, &c.keyA, &c.keyB}; run(markFn, c.marked, args); }
+    void check(OutputCheck c){ void* args[] = {&c.status, &c.got, &c.outBytes, &c.all, &c.bad, &c.first, &c.outPtr, &c.marked, &c.endMark, &c.keyA, &c.keyB, &c.least}; run(checkFn, c.all, args); }
+};
+static void outputChecksHere(){
+    std::string ptx;
+    for(const char* p : cpptiffKernelsPtx) ptx += p;
+    CUmodule mod = nullptr;
+    OnGpu m;
+    ck(A->cuModuleLoadDataEx(&mod, ptx.c_str(), 0, nullptr, nullptr), "cuModuleLoadDataEx (kernels)");
+    ck(A->cuModuleGetFunction(&m.markFn, mod, "ct_mark"), "cuModuleGetFunction");
+    ck(A->cuModuleGetFunction(&m.checkFn, mod, "ct_check"), "cuModuleGetFunction");
+    long tried = 0, wrong = 0;
+    for(const uint32_t n : {1u, 2u, 255u, 257u, 3000u, 300000u}) for(const uint32_t lzw : {0u, 5u}) wrong += outputChecks(m, n, lzw, tried);
+    m.drop();
+    if(A->cuModuleUnload) A->cuModuleUnload(mod);
+    total++;
+    failures += wrong != 0;
+    std::printf("%s the check of nvCOMP's output: %ld of %ld answers wrong\n", wrong ? "FAIL " : "ok   ", wrong, tried);
+}
+
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
@@ -926,6 +957,7 @@ int main(int argc, char** argv){
         return failures ? 1 : 0;
     }
     const bool onlyDamaged = mode == "damaged";
+    if(!onlyDamaged) outputChecksHere();
     std::string nvWhy;
     const bool haveNv = nvcomp(A, &nvWhy) && nvcompRunsHere(A);
     std::printf("GPU reads with %s%s\n", haveNv ? (A->nvcompPath+" (nvCOMP "+A->nvcompVersion+")").c_str() : ("no nvCOMP ("+nvWhy+")").c_str(),
@@ -1211,8 +1243,7 @@ int main(int argc, char** argv){
                     }
 
     // zstd strips: a frame whose first block claims more bytes than a block holds (the CPU read fails, and the GPU read
-    // goes to it, its frames checked before nvCOMP is given them: on damaged frames nvCOMP wrote outside its buffers or
-    // hung); a frame followed by 4 bytes more (the CPU reader reads it, and the GPU read reads it on the CPU)
+    // goes to it: frames are checked before nvCOMP is given them); a frame followed by 4 bytes more (the CPU reader reads it, and the GPU read reads it on the CPU)
     {
         const Spec s{200, 120, 3, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 40, 0, false, false};
         const std::vector<uint8_t> data = make(s);

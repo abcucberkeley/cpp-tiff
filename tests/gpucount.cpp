@@ -9,6 +9,7 @@
 //   C3 stacks whose dear strips the look does not see, or sees some of: right, five calls a part at most, two where it sees some
 //   C4 what is not planned by the count: another build of nvCOMP, a cold file, deflate beside zstd, parts of a size that was set, the read that starts nvCOMP,
 //      strips stored almost as they are, a frame whose need is not known. The driver is called as often as with the build that is not known
+//   C5 the room between the strips and the end mark, up to 4 MiB: a byte changed at its end is not told, nor one right before the mark at the buffer's end; one in the mark is an error
 //   C6 4 and 8 threads read at once
 //   C7 with CPPTIFF_GPU_STRICT=1 a read that works with so much free memory works with more, zstd, deflate and LZW; and two threads at once
 //   C8 a caller that asks to be told: not of a read that has room by the count; else told by the named size, as with the other build, and read in the block
@@ -17,6 +18,7 @@
 //   C13 slices whose short last strip is stored with all the rows of the others, looked at and counted as such
 //   C14 slices of a strip of 1 MiB and one of a row, which has the room of a whole one: counted with plenty of memory too, each kind of strip by itself, where nvCOMP
 //      names 256 MiB more for that room; ten reads of it make their buffers once. Stored with all the rows the count is of those. Not of a cold file, nor with less
+//   C11 the room between the strips and the end mark whole at every amount of free memory in steps of 64 KiB, or no strip decoded by nvCOMP
 //   C12 what a read does that goes by the CPU with the build that is not known: the same, with as many calls of the driver; and one that goes by the GPU there does so
 #include <algorithm>
 #include <cstdio>
@@ -98,6 +100,9 @@ int main(int argc, char** argv){
     const auto batchAt = (int(*)(size_t, size_t*, size_t*, uint64_t*))fn(nv, "fake_batch");
     const auto batchRoom = (int(*)(size_t, size_t*, size_t*))fn(nv, "fake_batchroom");
     const auto leastRoom = (size_t(*)())fn(nv, "fake_leastroom");
+    const auto result = (void(*)(long, long, size_t, size_t, size_t, int, long))fn(nv, "fake_result");
+    const auto resultBack = (void(*)(int))fn(nv, "fake_resultback");
+    const auto outBuffer = (size_t(*)())fn(nv, "fake_outbuffer");
     std::string why, e;
     if(!gpuReadTiffAvailable(why)){ std::printf("FAIL the stand-in driver was not taken: %s\n", why.c_str()); return 1; }
     void* ctx = nullptr;
@@ -118,6 +123,7 @@ int main(int argc, char** argv){
         uint64_t peak = 0, kept = 0;
         int batches = 0, few = 0, most = 0;
         size_t behind = 0;     // (the least room between a call's strips and the end mark, ~0: none)
+        bool noRoom = false;
         std::string rooms;     // (each call's strips and the room between them and the end mark, in KiB; "LESS" where it is less than the rule says, see roomLeast)
     };
     // (the room between the strips and the end mark of a part planned by the count, by the rule: what the count saves of the size nvCOMP names, 3.05 times the strips here, up to
@@ -185,6 +191,7 @@ int main(int argc, char** argv){
         }
         clearBatches(0);
         w.behind = leastRoom();
+        w.noRoom = !s && w.behind < ctcuda::endGap + 16;     // (a block's end is not a part's)
         return w;
     };
     auto shown = [](const Went &w){
@@ -192,7 +199,7 @@ int main(int argc, char** argv){
                std::to_string(w.batches) + " calls, at most " + std::to_string(w.most) + ", " + std::to_string(w.made) + " buffers, " + std::to_string(w.refused) + " refused, " + std::to_string(w.few) + " given too little, " + (w.batches ? std::to_string(w.behind >> 10) + " KiB end room, " : "") +
                std::to_string(w.kept >> 20) + " MiB kept, " + std::to_string(w.calls) + " driver calls " + w.err.substr(0, 200);
     };
-    auto fine = [](const Went &w){ return w.ok && w.line && !w.few; };
+    auto fine = [](const Went &w){ return w.ok && w.line && !w.few && !w.noRoom; };
     const Ptr out = output(256*MiB);
     const std::string p = dir + "/gpucount_";
     const File cam = make(p + "cam.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Camera; });
@@ -302,7 +309,32 @@ int main(int argc, char** argv){
             }
         for(const File* f : {&deflate, &noise, &odd}) unlink(f->path.c_str());
     }
+    // C5 (a stack of one part, so that the last strip is known: 48 MiB)
     {
+        const File f = make(p + "one.tif", COMPRESSION_ZSTD, 48, 128, [](uint64_t){ return Camera; });
+        noCpu(false);
+        for(const uint64_t kib : {(uint64_t)0, (uint64_t)128, (uint64_t)4096}){
+            hook(kib ? "countreserve:" + std::to_string(kib) : "");
+            const uint64_t r = std::max<uint64_t>(1024, kib ? kib : 4096) << 10;
+            const std::string name = "C5 " + std::to_string(r >> 10) + " KiB end room" + (kib ? "" : ", no hook");
+            const Went plain = read({&f}, out, 140, 1);
+            result(-1, 191, 16 + r - 1, 1, 0, 0, -1);
+            const Went inside = read({&f}, out, 140, 1);
+            resultBack(1);
+            result(-1, 191, 17, 1, 0, 0, -1);
+            const Went before = read({&f}, out, 140, 1);
+            const size_t buffer = outBuffer();
+            result(-1, 191, 16, 1, 0, 0, -1);
+            const Went mark = read({&f}, out, 140, 1);
+            resultBack(0);
+            result(-1, -1, 0, 0, 0, 0, -1);
+            check(fine(before) && before.way == "whole" && buffer%(2*MiB) == 0 && buffer >= 192*(256*1024 + 16) + r + 16, name + ", the byte before the mark changed, in a buffer of " + std::to_string(buffer) + " bytes:" + shown(before));
+            check(fine(plain) && plain.way == "whole" && plain.parts == 1, name + ":" + shown(plain));
+            check(fine(inside) && inside.way == "whole", name + ", its last byte changed:" + shown(inside));
+            check(!mark.ok && mark.err.find("The GPU decoder failed on") != std::string::npos, name + ", the mark's first:" + shown(mark));
+        }
+        hook("");
+        noCpu(true);
         // C9 (parts of a few strips each)
         setFree(ease);
         gpuReleaseTiffBuffers();
@@ -323,6 +355,23 @@ int main(int argc, char** argv){
             check(fine(a) && a.counted, "C9 64 MiB, 120 free, pinned buffers of at most " + std::to_string(kib) + " KiB" + (*strict == '1' ? ", strict:" : ":") + shown(a));
         }
         setenv("CPPTIFF_GPU_STRICT", "0", 1);
+        // C11
+        for(const bool strict : {false, true}){
+            setenv("CPPTIFF_GPU_STRICT", strict ? "1" : "0", 1);
+            noCpu(false);
+            int onGpu = 0, counted = 0, not_ = 0;
+            std::string wrong;
+            for(uint64_t kib = 0; kib <= 14336; kib += 64){
+                const Went w = read({&few}, out, (double)kib/1024, 1);
+                (w.batches ? onGpu : not_)++;
+                counted += w.counted && w.batches;
+                if(w.noRoom || w.few || w.err == "WRONG VALUES" || (!w.ok && !strict)) wrong += " " + std::to_string(kib) + " KiB:" + shown(w);
+            }
+            check(wrong.empty() && not_ && (!strict || counted), std::string("C11 1 MiB in strips of 16 KiB, 0 to 14 MiB free") + (strict ? ", strict: " : ": ") + std::to_string(onGpu) + " reads by the GPU, " + std::to_string(counted) + " of them planned by the count, " + std::to_string(not_) + " not" + wrong.substr(0, 1200));
+        }
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
+        noCpu(true);
+        unlink(f.path.c_str());
         unlink(few.path.c_str());
     }
     // C12
@@ -518,7 +567,7 @@ int main(int argc, char** argv){
             for(double mb = 1; mb <= 48; mb += 0.25){
                 const Went w = read({&f}, out, mb, 2);
                 if(w.ok && !from) from = mb;
-                if((from > 0 && !w.ok) || w.few || w.err == "WRONG VALUES") wrong += " " + std::to_string(mb).substr(0, 5) + shown(w);
+                if((from > 0 && !w.ok) || w.few || w.noRoom || w.err == "WRONG VALUES") wrong += " " + std::to_string(mb).substr(0, 5) + shown(w);
             }
             setenv("CPPTIFF_GPU_STRICT", "0", 1);
             check(from > 0 && wrong.empty(), "C7 " + name + (*h ? ", another build" : "") + ", strict: works from " + std::to_string(from).substr(0, 5) + " MiB free on" + (wrong.empty() ? "" : ". NOT with" + wrong.substr(0, 1200)));
