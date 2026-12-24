@@ -609,6 +609,15 @@ static bool fallbackMatches(bool twoD, const std::string& path, uint64_t x, uint
     return !err && guardOK && std::memcmp(out.data(), expected.data(), expected.size()) == 0;
 }
 
+// Whether uncompressed strips whose byte counts in the file are wrong read right. The reader opens files without libtiff's
+// memory map on Linux, where libtiff then reads as many bytes as the rows need. From a map, on macOS and Windows, it goes by the
+// byte count: such a file is an error there, but for one strip an image, whose count libtiff corrects, and never wrong values
+#ifdef __linux__
+static const bool wrongCountsRead = true;
+#else
+static const bool wrongCountsRead = false;
+#endif
+
 // Reads slices [z0, z1) (z0 -1: all) of path into a poisoned buffer: 1 as expected (the whole stack, (z, y, x, c)), 0 other
 // values, -1 an error
 static int readsAs(const std::string& path, const std::vector<uint8_t>& whole, uint64_t x, uint64_t y, uint64_t z, uint64_t spp,
@@ -1930,6 +1939,7 @@ int main(int argc, char** argv){
         // second one's data at the end of the file. Cut short with byte counts that are too small, the file is refused: a
         // reader says that it ends too early, and would take the new slice's bytes for the missing ones. Whole, with byte
         // counts far past the end, it is added to. lzw: marked as compressed, where the byte count is what there is.
+        // Reading such old slices whole goes by the rows on Linux only (see wrongCountsRead); the new slice reads everywhere.
         const struct { const char* name; uint32_t w, h, bits, spp, rps, tile; int comp; bool planar; uint32_t across, down, slice; } kinds[] = {
             {"one strip", 40, 24, 16, 1, 24, 0, 1, false, 0, 0, 1920},     {"no tag 259", 40, 24, 16, 1, 24, 0, 0, false, 0, 0, 1920},
             {"short last", 40, 10, 16, 1, 4, 0, 1, false, 0, 0, 800},      {"rps 2^32-1", 40, 24, 8, 1, 0xFFFFFFFFu, 0, 1, false, 0, 0, 960},
@@ -2011,7 +2021,11 @@ int main(int argc, char** argv){
                 // (gray whole samples: the old slices and the new one read right)
                 if(ok && !refuse && c.spp == 1 && c.bits % 8 == 0 && c.comp != 5 && !c.tile){
                     void* back = readTiffParallelWrapperNoXYFlip(f.c_str(), {});
-                    ok = back && !std::memcmp(back, all.data(), all.size()) && !std::memcmp(static_cast<uint8_t*>(back) + all.size(), more.data(), slice);
+                    ok = back ? !std::memcmp(back, all.data(), all.size()) && !std::memcmp(static_cast<uint8_t*>(back) + all.size(), more.data(), slice)
+                              : !wrongCountsRead && n > 1 && damage != Right;
+                    free(back);
+                    back = readTiffParallelWrapperNoXYFlip(f.c_str(), {3, 4});
+                    ok = ok && back && !std::memcmp(back, more.data(), slice);
                     free(back);
                 }
                 if(ok) std::printf("PASS  append-needed    %-13s %-20s %s\n", c.name, damages[damage], refuse ? "refused, the file as it was" : "added");
@@ -3665,9 +3679,10 @@ int main(int argc, char** argv){
             for(const bool flip : {false, true}) for(const int threads : {1, 4}){
                 const int64_t ranges[][2] = {{-1, -1}, {3, 4}, {2, 5}, {0, 3}, {4, 7}, {5, 6}};
                 for(const auto& r : ranges){
-                    const bool holds = o.says && (r[0] < 0 || (r[0] <= (int64_t)bad && (int64_t)bad < r[1]));
+                    const bool inRange = r[0] < 0 || (r[0] <= (int64_t)bad && (int64_t)bad < r[1]), holds = o.says && inRange;
                     const int got = ok ? readsAs(path, data, ux, uy, uz, o.spp, es, r[0], r[1], flip, threads) : 1;
-                    if(got != (holds ? -1 : 1) && why.empty())
+                    // (the short count: right, or an error where wrongCountsRead is false)
+                    if(got != (holds ? -1 : 1) && !(got < 0 && inRange && !o.says && !wrongCountsRead) && why.empty())
                         why = "slices " + std::to_string(r[0]) + " to " + std::to_string(r[1]) + ", " + std::to_string(threads) + " threads: " + (got < 0 ? "an error" : got ? "read right" : "WRONG VALUES");
                 }
                 if(!tiled && o.says){     // (by scanlines)
