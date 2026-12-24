@@ -891,6 +891,8 @@ def _lend_env():
     how = os.environ.get('CPPTIFF_GPU_LEND') or ('0' if os.environ.get('CPPTIFF_GPU_KEEP_MB') else '')
     _idle_on, _idle_told = not how, bool(os.environ.get('CPPTIFF_GPU_PROFILE'))
     _idle_lend = 16 if _idle_on else -1
+    _idle_next.clear()
+    _idle_times.clear()
     _lend_off = how != '1'
     return _lend_off
 
@@ -3190,16 +3192,22 @@ _IDLE_PAGE = 2 << 20
 # (CPPTIFF_GPU_LEND not set: set by _lend_env)
 _idle_on = False
 # (what a read tells the library then, the one thing of all this that a read with room looks at: 16, to say where it is short;
-# -1, nothing, as with 0; 0, after a look in vain: 16 from _idle_next[0] on, see _idle_due)
+# -1, nothing, as with 0; 0, after a look in vain: as _idle_due says)
 _idle_lend = -1
 # (whether CPPTIFF_GPU_PROFILE is set: a read short of memory then says what it borrowed, or why nothing)
 _idle_told = False
 # The GPUs where a block came from elsewhere than an idle piece, or none came: no borrowing there any more (_idle_switch_off)
 _idle_off = {}
-# (until when no read asks again, after one that found nothing to borrow: 50 times as long as asking the library and looking
-# took, so that a program whose reads never find anything spends no more than 2% on it. A read that failed for want of memory
-# asks all the same. And after a look of more than 10 ms, as in an allocator with many thousand pieces, whatever it found)
-_idle_next = [0.0]
+# (until when no read of a size asks again, by _idle_size, after one that found nothing to borrow: 50 times as long as from its start
+# until it had looked, all of which it does again, then 100 times, 200 and so on with each such read of the size in a row, as a program
+# whose steps last longer than the pause pays for a look at every read: one whose reads never find anything spends no more than 2% on
+# it, and after a few looks far less. Its reads of other sizes, which may find a block, go on asking. A read that failed for want of
+# memory asks all the same. And after a look of more than 10 ms, as in an allocator with many thousand pieces, 50 times as long as that,
+# whatever it found. The last _IDLE_SIZES sizes)
+_idle_next = {}
+_IDLE_SIZES = 32
+# (by _idle_size: how many times as long the pause after the next look in vain is, where the last one was in vain too)
+_idle_times = {}
 # (the longest such pause, in seconds)
 _IDLE_PAUSE = 5.0
 # The threads that never allocate GPU memory, nor run the program's own code, by their class
@@ -3287,13 +3295,36 @@ def _idle_why_not(mem):
         return f'it cannot be told whether other threads use the GPU ({type(e).__name__}: {e})'
 
 
-def _idle_due():
-    # What a read tells the library after a look in vain: -1 until the pause has ended
+def _idle_size(outs, reqs):
+    # What a read's looks in vain are remembered by: the library and GPU of its first output, and the bytes of all to a
+    # power of two, so that crops of slightly different sizes count as one
+    return _library_key(outs[0]), sum(math.prod(r[4]) * (_ITEMSIZE.get(r[3]) or _itemsize(r[3])) for r in reqs).bit_length()
+
+
+def _idle_due(outs, reqs):
+    # What a read tells the library after a look in vain of some read: -1 until the pause of its size has ended
     global _idle_lend
-    if not _idle_told and time.monotonic() < _idle_next[0]:
+    now = time.monotonic()
+    if not _idle_told and now < _idle_next.get(_idle_size(outs, reqs), 0.0):
         return -1
-    _idle_lend = 16
+    if all(now >= t for t in list(_idle_next.values())):
+        _idle_next.clear()
+        _idle_lend = 16
     return 16
+
+
+def _idle_pause(size, took, vain=True):
+    # No read of this size (_idle_size) asks again for 50 times as long as took (seconds), _IDLE_PAUSE at most; vain: nothing came of
+    # it, and twice as many times as after the last such read, if none has borrowed since
+    global _idle_lend
+    times = _idle_times.get(size, 50) if vain else 50
+    for kept, value in ((_idle_next, time.monotonic() + min(_IDLE_PAUSE, times*took)), (_idle_times, min(2*times, 1 << 40))):
+        if vain or kept is _idle_next:
+            kept.pop(size, None)
+            while len(kept) >= _IDLE_SIZES:
+                kept.pop(next(iter(list(kept)), None), None)
+            kept[size] = value
+    _idle_lend = 0
 
 
 def _idle_switch_off(device, name):
@@ -3486,12 +3517,14 @@ class _Idle:
 
             def ask(n):
                 try:
-                    with _idle_hook(cupy, ask.__code__):
+                    with _idle_hook(cupy, code):
                         self.held, self.ptr = _lend_alloc('cupy', n, self.device, self.stream, self.grant)
                 except _IdleMiss:
                     return False
                 self.bytes = n
                 return True
+            # (a name of its own: a function that names itself is a reference cycle, which would keep the read's output)
+            code = ask.__code__
             got = most >= least and ask(most)
             if most > least and not got and ask(least):
                 lo, hi = least, most
@@ -3534,11 +3567,10 @@ class _Idle:
 _idle_take = _lend_noted(_Idle.take)
 
 
-def _idle_read(run, outs, handle, short):
+def _idle_read(run, outs, handle, short, size, started):
     # A read that the library said is short (short: its (error, needed, the least block worth it, the seconds until it said so)), or that failed for
-    # want of GPU memory (short None: asked now): in a borrowed block, else with the library's own buffers, as with
+    # want of GPU memory (short None: asked now). size: _idle_size; started: when the read's first call of the library began: in a borrowed block, else with the library's own buffers, as with
     # CPPTIFF_GPU_LEND=0. run: see _gpu_bound. Raises the library's own error as a RuntimeError
-    global _idle_lend
     last, block, got, failed, lent, said, collects, begun, once = [None], None, None, short is None, [], '', False, [], [True]
 
     def finish():
@@ -3571,6 +3603,7 @@ def _idle_read(run, outs, handle, short):
         finish()
     try:
         if short is None:
+            started = time.monotonic()
             short = _gpu_bound(run, outs, 16, 0, 0, last)
             if not (short[0] and type(short[_LEND_START_ITEM]) is float and not _work_may_run(short[0])):
                 # (it has room now, or an error of another kind)
@@ -3585,7 +3618,7 @@ def _idle_read(run, outs, handle, short):
                 why = _idle_take(block, short[1], 0 if failed else short[2])
             now = time.monotonic()
             if why or now - looked > 0.01:
-                _idle_next[0], _idle_lend = now + min(_IDLE_PAUSE, 50*(now - looked + short[_LEND_START_ITEM])), 0
+                _idle_pause(size, now - (started if why else looked), bool(why))
             if _idle_told:
                 said = (f'cpp-tiff: a GPU read short of GPU memory (needs {short[1] >> 20} MiB): ' +
                         (f'nothing borrowed ({why})' if why else f'borrowed {block.bytes >> 20} MiB that '
@@ -3600,9 +3633,10 @@ def _idle_read(run, outs, handle, short):
                     del lent[:]
                     block.put_back()
                     got = None
-                    # (such a read costs two: the next ones do not try for 50 times as long as this took, as after a look in vain)
-                    now = time.monotonic()
-                    _idle_next[0], _idle_lend = now + min(_IDLE_PAUSE, 50*(now - looked + short[_LEND_START_ITEM])), 0
+                    # (such a read costs two: the next ones do not try for a while, as after a look in vain)
+                    _idle_pause(size, time.monotonic() - started)
+                elif not got[0]:
+                    _idle_times.pop(size, None)
             if got is None:
                 # (nothing is borrowed any more)
                 if collects:
@@ -3733,7 +3767,7 @@ def _read_gpu(requests, order, num_threads, stream):
     if off:
         # (not set: the library told to say where the read is short of memory, lend 16; whether it may then borrow some, and what,
         # is looked at only once it has said so. See _idle_read)
-        lend = _idle_lend or _idle_due()
+        lend, started = _idle_lend or _idle_due(outs, reqs), time.monotonic()
     else:
         if len(reqs) == 1:
             nbytes = math.prod(shape) * (_ITEMSIZE.get(typestr) or _itemsize(typestr))
@@ -3794,7 +3828,7 @@ def _read_gpu(requests, order, num_threads, stream):
     try:
         if short is not None:
             _idle_read(lambda lend, ptr, nb, book: pybind11_read_tiff_gpu(reqs, order, threads, handle, book, lend, ptr, nb),
-                       outs, handle, short or None)
+                       outs, handle, short or None, _idle_size(outs, reqs), started)
         else:
             _lent_slow_read(reqs, order, threads, handle, outs, nbytes, small, failed, stream)
     except GpuError:

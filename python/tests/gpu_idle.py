@@ -146,7 +146,8 @@ class Real:
         os.environ.pop('CPPTIFF_GPU_LEND', None)
         if value is not None:
             os.environ['CPPTIFF_GPU_LEND'] = value
-        self.wr._lend_off, self.wr._idle_next[0] = None, 0.0
+        self.wr._lend_off = None
+        self.wr._idle_next.clear()
 
     def end(self):
         if self.taken.value:
@@ -660,13 +661,15 @@ class Library:
         self.worth, self.itself = 0, None
         # (what else happens in a call, by its lend)
         self.meanwhile, self.unknown = {}, False
+        # (what it says that this took, where that is less than its time: it does not count the opening of the files)
+        self.said = 0
 
     def __call__(self, reqs, order, threads, handle, book, lend=-1, ptr=0, nbytes=0):
         outcome, keep, kept, held = book
         self.calls.append((lend, nbytes))
         # (blocks out, whether a garbage collection could run, and whether the thread's capture mode is left relaxed)
         self.out.append((len(world.A.used), gc.isenabled(), len(world.relaxed)))
-        clock.sleep(self.slow if lend == 16 else 0)
+        clock.sleep(max(1e-3, self.slow) if lend == 16 else 0)
         held.pop(id(outcome), None)
         self.meanwhile.get(lend, lambda: None)()
 
@@ -697,7 +700,7 @@ class Library:
                 # (short: the buffers it kept go, and it keeps none)
                 self.dev.free, self.own = room, 0
                 if lend == 16:
-                    fails('GPU: the parts of this read as planned need more GPU memory than is free', self.need, max(self.worth, room + room // 4), max(1e-3, self.slow))
+                    fails('GPU: the parts of this read as planned need more GPU memory than is free', self.need, max(self.worth, room + room // 4), self.said or max(1e-3, self.slow))
                 if room < self.least:
                     fails('GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free, for its smallest part)')
         outcome[0] = True
@@ -720,12 +723,19 @@ def new(free, need, value=None, cls=Allocator):
         os.environ['CPPTIFF_GPU_LEND'] = value
     wr._lend_off = None
     wr._idle_off.clear()
-    wr._idle_next[0] = 0.0
+    wr._idle_next.clear()
     wr._lend_lost.clear()
     wr._lend_unlendable.clear()
     wr._lend_torch_native.clear()
     del wr._lend_kept[:], wr._kept_after_lost_work[:]
     return dev, world.A, lib
+
+
+def pause(seconds):
+    # (as after a look in vain of the reads that read() makes)
+    for lib in ('torch', 'cupy'):
+        wr._idle_next[(lib, 0), (64).bit_length()] = clock.now + seconds
+    wr._idle_lend = 0
 
 
 def read(out, stream=None):
@@ -895,7 +905,7 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         got.append(read(out))
         asks += world.asks
     same = A.state() == before and dev.asked == asked and not A.used and not asks
-    left, lib.itself = (wr._idle_lend, wr._idle_next[0] <= clock.now), None
+    left, lib.itself = (wr._idle_lend, not wr._idle_next), None
     got.append(read(out))
     check([[c[0] for c in g[0]] for g in got] == [[16]] * 3 + [[16, 36]] and all(e == '' for _, e in got) and same and left == (16, True),
           f'2 {name}, short reads that the library finishes by itself, 300 MiB idle, then one it does not: {got}, before that to say {left}')
@@ -915,7 +925,7 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     with contextlib.redirect_stderr(err):
         for _ in range(3):
             # (no pause between the looks)
-            wr._idle_next[0] = 0.0
+            wr._idle_next.clear()
             got.append(read(out))
             # (blocks out as the read without one begins)
             behind.append([o[0] for c, o in zip(lib.calls, lib.out) if c[0] == -1])
@@ -951,10 +961,12 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
     idle(A, 1024 * M)
     lib.fail, lib.unknown, lib.set_aside = KeyboardInterrupt('at work'), True, 1
     got, out_now = read(out), len(A.used)
-    lib.fail, wr._idle_next[0] = None, 0.0
+    lib.fail = None
+    wr._idle_next.clear()
     paused = read(out)
     # (once that work has ended, short reads borrow again)
-    lib.set_aside, lib.own, dev.free, wr._idle_next[0] = 0, 0, 64 * M, 0.0
+    lib.set_aside, lib.own, dev.free = 0, 0, 64 * M
+    wr._idle_next.clear()
     after = [c[0] for c in read(out)[0]]
     check([c[0] for c in got[0]] == [16, 36] and 'at work' in got[1] and out_now == 1 and [c[0] for c in paused[0]] == [16, -1] and not paused[1] and gc.isenabled() and
           after == [16, 36], f'7 {name}, an interrupt while the GPU works: {got}, blocks out {out_now}, the next short read {paused}, and once that work has ended {after}')
@@ -967,9 +979,11 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         got = read(out)
         blocks = list(lib.out)
         # (the next ones do not try again before the pause is over: such a read costs two)
-        lib.slow, wr._idle_next[0] = 1.0, 0.0
+        lib.slow = 1.0
+        wr._idle_next.clear()
         tried = [[c[0] for c in read(out)[0]] for _ in range(3)]
-        left, wr._idle_next[0] = wr._idle_next[0] - wr.time.monotonic(), 0.0
+        left = max(wr._idle_next.values()) - wr.time.monotonic()
+        wr._idle_next.clear()
         second = [c[0] for c in read(out)[0]]
         check([c[0] for c in got[0]] == [16, 36, -1] and not got[1] and [b[0] for b in blocks] == [0, 1, 0] and second == again and
               tried == [again, [-1], [-1]] and left > 4,
@@ -1277,7 +1291,7 @@ check([c[0] for c in got[0]] == [16, -1] and not got[1], f'4 200 MiB idle, 180 f
 dev, A, lib = new(1088 * M, 600 * M)
 idle(A, 1024 * M)
 wr._lend_env()
-wr._idle_next[0], wr._idle_lend = clock.now + 0.2, 0
+pause(0.2)
 got = [[c[0] for c in read(Tensor())[0]]]
 os.environ['CPPTIFF_GPU_PROFILE'] = '1'
 wr._idle_told = True
@@ -1296,6 +1310,68 @@ got = read(Tensor())
 world.node = None
 check([c[0] for c in first[0]] == [16, -1] and [c[0] for c in got[0]] == [-1] and 'Not enough GPU memory' in got[1],
       f'6 a read that fails in the pause and may not borrow is not made again: {got}')
+
+# (reads in turn with a step of the program's, a block idle that is too small: as each look costs a read of 3 ms once more, they look
+# again 50 times as long after the read began, from before it was planned to the end of the look; those of another size borrow meanwhile
+# what those cannot, and are not asked about where they have looked in vain themselves. A few sizes are remembered)
+class Sized(Tensor):
+    __module__ = 'torch'
+
+    def __init__(self, n):
+        self.at, self.shape = 1 << 30, (n, 8, 8)
+
+
+dev, A, lib = new(664 * M, 600 * M)
+idle(A, 200 * M)
+lib.slow, lib.said, asked, borrowed, start = 0.003, 0.0005, 0, 0, clock.now
+for i in range(100):
+    lib.need, lib.worth = 600 * M, 400 * M
+    asked += [c[0] for c in read(Sized(9))[0]][0] == 16
+    lib.need, lib.worth, lib.own, dev.free = 180 * M, 0, 0, 64 * M
+    borrowed += 36 in [c[0] for c in read(Sized(1))[0]]
+    lib.own, dev.free = 0, 64 * M
+    clock.sleep(0.02)
+took = clock.now - start
+# (after 0.15, 0.3, 0.6 and 1.2 s)
+check(3 <= asked <= 5 and borrowed == 100, f'6 100 reads that find too small a block, in turn with a step and with reads that find one: they looked {asked} times in '
+      f'{took:.2f} s, the others borrowed in {borrowed}')
+# (with steps that outlast the first pause, looks in vain are as many as doublings until the pause is 5 s, not as many as steps: then one
+# in 5 s. Also where the size varies by 10% from read to read. A read of about that size that borrows ends that)
+def looks(sizes, step=0.2):
+    wr._lend_env()
+    got = []
+    for n in sizes:
+        lib.need, lib.worth = 600 * M, 400 * M
+        got.append([c[0] for c in read(Sized(n))[0]][0] == 16)
+        clock.sleep(step)
+    return [i for i, x in enumerate(got) if x]
+
+
+dev, A, lib = new(664 * M, 600 * M)
+idle(A, 200 * M)
+lib.slow, lib.said = 0.003, 0.0005
+one, varied = looks([100] * 100), looks([100 + 7 * i % 11 for i in range(100)])
+lib.need, lib.worth, lib.own, dev.free = 180 * M, 0, 0, 64 * M
+wr._idle_next.clear()
+known, back = len(wr._idle_times), [c[0] for c in read(Sized(100))[0]]
+check(len(one) <= 9 and one[:3] == [0, 1, 3] and all(20 <= b - a <= 27 for a, b in zip(one[6:], one[7:])) and len(varied) <= 9 and known == 1 and back == [16, 36] and not wr._idle_times,
+      f'6 100 reads in vain, steps of 0.2 s: they looked at {one}, with varied sizes at {varied}; then one that borrows: {back}, after which {wr._idle_times} is remembered')
+# (and what a look in CuPy's pool leaves: nothing that waits for a garbage collection)
+dev, A, lib = new(1088 * M, 600 * M)
+idle(A, 1024 * M)
+out = Array()
+gc.collect()
+gc.disable()
+got, gone = [c[0] for c in read(out)[0]], weakref.ref(out)
+del out, lib.calls[:]
+left = gc.collect()
+gc.enable()
+check(got == [16, 36] and gone() is None and not left, f"6 a read into a CuPy array that borrows: {got}, the array {'kept' if gone() else 'gone'} without a collection, which finds {left}")
+for i in range(40):
+    wr._idle_pause((('torch', 0), i), 1)
+check(len(wr._idle_next) == wr._IDLE_SIZES and (('torch', 0), 39) in wr._idle_next and (('torch', 0), 0) not in wr._idle_next and len(wr._idle_times) == wr._IDLE_SIZES, f'6 the sizes remembered: {len(wr._idle_next)}')
+wr._lend_env()
+check(not wr._idle_next and not wr._idle_times, '6 and none once CPPTIFF_GPU_LEND is read again')
 
 # (a read with room: nothing of all this runs, before the call or after it)
 dev, A, lib = new(1088 * M, 600 * M)
@@ -1316,13 +1392,13 @@ dev, A, lib = new(1088 * M, 600 * M)
 idle(A, 1024 * M)
 world.slow = 0.02
 got = [[c[0] for c in read(Tensor())[0]] for _ in range(2)]
-check(got == [[16, 36], [-1]] and 0.9 < wr._idle_next[0] - clock.now < 5, f'6 a look of 20 ms is not repeated for a while: {got}')
+check(got == [[16, 36], [-1]] and 0.9 < max(wr._idle_next.values()) - clock.now < 5, f'6 a look of 20 ms is not repeated for a while: {got}')
 
 dev, A, lib = new(664 * M, 600 * M)
 idle(A, 200 * M)
 lib.slow = 0.12
 got = [c[0] for c in read(Tensor())[0]]
-check(got == [16, -1] and 4 < wr._idle_next[0] - clock.now <= 5, f'6 after a look in vain that took 120 ms the pause is 5 s: {got}, {wr._idle_next[0] - clock.now:.1f} s')
+check(got == [16, -1] and 4 < max(wr._idle_next.values()) - clock.now <= 5, f'6 after a look in vain that took 120 ms the pause is 5 s: {got}, {max(wr._idle_next.values()) - clock.now:.1f} s')
 
 
 # 5
@@ -1360,7 +1436,8 @@ for served in (False, True):
         # (the next read at once: within the pause, so nothing is asked)
         paused = read(Tensor())
         asked = [asked, dev.asked]
-        world.uncached, wr._idle_next[0], dev.free, lib.own = None, 0.0, 64 * M, 0
+        world.uncached, dev.free, lib.own = None, 64 * M, 0
+        wr._idle_next.clear()
         got.append(read(Tensor()))
     check([[c[0] for c in g[0]] for g in got] == [[16, -1], [16, 36]] and not any(g[1] for g in got) and not out_now and not err.getvalue() and
           [c[0] for c in paused[0]] == [-1] and asked[0] == asked[1] and A.state()[1:] == before[1:], f"5 PyTorch's cache switched off, the device {'serves' if served else 'refuses'} the request: {got}, the next at once {paused}, the device asked {asked} times, blocks out {len(out_now)}, said {err.getvalue()!r}")
@@ -1382,7 +1459,8 @@ for nth, want in ((1, [16, -1]), (2, [16, 36])):
     with contextlib.redirect_stderr(err):
         got = [read(Tensor())]
         blocks = len(A.used)
-        wr.pybind11_on_new_thread, wr._idle_next[0] = start, 0.0
+        wr.pybind11_on_new_thread = start
+        wr._idle_next.clear()
         got.append(read(Tensor()))
     del os.environ['CPPTIFF_GPU_PROFILE']
     count, said = None, err.getvalue()
@@ -1425,7 +1503,8 @@ dev, A, lib = new(30 * M, 600 * M)
 A.dev.free += 1024 * M
 idle(A, 1024 * M)
 wr._lend_env()
-wr._idle_next[0], wr._idle_lend, lib.meanwhile[16] = clock.now + 9, 0, gc.disable
+lib.meanwhile[16] = gc.disable
+pause(9)
 got, on = read(Tensor()), gc.isenabled()
 gc.enable()
 check([c[0] for c in got[0]] == [-1, 16, 36] and not got[1] and not on, f"7 collections turned off by the program as a read that failed asks again: {got}, then {'ON' if on else 'off'}")
@@ -1576,7 +1655,7 @@ def ended(k, out, pieces, ends, failed, each):
     wr._lend_env()
     if failed:
         # (a read that failed in the pause after a look in vain, and asks again)
-        wr._idle_next[0], wr._idle_lend = clock.now + 9, 0
+        pause(9)
     n, came = 0, []
 
     def hit(name, what):
@@ -1622,7 +1701,8 @@ def ended(k, out, pieces, ends, failed, each):
     wr._in_gpu_calls.clear()
     if lib.reached and said:
         # (the work has ended: the next read there asks)
-        lib.ends, lib.set_aside, wr._idle_next[0], lib.own, dev.free = {}, 0, 0.0, 0, 64 * M
+        lib.ends, lib.set_aside, lib.own, dev.free = {}, 0, 0, 64 * M
+        wr._idle_next.clear()
         read(out)
         wr.pybind11_on_new_thread = start
         got = len(A.used), len(wr._lend_kept), len(wr._lend_lost), sum(x is not None for x in wr._kept_after_lost_work)
@@ -1669,7 +1749,8 @@ for name, here, there in (('PyTorch', Tensor(), TensorThere()), ('CuPy', Array()
 
         def short():
             # (a short read on GPU 0: how its calls went)
-            wr._idle_next[0], lib.own, dev.free = 0.0, 0, 64 * M
+            lib.own, dev.free = 0, 64 * M
+            wr._idle_next.clear()
             del lib.calls[:]
             error = read(here)[1]
             return [c[0] for c in lib.calls], error
@@ -2118,7 +2199,7 @@ for value in ('0', None):
     other.start()
     until, reads = time.monotonic() + 1.0, 0
     while time.monotonic() < until or count[0] < 200:
-        wr._idle_next[0] = 0.0
+        wr._idle_next.clear()
         got = read(Tensor())
         reads += 1
         assert not got[1] and all(c[0] != 36 for c in got[0]), got
@@ -2333,7 +2414,7 @@ del cupy.empty
 
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 300
-wr._idle_next = type('Never', (list,), {'__setitem__': lambda *a: None})([0.0])
+wr._idle_next = type('Never', (dict,), {'__setitem__': lambda *a: None})()
 for name in ('CuPy', 'PyTorch'):
     if name == 'PyTorch':
         del sys.modules['cupy']

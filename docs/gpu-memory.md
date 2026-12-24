@@ -301,7 +301,7 @@ This section is about `CPPTIFF_GPU_LEND` not set. The [README](../README.md#borr
 - **What never borrows:** a read whose strips the GPU neither decompresses nor rearranges, such as uncompressed ones read into a row-major output. It needs no GPU memory ([above](#reads-without-room)). Nor does a read of LZW or deflate strips alone: more memory did not make the GPU decompress them faster in our tests.
 - **If an allocator does not hand out an idle piece as expected,** the block is given back and reads on that GPU stop borrowing, with one line on stderr.
 - **Pinned memory:** a read that borrows uses the same pinned buffers as with `0`, made at the same moment. Its strips pass through them in pieces where they are smaller than its parts.
-- **Cost:** a read that is short plans its parts twice, about 1 ms more for each 100 slices. After a read that found nothing to borrow, that had no room even with what it borrowed, or whose look at the allocator took more than 10 ms, the next ones do not ask for 50 times as long as that took, at most 5 s.
+- **Cost:** a read that is short plans its parts twice, about 1 ms more for each 100 slices. If it finds nothing to borrow, or the borrowed memory was still not enough, the next reads of about that size on that GPU do not look for idle memory for a while: 50 times as long as this read took until then, twice as long after each further look in vain, and at most 5 s. Reads of other sizes go on looking. After a look of more than 10 ms that found memory, the pause is 50 times as long as the look.
 
 A read that borrows nothing goes on with the library's own buffers in smaller parts, as with `0`.
 
