@@ -8,6 +8,7 @@ import builtins
 import collections
 import contextlib
 import ctypes
+import functools
 import gc
 import io
 import os
@@ -31,9 +32,9 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     env.update(CPPTIFF_ASK_CHILD='1', LD_LIBRARY_PATH=folder + ':' + os.environ.get('LD_LIBRARY_PATH', ''), CPPTIFF_GPU_STRICT='0',
                CPPTIFF_NVCOMP_LIBRARY=os.path.join(folder, 'libfakeNvcomp6.so'), OMP_NUM_THREADS='2', CUDA_VISIBLE_DEVICES='', CPPTIFF_GPU_PROFILE='1')
     # (one process a group: what a group switches off stays so)
-    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending'.split()
+    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside door'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=4, binding=11, conditions=21, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2)
+    WANT = dict(values=12, loop=4, never=10, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, door=4)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -70,7 +71,7 @@ class Cache:
     # An allocator: segments of the driver's, and which bytes of them are used. A request is served from the smallest idle piece that holds it, else
     # the device is asked
     def __init__(self):
-        self.segs, self.used, self.made, self.gone = {}, {}, 0, 0
+        self.segs, self.used, self.made, self.gone, self.took, self.back = {}, {}, 0, 0, 0, {}
 
     def idle(self):
         got = []
@@ -96,6 +97,7 @@ class Cache:
             self.segs[a.value] = n
             fits = [(n, a.value)]
         self.used[fits[0][1]] = n
+        self.took += 1
         return fits[0][1]
 
     def free(self, a):
@@ -113,7 +115,7 @@ class Cache:
 
 
 cache = Cache()
-world = types.SimpleNamespace(node=None, history=False, capturing=False, active=None, hits={}, seen=[], freed=[], settings={'max_split_size': -1, 'roundup_power2_divisions': {}, 'expandable_segments': False})
+world = types.SimpleNamespace(node=None, history=False, capturing=False, active=None, hits={}, seen=[], freed=[], settings={'max_split_size': -1, 'roundup_power2_divisions': {}, 'expandable_segments': False}, quiet=False)
 
 
 def at(place, *what):
@@ -156,6 +158,27 @@ def counted():
     return {k: {'all': {'current': v, 'freed': cache.gone}} for k, v in count.items()}
 
 
+def stats(device):
+    # (_cuda_memoryStats: what it holds and what is in use, and how many blocks it gave and took back, and segments)
+    held, used = sum(cache.segs.values()), sum(cache.used.values())
+    return {'reserved_bytes': {'all': {'current': held}}, 'allocated_bytes': {'all': {'current': used}}, 'num_alloc_retries': 0, 'num_ooms': 0,
+            'segment': {'all': {'allocated': cache.made, 'freed': cache.gone}}, 'allocation': {'all': {'allocated': cache.took, 'freed': cache.took - len(cache.used)}}}
+
+
+class UntypedStorage:
+    a = 0
+
+    def __new__(cls, n, device):
+        got = object.__new__(cls)
+        got.a = raw_alloc(n, 0)
+        # (back as PyTorch's goes, in C++, with no line of Python, at whose beginning another thread could run: by a weak reference's callback, in C)
+        cache.back[got.a] = weakref.ref(got, functools.partial(cache.used.pop, got.a))
+        return got
+
+    def data_ptr(self):
+        return self.a
+
+
 class Anything:
     def __init__(self, *a, **k):
         self.cuda_stream = 0
@@ -169,13 +192,14 @@ def capturing():
 trace = types.ModuleType('torch.cuda._gpu_trace')
 trace.MemoryAllocationCallbacks, trace.StreamCreationCallbacks = types.SimpleNamespace(callback_list=[]), types.SimpleNamespace(callback_list=[])
 torch = types.ModuleType('torch')
+torch.__version__, torch.UntypedStorage, torch.device = '2.9.0+cu128', UntypedStorage, lambda kind, n: (kind, n)
 torch.cuda = types.SimpleNamespace(
     current_stream=Anything, set_stream=lambda s: None, default_stream=Anything, ExternalStream=Anything, Stream=Anything, current_device=lambda: 0, _exchange_device=lambda d: 0,
     _maybe_exchange_device=lambda d: 0, set_device=lambda d: None, memory_stats_as_nested_dict=lambda d=None: counted(), is_current_stream_capturing=capturing, get_allocator_backend=lambda: 'native',
     memory=types.SimpleNamespace(_snapshot=snapshot), is_initialized=lambda: True, caching_allocator_delete=raw_delete,
     caching_allocator_alloc=lambda n, device=None, stream=None: raw_alloc(n, stream))
 torch._C = types.SimpleNamespace(
-    _MemPoolContext=types.SimpleNamespace(active_pool=lambda: world.active), _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history,
+    _MemPoolContext=types.SimpleNamespace(active_pool=lambda: world.active), _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history, _cuda_memoryStats=stats,
     _cuda_cudaCachingAllocator_raw_alloc=raw_alloc, _cuda_cudaCachingAllocator_raw_delete=raw_delete)
 sys.modules['torch'], sys.modules['torch.cuda._gpu_trace'] = torch, trace
 
@@ -238,6 +262,10 @@ class MemoryHook:
 
 
 class PooledMemory:
+    identity = 'Memory'
+
+
+class LoudMemory(PooledMemory):
     def __init__(self, a):
         self.ptr = a
 
@@ -251,9 +279,16 @@ class PooledMemory:
     __del__ = free
 
 
+class QuietMemory(PooledMemory):
+    # (back with no line of Python, at which another thread could run, as from CuPy's pool, in Cython: by free, or as it goes, and the second time nothing)
+    def __init__(self, a):
+        self.free = functools.partial(cache.used.pop, a, None)
+        cache.back[a] = weakref.ref(self, functools.partial(cache.used.pop, a))
+
+
 class Chunk:
     def __init__(self, a):
-        self.mem, self.ptr = PooledMemory(a), a
+        self.mem, self.ptr = (QuietMemory if world.quiet else LoudMemory)(a), a
 
 
 def plain(n):
@@ -284,6 +319,10 @@ class MemoryPool:
     def free_bytes(self):
         at('snapshot')
         return sum(n for n, _ in cache.idle())
+
+    def n_free_blocks(self):
+        at('snapshot')
+        return len(cache.idle())
 
 
 class Stream:
@@ -328,9 +367,10 @@ def current_context():
 def make_cupy():
     global cupy, pool
     pool, cupy = MemoryPool(), types.ModuleType('cupy')
+    cupy.__version__ = '14.3.0'
     cupy.cuda = types.SimpleNamespace(
-        Device=Device, MemoryPool=MemoryPool, MemoryHook=MemoryHook, Stream=Stream, ExternalStream=Stream, get_current_stream=lambda: Stream.null,
-        get_allocator=lambda: pool.malloc, alloc=lambda n: pool.malloc(n), driver=types.SimpleNamespace(ctxGetCurrent=current_context, ctxSetCurrent=lambda c: cuda.cuCtxSetCurrent(ctypes.c_void_p(c))),
+        Device=Device, MemoryPool=MemoryPool, MemoryHook=MemoryHook, memory_hook=types.SimpleNamespace(get_memory_hooks=MemoryHook.hooks), Stream=Stream, ExternalStream=Stream, get_current_stream=lambda: Stream.null,
+        get_allocator=lambda: pool.malloc, alloc=lambda n: cupy.cuda.get_allocator()(n), driver=types.SimpleNamespace(ctxGetCurrent=current_context, ctxSetCurrent=lambda c: cuda.cuCtxSetCurrent(ctypes.c_void_p(c))),
         runtime=types.SimpleNamespace(streamIsCapturing=lambda h: int(world.capturing)))
     sys.modules['cupy'], sys.modules['cupy.cuda.memory'] = cupy, types.ModuleType('cupy.cuda.memory')
     sys.modules['cupy.cuda.memory'].PooledMemory = PooledMemory
@@ -404,6 +444,12 @@ def asked():
     return [p for p, _ in world.seen]
 
 
+def by_lender():
+    # What the last read's lender asked, on the library's thread. (The reading thread's own look, before each read, whether its stream is being captured, is
+    # there with CPPTIFF_GPU_LEND=0 too)
+    return [p for p, t in world.seen if t != threading.get_ident()]
+
+
 def fill(*pieces):
     # Pieces of these sizes left idle in the cache, from a device that has room for them
     cuda.fake_free(4096 * M)
@@ -454,6 +500,15 @@ def values():
         check(none(r) and cache.state() == before and 'not worth borrowing' in r[2], f'values: {name}, 4 MiB idle: nothing borrowed, the device not asked: {r[1:]}')
 
 
+NOT_KNOWN = 'another thread runs, or waits in a way that is not known'
+
+
+# (all helper threads here are daemons: where an assert fails before its helper is told to end, the group fails, and Python doesn't wait for that thread for good)
+def works(end):
+    while not end.is_set():
+        pass
+
+
 def loop():
     # (the forecast decides, told what each way takes)
     out = begin(switch='borrow:2,fixzero:60,fixlent:10,lendsays:0,countcold:1,waits:0')
@@ -471,15 +526,15 @@ def loop():
         check(all('cpp-tiff lending' in s for s in said) and waited <= len(said) // 20, f'loop: {waited} of {len(said)} reads from memory waited for their storage, {sum("| taught |" in s for s in said)} taught')
     else:
         check(True, 'loop: (the files are not in memory here)')
-    # (another thread there: none may)
+    # (beside another thread that works: none may)
     hooks('borrow:1')
     end = threading.Event()
-    t = threading.Thread(target=end.wait)
+    t = threading.Thread(target=works, args=(end,), daemon=True)
     t.start()
     got = [read(out) for _ in range(40)]
     end.set()
     t.join()
-    check(all(map(none, got)) and any('other thread' in r[2] for r in got) and not cache.used, f'loop: 40 reads beside a thread: {sum(map(borrowed, got))} borrowed, all right {all(r[0] for r in got)}')
+    check(all(map(none, got)) and any(NOT_KNOWN in r[2] for r in got) and not cache.used, f'loop: 40 reads beside a thread that works: {sum(map(borrowed, got))} borrowed, all right {all(r[0] for r in got)}')
 
 
 def never():
@@ -499,6 +554,64 @@ def never():
         r = read(out)
         os.environ.pop('CPPTIFF_GPU_LEND', None)
         check(none(r) and not cache.used and 'snapshot' not in asked() and calls and (what == 'borrow:3' or calls == [(-1,)]), f'never: {what}: {r[1:]}, {calls}')
+    # (a read that may not borrow where it is made, with nothing set: the binding is called as with 0, without a lender. With the profile off, as in most programs: with it there is a
+    # lender that says why not, as all other checks here have it. Where nothing is in the way the same read has one)
+    told, whole, back = os.environ.pop('CPPTIFF_GPU_PROFILE', None), [], trace.MemoryAllocationCallbacks.callback_list
+
+    def called(*a):
+        whole.append((a[0], a[1:4], len(a[4][0]), a[5:]))
+        return real(*a)
+
+    def quiet(value, other=False):
+        # A read: right and without an error, how the binding was called, and what of the allocator's was asked
+        got = []
+
+        def go():
+            r = read(out)
+            got.append((r[:2], whole[:], [p for p in asked() if p != 'capturing']))
+        if value:
+            os.environ['CPPTIFF_GPU_LEND'] = value
+        # (the wrapper looks at both variables anew)
+        hooks('borrow:2')
+        del whole[:]
+        t = threading.Thread(target=go, daemon=True)
+        (t.start(), t.join()) if other else go()
+        os.environ.pop('CPPTIFF_GPU_LEND', None)
+        return got[0]
+    wr.pybind11_read_tiff_gpu = called
+    for where in ('off the main thread', 'inside backward()', "beside a callback of PyTorch's trace"):
+        lent = quiet(None)[1]
+        world.node = object() if 'backward' in where else None
+        back.extend([len] if 'callback' in where else [])
+        r, call, theirs = quiet(None, 'off' in where)
+        zero = quiet('0', 'off' in where)
+        world.node = None
+        del back[:]
+        check(r == (True, '') and not theirs and len(call) == 1 and call[0][3] == (-1,) and (r, call, theirs) == zero and len(lent) == 1 and lent[0][3][3:4] == (wr._IDLE_LENDERS['torch'],),
+              f'never: a read {where}, no profile: as with 0: {r}, {theirs}, {call}; else: {lent}')
+    # (empty and 0 are off too)
+    for value in ('', '0'):
+        os.environ['CPPTIFF_GPU_PROFILE'] = value
+        r, call, theirs = quiet(None, True)
+        zero = quiet('0', True)
+        check(r == (True, '') and not theirs and len(call) == 1 and call[0][3] == (-1,) and (r, call, theirs) == zero,
+              f'never: a read off the main thread, CPPTIFF_GPU_PROFILE={value!r}: as with 0: {r}, {theirs}, {call}')
+    # (a whole read that is lent memory: neither the library nor the wrapper says anything on stderr with the profile off, and both do with it on)
+    said = []
+    for value in (None, '', '0', '1'):
+        os.environ.pop('CPPTIFF_GPU_PROFILE', None)
+        if value is not None:
+            os.environ['CPPTIFF_GPU_PROFILE'] = value
+        hooks('borrow:1')
+        r = read(out)
+        said.append((value, r[0] and not r[1] and 'alloc' in asked() and not cache.used, r[2]))
+    on = said.pop()[1:]
+    check(all(lent and not text for _, lent, text in said) and on[0] and all(x in on[1] for x in ('cpp-tiff GPU read: ', 'cpptiff GPU memory: ', 'that PyTorch held idle')),
+          f'never: a read lent memory says nothing with CPPTIFF_GPU_PROFILE not set, empty or 0: {said}; with 1: {on}')
+    os.environ.pop('CPPTIFF_GPU_PROFILE', None)
+    if told is not None:
+        os.environ['CPPTIFF_GPU_PROFILE'] = told
+    wr.pybind11_read_tiff_gpu = noting
     # (CPPTIFF_GPU_KEEP_MB no longer turns it off)
     os.environ['CPPTIFF_GPU_KEEP_MB'] = '1024'
     hooks('borrow:1')
@@ -620,7 +733,11 @@ def conditions():
     off("a context of the program's own", lambda: cuda.cuCtxSetCurrent(ctypes.cast(mine, ctypes.c_void_p)), lambda: cuda.cuCtxSetCurrent(PRIMARY), where='CUDA context', asks=False)
     check(current_context() == PRIMARY.value, "conditions: the calling thread's context is as it was")
     # (Qt, a monitoring tool, a thread of C++ code)
-    off('Qt is loaded', lambda: sys.modules.__setitem__('PyQt6', types.ModuleType('PyQt6')), lambda: sys.modules.pop('PyQt6'), where='PyQt6', asks=False)
+    # (its work is kept from running, as that of any other thread)
+    sys.modules['PyQt6'] = types.ModuleType('PyQt6')
+    r = read(out)
+    del sys.modules['PyQt6']
+    check(borrowed(r) and not cache.used, f'conditions: Qt is loaded: borrows, with the GIL kept: {r[1:]}')
     if hasattr(sys, 'monitoring'):
         off('a monitoring tool', lambda: sys.monitoring.use_tool_id(3, 'mine'), lambda: sys.monitoring.free_tool_id(3), where='monitoring', asks=False)
     else:
@@ -647,13 +764,13 @@ def conditions():
         go.set()
         t, _, libc = threads[0]
         libc.pthread_join(t, None)
-    off('a thread that Python did not start', start, stop, where='did not start', asks=False)
-    # (a read on another thread: the main one runs beside it, so no allocator is asked)
+    off('a thread that Python did not start', start, stop, where='one is inside a Python function that the threading module did not start')
+    # (a read on another thread: the wrapper's lender says why not)
     got = []
-    t = threading.Thread(target=lambda: got.append((read(out), asked())))
+    t = threading.Thread(target=lambda: got.append((read(out), asked(), by_lender())), daemon=True)
     t.start()
     t.join()
-    check(none(got[0][0]) and got[0][1] in ([], ['capturing']) and '1 other thread running' in got[0][0][2], f'conditions: a read off the main thread asks no allocator: {got}')
+    check(none(got[0][0]) and got[0][1] in ([], ['capturing']) and not got[0][2] and 'not made on the main thread' in got[0][0][2], f'conditions: a read off the main thread asks nobody: {got}')
     # (inside an allocator's work)
     noted = []
     wr._lend_noted(lambda: noted.append((read(out), asked())))()
@@ -673,6 +790,31 @@ def conditions():
     cache.segs.clear()
     cache.segs.update(kept)
 
+    # (the same beside other threads, where nothing may be taken to find out what the pieces hold: a size that none held is not named again for ten minutes, unless
+    # as much came in since; and as long as nothing was missed the pool's sum counts, however many small pieces are in it)
+    sys.modules['PyQt6'] = types.ModuleType('PyQt6')
+
+    def lent(*pieces):
+        cache.segs.clear()
+        fill(*[n * M for n in pieces])
+        r = read(array)
+        got = re.search('borrowed ([0-9]+) MiB', r[2])
+        return int(got[1]) if r[0] and not r[1] and not cache.used and got else 0 if none(r) and not cache.used else r
+    wr._idle_missed.clear()
+    was = [lent(80, 80) for _ in range(4)]
+    check(was[0] == 0 and all(type(n) is int and 0 < n <= 80 for n in was[1:]), f'conditions: CuPy, two pieces of 80 MiB beside others: nothing, then what one holds: {was}')
+    wr._idle_missed.update({d: (n, had, 0) for d, (n, had, _) in wr._idle_missed.items()})
+    was = [lent(80, 80) for _ in range(2)]
+    check(was[0] == 0 and type(was[1]) is int and 0 < was[1] <= 80, f'conditions: CuPy, ten minutes later: the sum is named once more: {was}')
+    was = lent(600)
+    check(type(was) is int and was > 100, f'conditions: CuPy, a piece of 600 MiB that came since: {was}')
+    wr._idle_missed.clear()
+    was = lent(160, *[2] * 40)
+    check(type(was) is int and was > 100 and not wr._idle_missed, f'conditions: CuPy, one of 160 MiB beside 40 small ones: {was}')
+    del sys.modules['PyQt6']
+    cache.segs.clear()
+    cache.segs.update(kept)
+
     # (d7) a pool of a class of the program's, which calls it
     class Own(MemoryPool):
         __slots__ = ()
@@ -685,9 +827,11 @@ def conditions():
     pool = Own()
     r = read(array)
     check(none(r) and not {'own', 'alloc', 'snapshot'} & set(asked()) and "class of the program's own" in r[2], f"conditions: a pool of a class of the program's: not asked: {r[1:]}, {asked()}")
+    # (over an allocator of its own: which that is CuPy does not say. The piece is idle, and no other memory is asked for)
     pool = MemoryPool(lambda n: None)
+    made = cache.made
     r = read(array)
-    check(none(r) and 'alloc' not in asked() and "CuPy's own allocator" in r[2], f"conditions: a pool over the program's allocator: {r[1:]}, {asked()}")
+    check(borrowed(r) and cache.made == made, f"conditions: a pool over the program's allocator: its idle piece: {r[1:]}, {asked()}")
     pool = was
     pool.limit = 1
     r = read(array)
@@ -1025,7 +1169,7 @@ def threads():
             failed.append(e)
     was = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
-    ts = [threading.Thread(target=ends, args=(k,)) for k in range(2)]
+    ts = [threading.Thread(target=ends, args=(k,), daemon=True) for k in range(2)]
     [t.start() for t in ts]
     [t.join() for t in ts]
     sys.setswitchinterval(was)
@@ -1082,6 +1226,166 @@ else:
         except subprocess.TimeoutExpired:
             got = 'it did not end', '', ''
         check(got[:2] == (0, want), f'ends: {how}: {got}')
+
+
+def beside():
+    # Beside other Python threads: the real binding, keeper (lender.h) and library, with the wrapper's own two functions
+    questions, lend = [], wr._idle_lend
+
+    def noting(*a):
+        # (of each question but one that only looks: whether parts are still to be read, for how long the others may stand still, the offers' ms, whether a keeper is to lend)
+        got = lend(*a)
+        if not a[9]:
+            questions.append((a[8] != 0, a[11], [o[2] for o in a[6] if o[1] == 1], callable(got)))
+        return got
+    were = dict(wr._IDLE_LENDERS)
+    wr._IDLE_LENDERS.update({m: (functools.partial(noting, m), *f[1:]) for m, f in were.items()})
+
+    def one(out):
+        # A read: what it was, the questions, the forecast's ms with 0 and lent, and what the lender asked
+        del questions[:]
+        r = read(out)
+        told = re.findall(r'zero (\d+\.\d+), lent (\d+\.\d+), busy', r[2])
+        return r, list(questions), [float(x) for x in told[-1]] if told else [0.0, 0.0], by_lender()
+
+    def by_rule(got):
+        # Whether each question about a part that has been read was answered by the ms that it told
+        return all(keeper == any(x < 200 and x < still for x in ms) for _, asks, _, _ in got for rest, still, ms, keeper in asks if not rest)
+
+    def right(got):
+        return all(r[0] and not r[1] and not r[3] for r, *_ in got) and not cache.used and by_rule(got)
+
+    def judge(ok, what, got):
+        # A check of reads by one, and where it fails what each of them was, in short: as the library says, as the wrapper does, and what was asked
+        check(ok, what)
+        for i, (r, asks, told, theirs) in enumerate(got if not ok else []):
+            says = re.findall(r'cpp-tiff lending: (.*?) \| (?:took|held)|pause (\d+)|nothing borrowed \((.*?)\)\n', r[2])
+            print(f'    read {i}: {"borrowed" if borrowed(r) else "not borrowed"}, right {r[0]}, told {told}, asked (parts left, may stand still, offers, a keeper) {asks}, the lender {theirs}, '
+                  f'{["".join(x)[:160] for x in says]} {r[1]} {r[3]}', flush=True)
+        if not ok:
+            print(f'    blocks still out: {len(cache.used)}; each keeper by the rule (of reads beside others): {by_rule(got)}', flush=True)
+
+    def taught(kind, zero, lent):
+        # A program whose forecast says zero ms with 0 and lent ms borrowed, and an array. A read teaches it about the way that it goes, 9 % upwards at the most: first reads as with 0,
+        # then loans, alone, until eight in a row are told so (by then it says so of a part too, whose figures are its kind's, not the read's own)
+        hook = f'borrow:2,fixzero:{zero},fixlent:{lent},lendsays:0'
+        out, reads = begin(kind, switch=hook + ',sayslend:0'), []
+        for i, want in enumerate((zero, lent)):
+            hooks(f'{hook},sayslend:{i}')
+            near, n = 0, 0
+            while near < 8 and n < 120:
+                reads.append(one(out))
+                r, _, told, _ = reads[-1]
+                near, n = near + 1 if borrowed(r) == bool(i) and abs(told[i] - want) < 0.05 * want else 0, n + 1
+                if not told[0]:
+                    # (a pause, after the questions in vain of the row before: 5 s at the most)
+                    time.sleep(0.05)
+        ok = near == 8 and abs(told[0] - zero) < 0.05 * zero and not cache.used
+        judge(ok, f'beside: {name}: the forecast says {zero} ms with 0 and {lent} borrowed, and such a read borrows alone: {told}, {len(reads)} reads', reads[-n:][:5] + reads[-3:])
+        return out
+
+    def start(*fs):
+        go = threading.Event()
+        ts = [threading.Thread(target=f, args=(go,), daemon=True) for f in fs]
+        [t.start() for t in ts]
+        time.sleep(0.05)
+        return lambda: (go.set(), [t.join() for t in ts])
+
+    def beside_work(out, ms):
+        # 12 reads, before each of which another thread computes for ms, by its own clock
+        turn, done, over = threading.Semaphore(0), threading.Semaphore(0), []
+
+        def computes(go):
+            while turn.acquire() and not over:
+                until = time.thread_time() + 1e-3 * ms
+                while time.thread_time() < until:
+                    pass
+                done.release()
+        end, got = start(computes), []
+        for _ in range(12):
+            turn.release()
+            done.acquire()
+            got.append(one(out))
+        over.append(True)
+        turn.release()
+        end()
+        return got
+
+    def waits(go):
+        go.wait(120)
+
+    def naps(go):
+        while not go.is_set():
+            time.sleep(0.01)
+
+    ran, out_as_run = [0], []
+
+    def none_but(no):
+        return all(NOT_KNOWN in text for text in no)
+
+    def wakes(go):
+        # (often, and it says whether a block is out as it runs)
+        while not go.wait(0.0005):
+            ran[0] += 1
+            if cache.used:
+                out_as_run.append(len(cache.used))
+    make_cupy()
+    world.quiet = True
+    KINDS = (Tensor, 'PyTorch'), (Array, 'CuPy')
+    for kind, name in KINDS:
+        cache.segs.clear()
+        # (new: how many waiting places of theirs no look has met yet in this process. The first look at each finds out about it, and that read borrows nothing. None: one that
+        # wakes so often may be met as it runs, now and then)
+        for what, fs, new in (('one that waits', (waits,), name == 'PyTorch'), ('one that sleeps in its own function', (naps,), name == 'PyTorch'),
+                              ('two that wait and one that wakes 2,000 times a second', (waits, waits, wakes), None)):
+            out = begin(kind)
+            before, ran[0] = cache.state(), 0
+            del out_as_run[:]
+            end = start(*fs)
+            got = [read(out) for _ in range(40)]
+            end()
+            n = sum(map(borrowed, got))
+            no = [r[2] for r in got if not borrowed(r)]
+            check(all(r[0] and not r[1] and not r[3] for r in got) and (n >= 35 if new is None else len(no) <= new and none_but(no)) and not out_as_run and cache.state() == before and
+                  not wr._idle_off and not wr._idle_shut and wr._idle_keeps and (wakes not in fs or ran[0] > 40),
+                  f'beside: {name}, beside {what}: {n} of 40 borrowed, blocks out as another thread ran: {len(out_as_run)}, {no[-1:]}')
+    # By the time that it saves. Each answer is judged by the ms that its question told, and those by what the forecast was taught before: from row to row more, as it follows
+    # upwards evenly. (A read goes in two parts, each half of it a loan.) Another thread computes for a fifth of what the read takes with 0, before every read: by so much less may
+    # the others stand still, and what is left is worth it. (Where it waits then no look may have met yet: one read finds out)
+    for kind, name in KINDS:
+        out = taught(kind, 300, 60)
+        got = beside_work(out, 60)
+        less = sorted([told[0] - asks[0][1] - 60 for _, asks, told, _ in got[1:] if asks and asks[0][0]])
+        no = [r[2] for r, *_ in got[1:] if not borrowed(r)]
+        judge(right(got) and len(no) <= 1 and none_but(no) and len(less) >= 10 and -1 < less[len(less) // 2] < 10,
+              f'beside: {name}, beside one that computes 60 ms a read: {11 - len(no)} of 11 borrowed, what the others may stand still for is less by 60 ms and {[round(x, 1) for x in less]}', got)
+    # (200 ms is the most that the others stand still for: loans of about 130, and of about 250)
+    for zero, lent, may in ((900, 260, True), (1500, 500, False)):
+        for kind, name in KINDS:
+            out = taught(kind, zero, lent)
+            end = start(waits)
+            # (one more, first: what the others use for a read of this size is known only from the second question on, and before that nothing is lent)
+            first, got, told = one(out), [], []
+            # (12 loans, or three refusals: after each the library asks nobody for a while, twice as long each time)
+            while len(got) < 12 if may else len(told) < 3 and len(got) < 100:
+                got.append(one(out))
+                told += [(round(still), [round(x) for x in ms]) for rest, still, ms, _ in got[-1][1] if not rest]
+                if not may:
+                    time.sleep(0.05)
+            end()
+            n = sum(borrowed(r) for r, *_ in got)
+            long = [200 <= min(ms) < still for still, ms in told]
+            judge(right([first] + got) and (n == 12 and told and not any(long) if may else not n and len(told) >= 3 and all(long) and
+                                            any('too long for them to stand still' in r[2] for r, *_ in got)),
+                  f'beside: {name}, loans of about {lent // 2} ms: {n} of {len(got)} borrowed, told (may stand still, offers) {told[:4]}', [first] + got)
+    # (last, as what the others did counts for the next twenty reads: it computes for longer than the read takes with 0)
+    for kind, name in KINDS:
+        out = taught(kind, 300, 60)
+        got = beside_work(out, 330)
+        n, told = sum(borrowed(r) for r, *_ in got[1:]), next((told for _, _, told, _ in reversed(got) if told[0]), [0.0, 0.0])
+        judge(right(got) and not n and not any(asks or theirs for _, asks, _, theirs in got[1:]) and 0 < told[1] < told[0] / 2,
+              f'beside: {name}, beside one that computes 330 ms a read: {n} borrowed, though told {told}; the lender asked {sum(bool(theirs) for *_, theirs in got[1:])} times', got)
+    wr._IDLE_LENDERS.update(were)
 
 
 def sweep():
@@ -1278,7 +1582,7 @@ def last():
     def comes(q):
         go.wait()
         got.append(wr._lend_vain_waits(q))
-    each = [threading.Thread(target=comes, args=(q,)) for q in reads]
+    each = [threading.Thread(target=comes, args=(q,), daemon=True) for q in reads]
     for t in each:
         t.start()
     for t in each:
@@ -1411,7 +1715,7 @@ def last():
                 wr._lent_call(library(slow), out, kind, 64 * M, 0, [out], None)
             except Exception as e:
                 bad.append(repr(e))
-        each = [threading.Thread(target=one) for _ in range(8)]
+        each = [threading.Thread(target=one, daemon=True) for _ in range(8)]
         for t in each:
             t.start()
         go.wait()
@@ -1509,7 +1813,7 @@ def held():
     for gives in (False, True):
         lends(gives)
         cuda.fake_free(3000 * M)
-        t = threading.Thread(target=beside)
+        t = threading.Thread(target=beside, daemon=True)
         t.start()
         for _ in range(2000):
             if cuda.fake_held() or failed:
@@ -1829,7 +2133,7 @@ def late():
         world.hits.clear()
         two = read(out)
         seen, why = asked(), wr._idle_lender(out, False)[0].args[0]
-        check(not cache.used and none(two) and seen in ([], ['capturing']) and what not in two[2] and why == 'an earlier one took too long',
+        check(not cache.used and none(two) and seen in ([], ['capturing']) and what not in two[2] and why == 'a question took too long before',
               f'late: {place}: the block back with its allocator, the next read asks nobody: {why}, {seen}, {two[1:]}')
         sys.modules['cpptiff.cpptiff'].pybind11_gpu_asking(1000.0, True)
         wr._idle_given_up = False
@@ -1858,7 +2162,7 @@ def late():
     sys.addaudithook(lambda *a: None)
     r = read(out)
     seen, why = asked(), wr._idle_lender(out, False)[0].args[0]
-    check(none(r) and seen in ([], ['capturing']) and why == 'the program has an audit hook', f'late: beside an audit hook nobody is asked: {why}, {seen}, {r[1:]}')
+    check(none(r) and seen in ([], ['capturing']) and why == "the program has an audit hook (sys.addaudithook), which would run on the library's threads", f'late: beside an audit hook nobody is asked: {why}, {seen}, {r[1:]}')
 
 
 def ending():
@@ -1879,7 +2183,7 @@ last.data[:] = 0
 box = []
 
 # (the main thread is one beside the read's: that it is there keeps a read of the wrapper's from asking, and is not the matter here)
-wr._idle_alone = lambda caller: None
+wr._idle_alone = lambda caller: ('', True, None)
 # (nor is the second after which a read goes on without its lender)
 from cpptiff.cpptiff import pybind11_gpu_asking
 pybind11_gpu_asking(1e6, False)
@@ -1924,6 +2228,112 @@ cuda.fake_drivercalls()
         except subprocess.TimeoutExpired as e:
             got = None, False, 'it did not end', (e.stderr or b'')[-600:]
         check(got[:2] == (0, True), f'ending: Python ends with a read inside {place}: after {time.monotonic() - t:.1f} s {got}')
+
+
+def door():
+    # Python ends beside a daemon thread that reads all the while. Its reads borrow here (the wrapper lets only the main thread's do so as yet), each on a thread of the library's that is new to Python and asks for
+    # the GIL: none may once Python is gone, and the process is there for 150 ms more. The main thread sleeps, once: were it held up by the loans, there would be none any more
+    code = r"""
+import atexit, collections, os, sys, threading, time
+LOANS, TEN = [0], collections.deque(maxlen=10)
+
+def behind():
+    # (registered first, so it runs after the wrapper's: the door is shut. The reads go on behind it for a while, or Python is gone at once, and one still on its way to the GIL would crash)
+    at, shut = LOANS[0], sys.modules['cpptiff.cpptiff'].pybind11_gpu_ends(True)
+    time.sleep(%r)
+    os.write(1, b'shut %%d, lent since %%d\n' %% (shut, LOANS[0] - at))
+atexit.register(behind)
+sys.argv, __file__ = ['gpu_ask.py'], %r
+exec(compile(open(__file__).read().split('# ---- the ' + 'groups')[0], 'gpu_ask.py', 'exec'))
+wr._IDLE_OFF_MAIN = %r
+out = begin(switch='')
+hooks('borrow:1,sayslend:1')
+del os.environ['CPPTIFF_GPU_PROFILE']
+tmp._finalizer.detach()
+cuda.fake_free(SHORT)
+
+def lent(*a, f=wr._idle_lent):
+    LOANS[0] += not a[11]
+    return f(*a)
+wr._idle_lent = lent
+
+def reads():
+    while True:
+        was = LOANS[0]
+        cpptiff.read_tiff(PATH, out=out, num_threads=2)
+        TEN.append(LOANS[0] > was)
+threading.Thread(target=reads, daemon=True).start()
+# (glibc calls it with the code of the exit, 153600 microseconds, of which a process keeps the last byte: 0)
+c = ctypes.CDLL(None)
+c.on_exit(c.usleep, None)
+time.sleep(%r)
+os.write(1, b'ends, lent %%d of the last %%d\n' %% (sum(TEN), len(TEN)))
+sys.exit(153600)
+"""
+    # (a Python without a GIL says on stderr that the binding turns it on)
+    quiet = '-W', 'ignore:The global interpreter lock:RuntimeWarning'
+
+    def one(k, off_main):
+        t = time.monotonic()
+        try:
+            r = subprocess.run([sys.executable, *quiet, '-c', code % (.05 * (k % 5 == 0), HERE, off_main, 1.5 + .0037 * k)], env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=60)
+        except subprocess.TimeoutExpired as e:
+            return None, (e.stdout or b'')[-300:], 'it did not end', 0, 0, 0
+        said = re.fullmatch(r'ends, lent (\d+) of the last (\d+)\nshut (\d), lent since (\d+)\n', r.stdout)
+        a = [int(x) for x in said.groups()] if said else [0, 0, 0, 99]
+        return r.returncode == 0 and not r.stderr and a[1] >= 5 and a[2] == 1, r.returncode, (r.stdout + r.stderr)[-400:], a[0], a[3], time.monotonic() - t
+
+    many = int(os.environ.get('DOOR_ENDS', 10))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(2) as pool:
+        got = list(pool.map(lambda k: one(k, True), range(many)))
+        shipped = list(pool.map(lambda k: one(k, False), range(2)))
+    wrong, some = [g for g in got if not g[0]], sum(g[3] > 0 for g in got)
+    check(not wrong, f'door: Python ends {many} times beside a daemon thread whose reads borrow: {len(wrong)} wrong, by exit code {dict(collections.Counter(g[1] for g in wrong))} {wrong[:2]}')
+    # (one that was let in before the door shut may still be lent its block. And without loans until the end all this says nothing)
+    check(some >= .8 * many and all(g[4] <= 1 for g in got), f'door: loans among the last ten reads before {some} of {many} ends, behind the door {sum(g[4] for g in got)}: {[g[3] for g in got]}')
+    check(all(g[0] and g[3] == g[4] == 0 for g in shipped), f'door: as shipped, where only the main thread borrows: {shipped}')
+    # (The scene that shows the door: with the old way to the GIL it crashed on each Python tried, while of the ends above only a few did.) As shipped, without a loader: the main thread's read borrows alone, and a C library's thread then calls Python and keeps the GIL for 1.3 s. The read's thread wants it to give the block back; after 1 s
+    # the read goes on without it, and as soon as it has the GIL again the program ends, with that thread perhaps still waiting for it. (While it asks for the block none is left behind so: that second begins
+    # once it has the GIL.) The process is there for 1 s more. The read says once, on stderr, that it went on without it, and nothing else is said
+    code = r"""
+import atexit, os, sys, time, warnings
+def behind(): os.write(1, b'shut %%d\n' %% sys.modules['cpptiff.cpptiff'].pybind11_gpu_ends(True))
+atexit.register(behind)
+sys.argv, __file__ = ['gpu_ask.py'], %r
+exec(compile(open(__file__).read().split('# ---- the ' + 'groups')[0], 'gpu_ask.py', 'exec'))
+out = begin(switch='')
+hooks('borrow:1,sayslend:1')
+del os.environ['CPPTIFF_GPU_PROFILE']
+tmp._finalizer.detach()
+cuda.fake_free(SHORT)
+# (py: with the GIL)
+c, py, thread, LOANS = ctypes.CDLL(None), ctypes.PyDLL(None), ctypes.c_void_p(), []
+keeps = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(lambda _: py.usleep(1300000) and None)
+
+def lent(*a, f=wr._idle_lent):
+    if not a[11]:
+        LOANS.append(py.pthread_create(ctypes.byref(thread), None, keeps, None))
+    return f(*a)
+wr._idle_lent = lent
+c.on_exit(c.usleep, None)
+warnings.simplefilter('ignore')
+cpptiff.read_tiff(PATH, out=out, num_threads=2)
+os.write(1, b'lent %%d, a thread left behind %%d, at %%.3f\n' %% (LOANS == [0], sys.modules['cpptiff.cpptiff'].pybind11_gpu_asking(1000., False), time.monotonic()))
+sys.exit(1 << 20)
+"""
+
+    def left(_):
+        try:
+            r = subprocess.run([sys.executable, *quiet, '-c', code % HERE], env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', timeout=60)
+        except subprocess.TimeoutExpired as e:
+            return False, None, (e.stdout or b'')[-300:], 'it did not end'
+        said = re.fullmatch(r'lent 1, a thread left behind 1, at (\d+\.\d+)\nshut 1\n', r.stdout)
+        took = time.monotonic() - float(said.group(1)) if said else None
+        return bool(said) and r.returncode == 0 and re.fullmatch(r'cpp-tiff: giving back the idle memory [^\n]*\(Said once\.\)\n', r.stderr) is not None and took < 5, r.returncode, took, (r.stdout + r.stderr)[-400:]
+    with ThreadPoolExecutor(2) as pool:
+        got = list(pool.map(left, range(6)))
+    check(all(g[0] for g in got), f"door: as shipped, Python ends 6 times right after a read of the main thread's that left its thread behind: {[g for g in got if not g[0]][:3]}, each {[g[2] for g in got]} s later")
 
 
 def later(idle):
@@ -2023,4 +2433,4 @@ def told():
 
 # ---- the groups
 {'values': values, 'loop': loop, 'never': never, 'binding': binding, 'conditions': conditions, 'errors': errors, 'text': text, 'back': back, 'lost': lost, 'gc': collection,
- 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted, 'late': late, 'ending': ending}[sys.argv[1]]()
+ 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted, 'late': late, 'ending': ending, 'beside': beside, 'door': door}[sys.argv[1]]()

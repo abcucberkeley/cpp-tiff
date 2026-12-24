@@ -288,7 +288,7 @@ X R cuPointerGetAttribute(void* d, int a, P p){ calls++;
     --it;
     if(p >= it->first + it->second.n) return 1;
     if(a == 1) *(void**)d = &ctxObj; else if(a == 2) *(unsigned*)d = 2; else if(a == 7) *(unsigned long long*)d = it->second.id;
-    else if(a == 9) *(int*)d = 0; else return 1;
+    else if(a == 9) *(int*)d = 0; else if(a == 8) *(unsigned*)d = 0; else return 1;
     return 0;
 }
 X R cuCtxGetCurrent(void** c){ calls++; *c = cur; return 0; }

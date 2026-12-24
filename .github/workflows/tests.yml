@@ -36,6 +36,8 @@ jobs:
       matrix:
         include:
           - { name: Linux,   os: ubuntu-24.04, shell: bash,        generator: Unix Makefiles }
+          # The newest Python for which python/lender.h makes its threads' states itself because of forks (before 3.12)
+          - { name: Linux Python 3.11,  os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.11' }
           # The newest Pythons the wheels are built for, free-threaded ones among them (whose module runs with the GIL:
           # cpptiff.cpp does not declare that it can run without it), as the release's wheel build tests them
           - { name: Linux Python 3.15,  os: ubuntu-24.04, shell: bash, generator: Unix Makefiles, python: '3.15' }
@@ -151,7 +153,7 @@ jobs:
           if [ "${{ matrix.name }}" = Linux ]; then
             export CPPTIFF_TEST_STANDINS="$PWD/build/fakecuda"
           fi
-          PYTHONPATH=python python python/tests/test_python.py
+          CPPZARR_TEST_TIMES=0 PYTHONPATH=python python python/tests/test_python.py
 
   # The release's Windows toolchain, MinGW-builds GCC 12.2 (UCRT), which emulates thread-local storage, as the MSYS2
   # GCC of the other Windows jobs does not: built with it, the unload test crashed before src/winruntime.cpp

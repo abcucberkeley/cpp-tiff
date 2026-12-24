@@ -50,6 +50,7 @@
 #include <cxxabi.h>
 #endif
 #if !defined(_WIN32)
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -188,10 +189,11 @@ inline bool haveGil() {
     return now && now == PyGILState_GetThisThreadState();
 }
 
-// The way to the GIL for threads that are new to Python. Once Python has ended, PyGILState_Ensure makes a state for an interpreter that is gone on such a thread, and crashes, on 3.14 and before;
+// The way to the GIL for threads that are new to Python. Once Python has ended, a state for such a thread would be made for an interpreter that is gone, which crashes;
 // asking first whether Python ends does not help, as it can begin to, and be done, right after. So each of them counts itself in, looks whether the door is shut, and counts itself out once it has
 // the GIL. A function of atexit's shuts the door and waits, without the GIL, for those on their way. (A thread that Python knows needs none of this: it is ended or sleeps as it asks for the GIL)
-// (Left as they are, with pythonIsEnding alone: a module first imported in a function of atexit's, or only in a second interpreter, has no such function)
+// (A module that is first imported in a function of atexit's comes too late for one of its own: it is to shut the door at once. In a second interpreter none has one: PyLender asks for nothing there.
+// Left as it is, with pythonIsEnding alone: one that is first imported by a thread that a function of atexit's starts and waits for)
 class Door {
 public:
     static bool enter() {
@@ -215,14 +217,50 @@ public:
         const GILRELEASE_NAMESPACE::GilReleased without;
         const auto until = std::chrono::steady_clock::now()+std::chrono::seconds(5);
         while (s.onTheWay && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::microseconds(50));
+#if PY_VERSION_HEX >= 0x030F0000
+        // (no more states from here on. One that is being made needs no GIL, and is waited for without a limit, as Python's own end does for PyGILState_Ensure's)
+        s.over = true;
+        while (s.making) std::this_thread::sleep_for(std::chrono::microseconds(50));
+#endif
         return !s.onTheWay;
     }
+#if PY_VERSION_HEX >= 0x030F0000
+    // The state of a thread that has entered, or null: there is no memory for it, or shuts has given up on that thread. Without the GIL
+    static PyThreadState *makesState() {
+        State &s = mine();
+        s.making++;
+        PyThreadState *const made = s.over ? nullptr : PyThreadState_New(PyInterpreterState_Main());
+        s.making--;
+        return made;
+    }
+#elif PY_VERSION_HEX < 0x030C0000 && !defined(_WIN32)
+    // The state of a thread that has entered, or null: there is no memory for it. Without the GIL. No fork of this process comes in between: forks wait for it, see beforeFork
+    static PyThreadState *makesState() {
+        State &s = mine();
+        const std::lock_guard<std::mutex> g(s.makes);
+        // (once a process, and its children have it from there: before the first state is made, not as the module is imported)
+        static bool heard = false;
+        if (!heard) {
+            heard = true;
+            (void)pthread_atfork(beforeFork, afterFork, afterFork);
+        }
+        return PyThreadState_New(PyInterpreterState_Main());
+    }
+#endif
 private:
     // (a forked child makes its own, open and with nobody on the way: it does not have those threads. As Questions' Hold does)
     struct State {
         const long process;
         std::atomic<int> onTheWay{0};
         std::atomic<bool> shut{false};
+#if PY_VERSION_HEX >= 0x030F0000
+        std::atomic<int> making{0};
+        std::atomic<bool> over{false};
+#elif PY_VERSION_HEX < 0x030C0000 && !defined(_WIN32)
+        std::mutex makes;
+        // (the one that forks and has makes)
+        std::atomic<std::thread::id> forks{std::thread::id()};
+#endif
         explicit State(const long p) : process(p) {}
     };
     static std::atomic<State*> &last() { static std::atomic<State*> s{nullptr}; return s; }
@@ -240,11 +278,30 @@ private:
         delete made;
         return *s;
     }
+#if PY_VERSION_HEX < 0x030C0000 && !defined(_WIN32)
+    // On the thread that forks, whoever's fork it is, right before it and right after it, there and in the child. Not for good: with tracemalloc on, a thread asks for the GIL as its state is made,
+    // which the one that forks has. It then waits outside of Python's own lock, and the child is well. (About 0.3 s, less than the second of a question that is under way: see ending. Counted in turns,
+    // for a process that was stopped meanwhile)
+    static void beforeFork() {
+        State *const s = last().load();
+        if (!s || s->process != getpid()) return;
+        for (int i = 0; i < 2500; i++) {
+            if (s->makes.try_lock()) { s->forks = std::this_thread::get_id(); return; }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    static void afterFork() {
+        State *const s = last().load();
+        if (!s || s->forks.load() != std::this_thread::get_id()) return;
+        s->forks = std::thread::id();
+        s->makes.unlock();
+    }
+#endif
 };
 
-// The GIL on a thread of the library's, for PyGILState_Release, and the only place where one that is new to Python asks for it. False: Python is ending, or about to, and it must not ask. A thread
-// that Python knows is ended as it asks then (up to 3.13.7), or sleeps for good. (Python 3.14 alone lets in a thread that is new to it as it ends, which then runs beside the end of everything it
-// uses: that one goes to sleep here)
+// The GIL on a thread of the library's, for PyGILState_Release, and the only place where one that is new to Python asks for it. False: Python is ending, or about to, and it must not ask, or there is no
+// memory for its state (3.15 on, and before 3.12). A thread that Python knows is ended as it asks then (up to 3.13.7), or sleeps for good. (From Python 3.14 on one whose state is made as Python ends is let in, and
+// then runs beside the end of everything it uses: that one goes to sleep here)
 inline bool getGil(PyGILState_STATE &s) {
     const bool isNew = !PyGILState_GetThisThreadState();
     if (isNew) {
@@ -252,10 +309,24 @@ inline bool getGil(PyGILState_STATE &s) {
         // (where atexit's function gave up, or never ran)
         if (pythonIsEnding()) { Door::leave(); return false; }
     }
+#if PY_VERSION_HEX >= 0x030F0000 || (PY_VERSION_HEX < 0x030C0000 && !defined(_WIN32))
+    // (PyGILState_Ensure counts such a thread, from Python 3.15 on, for as long as it makes its state, and Python does not end before none is counted. A child that is forked meanwhile has the count,
+    // but not the thread, and its end never comes. So the state is made here, as PyGILState_Ensure makes it, for PyGILState_Release, and counted by the door, whose counts a child begins anew.
+    // Before Python 3.12 a child that is forked just as a thread makes its state, for which that needs no GIL, waits for good for the lock that the thread had, up to 3.9.19, 3.10.14 and 3.11.9.
+    // PyGILState_Ensure goes on to wait for the GIL, so that no fork could wait for it: here only the state's making is held against forks)
+    if (isNew) {
+        PyThreadState *const state = Door::makesState();
+        // (none. For States one is being made from then on, and other threads count as they do beside that: fewer loans, never a wrong one)
+        if (!state) { Door::leave(); return false; }
+        PyEval_RestoreThread(state);
+        s = PyGILState_UNLOCKED;
+    }
+    else
+#endif
     s = PyGILState_Ensure();
     if (isNew) Door::leave();
-#if PY_VERSION_HEX >= 0x030E0000 && PY_VERSION_HEX < 0x030F0000
-    // (asked with the GIL, without which Python cannot begin to end)
+#if PY_VERSION_HEX >= 0x030E0000
+    // (asked with the GIL, without which Python cannot begin to end. From 3.15 on only one that no function of atexit's waited for, see Door, can come here as it ends)
     if (s == PyGILState_UNLOCKED && pythonIsEnding()) { PyEval_SaveThread(); for (;;) std::this_thread::sleep_for(std::chrono::hours(1)); }
 #endif
     return true;
@@ -309,7 +380,8 @@ private:
             throw std::runtime_error("lender must be (lend, back[, kind[, when]]), with box an empty list");
         }
         // (as Python ends the library's thread would never get the GIL, and threads that Python has ended are not to be looked at: see PythonThreads. Whatever the kind: before all else)
-        if (pythonIsEnding() || Door::isShut() || never() || isAudited()) return;
+        // (nor in a second interpreter: it has no door, and beside another interpreter no loan is given)
+        if (pythonIsEnding() || Door::isShut() || PyInterpreterState_Get() != PyInterpreterState_Main() || never() || isAudited()) return;
         const pybind11::tuple t = pybind11::reinterpret_borrow<pybind11::tuple>(lender);
         if (t.size() > 2) l.kind = t[2].cast<uint64_t>();
         if (t.size() > 3) l.when = t[3].cast<uint64_t>();
@@ -1061,7 +1133,7 @@ private:
     // (the keeper's: signals->m guards the flags and what comes with them; plan: with the GIL)
     std::thread keeper;
     std::shared_ptr<Signals> signals;
-    // (refused: Python ends, and the keeper did not get the GIL any more)
+    // (refused: the keeper did not get the GIL: Python ends, or, from 3.15 on, there was no memory for its state)
     bool lent = false, told = false, cleared = false, refused = false;
     uint64_t got = 0, toldState = 0, toldReason = 0;
     const typename Scratch::Need *need = nullptr;

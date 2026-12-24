@@ -1,6 +1,6 @@
+import atexit
 import collections
 import functools
-import gc
 import itertools
 import math
 import numpy as np
@@ -11,6 +11,7 @@ import sys
 import _thread
 import threading
 import time
+import types
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -20,6 +21,7 @@ from .cpptiff import TiffInfos, pybind11_read_shape, pybind11_read_tiff_gpu, pyb
 from .cpptiff import pybind11_write_tiff_gpu, pybind11_gpu_release_buffers, pybind11_gpu_nvcomp_version
 from .cpptiff import pybind11_gpu_relax_capture_mode, pybind11_gpu_restore_capture_mode, pybind11_gpu_relaxed, pybind11_gpu_forked, pybind11_gpu_audited
 from .cpptiff import pybind11_gpu_set_aside_on, pybind11_gpu_nothing_set_aside, pybind11_gpu_gave_back, pybind11_gpu_borrows
+from .cpptiff import pybind11_gpu_others, pybind11_gpu_would_serve, pybind11_gpu_ends, pybind11_threads_why_not
 
 # The one clock of everything here that measures or waits. Not time.monotonic(): on Windows that moves on in steps of 15.6 ms before Python 3.13, so that
 # a call of a few ms took none by it; on Linux and macOS the two are the same clock
@@ -1043,12 +1045,14 @@ def _profile_on():
 def _lend_env():
     # (1: lending as described above; not set, or empty: only what _idle_lend borrows, and nothing while the library's own switch says
     # never, as it is shipped: tests set CPPTIFF_GPU_TEST_FAIL=borrow:1 or borrow:2; anything else, as 0: none)
-    global _lend_off, _idle_on, _idle_told
+    global _lend_off, _idle_on, _idle_told, _threads_at_rest
     how = os.environ.get('CPPTIFF_GPU_LEND') or ''
     _idle_on, _idle_told = not how and pybind11_gpu_borrows(), _profile_on()
     if _idle_on:
         # (nothing is imported on the library's thread, see _idle_lend)
         import ctypes  # noqa: F401
+        from . import _threads_at_rest as at_rest
+        _threads_at_rest = at_rest
     _lend_off = how != '1'
     return _lend_off
 
@@ -1222,7 +1226,9 @@ def _lend_standard_allocator(module):
             _lend_torch_native.append(torch.cuda.get_allocator_backend() == 'native')
         return _lend_torch_native[0]
     cupy = _loaded('cupy')
-    return isinstance(getattr(cupy.cuda.get_allocator(), '__self__', None), cupy.cuda.MemoryPool)
+    # (an allocator that is no method, and the class that an object says it has, would be code of the program's)
+    f = cupy.cuda.get_allocator()
+    return type(f) in (types.MethodType, types.BuiltinMethodType) and issubclass(type(f.__self__), cupy.cuda.MemoryPool)
 
 
 def _lend_captures(module, device):
@@ -1525,6 +1531,10 @@ def _lend_free(m, held):
             mem.free()
         return
     if m == 'torch':
+        if held.grant and type(held.grant[0]) is not int:
+            # (a keeper's, an UntypedStorage, see _Idle.keep_torch: back as it is let go of)
+            del held.grant[:]
+            return
         torch = _loaded('torch')
         free = getattr(getattr(torch, '_C', None), '_cuda_cudaCachingAllocator_raw_delete', torch.cuda.caching_allocator_delete)
         # (its address taken off it and freed in one step, if it is still there: a give-back made again after an interrupt
@@ -1685,10 +1695,12 @@ def _lend_forked():
     # _gpu_lost_work says False there; the parent's kept outs, data and blocks are no longer entered for release (the
     # child never asks the library) and stay referenced in _kept_after_lost_work, as the parent's memory the child has;
     # the lines go with _lend_turns and _lend_askers, made anew as a GPU's line is)
+    global _idle_gone
+    _idle_gone = _thread._count()
     _pools.clear()
     _batches_open.clear()
     pybind11_gpu_forked()
-    del _idle_notes[:]
+    del _idle_notes[:], _idle_strange[:]
     _lend_vain.clear()
     _lend_unlent.clear()
     _lend_turns.clear()
@@ -1714,6 +1726,20 @@ def _lend_forked():
 
 if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_lend_forked)
+
+
+def _lend_ends():
+    # (a daemon thread's read may still be under way as Python ends: the library's threads must not ask for the GIL once Python is gone, see Door in lender.h.
+    # Its 5 s hold only while the GIL can be had: where the program's C code holds it for longer, the end comes once that lets go)
+    if not pybind11_gpu_ends() and _idle_told:
+        _idle_say('cpp-tiff: a thread that lends memory to a GPU read was still waiting for the GIL 5 s after Python began to end')
+
+
+atexit.register(_lend_ends)
+if getattr(threading, '_SHUTTING_DOWN', True) and (threading.current_thread().daemon or threading.current_thread() is threading.main_thread()):
+    # (first imported in a function of atexit's: too late for one more to be called, and nobody would wait for the library's threads as Python ends. So no read borrows. While a thread that is no daemon still
+    # runs, atexit's functions are yet to come. A Python without that name does not say: W32 in tests/gpu_lender.py tells)
+    pybind11_gpu_ends()
 
 
 # (each thread's own: me, for _lend_me)
@@ -3662,79 +3688,130 @@ def _cupy_empty_on(cupy, stream, shape, dtype, order):
 
 
 # ---- A read with too little GPU memory borrows what PyTorch or CuPy has idle, in the middle of its call (CPPTIFF_GPU_LEND not set)
-# (The rule is cpp-zarr's too. CPPTIFF_GPU_LEND=1 has the rules above instead, 0 none.) A read goes with the library's own
-# buffers, as with 0, unless the library finds, before it changes or queues anything on the GPU, that the read's parts have too little
-# room, and that lent memory would make it faster (GpuTiffScratch's point 15). Then it asks once, on a thread of its own (_idle_lend), goes
+# (The rule is cpp-zarr's too, whose wrapper has these functions by the same names. CPPTIFF_GPU_LEND=1 has the rules above instead, 0 none.) A read
+# goes with the library's own buffers, as with 0, unless the library finds, before it changes or queues anything on the GPU, that the read's parts have
+# too little room, and that lent memory would make it faster (GpuTiffScratch's point 15). Then it asks, on a thread of its own (_idle_lend), goes
 # on in what it gets, or as with 0, and gives it back before it returns (_idle_back). What is lent is an idle piece of PyTorch's allocator,
 # for a tensor, or of CuPy's pool, for a CuPy array: they are never made to ask the device for memory or to empty their cache (but with
 # PyTorch's cache switched off, which cannot be seen beforehand: that request goes back at once, see from_torch). A block
 # cut from an idle piece leaves the piece as it was once it is back, so that only an allocation made during the call could
-# miss it: none is where no other thread of the process can make one (_idle_alone), and the calling thread waits in the library, where it
-# runs no Python, no signal handler of the program's either. And after the call the library's own buffers are those it would have with 0.
+# miss it. None is where no other thread of the process can make one (_idle_alone): the calling thread waits in the library, where it
+# runs no Python, no signal handler of the program's either. Where there are other Python threads, none runs while the block is out: one more thread of
+# the library's, the keeper, has Python's lock (the GIL) from a look at where each of them waits until the block is back (hold in lender.h). It lends only for
+# a part whose bytes have been read from storage, and only for as long as that saves the read more than it costs those threads (threads_at_rest.h).
+# And after the call the library's own buffers are those it would have with 0.
 # So a program has no allocation refused that it would have with 0. (C++ threads that allocate on the GPU by themselves cannot be seen:
-# README says so.) Which thread may ask is the binding's to say (mayAsk in lender.h): the main one. How often a read asks that found nothing
-# is the library's: it pauses by itself.
+# README says so.) How often a read asks that found nothing is the library's: it pauses by itself.
+# On the library's threads nothing here runs code of the program's: no output is asked for anything there, no allocator or handler that is not
+# known by its class alone, no garbage collection starts, and with an audit hook in the program nobody is asked at all. Such code may wait for the
+# calling thread, which waits for the answer.
 # (the libraries whose idle memory is borrowed so: for an output of another one a short read goes as with 0. An allocator's place here is
 # its kind for the library, by which looks in vain pause)
 _IDLE_FROM = ('torch', 'cupy')
 _IDLE_NAMES = {'torch': 'PyTorch', 'cupy': 'CuPy'}
 # (errors of a question that say that an allocator's functions, or what they return, are not as this wrapper knows them)
 _IDLE_NOT_KNOWN = (TypeError, AttributeError, NameError, LookupError)
+# (the first versions that are asked, and whether those loaded are)
+_IDLE_SINCE = {'torch': (2, 3), 'cupy': (13, 0)}
+_idle_known = {}
+_idle_kinds = []
 # (CPPTIFF_GPU_LEND not set and the library's switch on: set by _lend_env)
 _idle_on = False
 # (whether CPPTIFF_GPU_PROFILE is on: a read short of memory that asked then says what it borrowed, or why nothing)
 _idle_told = False
+# (where Python's threads may stand, for the keeper's look at them: imported by _lend_env, only where reads borrow)
+_threads_at_rest = None
 # The allocators and GPUs, (module, device), where a block came from elsewhere than an idle piece, or none came: no borrowing there any more (_idle_switch_off)
 _idle_off = {}
 # The same, where an allocator's functions are not as this wrapper knows them, as after an update (_idle_shut_off)
 _idle_shut = {}
 # (what there is to say once the call has returned: a line on stderr, or, in a tuple, a warning)
 _idle_notes = []
+# (of a forked child: the threads of its parent's that Python counts, see _lend_forked)
+_idle_gone = 0
 # The threads that never allocate GPU memory, nor run the program's own code, by their class
 _IDLE_THREADS = {('tqdm._monitor', 'TMonitor'), ('tensorboard.summary.writer.event_file_writer', '_AsyncWriterThread')}
-# What runs the program's Python code in a way that cannot be seen beforehand: Qt's threads, between two events, and greenlets
+# (what a thread of a ThreadPoolExecutor runs between two pieces of work)
+_POOL_WAITS = getattr(getattr(sys.modules['concurrent.futures.thread'], '_worker', None), '__code__', None)
+# What runs the program's Python code in a way that cannot be seen beforehand: Qt's threads, between two events, and greenlets. (A keeper keeps them out)
 _IDLE_UNSEEN = ('PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'gevent', 'eventlet')
 # (a question's states and reasons: GpuTiffScratch's; and where the binding's outcome has what became of it)
 _IDLE_UNUSED, _IDLE_AGAIN, _IDLE_MAY_RUN = 2, 4, 5
+# (and the reason OthersRun)
+_IDLE_OTHERS = 13
 _IDLE_NO_USE = (1, 2)   # (OtherContext, NotGpuMemory: no block of that allocator will do for such an output. After another one the library pauses by itself)
 _IDLE_ASKED = 4
+# Beside other Python threads: one block is out for less than this (milliseconds), by the library's forecast, as they stand still meanwhile. A forecast is no
+# promise: one that is wrong is ended after 2 s by lender.h (limitMs), and then no read of the process keeps other threads from running any more.
+# A longer read that borrows for one part after the other (at most 64 MiB each) asks for each of them. This bounds each loan, and threads_at_rest.h's rule their
+# sum: a loan must be shorter than the time that it saves its part, less what the other threads had to do lately in the time of a whole read, and less what
+# the question takes. Between two loans they can run: the block is back, and the next part's bytes are read from storage, before the next question
+_IDLE_KEPT_MS = 200
+# By device, the smallest size that a keeper did not find in CuPy's pool, which says only how much it holds in all: (bytes, how much it held idle then, until
+# when that is believed). For ten minutes: the library's pause after such a miss is a minute at most, and one that lasts as long would end in the next miss
+# (Several threads can write it at once, with no lock: each entry is one tuple of numbers, put in and read whole under the GIL, and nothing is lent without the GIL)
+_IDLE_MISSED_SECONDS = 600
+_idle_missed = {}
+# (whether that is still done: not once a read has kept the GIL for those 2 s)
+_idle_keeps = True
+# (whether a question, or the giving back of a block, took longer than a second: then no read of this process borrows any more)
+_idle_given_up = False
+# (the reasons of a read that would borrow once it has read its part, and of one for which it is not worth it now; and what a keeper's go answers besides
+# an offer's number: see hold in lender.h)
+_IDLE_UNREAD = 'a piece fits, but beside other threads only a part that has been read borrows'
+_IDLE_OTHERS_RUN = 'not worth asking now: borrowing would save less than it costs the program (its other threads, or the question itself)'
+_IDLE_GO = {-1: 'another thread runs, or waits in a way that is not known', -2: 'another thread used GPU memory meanwhile', -3: '',
+            -4: 'another thread ran as the piece was taken', -5: 'a read had to wait too long before'}
+# (what a block of an idle piece changes in PyTorch's counts, and what it does not, by how much)
+_IDLE_TORCH_COUNTS = ((('num_alloc_retries',), 0), (('num_ooms',), 0), (('segment', 'all', 'allocated'), 0), (('segment', 'all', 'freed'), 0),
+                      (('allocation', 'all', 'allocated'), 1), (('allocation', 'all', 'freed'), 0))
+# (code objects of the program's functions in which threads were found to stand, for _threads_at_rest.learn)
+_idle_strange = []
+# Whether reads off the main thread borrow. While the main thread waits in the library no pending call and no signal handler can run, and Python cannot
+# begin to end; beside a read of another thread it can: the library's thread then waits for the GIL for good, and the read with it
+_IDLE_OFF_MAIN = False
 
 
 def _idle_alone(caller):
-    # '' where no code of the program's can run, and so ask for GPU memory, while a block is out, else why not. On the library's thread,
-    # before anything else; caller: the thread that made the read, which waits in the library. (Garbage collection is held off meanwhile, see lender.h)
+    # Whether no code of the program's is seen that can run, and so ask for GPU memory, while a block is out: (why not, or '', whether a keeper can keep it from
+    # running, what lender.h's alone is to look at the harmless threads with, or None). On the library's thread, before anything else; caller: the thread
+    # that made the read, which waits in the library
     # (sys._current_frames: every thread that runs Python code, those that C++ code started too; _thread._count: those that
     # Python started, without the threading module too, but the main one. Where the two differ, a thread of C++ code runs a
     # callback, or a thread starts or ends. threading._active read as it is, not with threading.enumerate, whose lock an
-    # interrupt can leave held, and from which a debugger hides its threads. The frames are asked for only where no other thread
-    # of Python's is left but the harmless ones: without the GIL what another thread's functions hold as this one asks for
-    # their frames, a tensor that they were given, can stay until after they have returned)
-    # (not seen: a thread that the raw _thread module has only just started, which has no frame yet and is not counted: README
-    # says so. The interpreter's thread states would show it, but C++ threads that ran Python code once keep theirs, very probably
-    # PyTorch's for backward() too: a training loop would then never borrow)
+    # interrupt can leave held, and from which a debugger hides its threads; by its keys, as a thread's ident can be code of a class of the
+    # program's. The frames are asked for only where no other thread of Python's is left but the harmless ones)
     # (A program's own promise that its other threads allocate no GPU memory would be asked here)
+    # (_idle_gone: a forked child has none of its parent's threads, but Python counts them for good. Should it be wrong, the two numbers differ)
     # (a tool of sys.monitoring runs at every line of this file on every thread. A trace or profile function, and a signal handler, are the
     # calling thread's, and none of them runs before the library returns)
-    n = _thread._count()
-    pid = os.getpid() if n and not _batches_open else None
-    quiet = [t.ident for t in list(threading._active.values()) if (type(t).__module__, type(t).__qualname__) in _IDLE_THREADS or
-             (pid, t.ident) in _pool_threads] if n else ()
-    if n > len(quiet):
-        n -= len(quiet)
-        return f"{n} other thread{'s' if n > 1 else ''} running"
-    frames = sys._current_frames()
-    # (this one's own frame holds frames: a cycle, which would keep the program's arrays)
-    del frames[threading.get_ident()]
-    frames.pop(caller, None)
-    if len(frames) != n or not all(t in frames for t in quiet):
-        return 'a thread that Python did not start runs Python code, or one is starting or ending'
-    for name in _IDLE_UNSEEN:
-        if name in sys.modules:
-            return f'{name} is loaded, whose work cannot be seen beforehand'
     watched = getattr(sys, 'monitoring', None)
     if watched is not None and any(map(watched.get_tool, range(6))):
-        return 'a tool of sys.monitoring is in use, as of a debugger or a profiler'
-    return ''
+        return 'a tool of sys.monitoring is in use, as of a debugger or a profiler', False, None
+    n, ours, quiet = _thread._count() - _idle_gone, (), ()
+    if n:
+        # (ours: the threads of read_tiff_batch's pools, but while a batch runs, whose requests run code of the program's there)
+        pid, active = os.getpid() if not _batches_open else None, list(threading._active.items())
+        ours = tuple([i for i, _ in active if (pid, i) in _pool_threads])
+        quiet = tuple([i for i, t in active if (type(t).__module__, type(t).__qualname__) in _IDLE_THREADS])
+        n -= len(ours)
+    if n > len(quiet):
+        n -= len(quiet)
+        return f"{n} other thread{'s' if n > 1 else ''} running", _idle_keeps, None
+    # (those of the pools idle where they wait for work, not in one of the program's requests)
+    seen = pybind11_gpu_others(sys._current_frames, caller, quiet, ours, _POOL_WAITS)
+    if seen == -1:
+        return 'a thread of a batch read into host memory still runs', _idle_keeps, None
+    if seen != n:
+        return 'a thread that Python did not start runs Python code, or one is starting or ending', _idle_keeps, None
+    for name in _IDLE_UNSEEN:
+        if name in sys.modules:
+            return f'{name} is loaded, whose work cannot be seen beforehand', _idle_keeps, None
+    # (the harmless ones by where they stand: a collection that runs one's finalizer of the program's can be under way there)
+    question = _threads_at_rest.question(caller, _idle_gone) if ours or quiet else None
+    if question is None and (ours or quiet):
+        return "a signal handler is no function of Python's", False, None
+    return '', _idle_keeps, question
 
 
 def _idle_say(text):
@@ -3779,8 +3856,6 @@ def _idle_switch_off(module, device):
                            "idle piece as expected. They go on with the library's own buffers, with the same values. (Said once.)")
 
 
-# (whether a question, or the giving back of a block, took longer than a second: then no read of this process borrows any more)
-_idle_given_up = False
 # (each list of callbacks of torch.cuda._gpu_trace, by that module)
 _idle_traces = {}
 
@@ -3796,15 +3871,29 @@ def _idle_traced():
     return any([v.callback_list for v in lists])
 
 
+_gil_enabled, _idle_unlocked = getattr(sys, '_is_gil_enabled', None), []
+
+
 def _idle_lender(mem, given):
     # Who lends a read into mem idle memory in the middle of its call: (lend, back, kind) for the binding; None: nobody. On the calling
     # thread, before every read: what belongs to that thread and cannot change while it waits in the library, in about a microsecond. The rest is asked
     # by _idle_lend, once the read is short. given: a stream was given, so that the thread's current one has not been looked at
+    if _gil_enabled is not None and not _gil_enabled():
+        # (a free-threaded Python told to stay so, PYTHON_GIL=0: whether other threads are at rest cannot be seen, and lender.h counts under the GIL. No lender at
+        # all then, not one that says why either)
+        if _idle_told and not _idle_unlocked:
+            _idle_unlocked.append(True)
+            _idle_say('cpp-tiff: GPU reads borrow no idle memory, as this Python runs without the GIL (PYTHON_GIL=0 or -X gil=0). (Said once.)')
+        return None
     module = type(mem).__module__.split('.')[0]
     if module not in _IDLE_FROM:
         why = f"memory is borrowed only for outputs of {' and '.join(_IDLE_FROM)}, and this one is {module}'s"
+    elif not (_idle_known[module] if module in _idle_known else _idle_knows(module)):
+        why = f"memory is borrowed from {_IDLE_NAMES[module]} {'.'.join(map(str, _IDLE_SINCE[module]))} on"
+    elif not _IDLE_OFF_MAIN and threading.get_ident() != threading.main_thread().ident:
+        why = 'the read was not made on the main thread'
     elif _idle_given_up or pybind11_gpu_audited():
-        why = 'an earlier one took too long' if _idle_given_up else 'the program has an audit hook'
+        why = 'a question took too long before' if _idle_given_up else "the program has an audit hook (sys.addaudithook), which would run on the library's threads"
     elif _idle_shut and (module, _lend_device(mem)) in _idle_shut:
         why = f'borrowing from {_IDLE_NAMES[module]} is off for this process'
     elif _lend_lost or _lend_kept or _sibling_lost(None) or _lend_inside and _lend_nested():
@@ -3819,6 +3908,8 @@ def _idle_lender(mem, given):
                 why = 'the read was made inside backward()'
             elif module == 'torch' and _idle_traced():
                 why = "a callback follows PyTorch's work (torch.cuda._gpu_trace)"
+            elif module == 'torch' and 'torch._inductor.cudagraph_trees' in sys.modules and _idle_compiled():
+                why = "PyTorch's requests go to a memory pool of a compiled graph's"
             elif given and _lend_captures(module, _lend_device(mem)):
                 why = 'a CUDA graph is being captured'
             else:
@@ -3831,6 +3922,35 @@ def _idle_lender(mem, given):
             return functools.partial(_idle_failed, module, e.with_traceback(None)), _idle_back, _IDLE_FROM.index(module)
     # (said only of a read that asks)
     return (functools.partial(_idle_refused, why), _idle_back, 0) if _idle_told else None
+
+
+def _idle_knows(module):
+    # Whether the library's version is one that is asked
+    text = re.match(r'(\d+)\.(\d+)', str(getattr(sys.modules.get(module), '__version__', '')))
+    _idle_known[module] = text is not None and tuple(map(int, text.groups())) >= _IDLE_SINCE[module]
+    return _idle_known[module]
+
+
+def _idle_kind():
+    # The driver's cuPointerGetAttribute, for _idle_managed's question, called with the GIL kept; None without a driver. Made once: each ctypes.PyDLL leaves a class in a cycle
+    if not _idle_kinds:
+        ctypes, driver = _loaded('ctypes'), _gpu_driver()
+        if driver is None:
+            return None
+        kind = ctypes.PyDLL(None, handle=driver._handle).cuPointerGetAttribute
+        kind.argtypes = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64
+        _idle_kinds.append(kind)
+    return _idle_kinds[0]
+
+
+def _idle_managed(ptr):
+    # Whether a block that CuPy's pool gave is managed memory (a pool on malloc_managed), whose idle bytes are no room on the GPU
+    # and which the library cannot tell from the GPU's own, or the driver cannot say. Asked for every block: a program can change its
+    # allocator as it runs, and CuPy does not say what a pool takes its memory from
+    ctypes, driver = _loaded('ctypes'), _gpu_driver()
+    managed = ctypes.c_uint()
+    # (CU_POINTER_ATTRIBUTE_IS_MANAGED, 8)
+    return driver is None or driver.cuPointerGetAttribute(ctypes.byref(managed), 8, ctypes.c_uint64(ptr)) != 0 or managed.value != 0
 
 
 class _IdleMiss(Exception):
@@ -3850,6 +3970,8 @@ def _idle_hook(cupy):
 
             def alloc_preprocess(self, **kwargs):
                 raise _IdleMiss()
+            # (called for every request, with keywords: by a function in C, so that a keeper's take runs no line of Python)
+            malloc_preprocess = malloc_postprocess = free_preprocess = free_postprocess = dict
         _idle_hooks.append(NoNewMemory)
     return _idle_hooks[0]()
 
@@ -3872,23 +3994,16 @@ def _lend_idle_hook(cupy, lend, n):
     return _lend_hooks[0](lend, n)
 
 
-def _idle_pool_over(pool):
-    # The function that a pool of CuPy's gets its memory from, None where it cannot be told. No name of CuPy's says it: what the
-    # pool refers to is looked at, the function itself (CuPy 14) or the maker of each device's pool, whose closure has it
-    refs = gc.get_referents(pool)
-    for made in [x.default_factory for x in refs if isinstance(x, collections.defaultdict)]:
-        refs = [y for x in gc.get_referents(made) if not callable(x) for y in gc.get_referents(x)]
-    return next((x for x in refs if callable(x) and not isinstance(x, type)), None)
-
-
-def _idle_other_pool(torch, caller):
+def _idle_other_pool(torch):
     # Whether PyTorch may send this process's requests to a memory pool other than its allocator's own, whichever thread makes
-    # them: before 2.8 torch.cuda.use_mem_pool did, and the graphs of torch.compile, which run what they compiled inside (caller: the thread
-    # that made the read)
+    # them: before 2.8 torch.cuda.use_mem_pool did. (The graphs of torch.compile do too: _idle_compiled)
     context = getattr(torch._C, '_MemPoolContext', None)
-    if context is not None and context.active_pool() is not None:
-        return True
-    f = sys._current_frames().get(caller) if 'torch._inductor.cudagraph_trees' in sys.modules else None
+    return context is not None and context.active_pool() is not None
+
+
+def _idle_compiled():
+    # Whether a graph of torch.compile made the read, which runs what it compiled with a memory pool of its own. On the calling thread
+    f = sys._getframe()
     while f is not None and f.f_globals.get('__name__') != 'torch._inductor.cudagraph_trees':
         f = f.f_back
     return f is not None
@@ -3929,19 +4044,38 @@ def _idle_apart(context, device, caller):
         driver.cuCtxSetCurrent(ctypes.c_void_p(here))
 
 
+def _idle_in(context, f, *args):
+    # f(*args) on a thread of the library's, with CUDA context current (0: as it is), then what was current before. (No interrupt comes on such a thread)
+    ctypes, driver, before = _loaded('ctypes'), _gpu_driver(), _driver_context()[0]
+    if context in (0, before):
+        return f(*args)
+    if driver is None or driver.cuCtxSetCurrent(ctypes.c_void_p(context)):
+        raise RuntimeError("the output's CUDA context cannot be made current")
+    try:
+        return f(*args)
+    finally:
+        driver.cuCtxSetCurrent(ctypes.c_void_p(before))
+
+
 class _Idle:
-    # The block of one read: taken with take, given back with give. module: whose allocator is asked; stream, context: the read's
-    __slots__ = ('module', 'device', 'stream', 'context', 'grant', 'held', 'ptr', 'bytes')
+    # The block of one read: taken with take, or by a keeper with keep_torch or keep_cupy, given back with give. module: whose allocator is asked; stream,
+    # context: the read's; code: what a keeper's go answered
+    __slots__ = ('module', 'device', 'stream', 'context', 'grant', 'held', 'ptr', 'bytes', 'code')
 
     def __init__(self, module, stream, context):
         self.module, self.device, self.stream, self.context = module, _driver_context()[1], 0 if stream == 1 else stream, context
-        self.grant, self.held, self.ptr, self.bytes = [], None, 0, 0
+        self.grant, self.held, self.ptr, self.bytes, self.code = [], None, 0, 0, 0
 
-    def take(self, sizes, caller, callerContext):
-        # The first of sizes, whole pages of 2 MiB, that an idle piece holds, taken: 0 and '', or 1 and '', ...; or None and why none
+    def take(self, sizes, caller, callerContext, rest, look, why):
+        # The first of sizes, whole pages of 2 MiB, that an idle piece holds, taken: 0 and '', or 1 and '', ...; or None and why none. Beside other threads (why:
+        # _idle_alone's): None and None, a keeper is to take it; or, where parts of the read are still to be read from storage (rest), None and _IDLE_UNREAD, with
+        # how many bytes the piece has in self.bytes. look: only whether there is a piece, and where
         name = _IDLE_NAMES[self.module]
         if (self.module, self.device) in _idle_off:
             return None, f'{name} did not hand out an idle piece before'
+        if _lend_lost or _sibling_lost(None):
+            # (beside other threads a call of theirs may have lost it since _idle_lender looked. Neither takes a lock or waits)
+            return None, 'work of an earlier call may still run on the GPU'
         if self.module == 'cupy' and self.stream:
             # (the pool keeps idle memory by the stream's handle, and CuPy destroys a stream without a wait: a new one can get the handle
             # of one whose work still uses that memory. And the per-thread default stream, 2, is another one on this thread)
@@ -3952,30 +4086,53 @@ class _Idle:
             return None, f"{name}'s allocator is not its own"
         if _lend_stream_captured(self.stream, self.device):
             return None, 'a CUDA graph is being captured'
-        return (self.from_torch if self.module == 'torch' else self.from_cupy)(name, sizes, caller)
+        if why and not rest:
+            return None, None
+        # (beside other threads: whether a piece is there is all that is asked before the part has been read)
+        which, no = (self.from_torch if self.module == 'torch' else self.from_cupy)(name, sizes, look, bool(why))
+        return (which, no) if which is None or not why else (None, _IDLE_UNREAD)
 
-    def from_torch(self, name, sizes, caller):
+    def torch_choice(self, torch, name, sizes):
+        # Which of sizes PyTorch's allocator would serve from an idle piece, or None; why none; its idle pieces, and its segments
         # The allocator serves a request from the smallest idle piece of its stream that holds it, so a request that the
         # largest holds is served from one (get_free_block, PyTorch 2.4 to 2.16), but with the two settings below. The block
         # is looked up in the pieces all the same
-        torch = _loaded('torch')
         if torch._C._cuda_isHistoryEnabled():
-            return None, 'PyTorch is recording its memory history'
-        if _idle_other_pool(torch, caller):
-            return None, "PyTorch's requests go to a memory pool of the program's own"
+            return None, 'PyTorch is recording its memory history', (), None
+        if _idle_traced():
+            # (once more: another thread can have added one since _idle_lender looked)
+            return None, "a callback follows PyTorch's work (torch.cuda._gpu_trace)", (), None
+        if _idle_other_pool(torch):
+            return None, "PyTorch's requests go to a memory pool of the program's own", (), None
+        # (what it holds at most: two numbers, where a snapshot of many pieces takes milliseconds)
+        now = torch._C._cuda_memoryStats(self.device)
+        most = now['reserved_bytes']['all']['current'] - now['allocated_bytes']['all']['current']
+        if most < min(sizes):
+            return None, f'{name} holds {max(most, 0) >> 20} MiB idle, and less than {min(sizes) >> 20} is not worth borrowing', (), None
         # (memory_snapshot's segments, with the settings in force, which a program can change as it runs)
         snap = torch.cuda.memory._snapshot()
         now = snap.get('allocator_settings')
         if (any(w in os.environ.get(v, '') for v in ('PYTORCH_CUDA_ALLOC_CONF', 'PYTORCH_ALLOC_CONF')
                 for w in ('max_split_size_mb', 'roundup_power2_divisions')) if now is None else
                 0 <= now['max_split_size'] < 1 << 62 or any(now['roundup_power2_divisions'].values())):
-            return None, "PyTorch's allocator has max_split_size_mb or roundup_power2_divisions set"
+            return None, "PyTorch's allocator has max_split_size_mb or roundup_power2_divisions set", (), None
         pieces = _idle_pieces(snap['segments'], self.device, self.stream, now is None or now['expandable_segments'])
         largest = max((b for _, b in pieces), default=0)
         which = next((i for i, n in enumerate(sizes) if n <= largest), None)
         if which is None:
-            return None, f"{name}'s largest idle piece has {largest >> 20} MiB, and less than {min(sizes) >> 20} is not worth borrowing"
+            return None, f"{name}'s largest idle piece has {largest >> 20} MiB, and less than {min(sizes) >> 20} is not worth borrowing", (), None
+        return which, '', pieces, snap
+
+    def from_torch(self, name, sizes, look, beside):
+        torch = _loaded('torch')
+        which, why, pieces, snap = self.torch_choice(torch, name, sizes)
+        if which is None:
+            return None, why
         n, ptr, refused = sizes[which], 0, ''
+        if look or beside:
+            # (beside: all that the largest one has, by which the library cuts the parts that it asks for next)
+            self.ptr, self.bytes = self.torch_at(pieces, n), max([b for _, b in pieces]) if beside else n
+            return which, ''
         try:
             # (since 2.8 use_mem_pool sends the requests of the thread that opened it to the program's pool, where no idle
             # piece may be: this thread's go to the allocator's own)
@@ -4004,23 +4161,112 @@ class _Idle:
         self.ptr, self.bytes = ptr, n
         return which, ''
 
-    def from_cupy(self, name, sizes, caller):
+    def torch_at(self, pieces, n):
+        # Where n bytes come from: the smallest piece that holds them, the first of several
+        return min([(b, a) for a, b in pieces if b >= n])[1]
+
+    def keep_torch(self, name, sizes, caller, look, resting, go):
+        # As from_torch, by a keeper's go. The request is made as the program's own are, on the stream that is current: the function of _lend_alloc lets the
+        # GIL go. PyTorch counts its requests: what go compares says whether another one came between
+        torch = _loaded('torch')
+        stats = functools.partial(torch._C._cuda_memoryStats, self.device)
+        before = stats()
+        which, why, pieces, _ = self.torch_choice(torch, name, sizes)
+        if which is None:
+            return None, why
+        n, storage = sizes[which], torch.UntypedStorage
+        take = None if look else functools.partial(storage.__new__, storage, n, device=torch.device('cuda', self.device))
+        takes = ((which + 1, take, tuple([d for _, d in _IDLE_TORCH_COUNTS]), self.torch_at(pieces, n)),)
+
+        def asked():
+            self.go(go, takes, ((stats, tuple([path for path, _ in _IDLE_TORCH_COUNTS])),), before, resting, storage.data_ptr, None, None, None)
+        _on_torch(torch, self.device, lambda: _on_torch_stream(torch, _torch_stream(self.stream, self.device), asked))
+        return self.went(name, sizes)
+
+    def keep_cupy(self, name, sizes, caller, look, resting, go):
+        # As from_cupy, by a keeper's go. (With look too the piece is taken, and goes back at once: the pool does not say what it has)
+        cupy = _loaded('cupy')
+
+        def asked():
+            pool, why = self.cupy_pool(cupy)
+            if why:
+                return None, why
+            most = pool.free_bytes()
+            takes = tuple([(i + 1, functools.partial(pool.malloc, n), (0, -n), 0) for i, n in enumerate(sizes) if n <= most])
+            if not takes:
+                self.code = -3
+                return self.went(name, sizes)
+
+            # (CuPy says what kind of memory a block is only since 13.5: else the driver does, by a call that keeps the GIL, as no Python may run then)
+            at = operator.attrgetter('ptr', 'mem.identity')
+            if not hasattr(sys.modules['cupy.cuda.memory'].PooledMemory, 'identity'):
+                ctypes, kind = _loaded('ctypes'), _idle_kind()
+                if kind is None:
+                    return None, f"the kind of {name}'s memory cannot be asked"
+                managed = ctypes.c_uint()
+                at = operator.attrgetter('ptr'), functools.partial(kind, ctypes.byref(managed), 8), managed
+
+            def ask():
+                # (the hook is for the request alone: with one the pool calls id() as a block comes back, an event for the interpreter's audit hooks. So it goes, by a function in
+                # C, as soon as there is a block)
+                hook, hooks = _idle_hook(cupy), cupy.cuda.memory_hook.get_memory_hooks()
+                off = functools.partial(hooks.pop, hook.name, None)
+                hook.__enter__()
+                try:
+                    self.go(go, takes, ((pool.total_bytes, ()), (pool.free_bytes, ())), None, resting, at,
+                            operator.attrgetter('mem.free'), _IdleMiss, off)
+                finally:
+                    off()
+            _cupy_on(cupy, self.device, _lend_cupy_stream(cupy, self.stream, self.device), ask)
+            if self.code == -3:
+                _idle_missed[self.device] = min([n for n in sizes if n <= most]), most, _now() + _IDLE_MISSED_SECONDS
+            return self.went(name, sizes)
+        return _on_cupy(cupy, self.device, asked)
+
+    def go(self, go, takes, counts, before, resting, *how):
+        self.code = go(takes, counts, before, resting, self.grant, *how)
+        if self.code == -1:
+            # (studied once the read is over, for the next one)
+            _idle_strange.append(resting[1])
+
+    def went(self, name, sizes):
+        # go's answer, in from_torch's words. (That a request was disturbed cannot be, as far as is known: an alarm)
+        if self.code == -4:
+            _idle_switch_off(self.module, self.device)
+        if self.code > 0:
+            self.bytes = sizes[self.code - 1]
+            return self.code - 1, ''
+        said = self.code == -1 and pybind11_threads_why_not()
+        return None, (f'nothing is borrowed beside other threads: {said}' if said else _IDLE_GO[self.code]) or f'{name} has no idle piece of {min(sizes) >> 20} MiB, and less is not worth borrowing'
+
+    def cupy_pool(self, cupy):
+        pool = cupy.cuda.get_allocator().__self__
+        if type(pool) is not cupy.cuda.MemoryPool:
+            # (its methods would be the program's code)
+            return None, "CuPy's pool is of a class of the program's own"
+        return pool, "CuPy's pool has a limit" if pool.get_limit() else ''
+
+    def from_cupy(self, name, sizes, look, beside):
         # The pool does not say how large its pieces are: asked for one size after the other, each request ended before the device is asked.
         # (Its hooks, and using_allocator, are a thread's own: here the process's own pool is asked, and the program's hooks do not run)
         cupy = _loaded('cupy')
 
-        def look():
-            pool = cupy.cuda.get_allocator().__self__
-            if type(pool) is not cupy.cuda.MemoryPool:
-                # (its methods would be the program's code)
-                return None, "CuPy's pool is of a class of the program's own"
-            over = _idle_pool_over(pool)
-            if over is None or over is not _idle_pool_over(cupy.cuda.MemoryPool()):
-                # (as MemoryPool(malloc_managed), whose memory can lie in the host's)
-                return None, "CuPy's pool does not get its memory from CuPy's own allocator"
-            if pool.get_limit():
-                return None, "CuPy's pool has a limit"
+        def asked():
+            pool, no = self.cupy_pool(cupy)
+            if no:
+                return None, no
             total, most, which = pool.total_bytes(), pool.free_bytes(), None
+            none = f'{name} has no idle piece of {min(sizes) >> 20} MiB, and less is not worth borrowing'
+            if beside:
+                # (other threads run: nothing is taken, not for a moment. Whether one piece holds it, the keeper finds out)
+                fits = [n for n in sizes if n <= most]
+                missed, had, until = _idle_missed.get(self.device, (0, 0, 0))
+                if most < had + missed and _now() < until:
+                    # (no piece held so much, and none so large can have come since: a smaller one, first what the largest of so many pieces has at the least)
+                    fits = [n for n in fits if n < missed]
+                    fits = [n for n in fits if n <= most // max(pool.n_free_blocks(), 1)] or fits
+                self.bytes = fits[0] if fits else 0
+                return (sizes.index(fits[0]), '') if fits else (None, none)
             for i, n in enumerate(sizes):
                 if n <= most:
                     try:
@@ -4034,8 +4280,11 @@ class _Idle:
                 self.put_back()
                 _idle_switch_off(self.module, self.device)
                 return None, f'{name} did not hand out an idle piece'
-            return which, '' if which is not None else f'{name} has no idle piece of {min(sizes) >> 20} MiB, and less is not worth borrowing'
-        return _on_cupy(cupy, self.device, look)
+            if which is not None and _idle_managed(self.ptr):
+                self.put_back()
+                return None, "CuPy's pool holds managed memory"
+            return which, none if which is None else ''
+        return _on_cupy(cupy, self.device, asked)
 
     def put_back(self):
         held = self.held if self.held is not None else _lend_granted(self.module, self.grant)
@@ -4048,7 +4297,8 @@ class _Idle:
         # Back to its allocator, or, where the read's work may still use it (lost: as the library says), kept as _Lend.give keeps one
         if not lost:
             return self.put_back()
-        held = self.held if self.held is not None else _lend_granted(self.module, self.grant)
+        # (noted here, so that it is kept once also where this is called again after an error)
+        held = self.held = self.held if self.held is not None else _lend_granted(self.module, self.grant)
         if held is None:
             return
         if not any(k is held for k in _kept_after_lost_work):
@@ -4063,34 +4313,96 @@ class _Idle:
 # hold while it waits, and nothing is written to stderr: what there is to say goes into _idle_notes, for _idle_heard
 @_lend_noted
 def _idle_lend(module, box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller, still, alone):
-    # The first of offers, (bytes, pieces, milliseconds), that an idle piece of the allocator holds: 0, or its number from 1 on and its
-    # piece. What is taken is in box from before the allocator is asked
-    asked = box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller
-    why = _idle_alone(caller)
-    if not why and not alone(None):
-        why = 'another Python interpreter is there'
-    if why:
+    # The first of offers, (bytes, pieces, milliseconds) with the fastest first, that an idle piece of the allocator holds: 0, or its number from 1 on and its
+    # piece. What is taken is in box from before the allocator is asked. Beside other threads -1 where a piece is there and the part is still to be
+    # read (restReads): the library reads it and asks again; then what a keeper is to do
+    asked = box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller, still
+    why, kept, question = _idle_alone(caller)
+    if not why and not alone(question):
+        if question is not None:
+            _idle_strange.append(question[1])
+        why = 'a thread that is harmless as it waits was not seen to wait' if question is not None else 'another Python interpreter is there'
+    if why and not kept:
         return _idle_refused(why, *asked)
     block = _Idle(module, stream, context)
     box.append(block)
+    # (one piece a part as yet)
+    which = [i for i, (n, pieces, ms) in enumerate(offers) if pieces == 1]
     try:
-        got, why = block.take([n for n, pieces, ms in offers], caller, callerContext) if all([p == 1 for _, p, _ in offers]) else (None, 'more than one piece asked for')
+        got, why = block.take([offers[i][0] for i in which], caller, callerContext, restReads != 0, onlyLook, why) if which else (None, 'more than one piece asked for')
+        if got is None and why is None:
+            # (the other threads stand still for as long as the block is out)
+            short = [i for i in which if offers[i][2] < _IDLE_KEPT_MS]
+            # (an output of another class than the library's own, as a later one of a batch can be. Nothing is asked of any of them here, not their bytes either: that can
+            # be the program's code, which may wait for a lock that the calling thread holds)
+            known = all([type(o).__module__.split('.')[0] in _IDLE_FROM for o in outs])
+            which = [i for i in short if offers[i][2] < still]
+            if known and which:
+                return functools.partial(_idle_keep, module, block, which, asked)
+            why = (_IDLE_OTHERS_RUN if known and short else 'other threads are there, and ' +
+                   ('the read is too long for them to stand still' if known else "an output is of a class of the program's own"))
+        elif onlyLook:
+            # (a piece of CuPy's was taken for it, and goes back at once. No address: nothing is out)
+            nbytes = block.bytes
+            block.put_back()
+            block.bytes = nbytes
     except Exception as e:
         block.put_back()
         return _idle_failed(module, e, *asked)
+    if why is _IDLE_UNREAD:
+        # (with how much the piece has, said on this thread, right before the answer that it belongs to)
+        del box[:]
+        pybind11_gpu_would_serve(block.bytes)
+        return -1
     if got is None:
         return _idle_refused(why, *asked)
-    if _idle_told:
-        _idle_notes.append(f'cpp-tiff: a GPU read short of GPU memory: borrowed {block.bytes >> 20} MiB that {_IDLE_NAMES[module]} held idle')
-    return got + 1, ((block.ptr, block.bytes),)
+    return _idle_lent(module, block, which[got], *asked), ((block.ptr, block.bytes),)
 
 
-def _idle_refused(why, box, *asked):
-    # The answer no, and why
+@_lend_noted
+def _idle_keep(module, block, which, asked, go):
+    # What _idle_lend leaves to a keeper, on that thread (lender.h, which has the answer from go). The library made the GPU's context current, and the capture
+    # mode relaxed, only on its own
+    offers, look, caller = asked[5], asked[8], asked[9]
+    resting = _threads_at_rest.question(caller, _idle_gone)
+    if resting is None:
+        return _idle_refused("a signal handler is no function of Python's", *asked)
+    try:
+        got, why = pybind11_gpu_relaxed(lambda: _idle_in(block.context, block.keep_torch if module == 'torch' else block.keep_cupy, _IDLE_NAMES[module],
+                                                         [offers[i][0] for i in which], caller, look, resting, go))
+    except Exception as e:
+        if block.code > 0:
+            raise
+        block.put_back()
+        _idle_failed(module, e, *asked)
+    else:
+        if got is None:
+            _idle_refused(why, *asked)
+        else:
+            _idle_lent(module, block, which[got], *asked)
+
+
+def _idle_lent(module, block, k, box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller, still):
+    # The answer yes: the number of the offer
+    if onlyLook:
+        del box[:]
+    elif _idle_told:
+        _idle_note(f'cpp-tiff: a GPU read short of GPU memory: borrowed {block.bytes >> 20} MiB that {_IDLE_NAMES[module]} held idle')
+    return k + 1
+
+
+def _idle_refused(why, box, outs, stream, context, callerContext, offers, part, restReads, onlyLook, caller, still, alone=None):
+    # The answer no, and why. (alone: where it is the lender itself)
     del box[:]
-    if _idle_told:
-        _idle_notes.append(f'cpp-tiff: a GPU read short of GPU memory: nothing borrowed ({why})')
-    return 0
+    if _idle_told and not onlyLook and why != _IDLE_OTHERS_RUN:
+        _idle_note(f'cpp-tiff: a GPU read short of GPU memory: nothing borrowed ({why})')
+    return -2 if why == _IDLE_OTHERS_RUN else 0
+
+
+def _idle_note(text):
+    # (once a read, which may ask for each of its parts)
+    if text not in _idle_notes:
+        _idle_notes.append(text)
 
 
 def _idle_failed(module, e, box, *asked):
@@ -4098,7 +4410,7 @@ def _idle_failed(module, e, box, *asked):
     # (Its text, which is the error's own code, only once what it had taken is back)
     if isinstance(e, _IDLE_NOT_KNOWN):
         _idle_shut_off(module, _driver_context()[1], f'{type(e).__name__}: {e}')
-    return _idle_refused(f'{_IDLE_NAMES[module]} could not say what it holds idle ({type(e).__name__}: {e})' if _idle_told else '', box)
+    return _idle_refused(f'{_IDLE_NAMES[module]} could not say what it holds idle ({type(e).__name__}: {e})' if _idle_told else '', box, *asked)
 
 
 @_lend_noted
@@ -4115,13 +4427,28 @@ _IDLE_LENDERS = {m: (functools.partial(_idle_lend, m), _idle_back, i) for i, m i
 
 def _idle_after(asked, mem):
     # What became of a read's question (asked: PyLender::outcome in lender.h), for the next ones into memory such as mem
-    global _idle_given_up
-    state, reason, wrong, stuck, unknown, late = asked[0], asked[1], asked[6] or '', asked[7], asked[8], asked[10]
+    global _idle_keeps, _idle_given_up
+    if _idle_strange:
+        try:
+            _threads_at_rest.learn([c for codes in [_idle_strange.pop() for _ in range(len(_idle_strange))] for c in codes])
+        except Exception as e:
+            # (the read is done: what cannot be learnt stays unknown, and beside such a thread nothing is borrowed. An exception of the
+            # program's own signal handler is the caller's)
+            if not _lend_refusal(e):
+                raise
+    state, reason, wrong, stuck, unknown, long, late = asked[0], asked[1], asked[6] or '', asked[7], asked[8], asked[9], asked[10]
     if late and not _idle_given_up:
         _idle_given_up = True
+        name = _IDLE_NAMES.get(type(mem).__module__.split('.')[0], 'its allocator')
         _idle_notes.append(('cpp-tiff: a GPU read that asked for idle memory waited longer than 1 s for the answer' if late == 1 else
                             'cpp-tiff: giving back the idle memory that a GPU read had borrowed took longer than 1 s') +
-                           ", probably because code of the program's (a finalizer, a hook) waited for the reading thread. Reads no longer borrow in this process. (Said once.)")
+                           ", probably because code of the program's (a finalizer, a hook) waited for the reading thread" +
+                           {1: f". Any memory that it had taken is {name}'s again once that has ended", 2: f". The memory is {name}'s again once that has ended"}.get(late, '') +
+                           '. Reads no longer borrow in this process. (Said once.)')
+    if long and _idle_keeps:
+        _idle_keeps = False
+        _idle_notes.append('cpp-tiff: a GPU read that borrowed idle memory kept the other Python threads from running for 2 s, then let them run. Reads '
+                           'beside other threads no longer borrow in this process. (Said once.)')
     if state == _IDLE_UNUSED and reason in _IDLE_NO_USE:
         _lend_unlendable.add((_lend_device(mem), type(mem)))
     if unknown or stuck:
@@ -4132,6 +4459,9 @@ def _idle_after(asked, mem):
         _idle_notes.append(f'cpp-tiff: a GPU read short of GPU memory could not borrow idle memory ({wrong})')
     elif _idle_told and state in (_IDLE_UNUSED, _IDLE_AGAIN):
         _idle_notes.append(f"cpp-tiff: what a GPU read had borrowed was of no use to it (state {state}, reason {reason}: GpuTiffScratch's)")
+    elif _idle_told and reason == _IDLE_OTHERS and '/proc/' in pybind11_threads_why_not():
+        # (what the others lose is never known then, and no look at them says so)
+        _idle_notes.append(f'cpp-tiff: a GPU read short of GPU memory: nothing is borrowed beside other threads: {pybind11_threads_why_not()}')
 
 
 def _idle_heard():

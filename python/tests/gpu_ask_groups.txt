@@ -1,6 +1,6 @@
 back 9
 binding 11
-conditions 21
+conditions 25
 ends 2
 errors 23
 gc 6
@@ -10,7 +10,7 @@ last 36
 loop 4
 lost 6
 narrow 14
-never 4
+never 10
 text 5
 threads 2
 values 12
@@ -21,3 +21,5 @@ told 2
 uncounted 6
 late 8
 ending 2
+beside 22
+door 4

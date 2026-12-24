@@ -10166,6 +10166,7 @@ class Library(types.ModuleType):
     # (any attribute looked up is one that is slow to answer, but PyTorch's own word on whether backward() runs, asked before each read that may borrow)
     def __init__(self, name):
         super().__init__(name)
+        self.__version__ = {'torch': '2.9.0', 'cupy': '14.3.0'}[name]      # (one that lends: gpu_idle.py has the others)
         if name == 'torch':
             self._C = types.SimpleNamespace(_current_autograd_node=lambda: None)
     def __getattr__(self, name):
@@ -10318,6 +10319,17 @@ def test_idle():
         if 'alarms here come' in x:
             print(f"idle memory  {x[:300]}")
     print(f"idle memory  {'OK' if child.returncode == 0 and not bad else 'FAIL'}")
+
+
+def test_lender():
+    """The tests of that question and of the threads beside it that cpp-tiff and cpp-zarr share, on this binding: gpu_lender_tiff.py, in a process of
+    its own (no GPU needed; Linux, g++ and a clone, else skipped)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpu_lender_tiff.py')
+    child = run_child([sys.executable, path], capture_output=True, text=True, timeout=2000)
+    lines = child.stdout.splitlines()
+    skipped = [x for x in lines if x.startswith('skipped')]
+    check(child.returncode == 0, f"idle memory beside other threads: exit code {child.returncode}, {lines[-1:]} {child.stderr[-400:]}")
+    print("idle memory beside other threads  " + (skipped[0] if skipped and child.returncode == 0 else 'OK' if child.returncode == 0 else 'FAIL') + ''.join([f'  {x}' for x in lines[-1:] if ';' in x]))
 
 
 def test_ask():
@@ -11286,6 +11298,7 @@ def main():
         print("Programs that end beside calls skipped: Windows ends the other threads first")
     test_lend_default()
     test_idle()
+    test_lender()
     test_ask()
     gpu_ok, gpu_why = cpptiff.gpu_available()
     try:

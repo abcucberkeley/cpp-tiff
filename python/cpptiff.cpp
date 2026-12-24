@@ -731,6 +731,11 @@ PYBIND11_MODULE(cpptiff, m) {
 	m.def("pybind11_gpu_forked", [](){ LenderPython::get().forked(); }, "In a forked child: gc's threshold as the parent had it, if a question was on, and this thread's number (lender.h)");
 	m.def("pybind11_gpu_would_serve", [](const uint64_t bytes){ wouldServe() = bytes; }, pybind11::arg("bytes"),
 	      "By lend before it answers -1: how many bytes a piece has that would serve once the strips are read");
+	m.def("pybind11_gpu_others", [](const pybind11::object &frames, const unsigned long caller, const pybind11::tuple &quiet, const pybind11::tuple &ours, const pybind11::object &idle){
+	          const long n = AtRest::others(frames.ptr(), caller, quiet.ptr(), ours.ptr(), idle.ptr());
+	          if(PyErr_Occurred()) throw pybind11::error_already_set();
+	          return n;
+	      }, "How many other threads have a frame (threads_at_rest.h)");
 	m.def("pybind11_gpu_audited", &isAudited, "Whether the program has an audit hook (lender.h)");
 	m.def("pybind11_gpu_asking", [](const double ms, const bool again){
 	          const bool never = PyLender<GpuTiffScratch>::never();
