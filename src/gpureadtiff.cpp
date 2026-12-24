@@ -627,6 +627,10 @@ bool planRead(ReadState &rs, uint32_t ri, const Api* a, Ctx &c, Handles &hs, int
         }
     }
     if(bad) return false;
+    // (all at once: grown by doubling, the list of a stack of small strips touches as many new pages again)
+    size_t all = units.size();
+    for(const auto &l : per) all += l.size();
+    if(all > units.capacity()) units.reserve(std::max(all, 2*units.capacity()));
     for(auto &l : per) units.insert(units.end(), l.begin(), l.end());
     return true;
 }
@@ -653,8 +657,14 @@ int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
 // strips that follow each other in the output do in the staging too, see joinedCopies
 void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packed){
     uint64_t off = 0, dec = 0;
+    // (only the passes that find something: most files' strips are all of one kind)
+    bool has[4] = {false, false, false, false};
+    for(size_t i = p.begin; i < p.end; i++){
+        const auto how = units[i].how;
+        has[how == GpuZstd ? 0 : how == GpuDeflate ? 1 : how == GpuLzw ? 2 : 3] = true;
+    }
     for(int pass = 0; pass < 4; pass++)
-        for(size_t i = p.begin; i < p.end; i++){
+        if(has[pass]) for(size_t i = p.begin; i < p.end; i++){
             Planned &q = units[i];
             const int codec = q.how == GpuZstd ? Zstd : q.how == GpuDeflate ? Deflate : q.how == GpuLzw ? LzwKind : -1;
             if(pass == 0 && codec == Zstd){
