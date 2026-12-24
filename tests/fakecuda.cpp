@@ -188,7 +188,7 @@ X R cuMemAlloc_v2(P* p, size_t n){ calls++;
     *p = (P)q;
     return 0;
 }
-// (frees of memory that is not allocated, or no longer, as after a reset, since last read)
+// (frees of memory that is not allocated, or no longer, as after a reset, and decode buffers passed to a placing kernel that the program does not hold, since last read)
 static std::atomic<long> strays{0};
 X long fake_strays(){ return strays.exchange(0); }
 // (and of memory that a copy queued before still writes to: this driver ends the copy first, but a program may not count on it)
@@ -317,11 +317,29 @@ X R cuEventDestroy_v2(void*){ calls++; return 0; }
 X R cuEventElapsedTime(float* f, void*, void*){ calls++; *f = 0; return 0; }
 struct Unit { uint64_t src, out; uint32_t slice, row0, col0, rows, cols, pitch, x, y; uint16_t samples, plane; uint8_t es, swap, predictor, pad[9]; };
 static uint8_t* dataOf(const Unit &u, P dec, P host){ return (uint8_t*)((u.src >> 63) ? host + (u.src & ~(1ull << 63)) : dec + u.src); }
+// (whether p to p + n lies in one allocation, on the device or pinned)
+static bool readable(const P p, const uint64_t n){
+    if(within(p, n)) return true;
+    std::lock_guard<std::mutex> g(M);
+    auto it = pinned.upper_bound((void*)p);
+    return it != pinned.begin() && (--it, p + n <= (P)it->first + it->second.n);
+}
+// (whether a strip's data lie in memory there is; else it is counted, see fake_strays, and not read. whole: all of its last row too)
+static bool there(const Unit &u, const P dec, const P host, const bool whole){
+    if(!u.rows || !u.cols) return true;
+    const uint64_t n = ((u.rows - 1ull)*u.pitch + (whole ? u.pitch : (uint64_t)u.cols*(u.plane == 0xFFFF ? u.samples : 1)))*u.es;
+    if(readable((P)dataOf(u, dec, host), n)) return true;
+    strays++;
+    return false;
+}
+// (the decode buffer passed to a kernel, 0 for none: counted where the program does not hold it, although no strip may lie there)
+static void given(const P dec){ if(dec && !within(dec, 1)) strays++; }
 template<class T> static T sw(T v){ T r; for(size_t i = 0; i < sizeof(T); i++) ((uint8_t*)&r)[i] = ((uint8_t*)&v)[sizeof(T) - 1 - i]; return r; }
 template<class T> static void place(void** a, bool flip){
     const Unit* us = *(const Unit**)a[0]; const uint32_t n = *(uint32_t*)a[1];
     for(uint32_t i = 0; i < n; i++){
         const Unit &u = us[i];
+        if(!there(u, *(P*)a[2], *(P*)a[3], false)) continue;
         const T* src = (const T*)dataOf(u, *(P*)a[2], *(P*)a[3]); T* out = (T*)u.out;
         // (a GPU reads and writes elements only where they are aligned, and the CUDA context is lost otherwise)
         if((uint64_t)src % sizeof(T) || (uint64_t)out % sizeof(T)){ std::fprintf(stderr, "stand-in: a kernel's data are not aligned to their %zu bytes\n", sizeof(T)); std::abort(); }
@@ -389,8 +407,12 @@ static bool mark(uint8_t* p, const uint64_t ka, const uint64_t kb, const uint32_
     if(write) std::memcpy(p, m, 16);
     return !std::memcmp(p, m, 16);
 }
+// (so many launches from now on find memory, and the one after them none: once)
+static std::atomic<long> launchesGood{-1};
+X void fake_nolaunch(long after){ launchesGood = after; }
 X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){ calls++;
     if(ended) return ended;
+    if(launchesGood >= 0 && !launchesGood--) return 2;
     if(endsAfter > 0 && --endsAfter == 0){ ended = endsWith.load(); return 0; }
     if(gone(q) || ((F*)f)->born != resets) return 400;
     if(holdHere == 1) holdHere = 2;
@@ -408,13 +430,15 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
     if(n.rfind("ct_place_", 0) == 0){
         launches += *(uint32_t*)a[1] > 0;    // (not the launches over no elements)
         if(*(P*)a[4] && *(uint32_t*)*(P*)a[4]) return 0;     // (a part whose check failed)
+        if(*(uint32_t*)a[1]) given(*(P*)a[2]);
         const bool flip = n[9] == 'f'; const int b = std::atoi(n.c_str() + 10);
         if(b == 8) place<uint8_t>(a, flip); else if(b == 16) place<uint16_t>(a, flip); else if(b == 32) place<uint32_t>(a, flip); else place<uint64_t>(a, flip);
         return 0;
     }
     if(n == "ct_unpredict"){
         const Unit* us = *(const Unit**)a[0]; const uint32_t* l = *(const uint32_t**)a[1]; const uint32_t c = *(P*)a[5] && *(uint32_t*)*(P*)a[5] ? 0 : *(uint32_t*)a[2];
-        for(uint32_t i = 0; i < c; i++){ const Unit &u = us[l[i]]; uint8_t* d = dataOf(u, *(P*)a[3], *(P*)a[4]);
+        if(c) given(*(P*)a[3]);
+        for(uint32_t i = 0; i < c; i++){ const Unit &u = us[l[i]]; if(!there(u, *(P*)a[3], *(P*)a[4], true)) continue; uint8_t* d = dataOf(u, *(P*)a[3], *(P*)a[4]);
             if(u.es == 1) unpred<uint8_t>(u, d); else if(u.es == 2) unpred<uint16_t>(u, d); else if(u.es == 4) unpred<uint32_t>(u, d); else unpred<uint64_t>(u, d); }
         return 0;
     }

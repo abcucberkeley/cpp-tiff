@@ -2682,6 +2682,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 dropDevice(*slots[0], laterDev);
                 dropDevice(*slots[1], laterDev);
             }
+            // (no part from here on reads a GPU buffer of the read's: 0 is passed for them)
+            bufs[0] = bufs[1] = PartBufs();
             freedIdle = makeRoom(a, c, laterDev, laterHost);
             fc.known = false;
         };

@@ -42,6 +42,9 @@
 //   P25 a stack of which the buffers held take all but the stored bytes: buffers of the bytes asked only where the one it makes has no room for its quarter
 //   P26 a stack whose one part, or two halves, the buffers held take, with a block lent: in the parts that the need told to the lender was counted for
 //   P27 the first zstd read of a context: the room of nvCOMP's start counts, for one part in place of two and for the quarter: nothing refused
+//   P28 no GPU buffer made any more from some request on, in MATLAB's layout, and a strip that needs a bigger one after two parts or more: those from
+//      the GPU, it from pinned memory, right, and no kernel passed a decode buffer that the read does not hold. And (gpuPartsTest <folder> forms) the same change in
+//      a later read in two halves, which makes no buffer: at each of its launches in turn, which finds no memory to run in
 //   P30 stacks that go in one part or two uneven ones, with so much free that what their buffers leave would cut the next read: in two halves, or in more parts
 //      that fill the GPU, from the first read to the last, the buffers made by the first, asked for with no more than 8 MiB above the others' (each is then made in whole pages of 2 MiB). With more free, as with
 //      plenty; and so do always zstd with one thread, halves that would be too small (halfLeast in gpucommon.h), big strips and files cut by the image's rows, and a read with plenty after one in halves takes these
@@ -108,6 +111,7 @@ int main(int argc, char** argv){
     const auto used = (uint64_t(*)())fn("fake_used"), pinnedHeld = (uint64_t(*)())fn("fake_pinnedheld");
     const auto refused = (long(*)())fn("fake_refused"), queries = (long(*)())fn("fake_queries"), allocs = (long(*)())fn("fake_allocs"), freedInUse = (long(*)())fn("fake_freedinuse");
     const auto refuse = (void(*)(long, long))fn("fake_refuse");
+    const auto strays = (long(*)())fn("fake_strays");
     const auto late = (void(*)(int))fn("fake_late");
     const auto take = (int(*)(Ptr*, size_t))fn("cuMemAlloc_v2");
     const auto release = (int(*)(Ptr))fn("cuMemFree_v2");
@@ -247,6 +251,65 @@ int main(int argc, char** argv){
     };
     auto how = [&](const Went &w){ return std::to_string(w.parts) + (w.two ? " by two" : w.one ? " by one" : w.cpu ? " by the CPU" : w.exact ? " exact" : ""); };
     auto shown = [&](const std::string &what, const std::string &seen, const bool ok){ check(ok && wrong.empty(), what + ":" + seen + (wrong.empty() ? "" : ". WRONG" + wrong)); wrong.clear(); };
+    if(argc > 2 && !std::strcmp(argv[2], "forms")){
+        Ptr out = 0;
+        std::string seen;
+        // (P28 in halves, in MATLAB's layout: a later read, which makes no buffer, whose n-th launch finds no memory for the kernels. It gives its buffers
+        // back and gets no other, so that the parts from there on come from pinned memory.)
+        const auto noLaunch = (void(*)(long))fn("fake_nolaunch");
+        struct Form { const char* name; int codec, threads; uint64_t z; };
+        for(const Form &q : {Form{"deflate, 140 MiB, in halves", COMPRESSION_ADOBE_DEFLATE, 1, 140}, Form{"LZW, 140 MiB, in halves", COMPRESSION_LZW, 1, 140},
+                             Form{"zstd, 160 MiB, 5 threads, in halves", COMPRESSION_ZSTD, 5, 160}}){
+            if(q.threads > 1) hooks("halfcpus:5");
+            const Rows many = rowFile("gpupartsform", q.codec, q.z, 32);
+            const size_t bytes = many.v.size()*2;
+            std::vector<uint16_t> want(many.v.size());
+            for(uint64_t i = 0; i < want.size(); i++) want[i/(x*y)*x*y + i%(x*y)/x + i%x*y] = many.v[i];
+            output(out, bytes);
+            const uint64_t mb = 8*q.z;
+            seen.clear();
+            int after[2] = {0, 0};
+            long gone = 0;
+            for(int n = 0; n < 40; n++){
+                // (the first read, and a later one as it goes with nothing in its way)
+                memoryOnly([&]{ return once({&many}, out, mb, q.threads); });
+                const Went plain = memoryOnly([&]{ return once({&many}, out, mb, q.threads, nullptr, false, -1, true); });
+                if(plain.parts != 2 || plain.made || plain.limit < (q.z/2 - 1)*MiB || plain.limit > (q.z/2 + 1)*MiB) wrong += " not in halves: " + how(plain) + "/" + std::to_string(plain.limit/MiB) + ";";
+                std::memset((void*)out, 1, bytes);
+                strays();
+                refuse(0, 1 << 30);
+                noLaunch(n);
+                e.clear();
+                bool ok = false;
+                setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+                const std::string text = printed([&]{ ok = askedRead({GpuTiffRead{many.path, {}, (void*)(uintptr_t)out}}, true, nullptr, q.threads, e) == 0; });
+                unsetenv("CPPTIFF_GPU_PROFILE");
+                refuse(0, 0);
+                noLaunch(-1);
+                const long lost = strays();
+                const size_t in = text.find(" reads in "), by = text.find("placed from pinned memory, no GPU buffers (");
+                const int parts = in == std::string::npos ? 0 : std::atoi(text.c_str() + in + 10), pinnedOnes = by == std::string::npos ? 0 : std::atoi(text.c_str() + by + 43);
+                const std::string at = " launch " + std::to_string(n) + " refused: ";
+                if(!ok) wrong += at + e.substr(0, 160) + ";";
+                else if(std::memcmp((void*)out, want.data(), bytes)) wrong += at + "other values;";
+                if(lost) wrong += at + std::to_string(lost) + " decode buffers passed that the read does not hold;";
+                gone += lost;
+                seen += " " + std::to_string(parts) + (pinnedOnes ? "/" + std::to_string(pinnedOnes) : "");
+                // (more launches than the read makes: done)
+                if(!pinnedOnes) break;
+                if(parts - pinnedOnes < 2) after[parts - pinnedOnes]++;
+            }
+            hooks("");
+            // (the change before each of the parts)
+            const bool all = after[0] && after[1];
+            shown(std::string("P28 ") + q.name + ", a launch that finds no memory, and no buffer after it: parts, and those of them from pinned memory", seen + "; changed before any part " + std::to_string(after[0]) + " times, after one " + std::to_string(after[1]) +
+                  ", " + std::to_string(gone) + " decode buffers passed that the read does not hold", all);
+            release(out);
+            unlink(many.path.c_str());
+        }
+        std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
+        return failures ? 1 : 0;
+    }
     if(argc > 2 && !std::strcmp(argv[2], "bycard")){
         // (P32. The stand-in says FAKE_CC as its compute capability. No values, which do not depend on it, but in one read)
         const int cc = std::atoi(std::getenv("FAKE_CC") ? std::getenv("FAKE_CC") : "80");
@@ -360,6 +423,55 @@ int main(int argc, char** argv){
         check(wrong.empty() && seen.find("two") != std::string::npos, std::string("P7 ") + codec + ", later parts bigger than the first, at a time with so much free: " + seen + (wrong.empty() ? "" : ". WRONG" + wrong));
         release(out);
         unlink(path.c_str());
+    }
+    // (every buffer refused from the n-th request on, in MATLAB's layout: a stack in parts of 16 MiB, then an image that is one strip of 32 MiB, which no
+    // buffer made for those holds and which cannot be cut. Where the stack's first parts had their buffers, they come from the GPU, and that strip from
+    // pinned memory)
+    for(const bool z : {true, false}){
+        const uint32_t high = 32;
+        const Rows small = rowFile("gpupartsone", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, 40, 64), tall = rowFile("gpupartsone2", z ? COMPRESSION_ZSTD : COMPRESSION_LZW, high, (uint32_t)y*high, 0, high);
+        const size_t bytes = (small.v.size() + tall.v.size())*2;
+        // (both in MATLAB's layout, one behind the other)
+        std::vector<uint16_t> want;
+        for(const Rows* f : {&small, &tall}){
+            const uint64_t y1 = f == &tall ? y*high : y, at = want.size();
+            want.resize(at + f->v.size());
+            for(uint64_t i = 0; i < f->v.size(); i++) want[at + i/(x*y1)*x*y1 + i%(x*y1)/x + i%x*y1] = f->v[i];
+        }
+        Ptr out = 0;
+        output(out, bytes);
+        std::string seen;
+        int midway = 0;
+        long gone = 0;
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "16", 1);
+        for(int n = 0; n < 16; n++){
+            setFree(ease);
+            gpuReleaseTiffBuffers();
+            std::memset((void*)out, 1, bytes);
+            strays();
+            refuse(n, 1 << 30);
+            e.clear();
+            bool ok = false;
+            setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+            const std::string text = printed([&]{ ok = askedRead({GpuTiffRead{small.path, {}, (void*)(uintptr_t)out}, GpuTiffRead{tall.path, {}, (void*)(uintptr_t)(out + small.v.size()*2)}}, true, nullptr, 1, e) == 0; });
+            unsetenv("CPPTIFF_GPU_PROFILE");
+            refuse(0, 0);
+            const long lost = strays();
+            const size_t in = text.find(" reads in "), by = text.find("placed from pinned memory, no GPU buffers (");
+            const int parts = in == std::string::npos ? 0 : std::atoi(text.c_str() + in + 10), pinnedOnes = by == std::string::npos ? 0 : std::atoi(text.c_str() + by + 43);
+            const std::string at = " refused from request " + std::to_string(n) + " on: ";
+            if(!ok) wrong += at + e.substr(0, 160) + ";";
+            else if(std::memcmp((void*)out, want.data(), bytes)) wrong += at + "other values;";
+            if(lost) wrong += at + std::to_string(lost) + " decode buffers passed that the read does not hold;";
+            gone += lost;
+            midway += pinnedOnes && parts - pinnedOnes >= 2;
+            seen += " " + std::to_string(parts) + (pinnedOnes ? "/" + std::to_string(pinnedOnes) : "");
+        }
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        shown(std::string("P28 ") + (z ? "zstd" : "LZW") + ", MATLAB's layout, no buffer from a request on: parts, and those of them from pinned memory", seen + "; " + std::to_string(midway) + " reads changed after two parts or more, " + std::to_string(gone) + " decode buffers passed that the read does not hold", midway > 0);
+        release(out);
+        unlink(small.path.c_str());
+        unlink(tall.path.c_str());
     }
     {
         const Rows zstd = rowFile("gpupartsz", COMPRESSION_ZSTD, 160, 64), lzw = rowFile("gpupartsl", COMPRESSION_LZW, 200, 128), little = rowFile("gpupartss", COMPRESSION_LZW, 96, 16), many = rowFile("gpupartsm", COMPRESSION_ZSTD, 96, 16);

@@ -576,6 +576,11 @@ if(BUILD_TESTS)
         add_test(NAME gpuparts_keep0 COMMAND gpuPartsTest ${CMAKE_CURRENT_BINARY_DIR}/gpuparts0 keep0)
         set_tests_properties(gpuparts_keep0 PROPERTIES ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2;CPPTIFF_GPU_KEEP_MB=0")
+        # (reads in halves that change to pinned memory in the middle)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpuparts_forms)
+        add_test(NAME gpuparts_forms COMMAND gpuPartsTest ${CMAKE_CURRENT_BINARY_DIR}/gpuparts_forms forms)
+        set_tests_properties(gpuparts_forms PROPERTIES ENVIRONMENT
+            "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
         # (which zstd reads go in two halves, by the compute capability that the stand-in says)
         foreach(cc 0 70 80 89 100 120)
             file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpuparts_cc${cc})
