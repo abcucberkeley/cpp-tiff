@@ -86,7 +86,7 @@ CPPTIFF_API void mkdirRecursive(const char *dir) {
     mkdirPath(dirPath.c_str());
 }
 
-CPPTIFF_API void DummyHandler(const char* module, const char* fmt, va_list ap)
+CPPTIFF_API void DummyHandler(const char*, const char*, va_list)
 {
     // ignore errors and warnings
 }

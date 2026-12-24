@@ -533,7 +533,8 @@ int main(int argc, char** argv){
         // (each read's file is opened to plan it and to read it; besides, once in all. It was once more for each read)
         std::string seen;
         bool once1 = true;
-        for(const auto &q : {std::make_pair(&crops, 8), std::make_pair(&same, 2), std::make_pair(&cut, 2), std::make_pair(&other, 1)}){
+        const std::pair<const Rows*, int> readsOf[] = {{&crops, 8}, {&same, 2}, {&cut, 2}, {&other, 1}};
+        for(const auto &q : readsOf){
             counted = q.first->path;
             opens = 0;
             if(!batch(asks, false, false)) wrong += " failed: " + e;

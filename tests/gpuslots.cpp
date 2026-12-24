@@ -72,7 +72,13 @@ static bool counted(C &c){
 // (this thread's allocations through operator new: failIn >= 0 lets that many through and fails the next with
 // std::bad_alloc, then lets all through again; -1, the default: none fails)
 static thread_local int failIn = -1;
-void* operator new(std::size_t n){
+// (never inlined: GCC, seeing free() in place of a delete but the call of new, warns that they do not match)
+#if defined(__GNUC__)
+#define OUT_OF_LINE __attribute__((noinline))
+#else
+#define OUT_OF_LINE
+#endif
+OUT_OF_LINE void* operator new(std::size_t n){
     if(failIn == 0){
         failIn = -1;
         throw std::bad_alloc();
@@ -81,8 +87,8 @@ void* operator new(std::size_t n){
     if(void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+OUT_OF_LINE void operator delete(void* p) noexcept { std::free(p); }
+OUT_OF_LINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 static CUresult query(CUstream s){ return (CUresult)((uintptr_t)s - 0x1000); }
 static CUstream streamAnswering(CUresult r){ return (CUstream)(uintptr_t)(0x1000 + r); }

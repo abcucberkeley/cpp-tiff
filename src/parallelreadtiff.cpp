@@ -2080,7 +2080,7 @@ CPPTIFF_API void* readTiffParallelWrapperNoXYFlip(const char* fileName, const st
 	return readTiffParallelWrapperHelper(fileName,NULL,0,zRange);
 }
 
-// tTiff doesn't matter as tiff is set in the function
+// (the pointer returned doesn't matter, as tiff is set in the function)
 CPPTIFF_API void readTiffParallelWrapperSet(const char* fileName, void* tiff){
-	void* tTiff = readTiffParallelWrapperHelper(fileName,tiff,0);
+	readTiffParallelWrapperHelper(fileName,tiff,0);
 }
