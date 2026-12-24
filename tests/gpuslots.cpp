@@ -683,39 +683,59 @@ int main(int argc, char** argv){
             f.held.back()->onGpu();
             check(r && f.c.zstdOnHost == 0 && f.c.zstdByOffer == 0 && f.c.zstdHeld == 3 && f.c.hostOffers == 0, "O11 a write whose offer's pair does not hold it goes on on the GPU, the offer gone");
         }
-        // O12 many threads at once: no pair given to two writes, never three on the host by an offer, and every count 0 at the end
+        // O12 many threads at once: no pair given to two writes, never three on the host by an offer, and every count 0 at the end.
+        // An offer stands only while other writes are under way, so threads that ran one after the other would take none: they
+        // start together, in up to 50 rounds until one took an offer, each round checked whole
         {
-            Full f(0, true, 0);
-            for(int i = 0; i < 3; i++) f.addPair(true);
-            Ctx &x = f.c;
-            std::atomic<int> byOffer{0}, thrice{0}, taken{0};
-            std::vector<std::thread> th;
-            for(int t = 0; t < 8; t++) th.emplace_back([&, t](){
-                for(int i = 0; i < 4000; i++){
-                    ZstdPlace p;
-                    if((i*7 + t) % 5 == 0){
-                        p.refused(x);
-                        if(i % 3) std::this_thread::yield();
-                        p.leave(i % 11 != 0);
-                        continue;
+            std::string wrong;
+            int rounds = 0, takenIn = 0;
+            while(rounds < 50 && !takenIn && wrong.empty()){
+                rounds++;
+                Full f(0, true, 0);
+                for(int i = 0; i < 3; i++) f.addPair(true);
+                Ctx &x = f.c;
+                std::atomic<int> byOffer{0}, thrice{0}, taken{0}, ready{0};
+                std::vector<std::thread> th;
+                for(int t = 0; t < 8; t++) th.emplace_back([&, t](){
+                    ready++;
+                    while(ready.load() < 8) std::this_thread::yield();
+                    for(int i = 0; i < 4000; i++){
+                        ZstdPlace p;
+                        if((i*7 + t) % 5 == 0){
+                            p.refused(x);
+                            if(i % 3) std::this_thread::yield();
+                            p.leave(i % 11 != 0);
+                            continue;
+                        }
+                        WriteSlot* got[2] = {nullptr, nullptr};
+                        if(p.enter(x, true, got)){
+                            taken++;
+                            if(byOffer.fetch_add(1) > 1) thrice++;
+                            std::this_thread::yield();
+                            for(WriteSlot* sl : got) giveWriteSlot(x, *sl);
+                            byOffer--;
+                        }
+                        else std::this_thread::yield();
+                        p.leave(true);
                     }
-                    WriteSlot* got[2] = {nullptr, nullptr};
-                    if(p.enter(x, true, got)){
-                        taken++;
-                        if(byOffer.fetch_add(1) > 1) thrice++;
-                        std::this_thread::yield();
-                        for(WriteSlot* sl : got) giveWriteSlot(x, *sl);
-                        byOffer--;
-                    }
-                    else std::this_thread::yield();
-                    p.leave(true);
-                }
-            });
-            for(auto &q : th) q.join();
-            bool busy = false;
-            for(auto &sl : x.writeSlots) busy = busy || sl->busy;
-            check(!thrice && !busy && !x.zstdHeld && !x.zstdOnHost && !x.zstdByOffer && !x.mostRefused && !x.hostOffers && !x.passedOver && taken > 0,
-                  "O12 8 threads: never three writes on the host by an offer at once, every slot given back and every count 0 at the end (" + std::to_string(taken.load()) + " offers taken)");
+                });
+                for(auto &q : th) q.join();
+                int busy = 0;
+                for(auto &sl : x.writeSlots) busy += sl->busy;
+                takenIn = taken.load();
+                auto none = [&](const int n, const char* what){ if(n) wrong += std::string(wrong.empty() ? "" : ", ") + what + " " + std::to_string(n); };
+                none(thrice.load(), "times three writes were on the host by an offer at once:");
+                none(busy, "slots not given back:");
+                none(x.zstdHeld, "zstdHeld at the end:");
+                none(x.zstdOnHost, "zstdOnHost at the end:");
+                none(x.zstdByOffer, "zstdByOffer at the end:");
+                none(x.mostRefused, "mostRefused at the end:");
+                none(x.hostOffers, "hostOffers at the end:");
+                none(x.passedOver, "passedOver at the end:");
+            }
+            if(!takenIn) wrong += std::string(wrong.empty() ? "" : ", ") + "offers taken: 0";
+            check(wrong.empty(), "O12 8 threads: never three writes on the host by an offer at once, every slot given back and every count 0 at the end (" +
+                  std::to_string(takenIn) + " offers taken in round " + std::to_string(rounds) + ")" + (wrong.empty() ? "" : "; WRONG: " + wrong));
         }
     }
     // The pinned staging a write lent memory finds in its slots (takeWriteSlot's stage0, stage1; WriteSlot::rawStaging).
