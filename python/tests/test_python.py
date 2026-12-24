@@ -10215,6 +10215,37 @@ os._exit(0)
     check(got == [True, ['relax'] * (what == 'nvcomp') + ['restore', 'nothing set aside', 'set aside'], 0, []], f"{label}: {said}")
 
 
+def test_gpu_library_errors():
+    """An exception of CuPy's or PyTorch's around a GPU read or write is a GpuError with its text, and says that the process can
+    use the GPU no more, and to start a new one, for the CUDA errors of that kind only, once, however the library writes them.
+    No GPU, driver, CuPy or PyTorch is needed."""
+    wr = cpptiffwrappers
+    ended = ['an illegal memory access was encountered', 'the launch timed out and was terminated', 'device-side assert triggered', 'hardware stack error',
+             'an illegal instruction was encountered', 'misaligned address', 'operation not supported on global/shared address space', 'invalid program counter',
+             'unspecified launch failure', 'Invalid access of peer GPU memory over nvlink or a hardware error', 'tensor memory not completely freed',
+             'the MPS client has been terminated by the server', 'an async error has occured in external entity outside of CUDA']
+    names = ['IllegalAddress', 'LaunchTimeout', 'Assert', 'HardwareStackError', 'IllegalInstruction', 'MisalignedAddress', 'InvalidAddressSpace', 'InvalidPc',
+             'LaunchFailure', 'Contained', 'TensorMemoryLeak', 'MpsClientTerminated', 'ExternalDevice']
+    driver = ['ILLEGAL_ADDRESS', 'LAUNCH_TIMEOUT', 'ASSERT', 'HARDWARE_STACK_ERROR', 'ILLEGAL_INSTRUCTION', 'MISALIGNED_ADDRESS', 'INVALID_ADDRESS_SPACE',
+              'INVALID_PC', 'LAUNCH_FAILED', 'CONTAINED', 'TENSOR_MEMORY_LEAK', 'MPS_CLIENT_TERMINATED', 'EXTERNAL_DEVICE']
+    hint = "\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n"
+    texts = ([(f'CUDA error: {t}{hint}', True) for t in ended] + [(f'cudaError{n}: {t}', True) for n, t in zip(names, ended)] +
+             [(f'cudaError{n}: ', True) for n in names] + [(f'CUDA_ERROR_{n}: ', True) for n in driver] +
+             [(f'CUDA error: out of memory{hint}', False), ('cudaErrorMemoryAllocation: out of memory', False), ('CUDA_ERROR_INVALID_VALUE: invalid argument', False),
+              ('CUDA error: initialization error', False), ('CUDA_ERROR_ECC_UNCORRECTABLE: uncorrectable ECC error encountered', False),
+              ('CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: operation would result in a merge of separate capture sequences', False)])
+    said = 'after this error nothing in this process can use the GPU any more: start a new process'
+    for text, over in texts:
+        def fails():
+            raise RuntimeError(text if 'CUDA' in text else 'CUDA: ' + text)
+        try:
+            wr._gpu_library_call('the array could not be made', fails)
+            got = 'nothing raised'
+        except cpptiff.GpuError as e:
+            got = str(e)
+        check(text in got and 'the array could not be made' in got and got.count(said) == over, f"error of a GPU library {text!r}: {got}")
+
+
 def test_gpu_driver_once():
     """Without the NVIDIA driver (ctypes asked for a name that does not exist in place of libcuda.so.1, as on a machine
     with none, and CuPy not importable): the device of memory known only by its __cuda_array_interface__, asked 200
@@ -11037,6 +11068,7 @@ def main():
     # and PyTorch CUDA tensors (out=), in a batch, ImageJ stacks in both byte
     # orders and planar color; outs of the wrong type or shape refused
     test_gpu_driver_once()
+    test_gpu_library_errors()
     test_run_child()
     test_gpu_load(tmp, 'driver')
     # (the wrapper's line of GPU calls lent GPU memory, with stand-ins for the allocators and the binding: no GPU needed)

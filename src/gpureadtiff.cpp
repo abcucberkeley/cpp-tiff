@@ -1597,6 +1597,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++) lostK[k] = lostK[k] || slotsOf.lost[k];
                 if(!slotsOf.why.empty()){ try{ lostWhy = slotsOf.why; } catch(...){} }
+                CUresult broke = (CUresult)0;     // (the first error of the calls that ask for the slots' work, one that ends the context before others)
+                const auto fails = [&](const CUresult r){ if(endsContext(r) ? !endsContext(broke) : r && !broke) broke = r; return r != 0; };
                 for(int k = 0; k < 2; k++){
                     Slot &sl = *s[k];
                     if(lostK[k] || !sl.done) continue;
@@ -1606,10 +1608,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     const bool look = !work && besideAtWork(a, sl);
                     if(look && (lostK[0] || lostK[1])) lostK[k] = true;
                     else if(work || look){
-                        if(a->cuEventRecord(sl.done, sl.stream)) lostK[k] = true;
+                        if(fails(a->cuEventRecord(sl.done, sl.stream))) lostK[k] = true;
                         else wait[k] = sl.done;
                     }
-                    else if(a->cuEventQuery(sl.done)) lostK[k] = true;
+                    else if(fails(a->cuEventQuery(sl.done))) lostK[k] = true;
                 }
                 bool waitFailed = false;
                 std::string waitWhy;
@@ -1638,7 +1640,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     }
                 }
                 if(lostAny && lostWhy.empty()){
-                    try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", "a CUDA error", queuedOn[0] || queuedOn[1] || callerCopy); }
+                    try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("read", endsContext(broke) ? errorText(a, broke) : "a CUDA error", queuedOn[0] || queuedOn[1] || callerCopy); }
                     catch(...){}
                 }
                 // (the buffers the read made for itself alone go with the ones it outgrew: freed now when it ends alone, else

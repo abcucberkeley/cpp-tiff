@@ -206,6 +206,7 @@ except cpptiff.GpuError as e:
 - **While a GPU is stuck** do not free memory on it, and do not call `torch.cuda.empty_cache()` at all: both wait for that work.
 - **A failed write** can leave a file with only the slices finished before the error, which opens normally if any slice was finished. Write it again. A write that fails with "Not enough GPU memory" has not touched the file.
 - **Errors about the file or the arguments** are ordinary exceptions, not GpuError. Damaged data that makes nvCOMP hang or fail with a CUDA error does raise GpuError.
+- **An error that says "nothing in this process can use the GPU any more"** means that a CUDA error ended the GPU for the whole process, PyTorch, CuPy and MATLAB included. Start a new process. To find the cause, read the file there on the CPU, or with `CPPTIFF_NVCOMP=0`.
 - **A damaged deflate file can make the GPU unusable for the whole process,** PyTorch and CuPy included: only a new process helps, and `CPPTIFF_NVCOMP=0` avoids it (see [Damaged files](docs/gpu-memory.md#damaged-files)).
 
 #### GPU memory

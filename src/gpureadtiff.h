@@ -235,7 +235,8 @@ struct GpuTiffRead {
 // outputs once it has returned, unless waiting for that work timed out (CPPTIFF_GPU_TIMEOUT, which does not count
 // waiting behind the work the caller queued on stream before the call) or ended in a CUDA error: then errString says
 // "its work may still write into out" (match on that), after "the GPU did not finish this read within
-// CPPTIFF_GPU_TIMEOUT (<n> s)" or "could not confirm that the GPU finished this read (<CUDA error>)", and the
+// CPPTIFF_GPU_TIMEOUT (<n> s)" or "could not confirm that the GPU finished this read (<CUDA error>)" ("this read ended with a CUDA error (<error>) after which
+// nothing in this process can use the GPU any more, ..." where the error ended the CUDA context), and the
 // outputs must be kept alive and not reused (the read's buffers are set aside).
 // The read's GPU work runs on the library's own streams: it queues nothing on stream but an event (and the copy of a
 // file the GPU path does not take, read on the CPU, which the read then waits for, without a time limit), so the caller's

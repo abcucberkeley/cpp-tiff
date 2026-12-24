@@ -1269,6 +1269,9 @@ std::string timeoutText(const char* what, double timeout);
 // so that nothing of it can touch the caller's memory: "could not confirm that the streams of this <what> are idle
 // (<error>); it had queued no GPU work, so nothing of it writes into out" (a write: "reads the data"), which does not
 // say that work may run; its buffers are set aside all the same.
+// An error that ended the context (errorText's contextEndedText in cudaError) is said so: "this <what> ended with a CUDA error
+// (<error>) after which nothing in this process can use the GPU any more, ...", with "(its work may still write into out)" (a
+// write: "read the data") at its end; with work false "this <what> found a CUDA error (<error>) of other GPU work of this program, after which ...".
 std::string unconfirmedText(const char* what, const std::string &cudaError, bool work = true);
 
 // The errors of a read or write ("read", "write") given a stream it cannot follow, said before anything is queued

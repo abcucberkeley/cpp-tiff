@@ -4053,7 +4053,7 @@ def _read_gpu(requests, order, num_threads, stream):
                 raise
             except Exception as e:
                 if _from_gpu_library(e):
-                    raise GpuError(f'{_GPU_ERROR_PREFIX}the stream to read on could not be found ({type(e).__name__}: {e})') from e
+                    raise GpuError(f'{_GPU_ERROR_PREFIX}the stream to read on could not be found ({_library_error(e)})') from e
                 raise
         else:
             handle = _gpu_library_call('the stream to read on could not be found', lambda: _default_read_stream(outs, seen),
@@ -4336,6 +4336,23 @@ def _from_gpu_library(e):
             (isinstance(e, RuntimeError) and 'CUDA' in str(e)))
 
 
+# The CUDA errors after which nothing in the process can use the GPU any more, by CUDA's texts, which PyTorch and CuPy give, and as
+# CuPy names them, the runtime's (cudaErrorLaunchFailure) and the driver's (CUDA_ERROR_LAUNCH_FAILED): endsContext in
+# src/gpu/cudaapi.cpp tells the library's own by their numbers
+_CONTEXT_ENDED = re.compile(
+    'illegal memory access|launch timed out|device-side assert triggered|hardware stack error|illegal instruction|misaligned address|'
+    'not supported on global/shared address space|invalid program counter|unspecified launch failure|MPS client has been terminated|'
+    'async error has occur|Invalid access of peer GPU memory over nvlink|tensor memory not completely freed|'
+    'error_?(contained|tensor_?memory_?leak|illegal_?address|launch_?timeout|assert|hardware_?stack_?error|illegal_?instruction|misaligned_?address|'
+    'invalid_?address_?space|invalid_?pc|launch_?fail(ed|ure)|mps_?client_?terminated|external_?device)\\b', re.IGNORECASE)
+
+
+def _library_error(e):
+    # What a GpuError says of an exception of CuPy's or PyTorch's
+    text = f'{type(e).__name__}: {e}'
+    return text + ('; after this error nothing in this process can use the GPU any more: start a new process' if _CONTEXT_ENDED.search(text) else '')
+
+
 def _gpu_library_call(what, call, relaxed=False):
     # call() (CuPy's or PyTorch's work before or around a GPU read or write), its failures from the GPU library raised
     # as GpuError (nothing of cpptiff's ran: work_may_still_run False), others as they are.
@@ -4352,7 +4369,7 @@ def _gpu_library_call(what, call, relaxed=False):
         raise
     except Exception as e:
         if _from_gpu_library(e):
-            raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({type(e).__name__}: {e})') from e
+            raise GpuError(f'{_GPU_ERROR_PREFIX}{what} ({_library_error(e)})') from e
         raise
 
 
@@ -4412,7 +4429,7 @@ def _check_library_stream(module, device, what, inside=0):
                             "non-blocking). Nothing was queued, and the capture is as it was: pass stream= a non-blocking stream, make "
                             f"one current, or read once the capture has ended ({type(e).__name__}: {e})")
         elif _from_gpu_library(e):
-            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of {whose} could not be checked ({type(e).__name__}: {e})") from e
+            raise GpuError(f"{_GPU_ERROR_PREFIX}the current stream of {whose} could not be checked ({_library_error(e)})") from e
         else:
             raise
     if capturing:

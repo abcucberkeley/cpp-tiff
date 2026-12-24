@@ -248,6 +248,7 @@ A call that gives up while its GPU work may still be running raises `cpptiff.Gpu
 
 - "the GPU did not finish this read within CPPTIFF_GPU_TIMEOUT (n s)"
 - "could not confirm that the GPU finished this read (error)", if waiting ended in a CUDA error
+- "this read ended with a CUDA error (error) after which nothing in this process can use the GPU any more", if the error ended the CUDA context (an illegal memory access, a failed launch). What PyTorch, CuPy and MATLAB hold in GPU memory is lost too. Start a new process: nothing below helps then. Later calls fail with the driver's error and "(after this error nothing in this process can use the GPU any more: start a new process)"
 
 Keep out, or the data, alive and do not reuse it. In C++ and MATLAB, look for "its work may still" in the message.
 

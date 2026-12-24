@@ -178,7 +178,13 @@ bool nvcompLoaded();
 // then the system's library path.
 void setNvcompLibrary(const std::string &path);
 
-// A driver error's text
+// Whether a driver error ends its context for good, so that nothing in the process can use the GPU any more
+bool endsContext(CUresult r);
+
+// What errorText says behind the text of such an error
+extern const char* const contextEndedText;
+
+// A driver error's text, with contextEndedText behind it where endsContext(r)
 std::string errorText(const Api* a, CUresult r);
 
 // Whether this process is a child made by fork() (Linux; false elsewhere)

@@ -1742,6 +1742,20 @@ std::string timeoutText(const char* what, double timeout){
 
 std::string unconfirmedText(const char* what, const std::string &cudaError, const bool work){
     const bool read = !std::strcmp(what, "read");
+    const size_t at = cudaError.find(contextEndedText);
+    if(at != std::string::npos){
+        std::string error = cudaError;
+        error.erase(at, std::strlen(contextEndedText));
+        const std::string gone = "nothing in this process can use the GPU any more, PyTorch, CuPy and MATLAB included; what they hold in GPU "
+                                 "memory is lost. Start a new process.";
+        if(!work)
+            return std::string("this ")+what+" found a CUDA error ("+error+") of other GPU work of this program, after which "+gone+
+                   " This "+what+" had queued no GPU work, so nothing of it "+(read ? "writes into out" : "reads the data");
+        return std::string("this ")+what+" ended with a CUDA error ("+error+") after which "+gone+" The cause can be "+
+               (read ? "a damaged file or other GPU work of this program: to find out, read the file in a new process on the CPU, or with "
+                       "CPPTIFF_NVCOMP=0. (its work may still write into out)"
+                     : "other GPU work of this program. (its work may still read the data)");
+    }
     if(!work)
         return std::string("could not confirm that the streams of this ")+what+" are idle ("+cudaError+"); it had queued no GPU work, so "
                "nothing of it "+(read ? "writes into out" : "reads the data")+" (the "+what+"'s GPU buffers are set aside, and GPU reads "
@@ -1782,7 +1796,12 @@ std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost,
     // (lostWhy is a failure's text, which may have the prefix itself: kept once, in front)
     std::string why = lostWhy.empty() ? unconfirmedText(what, "unknown error") : lostWhy;
     if(isGpuText(why)) why.erase(0, std::strlen(CPPTIFF_GPU_ERROR_PREFIX));
-    if(lost && !saysWorkMayRun(err)) err = why+": "+err;
+    if(lost && !saysWorkMayRun(err)){
+        // (that the context has ended said once)
+        const size_t at = why.find("nothing in this process can use the GPU any more") != std::string::npos ? err.find(contextEndedText) : std::string::npos;
+        if(at != std::string::npos) err.erase(at, std::strlen(contextEndedText));
+        err = why+": "+err;
+    }
     return gpu ? gpuText(err) : err;
 }
 

@@ -131,6 +131,10 @@ static void hold(){
 // (0: the kernels do nothing, and strips count as decoded: for tests of the memory alone)
 X void fake_work(int on){ works = on != 0; }
 X int fake_works(){ return works; }
+// (from the launch after so many more on, every call that uses the context returns code, as after an error that ends it; code 0: as before)
+static std::atomic<long> endsAfter{-1};
+static std::atomic<int> endsWith{0}, ended{0};
+X void fake_ended(long after, int code){ ended = 0; endsWith = code; endsAfter = code ? after : -1; if(code && !after) ended = code; }
 X R cuInit(unsigned){ return 0; }
 X R cuDriverGetVersion(int* v){ *v = 12080; return 0; }
 X R cuGetErrorString(R r, const char** s){ *s = r == 2 ? "out of memory" : "a stand-in's error"; return 0; }
@@ -158,10 +162,11 @@ struct F { std::string n; long born = resets; };
 // (modules loaded since last read)
 static std::atomic<long> modules{0};
 X long fake_modules(){ return modules.exchange(0); }
-X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ behind(); modules++; *m = new int; return 0; }
+X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ if(ended) return ended; behind(); modules++; *m = new int; return 0; }
 X R cuModuleUnload(void*){ return 0; }
 X R cuModuleGetFunction(void** f, void*, const char* n){ *f = new F{n}; return 0; }
 X R cuMemAlloc_v2(P* p, size_t n){
+    if(ended) return ended;
     std::lock_guard<std::mutex> g(M);
     if(!n) return 1;
     driverCalls++;
@@ -191,6 +196,7 @@ static bool written(const P p, const size_t n){
     return false;
 }
 X R cuMemFree_v2(P p){
+    if(ended) return ended;
     behind();
     { std::lock_guard<std::mutex> g(M); auto it = mem.find(p); if(it != mem.end() && written(p, it->second.n)) inUse++; }
     driverCalls++;
@@ -206,7 +212,7 @@ X R cuMemFree_v2(P p){
     std::free((void*)p);
     return 0;
 }
-X R cuMemGetInfo_v2(size_t* f, size_t* t){ queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
+X R cuMemGetInfo_v2(size_t* f, size_t* t){ if(ended) return ended; queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
 X R cuMemGetAddressRange_v2(P* b, size_t* n, P p){ std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(p); if(it == mem.begin()) return 1; --it; if(b) *b = it->first; if(n) *n = it->second.n; return 0; }
 // (pinned buffers of more than n bytes refused from now on; ~0: none)
 static std::atomic<uint64_t> pinnedMost{~0ull};
@@ -224,6 +230,7 @@ X uint64_t fake_intables(){ std::lock_guard<std::mutex> g(M); return tables*(2u 
 // (the most pinned memory that such pages held at once: they are never given back)
 X uint64_t fake_mappedmost(){ std::lock_guard<std::mutex> g(M); return mappedMost; }
 X R cuMemHostAlloc(void** p, size_t n, unsigned){
+    if(ended) return ended;
     const long k = pinnedAsked++;
     driverCalls++;
     if(n > pinnedMost || (k >= refuseFirst && k - refuseFirst < refuseCount)) return 2;
@@ -243,6 +250,7 @@ static std::atomic<long> hostFrees{0};
 // (pinned buffers freed since last read)
 X long fake_hostfrees(){ return hostFrees.exchange(0); }
 X R cuMemFreeHost(void* p){
+    if(ended) return ended;
     behind();
     driverCalls++;
     allEnd();
@@ -266,28 +274,30 @@ X void fake_split(P p, size_t n){
     else{ const auto next = mem.find(p + a.n); a.n += next->second.n; mem.erase(next); }
 }
 // (without work only the tables, the small copies)
-X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ if(gone(q)) return 400; if(!within(d, n)) return 1; copies++; queue(q);
+X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; copies++; queue(q);
     if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return 0; }
     if(works || n < 1u << 20) std::memcpy((void*)d, s, n);
     return 0;
 }
-X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ if(gone(q)) return 400; if(!within(s, n)) return 1; queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
-X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
 X R cuStreamSynchronize(void* s){
+    if(ended) return ended;
     if(gone(s)) return 400;
     driverCalls++;
     ends(s);
     while(only && s && busy(((Stream*)s)->work)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return 0;
 }
-X R cuStreamQuery(void* s){ if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
-X R cuStreamCreate(void** s, unsigned){ *s = new Stream; return 0; }
+X R cuStreamQuery(void* s){ if(ended) return ended; if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
+X R cuStreamCreate(void** s, unsigned){ if(ended) return ended; *s = new Stream; return 0; }
 typedef Stream E;    // (work: that before it on its stream)
-X R cuStreamWaitEvent(void* s, void* e, unsigned){ if(gone(s) || gone(e)) return 400; endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
-X R cuEventCreate(void** e, unsigned){ *e = new E; return 0; }
-X R cuEventRecord(void* e, void* s){ if(gone(s) || gone(e)) return 400; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
-X R cuEventSynchronize(void* e){ endsBefore(e); return 0; }
+X R cuStreamWaitEvent(void* s, void* e, unsigned){ if(ended) return ended; if(gone(s) || gone(e)) return 400; endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
+X R cuEventCreate(void** e, unsigned){ if(ended) return ended; *e = new E; return 0; }
+X R cuEventRecord(void* e, void* s){ if(ended) return ended; if(gone(s) || gone(e)) return 400; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
+X R cuEventSynchronize(void* e){ if(ended) return ended; endsBefore(e); return 0; }
 X R cuEventQuery(void* e){
+    if(ended) return ended;
     hold();
     if(gone(e)) return 400;
     E* const q = (E*)e;
@@ -376,6 +386,8 @@ static bool mark(uint8_t* p, const uint64_t ka, const uint64_t kb, const uint32_
     return !std::memcmp(p, m, 16);
 }
 X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){
+    if(ended) return ended;
+    if(endsAfter > 0 && --endsAfter == 0){ ended = endsWith.load(); return 0; }
     if(gone(q) || ((F*)f)->born != resets) return 400;
     if(holdHere == 1) holdHere = 2;
     const std::string &n = ((F*)f)->n;

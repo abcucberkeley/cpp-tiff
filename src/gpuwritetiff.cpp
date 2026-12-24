@@ -296,6 +296,8 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
         CUevent wait[2] = {nullptr, nullptr};
         for(int k = 0; k < 2; k++) lostW[k] = lostW[k] || ownSlots.lost[k];
         if(!ownSlots.why.empty()){ try{ lostWhy = ownSlots.why; } catch(...){} }
+        CUresult broke = (CUresult)0;             // (the first error of the calls that ask for the slots' work, one that ends the context before others)
+        const auto fails = [&](const CUresult r){ if(endsContext(r) ? !endsContext(broke) : r && !broke) broke = r; return r != 0; };
         for(int k = 0; k < 2; k++){
             WriteSlot* sl = slots[k];
             if(!sl || lostW[k] || !sl->done) continue;
@@ -304,10 +306,10 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             const bool look = !work && besideAtWork(a, *sl);
             if(look && (lostW[0] || lostW[1])) lostW[k] = true;
             else if(work || look){
-                if(a->cuEventRecord(sl->done, sl->stream)) lostW[k] = true;
+                if(fails(a->cuEventRecord(sl->done, sl->stream))) lostW[k] = true;
                 else wait[k] = sl->done;
             }
-            else if(a->cuEventQuery(sl->done)) lostW[k] = true;
+            else if(fails(a->cuEventQuery(sl->done))) lostW[k] = true;
         }
         std::string waitWhy;
         if(wait[0] || wait[1]){
@@ -344,7 +346,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
             sl = nullptr;
         }
         if(setAsideN && lostWhy.empty()){
-            try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("write", "a CUDA error", queuedW[0] || queuedW[1]); }
+            try{ lostWhy = !waitWhy.empty() ? waitWhy : unconfirmedText("write", endsContext(broke) ? errorText(a, broke) : "a CUDA error", queuedW[0] || queuedW[1]); }
             catch(...){}
         }
         // (the buffers the write made for itself alone go with the ones it outgrew: freed now when it ends alone, else kept

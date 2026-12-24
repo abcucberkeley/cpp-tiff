@@ -473,10 +473,19 @@ std::string cudaUnusable(const Api* a, CUresult r){
     return "CUDA cannot be used here ("+errorText(a, r)+")";
 }
 
+bool endsContext(const CUresult r){
+    // (contained; illegal address, launch timeout, assert; hardware stack error, illegal instruction, misaligned address, invalid
+    // address space, invalid pc, launch failed; tensor memory leak; MPS client terminated; external device)
+    const int e = (int)r;
+    return e == 226 || e == 700 || e == 702 || e == 710 || (e >= 714 && e <= 719) || e == 721 || e == 810 || e == 911;
+}
+
+const char* const contextEndedText = " (after this error nothing in this process can use the GPU any more: start a new process)";
+
 std::string errorText(const Api* a, CUresult r){
     const char* s = nullptr;
     if(a && a->cuGetErrorString) a->cuGetErrorString(r, &s);
-    return s ? std::string(s) : "CUDA error "+std::to_string(r);
+    return (s ? std::string(s) : "CUDA error "+std::to_string(r))+(endsContext(r) ? contextEndedText : "");
 }
 
 }  // namespace ctcuda

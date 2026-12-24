@@ -192,6 +192,29 @@ int main(int argc, char** argv){
         check(whole && noEnd && !cpptiff_zstdcheck::fseWeightsOk(nullptr, 0) && cut == 10 && changed == 961,
               "zstd's Huffman trees taken, those without an end mark not (" + std::to_string(cut) + " cut short taken, " + std::to_string(changed) + " with a byte changed)");
     }
+    {
+        // (what the errors that end the context say, and that no other error says it)
+        const std::string gone = "nothing in this process can use the GPU any more", first = "after which "+gone+", PyTorch, CuPy and MATLAB included";
+        const auto count = [](const std::string &t, const std::string &w){ int n = 0; for(size_t at = 0; (at = t.find(w, at)) != std::string::npos; at += w.size()) n++; return n; };
+        bool all = true, others = true, once = true, unqueued = true;
+        for(int e = 1; e < 1000; e++){
+            const bool ends = e == 226 || e == 700 || e == 702 || e == 710 || (e >= 714 && e <= 719) || e == 721 || e == 810 || e == 911;
+            const std::string t = errorText(nullptr, (CUresult)e), r = unconfirmedText("read", t), w = unconfirmedText("write", "cuStreamSynchronize: "+t), n = unconfirmedText("read", t, false);
+            if(ends){
+                all = all && count(t, gone) == 1 && r.rfind("this read ended with a CUDA error (CUDA error "+std::to_string(e)+") "+first, 0) == 0 && count(r, gone) == 1 &&
+                      r.find("The cause can be a damaged file or other GPU work of this program") != std::string::npos && r.find(" (its work may still write into out)") != std::string::npos &&
+                      count(w, gone) == 1 && w.find("The cause can be other GPU work of this program. (its work may still read the data)") != std::string::npos && saysWorkMayRun(r) && saysWorkMayRun(w);
+                const std::string both = gpuCallError("GPU: cuLaunchKernel: "+t, r, true, "read");
+                once = once && count(both, gone) == 1 && isGpuText(both) && saysWorkMayRun(both) && count(gpuCallError("GPU: cuEventCreate: "+t, "", false, "read"), gone) == 1;
+                unqueued = unqueued && count(n, gone) == 1 && !saysWorkMayRun(n) && n.find("had queued no GPU work, so nothing of it writes into out") != std::string::npos;
+            }
+            else others = others && !count(t+r+w+n, gone) && r.rfind("could not confirm that the GPU finished this read (CUDA error ", 0) == 0;
+        }
+        check(all, "the errors that end the context: the read's and the write's texts");
+        check(others, "no other error says that the context has ended");
+        check(once, "said once in one text");
+        check(unqueued, "a call that had queued nothing: its work cannot run");
+    }
     Api fake{};
     fake.cuStreamQuery = query;
     {
