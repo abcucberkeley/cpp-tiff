@@ -54,6 +54,8 @@
 //      each read in parts of an eighth of the memory that the buffers held leave, of zstd with 5 threads in halves, each read, but where they are
 //      short of memory. And the deflate stack, with memory for halves, first read with the buffers of a small file held: as the free memory cuts it; the zstd one read
 //      with those of one of 400 MiB held, which take its halves and the parts of plenty: in halves; and the deflate one where nvCOMP cannot size its parts of plenty, which are only looked at: no failure
+//   P36 a file exchanged for a smaller or a larger one after out was made for it: with out's size given, an error and nothing written, alone and in a
+//      batch; the size right, or not given: read
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -1326,6 +1328,35 @@ int main(int argc, char** argv){
         }
         hooks("");
         unlink(small.path.c_str());
+    }
+    // (P36)
+    if(mine(Part1)){
+        const Rows was = rowFile("gpupartswas", COMPRESSION_LZW, 4, 64), larger = rowFile("gpupartslarger", COMPRESSION_LZW, 6, 64),
+                   smaller = rowFile("gpupartssmaller", COMPRESSION_NONE, 2, 64), other = rowFile("gpupartsother", COMPRESSION_LZW, 2, 64);
+        const std::string named = dir + "/gpupartsnamed.tif";
+        Ptr out = 0;
+        output(out, 16*MiB);
+        const auto bytes = [](const Rows &f){ return (uint64_t)f.v.size()*2; };
+        std::string wrong;
+        for(const bool flip : {false, true}) for(const bool batch : {false, true}) for(const bool told : {true, false}) for(const Rows* now : {&was, &larger, &smaller}){
+            // (out was made for was; the name is now's file by the time the library looks)
+            unlink(named.c_str());
+            if(symlink(now->path.c_str(), named.c_str())) wrong += " no link";
+            std::memset((void*)(uintptr_t)out, 0x5A, 16*MiB);
+            std::vector<GpuTiffRead> reads{GpuTiffRead{named, {}, (void*)(uintptr_t)out}};
+            std::vector<uint64_t> sizes{bytes(was)};
+            if(batch){ reads.insert(reads.begin(), GpuTiffRead{other.path, {}, (void*)(uintptr_t)(out + 8*MiB)}); sizes.insert(sizes.begin(), bytes(other)); }
+            // (not told: no list, or in a batch one that ends before the read)
+            if(!told) sizes.pop_back();
+            std::string e;
+            const bool ok = !askedRead(reads, flip, nullptr, 2, e, nullptr, sizes.empty() ? nullptr : &sizes), fits = !told || now == &was;
+            const uint8_t* const o = (const uint8_t*)(uintptr_t)out;
+            const bool untouched = std::all_of(o, o + 16*MiB, [](const uint8_t b){ return b == 0x5A; });
+            const bool right = fits ? ok && (flip || !std::memcmp(o, now->v.data(), bytes(*now))) : !ok && untouched && e.find("was changed while it was read") != std::string::npos;
+            if(!right) wrong += std::string(flip ? " F" : " C") + (batch ? ", batch" : "") + (told ? ", size given" : "") + (now == &was ? ", same" : now == &larger ? ", larger" : ", smaller") + (ok ? " read;" : ": " + e.substr(0, 120) + ";");
+        }
+        check(wrong.empty(), "P36 a file exchanged after out was made for it" + wrong);
+        for(const std::string &p : {was.path, larger.path, smaller.path, other.path, named}) unlink(p.c_str());
     }
     // (also in the groups after the last that asked, whichever this entry has)
     early += freedInUse();

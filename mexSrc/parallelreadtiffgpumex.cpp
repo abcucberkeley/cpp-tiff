@@ -88,7 +88,10 @@ void mexFunction(int nlhs, mxArray *plhs[],
     // as such an error, the out kept and this MEX file locked, with a literal text, as host memory may be short)
     uint8_t r = 1;
     bool escaped = false;
-    try{ r = gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err); }
+    // (with out's size: the file can have been changed since it was looked at above)
+    std::vector<uint64_t> outBytes{bits/8};
+    for(const mwSize n : dim) outBytes[0] *= n;
+    try{ r = gpuReadTiff({GpuTiffRead{fileName, zRange, mxGPUGetData(out)}}, true, nullptr, 0, err, nullptr, &outBytes); }
 #if defined(__linux__)
     // (a thread's cancellation unwinds on through: glibc's forced unwind must not be caught for good)
     catch(abi::__forced_unwind&){ throw; }

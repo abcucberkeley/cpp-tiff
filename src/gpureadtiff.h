@@ -286,6 +286,8 @@ struct GpuTiffRead {
 // once it had its context, from its work or from the making of its error's text (that context then marked "cannot
 // tell", see gpuTiffSetAsideOn, whether or not work of it may still run). Treat any exception from it as an error that
 // says its work may still write into out.
+// (It does not know the outputs' sizes: a file changed by another program after its output was made for it is read as it
+// is now, past the output's end if it needs more. The call with outBytes, at the end of this file, takes them.)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
 
@@ -543,8 +545,11 @@ struct GpuTiffScratch {
     // does today. None goes in the padding after the bools above: a caller built with this header need not zero it
     uint64_t reserved[5] = {};
 };
-// gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above)
+// gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above), and with the outputs'
+// numbers of bytes (outBytes: one for each of reads, as the caller made them by a look at the files of its own, getTiffInfo's
+// say): a file that another program has changed since, so that its slices need another number, is an error, before anything
+// is written. nullptr, a list that ends before the read, or 0: not checked
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
-                    std::string &errString, GpuTiffScratch* scratch);
+                    std::string &errString, GpuTiffScratch* scratch, const std::vector<uint64_t>* outBytes = nullptr);
 
 #endif

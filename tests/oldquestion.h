@@ -10,8 +10,8 @@
 #include "gpureadtiff.h"
 static std::atomic<long> toldShort{0};
 static void hooks(const std::string &h){ setenv("CPPTIFF_GPU_TEST_FAIL", (h + (h.empty() ? "" : ",") + "borrow:3").c_str(), 1); }
-static uint8_t askedRead(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads, std::string &err, GpuTiffScratch* s = nullptr){
-    const uint8_t r = gpuReadTiff(reads, flipXY, stream, threads, err, s);
+static uint8_t askedRead(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads, std::string &err, GpuTiffScratch* s = nullptr, const std::vector<uint64_t>* outBytes = nullptr){
+    const uint8_t r = gpuReadTiff(reads, flipXY, stream, threads, err, s, outBytes);
     toldShort += s && s->isShort;
     return r;
 }

@@ -518,6 +518,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     const GpuBook b(book);
     const bool fortran = order == "F";
     std::vector<GpuTiffRead> reads;
+    std::vector<uint64_t> outBytes;   // (for a file that is changed before the library looks at it)
     try{
     if(numThreads < 0) throw pybind11::value_error("num_threads must be at least 1");
     if(order != "C" && order != "F") throw pybind11::value_error("order must be 'C' or 'F', not '" + order + "'");
@@ -548,6 +549,8 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
         const std::vector<uint64_t> &shape = std::get<4>(r), &wantShape = fortran ? fShape : cShape, &wantOne = fortran ? fOne : cOne;
         if(shape != wantShape && !(z == 1 && shape == wantOne))
             throw pybind11::value_error("out must have the shape read_tiff returns, " + shapeText(wantShape) + " (\"" + fileName + "\")");
+        outBytes.push_back(tinfo.bits/8);
+        for(const uint64_t n : shape) outBytes.back() *= n;
         reads.push_back(GpuTiffRead{fileName, zRange, (void*)(uintptr_t)std::get<2>(r)});
     }
     }
@@ -571,7 +574,7 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     {
         GilReleased release;
         const auto t0 = std::chrono::steady_clock::now();
-        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr); }
+        try{ bad = gpuReadTiff(reads, fortran, (void*)(uintptr_t)stream, (int)numThreads, err, lend >= 0 ? &scratch : nullptr, &outBytes); }
         CPPTIFF_RETHROW_FORCED_UNWIND
         catch(...){ lost = CPPTIFF_GPU_ERROR_PREFIX "could not confirm that the GPU finished this read; its work may still write into out"; }
         if(scratch.isShort) shortIn = 1e-9 + std::max(0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() - scratch.pinning);

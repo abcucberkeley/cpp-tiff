@@ -1074,8 +1074,8 @@ static thread_local ToldShort toldShort = {nullptr, nullptr, 0, 0, 0, false};
 
 namespace {
 // What only the thread that called gpuReadTiff can say, noted there once, before anything else, and handed on with the call: in a child made
-// by fork() the read runs on another thread. context: noted for a read with a lender
-struct Caller { CallerFacts facts; uint64_t thread = 0; std::chrono::steady_clock::time_point start; };
+// by fork() the read runs on another thread. context: noted for a read with a lender. outBytes: the outputs' sizes, where the caller gave them
+struct Caller { CallerFacts facts; uint64_t thread = 0; std::chrono::steady_clock::time_point start; const std::vector<uint64_t>* outBytes = nullptr; };
 // What readRun says of a call once, as it ends, whatever became of it: with CPPTIFF_GPU_PROFILE on stderr (printLine), and to its lender. Whether
 // the read was short of GPU memory (asked: whether that was looked at; wants: what its parts would take by the size nvCOMP names, countWants: by the
 // count of its strips where they were planned by that, and what was free), whether it had GPU work queued in memory lent to it (borrowed), the parts
@@ -1302,6 +1302,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 throw Fail(info.imageJ ? "File \""+reads[i].fileName+"\" ends before its image data does"
                                        : "File \""+reads[i].fileName+"\" is "+std::to_string(info.x)+" x "+std::to_string(info.y)+" x "+
                                          std::to_string(z)+" pixels, more bytes than memory can hold");
+            const uint64_t out = caller.outBytes && i < caller.outBytes->size() ? (*caller.outBytes)[i] : 0;
+            if(out && b != out)
+                throw Fail("File \""+reads[i].fileName+"\" was changed while it was read: out was made for "+std::to_string(out)+
+                           " bytes, and the file's slices now have "+std::to_string(b));
             q.bytes = b;
         }
 
@@ -3685,8 +3689,9 @@ static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY,
 }
 
 CPPTIFF_API uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
-                    std::string &errString, GpuTiffScratch* scratch){
+                    std::string &errString, GpuTiffScratch* scratch, const std::vector<uint64_t>* outBytes){
     Caller caller;
+    caller.outBytes = outBytes;
     caller.start = std::chrono::steady_clock::now();
     caller.thread = threadNumber();
     // (the context only for a read with a lender: asking for it needs the driver, which such a read loads anyway)
