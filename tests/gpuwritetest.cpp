@@ -3,7 +3,7 @@
 // the GPU, and be the CPU writer's byte for byte when compressed on the host; every sample size, gray, RGB and
 // RGBA, both layouts, images of one row, one column and one pixel, slices added to a file (mode "a"), writes in
 // many parts, after work queued on a stream, from two threads at once, tiled writes (copied to the host), and
-// errors. Exits 0 with a message when this machine has no NVIDIA GPU, driver or nvCOMP.
+// errors. Exits with 77, which ctest shows as skipped, and a message when this machine has no NVIDIA GPU or driver.
 // Usage: gpuWriteTest <scratch folder>
 #include <chrono>
 #include <cstdio>

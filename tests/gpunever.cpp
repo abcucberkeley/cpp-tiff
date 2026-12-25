@@ -1,6 +1,7 @@
 // With the library's switch for borrowing at never (CPPTIFF_GPU_TEST_FAIL=borrow:0) a read borrows nothing, and whatever its caller says of borrowing it is in every
-// step the read of a caller that says nothing (GpuTiffScratch's points 13 and 15). Usage: gpuNeverTest <folder> [<steps> [<seed>]]; on a GPU, or
-// with no GPU with tests/fakecuda.cpp in the driver's place (the environment that CMakeLists.txt gives its test). Without either it is skipped.
+// step the read of a caller that says nothing (GpuTiffScratch's points 13 and 15). Usage: gpuNeverTest <folder> [<steps> [<seed>] | standins]; on a GPU, or
+// with no GPU with tests/fakecuda.cpp in the driver's place (the environment that CMakeLists.txt gives its test). Without either it is skipped; with standins, as CMakeLists.txt
+// runs it there, it fails where tests/fakecuda.cpp's library is not the driver it finds.
 //   E1 a program of 200 steps made at random (reads of zstd, LZW and uncompressed strips and tiles at ease and short of memory, down to none free,
 //      some that fail; memory taken and given back between; writes; releases), run by a process for each way to call:
 //        none      no scratch, as with CPPTIFF_GPU_LEND=0                    always    a scratch that lends nothing or a block, as with 1
@@ -279,7 +280,8 @@ static int program(const std::string &dir, const std::string &way, const int ste
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     if(argc > 5 && !std::strcmp(argv[2], "way")) return program(dir, argv[3], std::atoi(argv[4]), (unsigned)std::atoi(argv[5]));
-    const int steps = argc > 2 ? std::atoi(argv[2]) : 200;
+    const bool standins = argc > 2 && !std::strcmp(argv[2], "standins");
+    const int steps = argc > 2 && !standins ? std::atoi(argv[2]) : 200;
     const unsigned seed = argc > 3 ? (unsigned)std::atoi(argv[3]) : 1;
     setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0", 1);
     unsetenv("CPPTIFF_GPU_PROFILE");
@@ -328,15 +330,20 @@ int main(int argc, char** argv){
         int st = 0;
         waitpid(c, &st, 0);
         if(WIFEXITED(st) && WEXITSTATUS(st) == 77){
-            std::printf("GPU never-borrows tests skipped: no NVIDIA GPU or driver here\n");
+            std::printf(standins ? "FAIL the stand-in for the driver does not load\n" : "GPU never-borrows tests skipped: no NVIDIA GPU or driver here\n");
             for(const File &f : files) unlink(pathOf(dir, f).c_str());
-            return 77;
+            return standins ? 1 : 77;
         }
         check(WIFEXITED(st) && !WEXITSTATUS(st), "E4 a child made by fork(), 1, 2 and 4 threads: the context and the thread of the program's thread (wait status "+std::to_string(st)+")");
     }
     // The program called in each of these ways, by processes of their own: side by side with the stand-ins, one after another on a GPU
     void* const cuda = dlopen("libcuda.so.1", RTLD_NOW);
     const bool sideBySide = cuda && dlsym(cuda, "fake_free");
+    if(standins && !sideBySide){
+        std::printf("FAIL the driver found is not the stand-in\n");
+        for(const File &f : files) unlink(pathOf(dir, f).c_str());
+        return 1;
+    }
     std::map<std::string, std::vector<std::string>> said;
     char self[4096];
     const ssize_t selfSize = readlink("/proc/self/exe", self, sizeof self - 1);

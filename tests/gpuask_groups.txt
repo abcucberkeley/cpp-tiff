@@ -50,7 +50,7 @@ half 2
 piece 10
 due 4
 refusedthen 2
-booked 7
+booked 10
 byturns 6
 stalled 1
 price 1

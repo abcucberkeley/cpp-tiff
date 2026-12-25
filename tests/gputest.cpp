@@ -8,7 +8,7 @@
 // not; a failure in a later part of a read (nothing written into the output after the call returns); a batch of 1,100
 // files with 16 threads under a limit of 512 open files. Without nvCOMP, zstd and deflate strips are decoded on the host
 // (in strict mode such a read fails). Apart (capture): reads and writes beside CUDA graph captures (captureChecks).
-// Exits 0 with a message when this machine has no NVIDIA GPU or driver.
+// Exits with 77, which ctest shows as skipped, and a message when this machine has no NVIDIA GPU or driver.
 // Usage: gpuTest <scratch folder> [damaged | sound | big | capture]   (damaged: only the damaged and crafted files;
 // sound: everything but those, for a GPU that others work on too, since a damaged file can leave a GPU's decoder unusable;
 // big: also a strip that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory; capture: only

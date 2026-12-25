@@ -219,6 +219,7 @@ struct Lending {
         asking = true;
         askedBefore = questionMs;
         askedMs += cost();
+        askedOwnMs += ownCost();
         notOwnBefore = notOwn();
         tookMs = readMs = 0;
         got = false;
@@ -231,11 +232,14 @@ struct Lending {
         answerIsThere();
         const double ms = costMs = cost();
         ownMs = ownCost();
-        if(answered == OthersRan) c->lend.othersRun(who->kind, decoded, ownCost(), ms);
+        // (of a read that asks for each part, all that its askings cost: the first, whose answer was Unread, is in no account yet, and nobody is asked again after this. Where parts ran in
+        // a block, only this one, see lentParts)
+        const double all = lentParts ? ms : askedMs + ms, allOwn = lentParts ? ownMs : askedOwnMs + ownMs;
+        if(answered == OthersRan) c->lend.othersRun(who->kind, decoded, allOwn, all);
         else if(answered == Unread) c->lend.otherAnswer(who->kind, decoded);
-        else c->lend.inVain(who->kind, decoded, ownCost(), ms, std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
+        else c->lend.inVain(who->kind, decoded, allOwn, all, std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
         // (a run in the block that failed, as the block goes back: all of it was lost, its questions among it, those booked already not again. The second run is told nowhere)
-        const double lost = failedMs > 0 ? std::max(0.0, failedMs - bookedMs) : lentParts ? 0 : ms;
+        const double lost = failedMs > 0 ? std::max(0.0, failedMs - bookedMs) : lentParts ? 0 : all;
         if(asked && lost > 0){
             cpptiff_forecast::foundNothing(c->lend.zstd, lost);
             bookedMs += lost;
@@ -288,7 +292,7 @@ struct Lending {
     double askedAt = 0, tookMs = 0, costMs = 0, ownMs = 0;
     bool got = false;                         // (it has a block)
     double readMs = 0, stoodMs = 0, stoodTo = -1;  // (stoodMs, stoodTo: how long it waited for that work before a second question, and until when)
-    double askedMs = 0;                       // (what the askings before this one cost, of a read that asks for each part)
+    double askedMs = 0, askedOwnMs = 0;       // (what the askings before this one cost, of a read that asks for each part, and what of it the library did itself)
     double at(const std::chrono::steady_clock::time_point t) const { return 1e3*std::chrono::duration<double>(t - events.at).count(); }
     // (not known, as while it runs: as long as the forecast reckoned with, and no less than to the asking's end)
     double workEnds() const {

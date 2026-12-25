@@ -11,7 +11,7 @@
 // device:   the nvCOMP CPPTIFF_NVCOMP_LIBRARY names, on the GPU at hand: gpuTiffNvcompVersion, a strict zstd read, a zstd
 //           read and write, and the note agree with whether that nvCOMP runs there (a CUDA 13 build does not on a GPU
 //           older than compute capability 7.5, nor under a driver for an older CUDA).
-// Skipped (exit 0) without a GPU, or when a mode needs CPPTIFF_NVCOMP_LIBRARY and it is not set, or when the system
+// Skipped (exit 77) without a GPU, or when a mode needs CPPTIFF_NVCOMP_LIBRARY and it is not set, or when the system
 // has an nvCOMP of its own.
 #include <cstdio>
 #include <cstdlib>

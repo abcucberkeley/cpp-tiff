@@ -2752,6 +2752,58 @@ static void booked(){
         const double both = b.number("booked question ");
         check(a.ok && b.ok && l.did == "lend lend" && both >= 60 && both < 100 && std::fabs(more - both) < 0.01 && std::fabs(both - b.number(", question ")) < 0.01, "booked, two questions of a read: "+l.did+", "+std::to_string(more)+" ms more lost: "+b.err+b.line);
     }
+    {
+        // (as above, but the pinned buffer does not hold the strips: the read asks for each part, and the first part's question, a short one, is refused. Both are booked, once, and both
+        // are what the pause goes by, whether the refusal is for want of memory or, the second time in a row, for the program's other threads)
+        const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+        const std::vector<std::string> f{make(k[0], 996)};
+        {
+            // (and one whose parts are lent for until the third is refused: what its askings cost is in the time of a read that borrowed, which the forecast is told, so none of it is booked
+            // here a second time, and the pause goes by the refused question alone)
+            ((void(*)())fn("fake_reset"))();
+            cuCtxSetCurrent(ctx);
+            void* s = nullptr;
+            cuStreamCreate(&s, 1);
+            fake_free(4096*MiB);
+            if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "booked: no memory"); return; }
+            warm(s);
+            Lends l;
+            l.gives = l.unread = true;
+            l.fits = 1;
+            l.stopAt = 2;
+            l.inside = [&]{ std::this_thread::sleep_for(std::chrono::milliseconds(l.asked == 1 ? 60 : 4)); };
+            const Did a = reads(&l, "borrow:2,sayslend:1,partmost:16", f, k, false, s, 20*MiB);
+            const double pause = a.number("pause ");
+            check(a.ok && l.asked == 4 && l.back_ == 2 && a.has(", booked nothing") && pause >= 50*4 && pause < 50*50, "booked, a read lent memory for two of its parts and refused the third: "+l.did+", a pause of "+std::to_string(pause)+": "+a.err+a.line);
+        }
+        for(const bool others : {false, true}){
+            ((void(*)())fn("fake_reset"))();
+            cuCtxSetCurrent(ctx);
+            void* s = nullptr;
+            cuStreamCreate(&s, 1);
+            fake_free(4096*MiB);
+            if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "booked: no memory"); return; }
+            // (the pinned buffer made, without which a read asks nobody)
+            warm(s);
+            Lends l;
+            l.unread = true;
+            l.fits = 1;
+            l.inside = [&]{ std::this_thread::sleep_for(std::chrono::milliseconds(l.asked % 2 ? 40 : 4)); l.reason = others ? S::OthersRun : S::NoRoom; };
+            const char* const hooks = "borrow:2,sayslend:1,partmost:16";
+            const Did a = reads(&l, hooks, f, k, false, s, 20*MiB);
+            usleep((useconds_t)(1000*a.number("pause ") + 5000));
+            l.did.clear();
+            const Did b = reads(&l, hooks, f, k, false, s, 20*MiB);
+            const double more = b.number("lost ") - a.number("lost "), both = b.number("booked question "), pause = b.number("pause ");
+            const std::string did = l.did;
+            const int asked = l.asked;
+            usleep(1000000);
+            const Did c = reads(&l, hooks, f, k, false, s, 20*MiB);
+            check(a.ok && b.ok && c.ok && l.asked == asked && c.has("lending: a pause |") && did == "lend lend" && b.has(", booked question ") && b.line.find("question ", b.line.find(", booked question ") + 11) == std::string::npos && both >= 44 && both < 80 && std::fabs(more - both) < 0.01 && (others || pause >= 50*44),
+                  std::string("booked, a read that asks for its first part once more")+(others ? ", other threads run" : "")+": "+did+", "+std::to_string(more)+" ms more lost, a pause of "+std::to_string(pause)+", a second later "+std::to_string(l.asked - asked)+" questions: "+b.err+b.line+c.line);
+        }
+        unlink(f[0].c_str());
+    }
 }
 // Refusals that no pause follows, or few: what bounds the time of the questions is the account. 1,000 reads told as 15 ms, 12 ms a question
 static void byTurns(){
@@ -3680,7 +3732,7 @@ int main(int argc, char** argv){
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 7}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
+                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){
