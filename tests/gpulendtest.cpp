@@ -1063,17 +1063,18 @@ int main(int argc, char** argv){
                 GpuTiffScratch s = bitOf(keep);
                 const uint8_t r = read(pV, o, 2*slice, &s);
                 const std::string e = err, l = line.text;
-                const bool host = !r && right(o, data.data(), 2*slice) && line.nvMB == 0 &&
-                                  has(l, "nvCOMP's start short of GPU memory: its strips decoded on the host");
+                const bool wRight = !r && right(o, data.data(), 2*slice), cpu = line.nvMB == 0,
+                           why = has(l, "nvCOMP's start short of GPU memory: its strips decoded on the host");
                 shortSaid[keep ? 1 : 0] = s.startShort;
                 GpuTiffScratch t = scratchOf(b, s0.needed, false);
                 const uint8_t r2 = read(pV, o, 2*slice, &t);
                 const std::string e2 = err;
                 const bool asked = r2 && has(e2, words);
-                check(host && s.needed > 0 && s.needed < s0.needed && asked,
+                check(wRight && cpu && why && s.startShort && s.needed > 0 && s.needed < s0.needed && asked,
                       std::string(name) + " a read with nothingCached, keep " + (keep ? "true" : "false") + ", 40 MiB free: " +
-                      (r ? "FAILED: " + e.substr(0, 200) : host ? std::string("right in one call, on the host") : "NOT on the host or WRONG: " + l.substr(0, 160)) +
-                      ", needed " + mib(s.needed) + " (the GPU route's " + mib(s0.needed) + "); then a lent read without it: " +
+                      (r ? "FAILED: " + e.substr(0, 200) : std::string("values ") + (wRight ? "right" : "WRONG") + ", way: " + (cpu ? "the host" : "nvCOMP, NOT the host")) +
+                      ", needed " + mib(s.needed) + (s.needed && s.needed < s0.needed ? " (less than" : " (NOT less than") + " the GPU route's " + mib(s0.needed) + "), startShort " +
+                      (s.startShort ? "yes" : "NO") + (why ? "" : ", the profile line does NOT say why: " + l.substr(0, 160)) + "; then a lent read without it: " +
                       (asked ? std::string("the give-back words") : r2 ? "\"" + e2.substr(0, 160) + "\"" : std::string("NO words, it worked")));
             });
         }
@@ -1381,9 +1382,9 @@ int main(int argc, char** argv){
             s = lent();
             const std::string worth = did(z8, o, size8, 2, &s);
             check(first == "host" && said && less && used && second == "host" && said2 && q2 == 0 && qn == 0 && worth == "asked",
-                  std::string("X8a 256 zstd strips lent memory, keep ") + (keep ? "true" : "false") + ", 40 MiB free: on 3 CPUs " + first + (said ? "" : ", startShort NOT said") +
-                  ", needed " + mib(needed) + (less ? "" : " (NOT less than the GPU route's " + mib(need) + ")") + (used ? "" : ", the block NOT used") + ", again " +
-                  second + (said2 ? "" : ", startShort NOT said") + " (" + std::to_string(q2) + " free-memory queries, " + std::to_string(qn) +
+                  std::string("X8a 256 zstd strips lent memory, keep ") + (keep ? "true" : "false") + ", 40 MiB free: on 3 CPUs: way and values: " + first + ", startShort " + (said ? "yes" : "NO") +
+                  ", needed " + mib(needed) + (less ? " (less than" : " (NOT less than") + " the GPU route's " + mib(need) + ")" + (used ? "" : ", the block NOT used") + "; again: " +
+                  second + ", startShort " + (said2 ? "yes" : "NO") + " (" + std::to_string(q2) + " free-memory queries, " + std::to_string(qn) +
                   " with nothingCached); on 2 CPUs " + worth);
         });
         inCtx(z8, size8, 40*MiB, [&](CUdeviceptr o, CUdeviceptr b, uint64_t need){
@@ -1859,15 +1860,20 @@ int main(int argc, char** argv){
     // temporary memory, are skipped (noted); those of every buffer refused run wherever there is a GPU.
     {
         struct Case { const char* what; bool write, block; const char* hooks; bool ends; };
-        const Case cs[9] = {{"a write with no block, its third buffer refused", true, true, "devalloc:2", true},
+        const Case cs[11] = {{"a write with no block, its third buffer refused", true, true, "devalloc:2", true},
                             {"a write with no scratch, its third buffer refused", true, false, "devalloc:2", true},
                             {"a write with no block, every buffer refused", true, true, "devalloc:99", false},
-                            {"a read with no block, every buffer refused", false, true, "devalloc:99", false},
+                            {"a read with no block, every buffer refused", false, true, "devalloc:99", true},
                             {"a write with no scratch, its third buffer refused, another call each time", true, false, "devalloc:2,busythen:0", true},
                             {"a write with no block, its third buffer refused, another call each time", true, true, "devalloc:2,busythen:0", true},
                             {"a read with no scratch, every buffer refused, another call each time", false, false, "devalloc:99,busythen:0,shortread:2", false},
-                            {"a read with no block, every buffer refused, another call each time", false, true, "devalloc:99,busythen:0", false},
-                            {"such a read with no scratch, not kept to the GPU (shortread:2)", false, false, "devalloc:99,busythen:0", true}};
+                            {"a read with no block, every buffer refused, another call each time", false, true, "devalloc:99,busythen:0", true},
+                            {"such a read with no scratch, not kept to the GPU (shortread:2)", false, false, "devalloc:99,busythen:0", true},
+                            {"a read with no block kept to the GPU, every buffer refused", false, true, "devalloc:99,shortread:2", false},
+                            {"such a read with no block, another call each time", false, true, "devalloc:99,busythen:0,shortread:2", false}};
+        // (what such a read is told it needs where no buffer is refused)
+        GpuTiffScratch atEase = scratchOf(0, 0, false);
+        const bool eased = !read(pZ, out1, bytes, &atEase) && atEase.needed > 0;
         // (the refusals said on stderr since the last count)
         static long hookAt = 0;
         auto refusals = [&](){
@@ -1887,7 +1893,7 @@ int main(int argc, char** argv){
         refusals();
         std::string said;
         bool all = true;
-        const int order[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+        const int order[11] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
         std::string skipped;
         int ran = 0;
         for(const int ci : order){
@@ -1901,6 +1907,7 @@ int main(int argc, char** argv){
             std::string e;
             std::unique_ptr<NoStrict> ns(q.ends ? new NoStrict : nullptr);
             std::atomic<int> done{0};
+            std::atomic<uint64_t> told{0};
             if(!q.write) blank(out1, bytes);
             setenv("CPPTIFF_GPU_TEST_FAIL", q.hooks, 1);
             // (on a thread of its own, given 30 s: a call that does not return fails the check and ends the test)
@@ -1911,6 +1918,7 @@ int main(int argc, char** argv){
                     r = gpuWriteTiff(pW.c_str(), (const void*)(uintptr_t)dW, X, Y, Z, 16, 1, 1, "zstd", "w", false, 0, nullptr, 8, e, q.block ? &s : nullptr);
                 }
                 else r = gpuReadTiff({GpuTiffRead{pZ, {}, (void*)(uintptr_t)out1}}, false, nullptr, 8, e, q.block ? &s : nullptr);
+                told = s.needed;
                 done = 1;
             });
             for(int i = 0; i < 3000 && !done.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1928,8 +1936,10 @@ int main(int argc, char** argv){
             bool ok;
             std::string how;
             if(q.ends && !q.write){
-                ok = !r && right(out1, data.data(), bytes) && has(line.text, "placed from pinned memory");
-                how = r ? "failed: " + e.substr(0, 120) : ok ? "right, on the CPU" : "WRONG";
+                const bool values = !r && right(out1, data.data(), bytes), way = has(line.text, "placed from pinned memory"), needs = !q.block || told >= atEase.needed;
+                ok = values && way && needs;
+                how = r ? "failed: " + e.substr(0, 120) : std::string("values ") + (values ? "right" : "WRONG") + (way ? ", on the CPU" : ", NOT on the CPU") +
+                      (q.block ? ", needed " + mib(told) + (needs ? " (at least" : " (LESS than") + " the " + mib(atEase.needed) + " told with memory)" : "");
             }
             else if(q.ends){
                 const bool host = has(line.text, "zstd on the host"), back = !r && readsBack(pW, false);
@@ -1948,7 +1958,7 @@ int main(int argc, char** argv){
         // (and the library reads and writes as before after them)
         const bool after = !read(pZ, out1, bytes, nullptr) && right(out1, data.data(), bytes) && !write(wks[0], nullptr) && readsBack(pW, false);
         gpuReleaseTiffBuffers();
-        check(all && after && ran == (zstdOnGpu ? 9 : 5), "L10 calls whose reservations the driver refuses end (" + std::to_string(ran) + " of 9 cases): " + said +
+        check(all && eased && after && ran == (zstdOnGpu ? 11 : 7), "L10 calls whose reservations the driver refuses end (" + std::to_string(ran) + " of 11 cases): " + said +
               (after ? "; a read and a write after them right" : "; A CALL AFTER THEM FAILED: " + err));
         if(!skipped.empty()) note("L10 skipped, zstd strips not being compressed on the GPU here: " + skipped);
     }

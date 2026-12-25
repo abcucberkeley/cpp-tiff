@@ -506,7 +506,7 @@ pybind11::tuple pybind11_read_shape(const std::string &fileName, const std::vect
 // GpuTiffScratch, 0 or 1 one with keep false or true, of scratchBytes bytes at scratchPtr (0: none), and 4 more (4 or 5)
 // where the caller's allocators cache nothing on that GPU (GpuTiffScratch::nothingCached), 8 more where they made the block of
 // the device's free memory (fromDevice), 16 to be told where the read is short (askShort), 32 more where its parts are planned
-// for the block (fillBlock); its needed and used (its least, where the read is short) go to the
+// for the block (fillBlock), 64 more to have the library's own GPU buffers freed (letGo); its needed and used (its least, where the read is short) go to the
 // outcome's items 1 and 2, and its startShort, or how long it took to say isShort, to item 3 (an outcome of four items).
 // lender, box: who may lend the read memory in the middle of the call, see lender.h; None: nobody
 void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint64_t, std::string, std::vector<uint64_t>>> &requests,
@@ -566,9 +566,12 @@ void pybind11_read_tiff_gpu(const std::vector<std::tuple<std::string, std::vecto
     scratch.bytes = scratchPtr ? scratchBytes : 0;
     scratch.keep = lend >= 0 && (lend & 1);
     scratch.nothingCached = lend >= 0 && (lend & 4);
+    // (the wrapper does: see _lend_told)
+    scratch.tellsGivenBack = 1;
     scratch.fromDevice = lend >= 0 && (lend & 8);
     scratch.askShort = lend >= 0 && (lend & 16);
     scratch.fillBlock = lend >= 0 && (lend & 32);
+    scratch.letGo = lend >= 0 && (lend & 64) ? 1 : 0;
     scratch.lender = who ? who->lender() : nullptr;
     double shortIn = 0;
     b.started();
@@ -622,6 +625,8 @@ void pybind11_write_tiff_gpu(const std::string &fileName, const uint64_t ptr, co
     scratch.bytes = scratchPtr ? scratchBytes : 0;
     scratch.keep = lend >= 0 && (lend & 1);
     scratch.nothingCached = lend >= 0 && (lend & 4);
+    // (the wrapper does: see _lend_told)
+    scratch.tellsGivenBack = 1;
     b.started();
     {
         GilReleased release;

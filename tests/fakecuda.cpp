@@ -87,6 +87,8 @@ static void ends(void* s){ if(s){ std::lock_guard<std::mutex> g(Q); run((Stream*
 static void endsBefore(void* e){ std::lock_guard<std::mutex> g(Q); if(((Stream*)e)->of) run(((Stream*)e)->of, ((Stream*)e)->upTo); }
 static void allEnd(){ std::lock_guard<std::mutex> g(Q); for(Stream* s : waiting) run(s, ~(size_t)0); }
 X void fake_late(int on){ allEnd(); late = on != 0; }
+// (the streams with copies that wait there now)
+X long fake_waiting(){ std::lock_guard<std::mutex> g(Q); long n = 0; for(const Stream* s : waiting) n += s->done < s->copies.size(); return n; }
 static bool gone(void* s){ return s && ((Stream*)s)->born != resets; }
 // (and a free waits while any such work is queued, on whatever stream, but here for 2 s at most: waits counts them. So do a module's load and
 // nvCOMP's first batch in a context, in fakenvcomp6.cpp: as measured on two GPUs, where nothing else that the library calls did)
@@ -321,6 +323,18 @@ X R cuModuleGetFunction(void** f, void*, const char* n){ calls++; *f = new F{n};
 // (each buffer of 1 MiB or more takes so many ms to make, and each to free)
 static std::atomic<int> makeMs{0}, freeMs{0};
 X void fake_slow(int make, int free){ makeMs = make; freeMs = free; }
+// (fake_places(1): buffers of 1 MiB to 1 GiB at the lowest place that is free, each place 1 GiB of addresses; under M)
+static bool places = false;
+static std::map<void*, bool> placeOf;
+X void fake_places(int on){ std::lock_guard<std::mutex> g(M); places = on != 0; }
+static void* place(const size_t n){
+    if(!places || n < (1u << 20) || n > (1u << 30)) return nullptr;
+    for(auto &x : placeOf) if(!x.second){ x.second = true; return x.first; }
+    void* q = mmap(nullptr, (size_t)1 << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if(q == MAP_FAILED) return nullptr;
+    placeOf[q] = true;
+    return q;
+}
 X R cuMemAlloc_v2(P* p, size_t n){ calls++;
     if(n >= (1u << 20) && makeMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(makeMs));
     if(ended) return ended;
@@ -336,8 +350,8 @@ X R cuMemAlloc_v2(P* p, size_t n){ calls++;
     if(outside + used() + (n >= pg/2 ? kept : 0) > total){ small = s0; big = b0; refused++; return 2; }
     allocs++;
     peak = used() > peak ? used() : peak;
-    void* q = nullptr;
-    if(posix_memalign(&q, 4096, n)) return 2;
+    void* q = place(n);
+    if(!q && posix_memalign(&q, 4096, n)) return 2;
     if(works) std::memset(q, 0xA5, n);
     mem[(P)q] = {n, nextId++};
     *p = (P)q;
@@ -372,7 +386,9 @@ X R cuMemFree_v2(P p){ calls++;
     if(n >= pg/2) big -= (n + pg - 1)/pg*pg; else small -= n;
     if(works) std::memset((void*)p, 0x5A, n);
     mem.erase(it);
-    std::free((void*)p);
+    const auto at = placeOf.find((void*)p);
+    if(at != placeOf.end()) at->second = false;
+    else std::free((void*)p);
     return 0;
 }
 X R cuMemGetInfo_v2(size_t* f, size_t* t){ calls++; if(ended) return ended; note("cuMemGetInfo"); queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }

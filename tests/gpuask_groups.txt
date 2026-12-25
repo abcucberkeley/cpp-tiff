@@ -12,18 +12,20 @@ edge 24
 ends 31
 escaped 1
 escapedearly 1
-grow 14
+grow 16
 hung 1
 inside 7
 locks 6
 lost 2
 lostused 1
 made 3
-narrow 6
+narrow 12
+startfits 5
+needs 36
 none 4
 exchanged 6
 nothing 7
-once 15
+once 21
 own 1
 parts 320
 pauses 13
@@ -33,7 +35,7 @@ sameoffers 2
 serve 16
 shortlast 10
 slowlook 12
-storage 9
+storage 10
 strict 14
 taken 9
 threads 4
@@ -42,3 +44,4 @@ unread 34
 unwound 1
 waits 24
 wrapper 9
+band 18

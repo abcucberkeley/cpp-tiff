@@ -3230,7 +3230,7 @@ if mode == 'smallkind':
     e = wr._lend_nothing.get(dev)
     res['kept bit'] = e[0] if e else None
     if e:
-        wr._lend_nothing[dev] = (e[0], time.monotonic(), e[2])
+        wr._lend_nothing[dev] = (e[0], wr._now(), e[2])
 def ooms():
     return torch.cuda.memory_stats(dev).get('num_ooms', 0)
 # (mode notworth: 256 zstd strips read on 3 threads, 85 a CPU, then on 2, 128, and on 3 again)
@@ -4985,6 +4985,9 @@ import gc, json, os, sys, threading, time, random
 os.environ['CPPTIFF_GPU_LEND'] = '1'
 os.environ.pop('CPPTIFF_GPU_TIMEOUT', None)
 from cpptiff import cpptiffwrappers as wr
+if os.environ.get('CPPTIFF_TEST_COARSE_CLOCK'):
+    # (the wrapper's clock in steps of 15.6 ms, as Windows' time.monotonic() before Python 3.13, and with an origin of its own: most calls here take 0 s by it)
+    wr._now = lambda: 1e6 + time.perf_counter() // 0.0156 * 0.0156
 _lend_device_of0 = wr._lend_device_of
 # (start 5: every bit _lend_nothing_cached gives, noted from here: no case before the start cases sees one set, as their
 # allocators say nothing of what they cache)
@@ -5008,10 +5011,12 @@ torch_cache = {}
 class Held:
     def __init__(self, m, n):
         self.m, self.n = m, n
+gave_back = {'torch': 0, 'cupy': 0}
 def alloc(m, n, device, stream, grant=None):
     with lock:
         asks.append((m, n >> 20, used[m] + n <= budget[m]))
         if used[m] + n > budget[m]:
+            gave_back[m] += 1
             if m == 'torch':
                 torch_cache.pop(device, None)
             raise RuntimeError('CUDA out of memory (a stand-in)')
@@ -5051,6 +5056,8 @@ wr.pybind11_gpu_nothing_set_aside = nothing_set_aside
 # (gpuTiffGaveBack, a stand-in: the devices the library was told of, with the asks made of the allocators before)
 told = []
 wr.pybind11_gpu_gave_back = lambda device: told.append((device, len(asks)))
+# (each refusal gave something back: none of these is made with nothing cached)
+wr._lend_holds = lambda m, device: (0, gave_back[m])
 wr._lend_rooms = lambda chain, device: {m: budget[m] - used[m] for m in chain}
 wr._lend_capturing = lambda m, device: False
 wr._lend_stream_captured = lambda h, device: False
@@ -5146,6 +5153,9 @@ def lent(name, mem, hold=0.05, kind='r', need=NEED, recheck=None, nb=64 * MiB, *
         return call.n['runs'], ''
     except Exception as e:
         return call.n['runs'], f'{type(e).__name__}: {e}'
+# (the pause after a read that nobody lent to: off here, where each case reads again at once. Its own checks: gpu_ask.py, the group "last")
+if hasattr(wr, '_lend_in_vain'):
+    wr._lend_in_vain = lambda *a: None
 def reset(b_torch, b_cupy=0, keep_idle=False):
     # (keep_idle: the count of blocks given back kept, as when the user empties the cache behind it)
     budget['torch'], budget['cupy'] = b_torch, b_cupy
@@ -5153,6 +5163,7 @@ def reset(b_torch, b_cupy=0, keep_idle=False):
     qv.clear()
     wr._lend_refused.clear()
     wr._lend_short.clear()
+    wr._lend_unlent.clear()
     if not keep_idle and hasattr(wr, '_lend_idle'):
         wr._lend_idle.clear()
         torch_cache.clear()
@@ -5562,7 +5573,7 @@ except Exception as x:
 wr._lend_total = _total
 wr._lend_gave_back.clear()
 res['give back, then the start short with no block'] = {'calls': cl['seen'], 'error': el[:120],
-    'ok': not el and len(cl['seen']) == 4 and cl['seen'][1][:2] == (0, False) and cl['seen'][2][:2] == (0, False)
+    'ok': not el and len(cl['seen']) == 4 and cl['seen'][1][:2] == (1, False) and cl['seen'][2][:2] == (1, False)
           and cl['seen'][3] == (5, False, 0)}
 # 4u3. a run once more that lends with no block (its need refused, and not nvCOMP's start): what the call keeps
 # alive while it runs, and after it should its work be lost, holds no None for the block it does not have
@@ -5585,7 +5596,7 @@ try:
 except Exception as x:
     en = f'{type(x).__name__}: {x}'
 res['no block, no None kept'] = {'calls': cn['seen'], 'None kept': cn['none kept'], 'error': en[:120],
-    'ok': not en and len(cn['seen']) == 2 and cn['seen'][1][:2] == (0, False) and cn['none kept'] == [False, False]}
+    'ok': not en and len(cn['seen']) == 2 and cn['seen'][1][:2] == (1, False) and cn['none kept'] == [False, False]}
 # 4a. a run once more after "Not enough GPU memory" waiting in line behind another lent call on its GPU whose work
 # is lost meanwhile (its error says the work may still run, and lending pauses there): at its turn nothing is asked of
 # any allocator, and it runs once more with no block
@@ -5628,12 +5639,12 @@ def lost_while_waiting(texts_a, hold_b=0.6, lose=True):
     used['torch'] = 0
     return out
 i4a = lost_while_waiting(['GPU: Not enough GPU memory for this read (9 MiB more needed, 1 MiB free): x', ''])
-res['run once more after a loss while it waited'] = {'got': i4a, 'ok': i4a['a calls'] == [(0, True, NEED >> 20), (0, False, 0)]
+res['run once more after a loss while it waited'] = {'got': i4a, 'ok': i4a['a calls'] == [(0, True, NEED >> 20), (1, False, 0)]
                                                      and i4a['asked after its first run'] == [] and not i4a['a error'] and i4a['paused']}
 # 4a1. the run once more after "Not enough GPU memory" when the allocator cannot lend what the call needs (its
 # budget below the need the library reported): where the error names nvCOMP's start, the call made once more with no
 # scratch at all (lend -1), as with CPPTIFF_GPU_LEND=0, so that the library's rules for a call that lends nothing decide
-# it; where it does not, lending with no block (lend 0, its own buffers freed at its end); where the allocator can lend
+# it; where it does not, lending with no block (a write lend 0, its own buffers freed at its end; a read lend 1, which keeps them); where the allocator can lend
 # it, lent that block (lend 0); the reads and writes alike
 c11 = {}
 START = "(56 MiB of it for nvCOMP's start on this GPU)"
@@ -5649,7 +5660,7 @@ for kind in ('r', 'w'):
         c11[f'{kind} {name}'] = {'calls': c.n['seen'], 'error': e[:80], 'used': used['torch'] >> 20}
 res['run once more lending nothing'] = {'got': c11,
     'ok': all(len(v['calls']) == 2 and not v['error'] and v['used'] == 0 for v in c11.values())
-          and all(c11[f'{k} start refused']['calls'][-1] == (5 if k == 'r' else -1, False, 0) and c11[f'{k} refused']['calls'][-1] == (0, False, 0)
+          and all(c11[f'{k} start refused']['calls'][-1] == (5 if k == 'r' else -1, False, 0) and c11[f'{k} refused']['calls'][-1] == (1 if k == 'r' else 0, False, 0)
                   and c11[f'{k} start lent']['calls'][-1][:2] == (0, True) for k in ('r', 'w'))}
 # 4a2. a plain call lined up behind a lent call whose work is lost while it waits (room for less than its block):
 # at its turn nothing is asked of any allocator, neither its block nor the ladder's, and it runs on its own buffers (its
@@ -5772,7 +5783,7 @@ os.environ['CPPTIFF_GPU_TIMEOUT'] = '1'
 i4d = lost_while_waiting([SIZED + WORDS, ''], hold_b=2.5, lose=False)
 os.environ.pop('CPPTIFF_GPU_TIMEOUT')
 wr._lend_total = _total
-res['give back after a loss while it waited'] = {'got': i4c, 'ok': i4c['a calls'] == [(0, True, NEED >> 20), (0, False, 0)]
+res['give back after a loss while it waited'] = {'got': i4c, 'ok': i4c['a calls'] == [(0, True, NEED >> 20), (1, False, 0)]
                                                  and i4c['asked after its first run'] == [] and not i4c['a error'] and i4c['paused']}
 res['no give back beside a call under way'] = {'got': i4d, 'ok': i4d['a calls'] == [(0, True, NEED >> 20), (0, True, NEED >> 20)]
                                                and i4d['asked after its first run'] == [('torch', NEED >> 20, True)] and not i4d['a error']
@@ -6002,8 +6013,8 @@ try:
 except Exception as x:
     e6 = f'{type(x).__name__}: {x}'
 res['run once more after lost work'] = {'paused': paused6, 'calls': k6.n['seen'], 'error': e6[:160], 'left': used['torch'] >> 20,
-                                        'ok': paused6 and e6 == '' and len(k6.n['seen']) == 2 and k6.n['seen'][0][:2] == (0, False)
-                                        and k6.n['seen'][1][:2] == (0, True) and not wr._lend_lost_on(6) and used['torch'] == 0}
+                                        'ok': paused6 and e6 == '' and len(k6.n['seen']) == 2 and k6.n['seen'][0][:2] == (1, False)
+                                        and k6.n['seen'][1][:2] == (64, True) and not wr._lend_lost_on(6) and used['torch'] == 0}
 wr._lend_lost.clear(); del wr._lend_kept[:]
 # 8c. (outs and data) the out of a call whose work may still run, a tensor, kept by the binding: entered for release
 # (allocator None: let go, not freed) and let go by a call that worked there once the library says the work ended; an
@@ -6555,7 +6566,7 @@ for case in ('15d', '15e'):
         calls_e = {'n': 0}
         def stale(kind, nbytes):
             calls_e['n'] += 1
-            return time.monotonic() - 1.0 if calls_e['n'] == 1 else _exp0(kind, nbytes)
+            return wr._now() - 1.0 if calls_e['n'] == 1 else _exp0(kind, nbytes)
         wr._lend_expiry = stale
     tha = threading.Thread(target=lambda: got_w.setdefault('a', lent('waiter a', T(), hold=0.01)))
     tha.start()
@@ -6564,7 +6575,7 @@ for case in ('15d', '15e'):
         time.sleep(0.005)
     wr._lend_expiry = _exp0
     if case == '15d' and t.queue:
-        t.queue[0].expires = time.monotonic() - 1.0
+        t.queue[0].expires = wr._now() - 1.0
     thb = threading.Thread(target=lambda: got_w.setdefault('b', lent('waiter b', T(), hold=0.01)))
     thb.start()
     time.sleep(0.5)
@@ -6843,7 +6854,7 @@ _alloc_i = wr._lend_alloc
 def alloc_i(m, n, device, stream, grant=None):
     if n > NEED:
         # (a call's end during the refusal: its block back in the pool, counted)
-        wr._lend_idle.setdefault(('cupy', device, NEED), []).append(time.monotonic())
+        wr._lend_idle.setdefault(('cupy', device, NEED), []).append(wr._now())
         pool_free['n'] = NEED
         asks.append((m, n >> 20, False))
         raise RuntimeError('CUDA out of memory (a stand-in)')
@@ -6972,13 +6983,13 @@ wm = [n for m, n, ok in asks if m == 'cupy' and ok]
 WM = (wm[-1] if wm else NEED >> 20) * MiB
 km = ('cupy', 0, WM)
 reset(0, WM // 2, keep_idle=True)
-wr._lend_idle[km] = [time.monotonic()]
+wr._lend_idle[km] = [wr._now()]
 pool_free['n'] = 0
 r_m1 = lent('m stale', C(), hold=0.0, kind='w', nb=NBH)
 a_m1 = list(asks)
 n_m1 = len(wr._lend_idle.get(km, []))
 reset(0, WM, keep_idle=True)
-wr._lend_idle[km] = [time.monotonic()]
+wr._lend_idle[km] = [wr._now()]
 pool_free['n'] = WM
 _rooms_m = wr._lend_rooms
 rooms_m = []
@@ -7012,7 +7023,7 @@ a_n1, b_n1 = list(asks), list(backs)
 # (the pool holds the whole need, counted as given back: asked, and granted)
 reset(0, NEED)
 pool_free['n'] = NEED
-wr._lend_idle.setdefault(('cupy', 0, NEED), []).append(time.monotonic())
+wr._lend_idle.setdefault(('cupy', 0, NEED), []).append(wr._now())
 asks.clear(); del backs[:]
 r_n2 = lent('n held', C(), hold=0.0, kind='r', nb=NBH, fail_first='free it (a stand-in)')
 a_n2, b_n2 = list(asks), list(backs)
@@ -7148,8 +7159,8 @@ res['6q the spare kept in the device\'s free memory'] = {
     'ok': r6q['free = block + 8 MiB'] == [[(0, False, 0)], []]
           and r6q['free = block + 24 MiB'] == [[(0, True, NEED >> 20)], [('torch', NEED >> 20, True)]] and used['torch'] == 0}
 # 6v. a read's block that the allocator made of the device's free memory (holding that much more than before) is said to be one
-# (8 more in lend), and so when that block, given back, is lent again, with no further look; one taken from what the allocator
-# caches is not, nor one made once the allocator had given its cache back by itself, which the library is told of, once. A
+# (8 more in lend), and so when that block, given back, is lent again; one taken from what the allocator
+# caches is not, nor one made once the allocator had given its cache back by itself, which the library is told of, each time. A
 # second later the size is looked at once more: the answer stays where the block came from the cache, and changes where the
 # caller had emptied that
 _holds6v = wr._lend_holds
@@ -7196,9 +7207,9 @@ r6v.pop('warm')
 res['6v a block made of the device\'s free memory said to be one'] = {
     'got': r6v, 'idle': idle6v,
     'ok': idle6v == {k: int(k != 'torch given back') for k in idle6v} and r6v['torch a part'] == ([(0, True)], 2, 0) and
-          all(r6v[f'{m} the device'] == ([(8, True)], 2, 0) and r6v[f'{m} the device again'] == ([(8, True)], 0, 0)
-              and r6v[f'{m} its cache'] == ([(0, True)], 2, 0) and r6v[f'{m} its cache again'] == ([(0, True)], 0, 0)
-              and r6v[f'{m} given back'] == ([(0, True)], 2, 1) and r6v[f'{m} given back again'] == ([(0, True)], 0, 0)
+          all(r6v[f'{m} the device'] == ([(8, True)], 2, 0) and r6v[f'{m} the device again'] == ([(8, True)], 2, 0)
+              and r6v[f'{m} its cache'] == ([(0, True)], 2, 0) and r6v[f'{m} its cache again'] == ([(0, True)], 2, 0)
+              and r6v[f'{m} given back'] == ([(0, True)], 2, 1) and r6v[f'{m} given back again'] == ([(0, True)], 2, 1)
               and all(r6v[f'{m} {w} later'] == ([(8 * (w == 'the device'), True)], 2, 0) and r6v[f'{m} {w} emptied'] == ([(8, True)], 2, 0)
                       and r6v[f'{m} {w} stays'] == ([(8, True)], 2, 0) for w in ('the device', 'its cache', 'given back')) for m in ('torch', 'cupy'))}
 # 6r. a write's need is keyed by its compression (and order and tiling) too: after LZW writes of a size that
@@ -7444,7 +7455,7 @@ held6y.frm = 'cupy'
 r6y['refused'] = (held6y.take_now(NEED), list(wr._lend_cupy_requested.get(68, [])))
 wr._lend_idle[k6y] = [1.0]
 for tag, age in (('one of 0 s', 0), ('one of 11 s', 11)):
-    wr._lend_cupy_requested[68] = [(NEED, time.monotonic() - age)]
+    wr._lend_cupy_requested[68] = [(NEED, wr._now() - age)]
     r6y[tag] = wr._lend_has('cupy', 68, NEED)
 wr._lend_forked()
 r6y['a forked child'] = len(wr._lend_cupy_requested)
@@ -7608,7 +7619,7 @@ def lined7(device, key=None):
     lend.device, lend.turn, lend.chain, lend.frm, lend.key, lend.seconds = device, t, ('torch',), 'torch', key, 0.002
     t.queue.clear(); t.flying.clear()
     ahead = w7._Lend(Other7(), 'r', 64 * MiB, 0)
-    ahead.expires = time.monotonic() + 1000.0
+    ahead.expires = wr._now() + 1000.0
     t.queue.append(ahead)
     return lend, t, ahead
 w7._lend_paused = lambda device: False
@@ -8224,7 +8235,12 @@ def few7k(n):
     pass
 def one7k(at, raw, exc=KeyboardInterrupt, first=False, on=False):
     w7._kept_after_lost_work.clear(); w7._lend_kept.clear(); w7._lend_lost.clear(); w7._lend_idle.clear()
-    w7._lend_short.clear(); w7._lend_nothing.clear()
+    w7._lend_short.clear(); w7._lend_nothing.clear(); w7._lend_unlent.clear(); w7._lend_vain.clear()
+    # (a call that an interrupt cut off before its own try: a later one would go as beside it)
+    w7._in_gpu_calls.clear()
+    # (what the kind's calls needed: this one is the eighth, which takes the longer way through _lend_learn)
+    for h7 in w7._lend_hints.values():
+        h7[0] = 7
     freed7.clear(); out7.clear(); at7k.clear(); at7k.update(on=on, k=0, ran=0, first=first)
     torch7k = _t7.SimpleNamespace(cuda=_t7.SimpleNamespace(caching_allocator_delete=delete7, device=Dev7k, current_device=lambda: 0,
                                   _exchange_device=lambda d: 0, _maybe_exchange_device=lambda d: 0,
@@ -8406,7 +8422,7 @@ def lose7r(*a):
     raise MemoryError
 def one7r(kind, off, at, known=True):
     w7._kept_after_lost_work.clear(); w7._lend_kept.clear(); w7._lend_lost.clear(); w7._in_gpu_calls.clear()
-    w7._lend_nothing[191] = (0, time.monotonic(), ('torch',))
+    w7._lend_nothing[191] = (0, w7._now(), ('torch',))
     w7._lend_off = off
     m = Mem7r()
     w7._lend_small[('r', Mem7r, 11)] = w7._lend_small[('w', Mem7r, 11, 'none', 'C', False)] = (kind, 'torch', 191)
@@ -8514,7 +8530,7 @@ def one7s(kind, how, at, known=True, cls=Mem7r, signal=False):
     t.flying.clear(); t.queue.clear()
     if ('torch', 191) in w7._lend_askers:
         w7._lend_askers['torch', 191].queue.clear()
-    w7._lend_nothing[191] = (0, time.monotonic(), ('torch',))
+    w7._lend_nothing[191] = (0, w7._now(), ('torch',))
     w7._lend_off = how == 'lending off'
     m = cls()
     at7k.clear(); at7k.update(k=0, on=False, where='', ignored=False, bare=False)
@@ -9048,11 +9064,11 @@ def boot_call(flag=False, nb=MiB):
     return [x[0] for x in c.n['seen']]
 reset(10 * NEED, 10 * NEED)
 wr._lend_lenders.pop(44, None)
-wr._lend_boot[44] = (time.monotonic() + 60, ('torch', 'cupy'))
+wr._lend_boot[44] = (wr._now() + 60, ('torch', 'cupy'))
 known_cache.update({('torch', 44): 0, ('cupy', 44): 5 * MiB})
 wr._lend_nothing.clear()
 s13 = {'CuPy caches': boot_call()}
-wr._lend_nothing[44] = (4, time.monotonic(), ('torch',))
+wr._lend_nothing[44] = (4, wr._now(), ('torch',))
 s13['an answer of PyTorch alone kept'] = boot_call(nb=2 * MiB)
 known_cache[('cupy', 44)] = 0
 wr._lend_nothing.clear()
@@ -9065,7 +9081,7 @@ res["start 13 the call's whole chain asked"] = {
     'got': s13,
     'ok': s13 == {'CuPy caches': [0], 'an answer of PyTorch alone kept': [0], 'nothing cached': [4], 'startShort, then the next': [4, 0]}}
 # start 14. a forked child keeps none of the parent's answers
-wr._lend_nothing[45] = (4, time.monotonic(), ('torch',))
+wr._lend_nothing[45] = (4, wr._now(), ('torch',))
 wr._lend_forked()
 res['start 14 a forked child keeps no answer'] = {'got': [str(k) for k in wr._lend_nothing], 'ok': not wr._lend_nothing}
 # start 15. nvCOMP's start looked at again between a call's two runs: the first fails short of GPU memory for the CPU route's
@@ -9156,7 +9172,7 @@ for kind in 'rw':
     for how in ('served', 'refused', 'refused, all fail', 'growing', 'strict', 'strict served', 'strict paused', 'line held'):
         reset(10 * NEED)
         wr._lend_hints.pop((kind, 'torch', 46, (3 * MiB).bit_length()), None)
-        wr._lend_start.clear()
+        wr._lend_start.clear(); wr._lend_unlent.clear()
         wr._lend_alloc, wr._lend_free, wr._Lend.again = alloc15, free15, again15
         wr._lend_total = lambda m, device: 1 << 40
         other15 = None
@@ -9216,7 +9232,8 @@ class Gpu20:
                 self.free, self.cache = self.free + self.cache, 0
             raise RuntimeError('CUDA out of memory (a stand-in)')
     def lib(self, lend, block):
-        # (the way the read went, what it says it needs, its startShort, its error)
+        # (the way the read went, what it says it needs, its startShort, its error; 64 more in lend: idle buffers let go of first, no other rule)
+        lend = lend if lend < 0 else lend & ~64
         head = 'GPU: Not enough GPU memory for this read ('
         G, H = self.need, self.cpu
         named = head + f"{G + 56} MiB more needed (56 MiB of it for nvCOMP's start on this GPU), x MiB free): x"
@@ -9291,7 +9308,7 @@ wr._lend_cached = lambda m, device: (gpus20[device].cache + gpus20[device].piece
 wr._lend_cached_known = lambda m, device: (gpus20[device].cache + (gpus20[device].pieces if m == 'cupy' or gpus20[device].lie else 0)) * MiB
 wr._lend_total = lambda m, device: 1 << 40
 reset(10 * NEED)
-wr._lend_start.clear(); wr._lend_nothing.clear()
+wr._lend_start.clear(); wr._lend_unlent.clear(); wr._lend_nothing.clear()
 FULL, OFF = (0, 0, 'error'), (5, 0, 'cpu')
 # start 20. 80 MiB free, 32 cached: a kind's first read runs twice (the sized error, then the CPU route with lend 5), the
 # next 29 once each, the allocator asked for nothing and its cache left as it is, also once the kind's last 16 needed little
@@ -9313,7 +9330,7 @@ g.free = 400
 b21 = g.read(3)
 res['start 21 room on the device within the second'] = {
     'got': {'runs': b21, 'entries': [k for k in wr._lend_start if k[2] == 51]},
-    'ok': b21 == [[(5, 0, 'gpu')], [(0, 155, 'gpu')], [(0, 155, 'gpu')]] and not [k for k in wr._lend_start if k[2] == 51]}
+    'ok': b21 == [[(5, 0, 'gpu')], [(64, 155, 'gpu')], [(0, 155, 'gpu')]] and not [k for k in wr._lend_start if k[2] == 51]}
 # start 22. the give-back that pays: a full device and a big cache. A first read has the cache given back once and starts
 # nvCOMP; so does a kind that was short before the cache filled, once its second is over
 g = Gpu20(52, 20, 2048)
@@ -9327,7 +9344,7 @@ c22 = h.read(3)
 res['start 22 the give-back that pays'] = {
     'got': {'fresh': a22, 'within the second': b22, 'after': c22, 'started': [g.started, h.started]},
     'ok': a22[0][0] == FULL and a22[0][-1][2] == 'gpu' and a22[1:] == [[(0, 155, 'gpu')]] * 2 and g.started
-          and all(r[-1] == (4, 32, 'cpu') for r in b22) and len(b22[1]) == 1 and c22[0][-1][2] == 'gpu'
+          and [r[-1] for r in b22] == [(68, 32, 'cpu'), (4, 32, 'cpu')] and len(b22[1]) == 1 and c22[0][-1][2] == 'gpu'
           and c22[1:] == [[(0, 155, 'gpu')]] * 2 and h.started}
 # start 23. by GPU, allocator and size: a kind short on GPU 54 leaves another GPU's, CuPy's and a bigger read's first run as
 # it was
@@ -9364,7 +9381,7 @@ time.sleep(1.05)
 r24 = g.read(1)
 res['start 24b a refused block is not halved'] = {'got': {'runs': r24, 'asks': g.asks}, 'ok': g.asks and set(g.asks) == {155} and not [x for q in r24 for x in q if 0 < x[1] < 155]
                                                                                        and 'parts' not in [x[2] for q in r24 for x in q]}
-# start 25. with CPPTIFF_GPU_STRICT=1 nothing is remembered and nothing goes with lend 5: such a read's runs as they were
+# start 25. with CPPTIFF_GPU_STRICT=1 nothing is remembered and nothing goes with lend 5: such a read's runs, and one with no scratch at the end
 g = Gpu20(61, 80, 32)
 os.environ['CPPTIFF_GPU_STRICT'] = '1'
 a25 = g.read(2)
@@ -9377,7 +9394,7 @@ b25 = h.read(1)
 os.environ.pop('CPPTIFF_GPU_STRICT', None)
 res['start 25 not with CPPTIFF_GPU_STRICT'] = {
     'got': {'strict': a25, 'entries': n25, 'short before': b25},
-    'ok': not n25 and all(q[-2][0] == 0 and '211 MiB more needed' in q[-1] for q in a25 + b25) and not [x for q in a25 + b25 for x in q[:-1] if x[0] in (4, 5)]}
+    'ok': not n25 and all(q[-3][0] == 0 and q[-2][0] == -1 and '211 MiB more needed' in q[-1] for q in a25 + b25) and not [x for q in a25 + b25 for x in q[:-1] if x[0] in (4, 5)]}
 # start 26. 8 readers of one kind at once: every read of theirs one run, before its second is over and after, when one of
 # them alone looks at the room
 g = Gpu20(63, 80, 32)
@@ -9420,7 +9437,7 @@ g.read(1)
 g.free = 6
 a29 = g.read(3)
 res['start 29 the CPU route lent what it needs'] = {
-    'got': a29, 'ok': a29 == [[(5, 0, 'error'), (4, 32, 'cpu')], [(4, 32, 'cpu')], [(4, 32, 'cpu')]]}
+    'got': a29, 'ok': a29 == [[(5, 0, 'error'), (68, 32, 'cpu')], [(4, 32, 'cpu')], [(4, 32, 'cpu')]]}
 # (the same where the device fills up between a first read's sized error and its run once more)
 g = Gpu20(67, 60, 64)
 g.after = {1: 6}
@@ -9443,7 +9460,7 @@ wr._lend_idle[('cupy', 72, 155 * MiB)] = [1.0]
 time.sleep(1.05)
 got50['counted'] = g.read(1)
 res['start 50 a cache in pieces is no room'] = {
-    'got': got50, 'ok': all(got50[m] == [[[FULL, OFF]] + [[OFF]] * 5, [], 80] for m in ('torch', 'cupy')) and got50['counted'] == [[(0, 155, 'gpu')]]}
+    'got': got50, 'ok': all(got50[m] == [[[FULL, OFF]] + [[OFF]] * 5, [], 80] for m in ('torch', 'cupy')) and got50['counted'] == [[(64, 155, 'gpu')]]}
 # start 51. the read that looks is lent what the start's error said a read needs, not what the last ones needed on the CPU:
 # after 20 reads that needed 32 MiB, 100 MiB free and 400 cached: one run, its whole block (lent 32, nvCOMP started in
 # small parts)
@@ -9452,7 +9469,7 @@ g.read(20)
 g.free, g.cache = 100, 400
 time.sleep(1.05)
 a51 = g.read(2)
-res['start 51 the read that looks is lent the whole'] = {'got': a51, 'ok': a51 == [[(0, 155, 'gpu')]] * 2}
+res['start 51 the read that looks is lent the whole'] = {'got': a51, 'ok': a51 == [[(64, 155, 'gpu')], [(0, 155, 'gpu')]]}
 # start 52. looks that do not help come 1, 2, 4, ... seconds apart, at most 60 (the wrapper's clock moved on by the test),
 # where the room is found short and where it is found, asked for and refused each time (an allocator that counts its
 # pieces as whole: one refused request a look). Memory that comes free on the device meanwhile is found by the next read,
@@ -9460,12 +9477,10 @@ res['start 51 the read that looks is lent the whole'] = {'got': a51, 'ok': a51 =
 class Clock52:
     def __init__(self):
         self.by = 0.0
-    def monotonic(self):
-        return time.monotonic() + self.by
-    def __getattr__(self, k):
-        return getattr(time, k)
-clock52, time52 = Clock52(), wr.time
-wr.time = clock52
+    def now(self):
+        return now52() + self.by
+clock52, now52 = Clock52(), wr._now
+wr._now = clock52.now
 def looks52(g):
     # (the seconds, after the first read, at which one looked: a read each half second)
     at, b0 = [], clock52.by
@@ -9480,17 +9495,17 @@ def looks52(g):
 g = Gpu20(74, 80, 32)
 got52 = {'short': looks52(g)}
 e52 = [e for k, e in wr._lend_start.items() if k[2] == 74][0]
-got52['the next look, s'] = round(e52.look - clock52.monotonic())
+got52['the next look, s'] = round(e52.look - clock52.now())
 g.free = 400
 got52['memory free'] = [g.read(1), [k for k in wr._lend_start if k[2] == 74]]
 g.started, g.free = False, 80
 wr._lend_hints.clear()
 g.read(1)
 e52 = [e for k, e in wr._lend_start.items() if k[2] == 74][0]
-got52['short again'] = [round(e52.look - clock52.monotonic(), 1), e52.wait]
+got52['short again'] = [round(e52.look - clock52.now(), 1), e52.wait]
 got52['refused'] = looks52(Gpu20(75, 75, 0, pieces=500, lie=True))
-wr.time = time52
-wr._lend_start.clear(); wr._lend_nothing.clear()
+wr._now = now52
+wr._lend_start.clear(); wr._lend_unlent.clear(); wr._lend_nothing.clear()
 res['start 52 looks in vain come ever later'] = {
     'got': got52, 'ok': got52['short'] == got52['refused'] == [1, 3, 7, 15, 31, 63, 123, 183] and got52['the next look, s'] > 30
                         and got52['memory free'] == [[[(5, 0, 'gpu')]], []] and got52['short again'] == [1.0, 2.0]}
@@ -9531,7 +9546,7 @@ g.free = 6
 wr._lend_start.armed = True
 a55 = g.read(1)
 wr._lend_start = start55
-res['start 55 an entry ended by another thread'] = {'got': a55, 'ok': a55 == [[(5, 0, 'error'), (4, 32, 'cpu')]]}
+res['start 55 an entry ended by another thread'] = {'got': a55, 'ok': a55 == [[(5, 0, 'error'), (68, 32, 'cpu')]]}
 # start 56. a call's waits in the line are taken off its limit once: with a limit of 30 s and three waits, 8 s in each of
 # the first two (added by the test), they start with 30, 22 and 14 s left (the third had 6)
 limits56, _line56 = [], wr._Lend.line_up
@@ -9561,9 +9576,9 @@ res["start 57 the setup's give-back in the second of lend 5"] = {
     'got': got57, 'ok': all(v[0] == (5, 0, 'error') and v[-1][2] == 'gpu' and len(v) <= 4 for v in got57.values())}
 # start 58. with CPPTIFF_GPU_STRICT=1, the library's one request for the give-back spent: a call short of the start's room, 2
 # GiB idle in its allocator's cache, gives that back and works in one run more, reads and writes; with nothing cached it
-# fails after one run; so it does while the device is paused for lost work, while its stream is captured, made inside an
+# fails after one run and one with no scratch; so it does while the device is paused for lost work, while its stream is captured, made inside an
 # allocator's work, without STRICT, and where the error is that nvCOMP is missing; one that stays short runs once more,
-# not twice; two first reads made together both work, and one in a second CUDA context of the GPU (asked again by the
+# not twice, and then with no scratch; two first reads made together both work, and one in a second CUDA context of the GPU (asked again by the
 # library, though the wrapper has made that give-back)
 class Gpu58(Gpu20):
     # (a strict library: its request once a context; missing: no nvCOMP)
@@ -9571,6 +9586,7 @@ class Gpu58(Gpu20):
     # last second, in which a call that lends nothing does not look again)
     ctx, spent, write, missing, meet, whole, looked = 0, (), False, False, None, 211, False
     def lib(self, lend, block):
+        lend = lend if lend < 0 else lend & ~64
         what = 'GPU write of "a.tif": Not enough GPU memory for this write (' if self.write else 'Not enough GPU memory for this read ('
         named = 'GPU: ' + what + "211 MiB more needed (56 MiB of it for nvCOMP's start on this GPU), x MiB free): x"
         if self.missing:
@@ -9648,16 +9664,16 @@ for name in ('torch', 'cupy'):
     g.started, g.ctx, g.free, g.cache, g.whole = False, 0, 30, 155, 185
     r58[f'{name} its own block'] = ways58(g.read(1)) + [g.runs[-2][1]]
 os.environ.pop('CPPTIFF_GPU_STRICT')
-want58 = {'read': [[(0, 'error'), (0, 'gpu')], True], 'write': [(0, 'gpu'), True], 'nothing cached': [[(0, 'error'), 'raised'], 0],
-          'stays short': [[(0, 'error'), (0, 'error'), 'raised']], 'no nvCOMP': [[(0, 'error'), 'raised'], 2048], 'paused': [[(0, 'error'), 'raised'], 2048],
-          'captured': [[(0, 'error'), 'raised'], 2048], 'nested': [[(-1, 'error'), 'raised'], 2048], 'not strict': [[(0, 'error'), 'raised'], 2048],
-          'two at once': ['gpu', 'gpu'], 'a second context': ['gpu'] * 3, 'its own block': [[(0, 'error'), (0, 'gpu')], 155]}
+want58 = {'read': [[(0, 'error'), (0, 'gpu')], True], 'write': [(0, 'gpu'), True], 'nothing cached': [[(0, 'error'), (-1, 'error'), 'raised'], 0],
+          'stays short': [[(0, 'error'), (0, 'error'), (-1, 'error'), 'raised']], 'no nvCOMP': [[(0, 'error'), 'raised'], 2048], 'paused': [[(0, 'error'), (-1, 'error'), 'raised'], 2048],
+          'captured': [[(0, 'error'), (-1, 'error'), 'raised'], 2048], 'nested': [[(-1, 'error'), 'raised'], 2048], 'not strict': [[(0, 'error'), 'raised'], 2048],
+          'two at once': ['gpu', 'gpu'], 'a second context': ['gpu'] * 3, 'its own block': [[(64, 'error'), (0, 'gpu')], 155]}
 bad58 = {k: v for k, v in r58.items() if v != want58[k.split(' ', 1)[1]]}
 res["start 58 STRICT's own give-back once the library's request is spent"] = {'got': bad58 or 'as wanted', 'ok': not bad58 and len(r58) == 24}
 # start 59. conditions of the start's rules: an allocator that cannot say its room is asked, not gone by; with
 # CPPTIFF_GPU_STRICT=1 no give-back after an error that says the call's work may still run; a call's waits are taken off its
 # limit before each of STRICT's give-backs too (30 s, 8 s waited in each: 30, 22, 14); and STRICT's run once more is made
-# only where its own give-back was, not for one made earlier in the call (a loss on another GPU meanwhile: none is made)
+# only where its own give-back was, not for one made earlier in the call (a loss on another GPU meanwhile: none is made); the third run is the one with no scratch
 r59 = {}
 _rooms59 = wr._lend_rooms
 wr._lend_rooms = lambda chain, device: {m: None for m in chain}
@@ -9715,14 +9731,14 @@ for name, dv in (('torch', 161), ('cupy', 162)):
     r59[f'{name} gave before'] = [len(n59), g.cache >= 2048]
     [wr._lend_lost.pop(e, None) for e in wr._lend_lost_on(199)]
 os.environ.pop('CPPTIFF_GPU_STRICT')
-want59 = {'room not known': True, 'work may run': [1, 2048], 'limits': [30, 22, 14], 'gave before': [2, True]}
+want59 = {'room not known': True, 'work may run': [1, 2048], 'limits': [30, 22, 14], 'gave before': [3, True]}
 bad59 = {k: v for k, v in r59.items() if v != want59[k if k in want59 else k.split(' ', 1)[1]]}
 res["start 59 the start's rules where the room is not known, work may run, a call has waited or given back"] = {
     'got': bad59 or 'as wanted', 'ok': not bad59 and len(r59) == 7}
 wr._lend_alloc, wr._lend_free, wr._lend_rooms, wr._lend_cached, wr._lend_cached_known, wr._lend_total, wr._lend_cupy_back = saved20
 if strict20 is not None:
     os.environ['CPPTIFF_GPU_STRICT'] = strict20
-wr._lend_start.clear(); wr._lend_nothing.clear()
+wr._lend_start.clear(); wr._lend_unlent.clear(); wr._lend_nothing.clear()
 reset(10 * NEED)
 wr._lend_cached_known = _known0
 wr._lend_nothing.clear()
@@ -10080,26 +10096,32 @@ res['6a the cache asked once'] = {'cached': c6 >> 20, 'room': (r6 >> 20) if r6 i
 print(json.dumps(res))
 """
     # (CPPTIFF_GPU_STRICT too, also where the suite runs with it: the cases that need it, start 12 and 15, set it themselves)
-    env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'CPPTIFF_GPU_STRICT')}
-    child = None
-    try:
-        # (the child's code from a file, run as -c runs it: as a -c argument it is longer than a Windows command line,
-        # 32,767 characters)
-        with tempfile.TemporaryDirectory() as tmp:
-            script = os.path.join(tmp, 'lend_line.py')
-            with open(script, 'w', encoding='utf-8') as f:
-                f.write(code)
-            child = run_child([sys.executable, '-c', "import sys; p = sys.argv.pop(1); "
-                                    "exec(compile(open(p, encoding='utf-8').read(), p, 'exec'))", script],
-                                   env=env, capture_output=True, text=True, timeout=900)
-        r = json.loads(child.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
-        check(False, f"lend line: the child failed ({type(e).__name__}): {(child.stderr[-1500:] if child is not None else '')}")
-        print("lend line: the child failed")
-        return
-    for name, v in r.items():
-        print(f"lend line {name}: {'OK' if v['ok'] else 'FAIL'} {json.dumps({k: x for k, x in v.items() if k != 'ok'})[:600]}")
-        check(v['ok'], f"lend line {name}: {json.dumps({k: x for k, x in v.items() if k != 'ok'})[:600]}")
+    env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_TIMEOUT', 'CPPTIFF_GPU_STRICT', 'CPPTIFF_TEST_COARSE_CLOCK')}
+    # (the second time by a clock in steps of 15.6 ms: a call that no allocator lent to is one of two runs or more, not one that took more than 0 s)
+    coarse = ('start 21 ', 'start 22 ', 'start 29 ', 'start 50 a cache', 'start 51 ', 'start 55 ')
+    for how, only in ((None, ('',)), ('1', coarse)):
+        child, e2 = None, dict(env, CPPTIFF_TEST_COARSE_CLOCK=how) if how else env
+        words = 'lend line, a coarse clock,' if how else 'lend line'
+        try:
+            # (the child's code from a file, run as -c runs it: as a -c argument it is longer than a Windows command line,
+            # 32,767 characters)
+            with tempfile.TemporaryDirectory() as tmp:
+                script = os.path.join(tmp, 'lend_line.py')
+                with open(script, 'w', encoding='utf-8') as f:
+                    f.write(code)
+                child = run_child([sys.executable, '-c', "import sys; p = sys.argv.pop(1); "
+                                   "exec(compile(open(p, encoding='utf-8').read(), p, 'exec'))", script],
+                                  env=e2, capture_output=True, text=True, timeout=900)
+            r = json.loads(child.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+            check(False, f"{words}: the child failed ({type(e).__name__}): {(child.stderr[-1500:] if child is not None else '')}")
+            print(f"{words}: the child failed")
+            return
+        r = {name: v for name, v in r.items() if name.startswith(only)}
+        check(not how or len(r) == len(coarse), f"{words}: {len(r)} cases, not {len(coarse)}")
+        for name, v in r.items():
+            print(f"{words} {name}: {'OK' if v['ok'] else 'FAIL'} {json.dumps({k: x for k, x in v.items() if k != 'ok'})[:600]}")
+            check(v['ok'], f"{words} {name}: {json.dumps({k: x for k, x in v.items() if k != 'ok'})[:600]}")
 
 
 def test_lend_default():

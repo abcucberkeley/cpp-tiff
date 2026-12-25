@@ -31,6 +31,7 @@
 //   behind    work that the program queued on its stream before it lent the block: in the block, and longer than the time limit
 //   once      a lender to be asked always (CPPTIFF_GPU_LEND=1) and a library with idle buffers of earlier reads
 //   captured  a capture of another stream that lasts longer than the read: whole, and the buffers let go of as without it
+//   band      over the free memory in steps of half a MiB: the way told is the way that runs, and a strict read that fails without a loan has asked for one
 //   locks     no lock held while the lender is called; every lock of the GPU sources is in the list that this looks at
 #include <algorithm>
 #include <atomic>
@@ -759,6 +760,10 @@ static void storage(){
     taught = 0;
     for(int k = 0; k < 20; k++){ d = read(&l, no); taught += d.has("| taught |"); }
     check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads after it teach");
+    // (one sleep is a sign where the folder is not in memory, see below: a thread that is done before the others is none)
+    taught = 0;
+    for(int k = 0; k < 20; k++){ d = read(&l, "borrow:2,sayslend:0,memory:0"); taught += d.has("| taught |"); }
+    check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads teach from a folder that is not in memory: "+d.line);
     // (a thread that slept once, for some us: no sign in a memory folder, one elsewhere; blocks read in: a sign everywhere)
     int inMemory = 0, elsewhere = 0, readIn = 0;
     for(int k = 0; k < 10; k++){
@@ -1200,9 +1205,10 @@ static void context(){
 
 // Files of other kinds, made as they are needed: rows a strip, or tiles of tile; planes: 3 samples in planes; predictor; raw: every n-th slice stored as it is;
 // slices of X x Y x 2 bytes
-struct Kind { uint32_t rows, tile; int samples; bool predictor; int raw; uint64_t z, dense = 0, noise = 0; int level = 0; uint32_t rowsDense = 0; };
+struct Kind { uint32_t rows, tile; int samples; bool predictor; int raw; uint64_t z, dense = 0, noise = 0; int level = 0; uint32_t rowsDense = 0; bool chunky = false, eight = false, deflate = false; };
 // (dense: from that slice on, 0 for none, every value one of its own, which zstd stores in blocks of many literals; noise: before that slice
-// nothing but noise, which it stores as it is; rowsDense: as dense, in each slice from that row on)
+// nothing but noise, which it stores as it is; rowsDense: as dense, in each slice from that row on; chunky: strips with the samples of a pixel side by side;
+// eight: tiles of one sample of 8 bits, the lower half of those values)
 static uint16_t valueOf(const Kind &k, const uint64_t z, const uint64_t q, const uint64_t i){
     const uint16_t v = values[((z + q*7) % Z)*X*Y + i];
     const uint64_t r = (z*X*Y + i + 1)*0x9E3779B97F4A7C15ull;
@@ -1217,14 +1223,21 @@ static std::string make(const Kind &k, const int number){
     std::vector<uint16_t> tile, slice(X*Y);
     for(uint64_t z = 0; ok && z < k.z; z++){
         const bool raw = k.raw && z % (uint64_t)k.raw == 0;
-        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16); TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, k.samples);
-        TIFFSetField(t, TIFFTAG_PLANARCONFIG, k.samples > 1 ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
-        TIFFSetField(t, TIFFTAG_COMPRESSION, raw ? COMPRESSION_NONE : COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, k.eight ? 8 : 16); TIFFSetField(t, TIFFTAG_SAMPLESPERPIXEL, k.samples);
+        TIFFSetField(t, TIFFTAG_PLANARCONFIG, k.samples > 1 && !k.chunky ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
+        TIFFSetField(t, TIFFTAG_COMPRESSION, raw ? COMPRESSION_NONE : k.deflate ? COMPRESSION_ADOBE_DEFLATE : COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
         if(k.predictor && !raw) TIFFSetField(t, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
         if(k.level && !raw) TIFFSetField(t, TIFFTAG_ZSTD_LEVEL, k.level);
         if(k.tile){ TIFFSetField(t, TIFFTAG_TILEWIDTH, k.tile); TIFFSetField(t, TIFFTAG_TILELENGTH, k.tile); }
         else TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, k.rows);
-        for(int q = 0; ok && q < k.samples; q++){
+        if(k.chunky){
+            std::vector<uint16_t> strip((size_t)k.rows*X*k.samples);
+            for(uint32_t y = 0; ok && y < Y; y += k.rows){
+                for(uint64_t i = 0; i < k.rows*X; i++) for(int q = 0; q < k.samples; q++) strip[i*k.samples + q] = valueOf(k, z, (uint64_t)q, y*X + i);
+                ok = TIFFWriteEncodedStrip(t, y/k.rows, strip.data(), (tmsize_t)(2*strip.size())) >= 0;
+            }
+        }
+        for(int q = 0; ok && q < k.samples && !k.chunky; q++){
             for(uint64_t i = 0; i < slice.size(); i++) slice[i] = valueOf(k, z, (uint64_t)q, i);
             const uint16_t* const from = slice.data();
             if(k.tile){
@@ -1232,7 +1245,8 @@ static std::string make(const Kind &k, const int number){
                 uint32_t at = (uint32_t)q*TIFFNumberOfTiles(t)/(uint32_t)k.samples;
                 for(uint32_t y = 0; ok && y < Y; y += k.tile) for(uint32_t x = 0; ok && x < X; x += k.tile){
                     for(uint32_t r = 0; r < k.tile; r++) std::memcpy(&tile[(size_t)r*k.tile], from + (y + r)*X + x, 2*k.tile);
-                    ok = TIFFWriteEncodedTile(t, at++, tile.data(), (tmsize_t)(2*tile.size())) >= 0;
+                    if(k.eight) for(size_t i = 0; i < tile.size(); i++) ((unsigned char*)tile.data())[i] = (unsigned char)tile[i];
+                    ok = TIFFWriteEncodedTile(t, at++, tile.data(), (tmsize_t)((k.eight ? 1 : 2)*tile.size())) >= 0;
                 }
             }
             else{
@@ -1254,8 +1268,10 @@ static bool holds(const Ptr at, const Kind &k, const bool flip){
     const uint16_t* const o = (const uint16_t*)(uintptr_t)at;
     const uint64_t n = (uint64_t)k.samples;
     for(uint64_t z = 0; z < k.z; z++) for(uint64_t q = 0; q < n; q++)
-        for(uint64_t y = 0; y < Y; y++) for(uint64_t x = 0; x < X; x++)
-            if(o[flip ? y + (x + (q + z*n)*X)*Y : ((z*Y + y)*X + x)*n + q] != valueOf(k, z, q, y*X + x)) return false;
+        for(uint64_t y = 0; y < Y; y++) for(uint64_t x = 0; x < X; x++){
+            const uint64_t i = flip ? y + (x + (q + z*n)*X)*Y : ((z*Y + y)*X + x)*n + q;
+            if(k.eight ? ((const unsigned char*)o)[i] != (unsigned char)valueOf(k, z, q, y*X + x) : o[i] != valueOf(k, z, q, y*X + x)) return false;
+        }
     return true;
 }
 static Did reads(S::Lender* l, const char* hooks, const std::vector<std::string> &files, const std::vector<Kind> &kinds, const bool flip, void* stream, const uint64_t freeB, S* given = nullptr){
@@ -1517,10 +1533,13 @@ static void grow(){
     }
     fake_names(3.05);
     // (files whose last slices take more than their first strips let on, with little named: a strip that fits by itself once its part's memory grew, one
-    // that does so nowhere, several calls of nvCOMP in a part planned by the size named, and that memory grown)
+    // that does so nowhere, several calls of nvCOMP in a part planned by the size named, and that memory grown. lentgrow:0: the block has no room for a part to grow)
     struct Late { uint64_t dense, noise; double names; int serve; const char* hooks; const char* told; const char* says; };
-    for(const Late &c : std::vector<Late>{{60, 0, 0.01, 9, "", "lend back 3/0 (3/0)", "up to 954368 given a call"}, {60, 0, 0.05, 2, "", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.1, 2, "", "lend back 3/0 (3/0)", "up to 2 calls a part"},
-                                          {0, 61, 0.1, 2, ",stripfits:0", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.01, 0, "", "lend back 3/0 (3/0)", "up to 1219839 given"},
+    for(const Late &c : std::vector<Late>{{60, 0, 0.01, 9, "", "lend back 3/0 (3/0)", "up to 954368 given a call"}, {60, 0, 0.05, 2, ",lentgrow:0", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.1, 2, ",lentgrow:0", "lend back 3/0 (3/0)", "up to 2 calls a part"},
+                                          {0, 61, 0.1, 2, ",lentgrow:0,stripfits:0", "lend back 4/0 (4/0)", "borrowed: again"},
+                                          // (the same with the block's room, where the part at its end grows at its start: in one run)
+                                          {60, 0, 0.05, 2, "", "lend back 3/0 (3/0)", "borrowed: yes"}, {0, 61, 0.1, 2, "", "lend back 3/0 (3/0)", "borrowed: yes"},
+                                          {0, 61, 0.01, 0, "", "lend back 3/0 (3/0)", "up to 1219839 given"},
                                           // (a build whose need is not counted, asked by CPPTIFF_GPU_LEND=1's lender)
                                           {0, 61, 0.1, 9, ",nvcount:0", "lend back 3/0 (3/0)", "borrowed: yes"}}){
         const Kind k{512, 0, 1, false, 0, 64, c.dense, c.noise};
@@ -2079,6 +2098,14 @@ static void once(){
         S plain, given;
         const Did z = reads(nullptr, "", f, k, false, s, shortFree, &plain);
         const uint64_t pinnedB = fake_pinnedheld();
+        // (and it is told no less than one with room, which goes in one part: a caller takes the next read's block from that, which would else be as small as the
+        // parts it was cut to. Its own plan, for little free memory, is of two parts, which need a little more together)
+        if(!idle && !way){
+            S roomy;
+            gpuReleaseTiffBuffers();
+            const Did r = reads(nullptr, "", f, k, false, s, 4096*MiB, &roomy);
+            check(r.ok && plain.needed >= roomy.needed && plain.needed < roomy.needed + roomy.needed/10, "once: a read short of memory is told that it needs "+std::to_string(plain.needed >> 20)+" MiB, one with room "+std::to_string(roomy.needed >> 20));
+        }
         prepare();
         Lends l;
         l.when = S::AskAlways;
@@ -2094,6 +2121,70 @@ static void once(){
         check(z.ok && d.ok && told(l) == want && l.calledOut.empty() && given.needed == plain.needed && !given.used && ((way && way != 1) || d.has("through pinned memory") == z.has("through pinned memory")) && (way < 2 || (fake_used() <= before && !fake_misplaced() && l.untouched())), "once, "+std::string(idle ? "idle buffers, " : "")+"way "+std::to_string(way)+
               ": "+told(l)+", needed "+std::to_string(given.needed >> 20)+" for "+std::to_string(plain.needed >> 20)+", out:"+l.calledOut+", held "+std::to_string(fake_used())+" before "+std::to_string(before)+"; "+d.err+d.line);
         fake_block(0, 0);
+    }
+    // (a read of many parts: planned anew for the question's offers. Asked and lent nothing it is told what one that asks nobody is)
+    {
+        const std::vector<std::string> many(3, path);
+        const std::vector<Kind> kinds(3, k[0]);
+        S plain, given;
+        const Ptr was = out;
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, 3*Z*MiB)) check(false, "once: no memory for 3 files");
+        gpuReleaseTiffBuffers();
+        const Did z = reads(nullptr, "", many, kinds, false, s, shortFree, &plain);
+        gpuReleaseTiffBuffers();
+        Lends l;
+        l.when = S::AskAlways;
+        l.gives = false;
+        const Did d = reads(&l, "borrow:1,sayslend:1", many, kinds, false, s, shortFree, &given);
+        cuMemFree_v2(out);
+        out = was;
+        check(z.ok && d.ok && l.asked == 1 && !l.offers.empty() && plain.needed && given.needed == plain.needed,
+              "once, 3 files, a no: needed "+std::to_string(given.needed >> 20)+" for "+std::to_string(plain.needed >> 20)+", offered "+std::to_string(l.offers.empty() ? 0 : l.offers[0].bytes >> 20)+"; "+d.err+d.line);
+    }
+    // (a loan after reads that were lent nothing: the same offers, the same block used and the same need told as after none)
+    for(const uint64_t when : {(uint64_t)S::ByForecast, (uint64_t)S::AskAlways}){
+        std::string seen[3];
+        int i = 0;
+        for(const int refusals : {0, 1, 20}){
+            gpuReleaseTiffBuffers();
+            std::string &t = seen[i++];
+            for(int n = 0; n <= refusals; n++){
+                Lends l;
+                l.when = when;
+                l.gives = n == refusals;
+                S given;
+                const Did d = reads(&l, "borrow:1,sayslend:1", f, k, false, s, shortFree, &given);
+                if(n < refusals && d.ok && l.asked == 1) continue;
+                t = !d.ok ? d.err : n < refusals ? "refused read "+std::to_string(n)+" asked "+std::to_string(l.asked)+" times" : "";
+                if(!t.empty()) break;
+                for(const S::Offer &o : l.offers) t += " "+std::to_string(o.bytes);
+                t += ", "+told(l)+", needed "+std::to_string(given.needed)+", wants "+std::to_string((int)d.number("wants "));
+            }
+        }
+        check(!seen[0].empty() && seen[0].find("lend back 3/0") != std::string::npos && seen[1] == seen[0] && seen[2] == seen[0],
+              std::string("once, a loan after reads lent nothing, the lender asked ")+(when == S::AskAlways ? "always" : "by the forecast")+": after 0"+seen[0]+"; 1"+seen[1]+"; 20"+seen[2]);
+    }
+    // (from the least free memory with which the read's buffers fit to that which leaves the driver its share too, by whole parts and part by part)
+    for(const char* on : {"borrow:1", "borrow:1,partmost:16"}){
+        std::string off;
+        int lent = 0;
+        for(int i = -4; i < 24; i++){
+            gpuReleaseTiffBuffers();
+            S plain, given;
+            const Did w = reads(nullptr, "", f, k, false, s, 4096*MiB, &plain);
+            const uint64_t freeB = plain.needed + i*(int64_t)MiB;
+            gpuReleaseTiffBuffers();
+            const Did z = reads(nullptr, "", f, k, false, s, freeB, &plain);
+            gpuReleaseTiffBuffers();
+            Lends l;
+            l.when = S::AskAlways;
+            l.gives = true;
+            const Did d = reads(&l, on, f, k, false, s, freeB, &given);
+            lent += l.state == S::Used;
+            if(!w.ok || !z.ok || !d.ok || given.needed != plain.needed || given.used) off += " "+std::to_string(i)+": "+std::to_string(given.needed >> 20)+" for "+std::to_string(plain.needed >> 20)+z.err+d.err;
+        }
+        check(off.empty() && lent > 4, "once, "+std::string(on)+": what the caller is told that the read needs, around the memory it needs, "+std::to_string(lent)+" of 28 lent to:"+off);
     }
     // (the parts told are those cut by what is free once the library lets its own go, as they are then: at most one more, where only the rest is cut)
     for(const uint64_t freeB : {4*MiB, 16*MiB}){
@@ -2212,6 +2303,83 @@ static void locks(){
     check(found == 13, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
 }
 
+// Over the free memory in steps of half a MiB, from none to more than a read needs: the way and the parts told of a read's own way are those it runs, and those of
+// the read with CPPTIFF_GPU_LEND=0. With CPPTIFF_GPU_STRICT=1 a read that fails without a loan has asked for one, and works with it
+static void band(){
+    warm();
+    setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    const uint64_t pages = 16, bytes = pages*X*Y*2;
+    const Ptr at = out;
+    int number = 0;
+    for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE, COMPRESSION_LZW}) for(const uint32_t rows : {16u, 512u}){
+        const std::string f = folder+"/ask_band"+std::to_string(getpid())+"_"+std::to_string(number++)+".tif";
+        TIFF* const t = TIFFOpen(f.c_str(), "w");
+        for(uint64_t z = 0; z < pages; z++){
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)Y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+            TIFFSetField(t, TIFFTAG_COMPRESSION, codec); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, rows);
+            for(uint32_t q = 0; q < Y/rows; q++) TIFFWriteEncodedStrip(t, q, values.data() + (z*Y + q*rows)*X, (tmsize_t)(rows*X*2));
+            TIFFWriteDirectory(t);
+        }
+        TIFFClose(t);
+        struct Saw { bool ok; std::string way, parts, err, line; };
+        const auto once = [&](S::Lender* const l, const uint64_t freeB){
+            gpuReleaseTiffBuffers();
+            fake_free(freeB);
+            setenv("CPPTIFF_GPU_TEST_FAIL", l ? "lendsays:0,countcold:1,waits:0,borrow:1,sayslend:1" : "", 1);
+            std::memset((void*)(uintptr_t)at, 0, bytes);
+            said();
+            S s;
+            s.lender = l;
+            Saw x;
+            x.ok = !gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, x.err, l ? &s : nullptr);
+            cuStreamSynchronize(nullptr);
+            if(x.ok && std::memcmp((const void*)(uintptr_t)at, values.data(), bytes)) x.err = "WRONG VALUES";
+            x.line = said();
+            const size_t n = x.line.find("batches: ");
+            x.parts = n == std::string::npos ? "none" : x.line.substr(n + 9, x.line.find(',', n) - n - 9);
+            x.way = x.line.find("strips decoded on the host") != std::string::npos ? "CPU" : "GPU";
+            return x;
+        };
+        // (with room: nvCOMP started for this codec)
+        check(once(nullptr, 4096*MiB).err.empty(), "band: a read with room");
+        for(const bool strict : {false, true}){
+            setenv("CPPTIFF_GPU_STRICT", strict ? "1" : "0", 1);
+            int cells = 0, bad = 0, asked = 0, failed = 0, roomy = 0;
+            std::map<std::string, int> ways;
+            std::string why;
+            for(uint64_t half = 0; half <= 400 && roomy < 8; half++){
+                const uint64_t freeB = half*(MiB/2);
+                Lends l;
+                const Saw zero = once(nullptr, freeB), d = once(&l, freeB);
+                std::string w;
+                Did line;
+                line.line = d.line;
+                const double plan = line.number("own parts "), ran = std::atof(d.line.c_str() + std::min(d.line.size(), d.line.find("/", d.line.find("own parts ")) + 1));
+                const bool toldCpu = line.has("by the CPU/"), ranCpu = line.has("/CPU, state");
+                if(zero.ok != d.ok || (zero.ok && (zero.way != d.way || zero.parts != d.parts)) || zero.err == "WRONG VALUES" || d.err == "WRONG VALUES") w = "otherwise than with 0 ("+zero.way+" "+zero.parts+" "+zero.err+"), "+d.way+" "+d.parts+" "+d.err;
+                if(d.ok && plan > 0 && (plan != ran || toldCpu != ranCpu)) w += " told "+std::to_string((int)plan)+(toldCpu ? " CPU" : " GPU")+", ran "+std::to_string((int)ran)+(ranCpu ? " CPU" : " GPU");
+                if(strict && !zero.ok){
+                    failed++;
+                    Lends g;
+                    g.gives = true;
+                    const Saw e = once(&g, freeB);
+                    if(!l.asked || !g.asked || !e.ok || !e.err.empty()) w += " fails, asked "+std::to_string(l.asked)+" and "+std::to_string(g.asked)+", with a block: "+(e.ok ? "right " : "fails ")+e.err+" "+told(g);
+                }
+                asked += l.asked > 0;
+                roomy = zero.ok && !l.asked && zero.way == "GPU" && zero.parts == "1" ? roomy + 1 : 0;
+                ways[zero.ok ? zero.way+" "+zero.parts : "fails"]++;
+                cells++;
+                if(!w.empty() && ++bad <= 10) why += "\n     "+std::to_string(half/2)+(half % 2 ? ".5" : "")+" MiB free: "+w+"; "+d.line.substr(0, 700);
+            }
+            std::string all;
+            for(auto &x : ways) all += ", "+std::to_string(x.second)+" x "+x.first;
+            check(!bad && roomy == 8 && asked > 10 && (strict ? failed > 2 && ways.size() > 2 : !failed && ways.size() > 1), std::string("band, ")+(codec == COMPRESSION_ZSTD ? "zstd" : codec == COMPRESSION_LZW ? "LZW" : "deflate")+", strips of "+std::to_string(rows*2)+" KiB"+(strict ? ", strict: " : ": ")+
+                  std::to_string(cells)+" amounts, "+std::to_string(bad)+" wrong, "+std::to_string(asked)+" asked"+all+why);
+        }
+        unlink(f.c_str());
+    }
+    setenv("CPPTIFF_GPU_STRICT", "0", 1);
+}
 // (free memory in steps of a page around what nvCOMP's start needs beside a read's buffers: a read whose lender has nothing goes as with 0, by the same way, in
 // the same parts, with the same buffers kept and the start made or not, and so does the read after it. nvCOMP not started, its start's memory taken by the
 // module that the library loads for that (the sign 1) or not (0), and started. CPPTIFF_GPU_LEND=1, whose reads are several calls of the wrapper's: gpu_ask.py)
@@ -2234,11 +2402,12 @@ static void narrow(){
         }
         TIFFClose(t);
         std::string why;
-        int differ = 0, cells = 0, wrong = 0, asked = 0, unasked = 0;
+        int differ = 0, cells = 0, wrong = 0, asked = 0, unasked = 0, differTold = 0, words = 0;
+        std::string whyTold;
         std::map<std::string, int> ways;
         for(uint64_t freeB = state == 2 ? 2 : 10; freeB <= (state == 2 ? 100u : 190u); freeB += 2){
-            std::string saw[2];
-            for(int arm = 0; arm < 2; arm++){    // (0; as the forecast says, which says yes)
+            std::string saw[3];
+            for(int arm = 0; arm < 3; arm++){    // (0; as the forecast says, which says yes; one whose allocators may hold memory, made again as with 0 where it is told to give that back)
                 fake_reset();
                 cuCtxSetCurrent(ctx);
                 fake_start((state == 1 ? 2 : 40)*MiB);
@@ -2253,8 +2422,14 @@ static void narrow(){
                     said();
                     S s;
                     s.lender = l;
+                    if(arm == 2){ s.keep = true; s.nothingCached = false; s.tellsGivenBack = 1; }
                     std::string err;
-                    const uint8_t bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, err, l ? &s : nullptr);
+                    uint8_t bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, err, l || arm == 2 ? &s : nullptr);
+                    if(bad && arm == 2 && err.find("for nvCOMP's start on this GPU") != std::string::npos){
+                        words++;
+                        said();
+                        bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, err, nullptr);
+                    }
                     cuStreamSynchronize(nullptr);
                     const std::string line = said();
                     const size_t n = line.find("batches: ");
@@ -2266,12 +2441,13 @@ static void narrow(){
                 fake_free(freeB*MiB);
                 for(int k = 0; k < 2; k++){
                     Lends l;
-                    saw[arm] += once(arm ? &l : nullptr, arm ? ",borrow:2,sayslend:1" : "");
-                    if(arm && !k) (l.asked ? asked : unasked)++;
+                    saw[arm] += once(arm == 1 ? &l : nullptr, arm == 1 ? ",borrow:2,sayslend:1" : "");
+                    if(arm == 1 && !k) (l.asked ? asked : unasked)++;
                 }
             }
             cells++;
             ways[saw[0]]++;
+            if(saw[2] != saw[0] && ++differTold <= 6) whyTold += "\n     "+std::to_string(freeB)+" MiB free, 0: "+saw[0]+" told: "+saw[2];
             if(saw[1] != saw[0] && ++differ <= 12) why += "\n     "+std::to_string(freeB)+" MiB free, 0: "+saw[0]+" forecast: "+saw[1];
         }
         fake_start(0);
@@ -2280,8 +2456,450 @@ static void narrow(){
         std::string all;
         for(auto &x : ways) all += "\n     "+std::to_string(x.second)+" x "+x.first;
         // (asked: only of zstd, and once nvCOMP has started)
+        // (told to give memory back only where nvCOMP has not started and its start does not fit)
+        const std::string which = std::string("narrow, ")+(codec == COMPRESSION_ZSTD ? "zstd" : "deflate")+(state == 2 ? ", nvCOMP started" : state ? ", its start's memory taken by the module" : ", nvCOMP not started");
+        check(!differTold && !wrong && (words > 0) == (state != 2), which+": a caller whose allocators may hold memory, "+std::to_string(cells)+" amounts: "+std::to_string(differTold)+" otherwise than with 0, "+std::to_string(words)+" told to give memory back;"+whyTold);
         check(!differ && !wrong && (asked > 0) == (state == 2 && codec == COMPRESSION_ZSTD) && ways.size() > 2, std::string("narrow, ")+(codec == COMPRESSION_ZSTD ? "zstd" : "deflate")+(state == 2 ? ", nvCOMP started: " : state ? ", the start's memory taken: " : ", not taken: ")+std::to_string(cells)+" amounts, "+
               std::to_string(differ)+" otherwise than with 0, "+std::to_string(wrong)+" wrong, "+std::to_string(asked)+" first reads asked, "+std::to_string(unasked)+" did not;"+why+(differ ? "" : all));
+    }
+}
+// (nvCOMP not started, the memory of its start taken after the library has looked: what a caller is told whose allocators may hold memory)
+static void startFits_(){
+    const auto fake_reset = (void(*)())fn("fake_reset");
+    const auto fake_moduletakes = (void(*)(size_t))fn("fake_moduletakes");
+    const auto fake_start = (void(*)(size_t))nv("fake_start");
+    const auto fake_started = (int(*)())nv("fake_started");
+    const std::string f = make(Kind{16, 0, 1, false, 0, 16}, 992);
+    const uint64_t bytes = 16*X*Y*2;
+    Ptr at = 0;
+    const auto anew = [&](const size_t start, const size_t takes, const uint64_t freeB){
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        fake_start(start);
+        fake_moduletakes(takes);
+        fake_free(4096*MiB);
+        cuMemAlloc_v2(&at, bytes);
+        fake_free(freeB);
+        setenv("CPPTIFF_GPU_TEST_FAIL", "countcold:1", 1);
+    };
+    const auto one = [&](const bool keep, std::string &err){
+        S s;
+        s.keep = keep; s.nothingCached = false; s.tellsGivenBack = 1;
+        const uint8_t bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, err, &s);
+        cuStreamSynchronize(nullptr);
+        return !bad;
+    };
+    const auto asks = [](const std::string &e){ return e.find("for nvCOMP's start on this GPU") != std::string::npos; };
+    std::string e[4];
+    // (refused after the look: by the CPU, nobody told; once that second is over the next read is told, and with memory given back the one after it starts nvCOMP)
+    anew(2*MiB, 40*MiB, 100*MiB);
+    const bool first = one(true, e[0]);
+    const int then = fake_started();
+    fake_free(12*MiB);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const bool second = one(true, e[1]);
+    fake_moduletakes(0);
+    fake_free(1500*MiB);
+    const bool third = one(true, e[2]);
+    check(first && !then && !second && asks(e[1]) && third && fake_started(), "startfits: a start refused after the look: the read works ("+std::to_string(first)+"), nvCOMP started "+std::to_string(then)+", the next is told to give memory back: "+e[1]+"; with memory: "+std::to_string(third)+", started "+std::to_string(fake_started()));
+    // (strict: told what to give back and to call again, not failed for good)
+    setenv("CPPTIFF_GPU_STRICT", "1", 1);
+    anew(2*MiB, 40*MiB, 100*MiB);
+    const bool strict = one(true, e[0]);
+    check(!strict && e[0].find("Not enough GPU memory for this read") != std::string::npos && asks(e[0]), "startfits: the same with CPPTIFF_GPU_STRICT=1, told: "+std::to_string(strict)+" "+e[0]);
+    setenv("CPPTIFF_GPU_STRICT", "0", 1);
+    // (keep false: room for the start, not for the buffers beside it: the sized error, whose caller lends them)
+    anew(40*MiB, 0, 100*MiB);
+    const bool lends = one(false, e[0]);
+    check(!lends && e[0].find("Not enough GPU memory for this read") != std::string::npos, "startfits: a caller that may lend the buffers beside the start is told their size: "+std::to_string(lends)+" "+e[0]);
+    // (a read that goes over to the CPU is told to need what it takes there, the strips' size and a little, not the parts for nvCOMP as well (68 MiB together):
+    // where the start doesn't fit, and where the start is lost to another call after the read was planned)
+    const auto told = [&](const uint64_t freeB, const char* hook){
+        anew(2*MiB, 0, freeB);
+        setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+        S s;
+        s.keep = true; s.nothingCached = true;
+        std::string err;
+        const uint8_t bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, err, &s);
+        cuStreamSynchronize(nullptr);
+        return bad ? (uint64_t)0 : (uint64_t)s.needed;
+    };
+    const uint64_t noRoom = told(48*MiB, "countcold:1"), lost = told(124*MiB, "countcold:1,startlost:0");
+    check(noRoom >= bytes && noRoom <= bytes + MiB, "startfits: what a read by the CPU is told to need, no room for the start: "+std::to_string(noRoom)+" bytes for "+std::to_string(bytes));
+    check(lost >= bytes && lost <= bytes + MiB, "startfits: the same, the start lost after the plan: "+std::to_string(lost)+" bytes for "+std::to_string(bytes));
+    fake_start(0);
+    fake_moduletakes(0);
+    unlink(f.c_str());
+}
+// What a read that is given a scratch and no block tells its caller, which chooses the next read's block by it: beside a read with no scratch in the same state, whose way it goes
+static void needs(){
+    const auto fake_reset = (void(*)())fn("fake_reset");
+    const auto fake_queries = (long(*)())fn("fake_queries");
+    const auto fake_used = (uint64_t(*)())fn("fake_used");
+    const auto fake_start = (void(*)(size_t))nv("fake_start");
+    const auto fake_decodes = (long(*)())nv("fake_decodes");
+    const auto fake_names = (void(*)(double))nv("fake_names");
+    // (nvCOMP not started, over the amounts of free memory: by the CPU it says startShort and what that way takes, by the GPU neither)
+    {
+        const Kind k{16, 0, 1, false, 0, 16};
+        const std::string f = make(k, 993);
+        const uint64_t bytes = 16*X*Y*2;
+        // (limited: CPPTIFF_GPU_PART_MAX_MB set, with which a read asks for the free memory only once its buffers found no room)
+        for(const bool limited : {false, true}) for(const bool keep : {false, true}){
+            if(limited) setenv("CPPTIFF_GPU_PART_MAX_MB", "64", 1);
+            std::string off;
+            int host = 0, gpu = 0;
+            for(uint64_t freeB = 8; freeB <= 200; freeB += 8){
+                struct One { bool ok = false; long decodes = 0, looks = 0; uint64_t needed = 0; bool startShort = false; std::string err; uint64_t used = 0; } r[4];
+                // (0: no scratch; 1 to 3: with one, the first and the two after it)
+                Clock::time_point from;
+                for(int i = 0; i < 4; i++){
+                    static Ptr at = 0;
+                    if(i == 2) from = Clock::now();
+                    if(i < 2){
+                        fake_reset();
+                        cuCtxSetCurrent(ctx);
+                        fake_start(2*MiB);
+                        fake_free(4096*MiB);
+                        cuMemAlloc_v2(&at, bytes);
+                        fake_free(freeB*MiB);
+                        setenv("CPPTIFF_GPU_TEST_FAIL", "countcold:1", 1);
+                    }
+                    std::memset((void*)(uintptr_t)at, 0, bytes);
+                    r[i].used = fake_used();
+                    fake_queries();
+                    fake_decodes();
+                    S s;
+                    s.keep = keep; s.nothingCached = true;
+                    r[i].ok = !gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)at}}, false, nullptr, 2, r[i].err, i ? &s : nullptr);
+                    cuStreamSynchronize(nullptr);
+                    r[i].ok = r[i].ok && holds(at, k, false);
+                    r[i].decodes = fake_decodes(); r[i].looks = fake_queries(); r[i].needed = s.needed; r[i].startShort = s.startShort;
+                }
+                const bool within = since(from) < 900;
+                const auto told = [&](const One &x){ return x.decodes ? !x.startShort && x.needed > 2*bytes : x.startShort && x.needed >= bytes && x.needed <= bytes + MiB; };
+                (r[1].decodes ? gpu : host)++;
+                std::string why;
+                for(int i = 0; i < 4; i++) if(!r[i].ok) why += " read "+std::to_string(i)+" failed or is wrong: "+r[i].err+";";
+                if(!r[0].decodes != !r[1].decodes) why += " not the way of a read with no scratch;";
+                if(r[1].looks > r[0].looks) why += " "+std::to_string(r[1].looks)+" looks at the free memory, "+std::to_string(r[0].looks)+" with no scratch;";
+                for(int i = 1; i < 4; i++) if(!told(r[i])) why += " read "+std::to_string(i)+(r[i].decodes ? " by the GPU" : " by the CPU")+": startShort "+std::to_string(r[i].startShort)+", needed "+std::to_string(r[i].needed)+";";
+                // (in the second after a start with no room the reads look no more, but for the second's one look, or that and as many as with no scratch where the first left buffers)
+                if(!r[1].decodes && within && (!r[2].looks || r[2].looks > (r[2].used == r[1].used ? 1 : r[0].looks + 1))) why += " the second looks "+std::to_string(r[2].looks)+" times, with no scratch "+std::to_string(r[0].looks)+", "+std::to_string(r[1].used)+" bytes in use before the first, "+std::to_string(r[2].used)+" before it;";
+                if(!r[1].decodes && r[3].looks && within) why += " the third looks "+std::to_string(r[3].looks)+" times;";
+                if(!why.empty()) off += " | "+std::to_string(freeB)+" MiB free:"+why;
+            }
+            check(off.empty() && host > 3 && gpu > 3, "needs, keep "+std::to_string(keep)+(limited ? ", its parts limited" : "")+", nvCOMP not started: "+std::to_string(host)+" amounts by the CPU, "+std::to_string(gpu)+" by the GPU"+off);
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        }
+        unlink(f.c_str());
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        fake_start(0);
+        fake_free(4096*MiB);
+        cuMemAlloc_v2(&out, Z*MiB);
+        cuMemAlloc_v2(&block, blockBytes);
+    }
+    const auto fake_refuse = (void(*)(long, long))fn("fake_refuse");
+    // (memory that comes free in the second in which such reads do not look: a caller that did not say nothingCached looks at each read, and uses it at once; one that did
+    // within that second)
+    {
+        const Kind k{16, 0, 1, false, 0, 16};
+        const std::string f = make(k, 990);
+        for(const bool says : {false, true}){
+            fake_reset();
+            cuCtxSetCurrent(ctx);
+            fake_start(40*MiB);
+            fake_free(4096*MiB);
+            cuMemAlloc_v2(&out, 16*MiB);
+            const auto one = [&](const uint64_t freeB){
+                S s;
+                s.keep = true; s.nothingCached = says;
+                fake_decodes();
+                Did d = reads(nullptr, "", {f}, {k}, false, nullptr, freeB, &s);
+                // (asked to give memory back: made once more)
+                if(!d.ok && !says) d = reads(nullptr, "", {f}, {k}, false, nullptr, freeB);
+                if(!d.ok) check(false, "needs, memory come free: "+d.err);
+                return fake_decodes() > 0;
+            };
+            bool before = false;
+            for(int i = 0; i < 3; i++) before = one(24*MiB) || before;
+            const auto t = Clock::now();
+            const bool first = one(3000*MiB);
+            bool then = first;
+            while(!then && since(t) < 3000){ std::this_thread::sleep_for(std::chrono::milliseconds(20)); then = one(3000*MiB); }
+            const double ms = since(t);
+            check(!before && then && (says ? ms < 1500 : first), std::string("needs, memory come free, ")+(says ? "nothing cached said" : "nothing said")+": the GPU "+(first ? "at once" : then ? "within the second" : "NOT")+(before ? ", and BEFORE" : ""));
+            fake_start(2*MiB);
+        }
+        // (and that a read of another size used first, which started nvCOMP: at once, whatever is said)
+        const Kind more{16, 0, 1, false, 0, 12};
+        const std::string g = make(more, 987);
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        fake_start(40*MiB);
+        fake_free(4096*MiB);
+        cuMemAlloc_v2(&out, 16*MiB);
+        std::string did, why;
+        const auto one = [&](const std::string &file, const Kind &kind, const uint64_t freeB){
+            S s;
+            s.keep = s.nothingCached = true;
+            fake_decodes();
+            const Did d = reads(nullptr, "", {file}, {kind}, false, nullptr, freeB, &s);
+            did += !d.ok ? " failed" : fake_decodes() ? " GPU" : " CPU";
+            why += d.err;
+        };
+        for(int i = 0; i < 3; i++) one(f, k, 24*MiB);
+        one(g, more, 3000*MiB);
+        one(f, k, 3000*MiB);
+        check(did == " CPU CPU CPU GPU GPU", "needs, memory come free, nvCOMP started by a read of another size:"+did+why);
+        fake_start(2*MiB);
+        unlink(g.c_str());
+        unlink(f.c_str());
+    }
+    // (nothing said of the caller's allocators: a read worth nvCOMP's start is asked for the give-back once. In the second after it, one not worth the start looks no more once the
+    // slots have their buffers, one worth it once. 128 strips: worth it with 1 thread, not with 2)
+    for(const bool limited : {false, true}){
+        if(limited) setenv("CPPTIFF_GPU_PART_MAX_MB", "1024", 1);
+        const Kind k{16, 0, 1, false, 0, 4};
+        const std::string f = make(k, 988);
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        fake_start(60*MiB);
+        fake_free(4096*MiB);
+        cuMemAlloc_v2(&out, 4*MiB);
+        fake_free(40*MiB);
+        std::string did;
+        long looks[6];
+        for(int i = 0; i < 6; i++){
+            std::memset((void*)(uintptr_t)out, 0, 4*MiB);
+            S s;
+            s.keep = true;
+            std::string err;
+            fake_queries();
+            fake_decodes();
+            const bool bad = gpuReadTiff({GpuTiffRead{f, {}, (void*)(uintptr_t)out}}, false, nullptr, i > 1 && i < 5 ? 2 : 1, err, &s);
+            cuStreamSynchronize(nullptr);
+            looks[i] = fake_queries();
+            did += bad ? " asked" : fake_decodes() ? " GPU" : !holds(out, k, false) ? " WRONG" : s.startShort ? " CPU" : " CPU, start not said to be short";
+        }
+        std::string n;
+        for(const long x : looks) n += " "+std::to_string(x);
+        check(did.compare(0, 10, " asked CPU") == 0 && did.find("GPU") == std::string::npos && did.find("WRONG") == std::string::npos && looks[4] == 0 && looks[5] == 1,
+              std::string("needs, asked for the give-back")+(limited ? ", its parts limited" : "")+", with 1, 1, 2, 2, 2 and 1 threads:"+did+"; looks at the free memory:"+n);
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        fake_start(2*MiB);
+        unlink(f.c_str());
+    }
+    // (a read of two parts with room for one bigger one, which takes less than the two side by side: a block of what it is told holds the parts of a read in it)
+    {
+        const Kind k{16, 0, 1, false, 0, 64};
+        const std::string f = make(k, 992);
+        setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+        for(const bool started : {false, true}) for(const bool keep : {false, true}){
+            int one = 0;
+            std::string off;
+            for(uint64_t freeB = 280; freeB <= 520; freeB += 20){
+                fake_reset();
+                cuCtxSetCurrent(ctx);
+                fake_start(40*MiB);
+                fake_free(4096*MiB);
+                Ptr block = 0;
+                cuMemAlloc_v2(&out, 64*MiB);
+                cuMemAlloc_v2(&block, 512*MiB);
+                if(started){ reads(nullptr, "", {f}, {k}, false, nullptr, 2048*MiB); gpuReleaseTiffBuffers(); }
+                S none;
+                none.keep = keep; none.nothingCached = true;
+                const Did a = reads(nullptr, "", {f}, {k}, false, nullptr, freeB*MiB, &none);
+                gpuReleaseTiffBuffers();
+                S in;
+                in.base = (void*)(uintptr_t)block; in.bytes = none.needed; in.nothingCached = true;
+                const Did b = reads(nullptr, "", {f}, {k}, false, nullptr, freeB*MiB, &in);
+                one += a.ok && a.has("1 reads in 1 parts") && b.has("1 reads in 2 parts");
+                if(!a.ok || !b.ok || !none.needed || none.needed > 512*MiB || !b.has("made its own 0 MiB") || in.needed > in.bytes)
+                    off += " | "+std::to_string(freeB)+" MiB free: told "+std::to_string(none.needed)+", in such a block: used "+std::to_string(in.used)+", needed "+std::to_string(in.needed)+" "+a.err+b.err;
+            }
+            check(off.empty() && one > 0, "needs, keep "+std::to_string(keep)+(started ? ", nvCOMP started" : ", nvCOMP not started")+", one part where a read in a block goes in two: "+std::to_string(one)+" amounts of free memory"+off);
+        }
+        unlink(f.c_str());
+    }
+    // (nvCOMP started by the read itself, whose first parts, of 1 MiB, find room and a later one, of a strip of 4 MiB, does not, the driver giving nothing more from
+    // some buffer on: that part ends on the CPU, but not for the start, so the read is told what a block for the GPU's parts takes, and the same read in a block of just that goes in it)
+    {
+        std::vector<Kind> two{{16, 0, 1, false, 0, 4}, {(uint32_t)Y, 0, 4, false, 0, 2}};
+        two[1].chunky = true;
+        const std::vector<std::string> files{make(two[0], 992), make(two[1], 993)};
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "1", 1);
+        setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+        for(const bool keep : {false, true}){
+            int both = 0;
+            std::string off;
+            for(long from = 0; from < 24; from++){
+                fake_reset();
+                cuCtxSetCurrent(ctx);
+                fake_start(40*MiB);
+                fake_free(4096*MiB);
+                Ptr block = 0;
+                cuMemAlloc_v2(&out, 32*MiB);
+                cuMemAlloc_v2(&block, 256*MiB);
+                S none;
+                none.keep = keep; none.nothingCached = true;
+                fake_decodes();
+                fake_refuse(from, 1000);
+                const Did a = reads(nullptr, "", files, two, true, nullptr, 1024*MiB, &none);
+                fake_refuse(0, 0);
+                const std::string at = " | refused from buffer "+std::to_string(from)+" on: ";
+                if(!a.ok) off += at+a.err;
+                // (part of it by nvCOMP and part by the CPU)
+                if(!fake_decodes() || a.has(" 0.0 MB decoded on the host") || a.has("(0.0 MB decoded), 0.0 MB for the GPU's LZW")) continue;
+                both++;
+                S in;
+                in.base = (void*)(uintptr_t)block; in.bytes = none.needed;
+                const Did b = reads(nullptr, "", files, two, true, nullptr, 8*MiB, &in);
+                if(none.startShort || !none.needed || none.needed > 256*MiB || !b.ok || !b.has(" 0.0 MB decoded on the host") || !in.used || in.used > in.bytes || in.needed > in.bytes || in.startShort)
+                    off += at+"startShort "+std::to_string(none.startShort)+", told "+std::to_string(none.needed)+"; in such a block: used "+std::to_string(in.used)+", needed "+std::to_string(in.needed)+" "+b.err;
+            }
+            check(off.empty() && both > 0, "needs, keep "+std::to_string(keep)+", nvCOMP started by the read itself, a later part without room: "+std::to_string(both)+" places of the first refusal"+off);
+        }
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        for(const std::string &f : files) unlink(f.c_str());
+    }
+    // (reads whose strips the kernels place: each kind short of memory, nvCOMP not started or started, then lent a block of what it was told and short as before: it runs in
+    // that, and is told no more)
+    {
+        const std::vector<std::pair<const char*, Kind>> kinds{{"strips", {32, 0, 1, false, 0, 32}}, {"strips, a predictor", {32, 0, 1, true, 0, 32}}, {"tiles", {0, 128, 1, false, 0, 32}}, {"planes", {32, 0, 3, false, 0, 11}},
+                                                             {"colour", {32, 0, 3, false, 0, 11, 0, 0, 0, 0, true}},
+                                                             {"tiles of 8 bits half as wide as the image", {0, 512, 1, false, 0, 64, 0, 0, 0, 0, false, true}}};
+        int number = 995;
+        for(auto &x : kinds) for(const bool flip : {false, true}){
+            const Kind &k = x.second;
+            const std::string f = make(k, number++);
+            const uint64_t bytes = k.z*(uint64_t)k.samples*X*Y*(k.eight ? 1 : 2);
+            std::string off, says;
+            for(const bool started : {false, true}) for(const uint64_t freeB : {24*MiB, 40*MiB, 64*MiB, 96*MiB}){
+                fake_reset();
+                cuCtxSetCurrent(ctx);
+                fake_free(4096*MiB);
+                fake_start(48*MiB);
+                cuMemAlloc_v2(&out, Z*MiB);
+                cuMemAlloc_v2(&block, blockBytes);
+                if(started){
+                    const Did w = reads(nullptr, "", {f}, {k}, flip, nullptr, 4096*MiB);
+                    if(!w.ok) off += " | the first read: "+w.err;
+                    gpuReleaseTiffBuffers();
+                }
+                S none, lent;
+                none.nothingCached = lent.nothingCached = true;
+                fake_decodes();
+                const Did a = reads(nullptr, "", {f}, {k}, flip, nullptr, freeB, &none);
+                const bool gpu = fake_decodes() > 0;
+                lent.base = (void*)(uintptr_t)block;
+                lent.bytes = none.needed;
+                const Did b = reads(nullptr, "", {f}, {k}, flip, nullptr, freeB, &lent);
+                const std::string cell = std::string(started ? "started" : "not started")+", "+std::to_string(freeB/MiB)+" MiB free, by the "+(gpu ? "GPU" : "CPU")+": "+std::to_string(none.needed >> 20)+" MiB told";
+                says += (says.empty() ? "" : "; ")+cell;
+                // (what the GPU's parts take is the compressed strips and nvCOMP's own beside the values, where the CPU's are the values)
+                const bool right = a.ok && b.ok && none.startShort == (!started && !gpu) && (started ? none.needed > 2*bytes : gpu || none.needed <= bytes + bytes/4 + MiB) && none.needed <= blockBytes &&
+                                   lent.needed <= none.needed && lent.used > 0;
+                if(!right) off += " | "+cell+", startShort "+std::to_string(none.startShort)+"; a block of that: "+std::to_string(lent.needed >> 20)+" needed, "+std::to_string(lent.used >> 20)+" used; "+a.err+b.err;
+            }
+            check(off.empty(), std::string("needs, ")+x.first+(flip ? ", MATLAB's order" : "")+": "+(off.empty() ? says : off));
+            unlink(f.c_str());
+        }
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        fake_start(0);
+        fake_free(4096*MiB);
+        cuMemAlloc_v2(&out, Z*MiB);
+        cuMemAlloc_v2(&block, blockBytes);
+    }
+    // (zstd and deflate in one read, one of them started: with no block, and no room for the other's start, all of it goes to the CPU, but in a block only the other's
+    // strips do, so what that takes is told: such a block holds the read, with nothing made beside it)
+    for(const uint32_t rows : {(uint32_t)16, (uint32_t)512}) for(const bool deflateStarted : {false, true}){
+        std::vector<Kind> two(2, Kind{rows, 0, 1, false, 0, 16});
+        two[1].deflate = true;
+        const std::vector<std::string> files{make(two[0], 991), make(two[1], 990)};
+        setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+        int host = 0;
+        std::string off, says;
+        for(const bool flip : {false, true}) for(const uint64_t freeB : {8*MiB, 24*MiB, 44*MiB, 64*MiB, 96*MiB}){
+            fake_reset();
+            cuCtxSetCurrent(ctx);
+            fake_start(40*MiB);
+            fake_free(4096*MiB);
+            cuMemAlloc_v2(&out, 32*MiB);
+            cuMemAlloc_v2(&block, blockBytes);
+            const Did w = reads(nullptr, "", {files[deflateStarted]}, {two[deflateStarted]}, flip, nullptr, 4096*MiB);
+            gpuReleaseTiffBuffers();
+            S none, lent;
+            none.nothingCached = lent.nothingCached = true;
+            const Did a = reads(nullptr, "", files, two, flip, nullptr, freeB, &none);
+            const bool all = a.has(" 0.0 MB for nvCOMP");
+            host += all && none.startShort;
+            lent.base = (void*)(uintptr_t)block;
+            lent.bytes = none.needed;
+            const Did b = reads(nullptr, "", files, two, flip, nullptr, freeB, &lent);
+            says += " "+std::to_string(none.needed >> 20);
+            if(!w.ok || !a.ok || !b.ok || none.needed > blockBytes || b.number("made its own ") != 0 || !lent.used || lent.used > lent.bytes || b.has(" 0.0 MB for nvCOMP"))
+                off += " | "+std::to_string(freeB/MiB)+" MiB free, "+(all ? "all by the CPU" : "in part by the GPU")+", startShort "+std::to_string(none.startShort)+": "+std::to_string(none.needed)+" told, a block of that: "+std::to_string(lent.needed)+
+                       " needed, "+std::to_string(lent.used)+" used, startShort "+std::to_string(lent.startShort)+", "+std::to_string(b.number("made its own "))+" MiB made beside it; "+w.err+a.err+b.err;
+        }
+        check(off.empty() && host > 1, "needs, zstd and deflate, "+std::string(deflateStarted ? "deflate" : "zstd")+" started, strips of "+std::to_string(rows)+" rows: told"+says+" MiB, "+std::to_string(host)+" of 10 all by the CPU"+off);
+        for(const std::string &f : files) unlink(f.c_str());
+        fake_start(0);
+    }
+    fake_reset();
+    cuCtxSetCurrent(ctx);
+    fake_start(0);
+    fake_free(4096*MiB);
+    cuMemAlloc_v2(&out, Z*MiB);
+    cuMemAlloc_v2(&block, blockBytes);
+    // (strips whose frames take more than nvCOMP names: told so by a read without a block, so that the next one's block holds it all; and by one that its lender lent to)
+    {
+        const Kind k{512, 0, 1, false, 0, 64, 0, 61};
+        const std::string f = make(k, 994);
+        warm();
+        fake_names(0.1);
+        setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+        // (in parts of 4 MiB too, two in the block at a time: the place at its end grows as the one at its start does. countcold: nothing learnt yet of what frames take)
+        for(const bool limited : {false, true}) for(const bool keep : {false, true}){
+            if(limited) setenv("CPPTIFF_GPU_PART_MAX_MB", "4", 1);
+            gpuReleaseTiffBuffers();
+            S none;
+            none.keep = keep; none.nothingCached = true;
+            const Did a = reads(nullptr, "countcold:1", {f}, {k}, false, nullptr, 4096*MiB, &none);
+            gpuReleaseTiffBuffers();
+            S lent;
+            lent.base = (void*)(uintptr_t)block;
+            lent.bytes = none.needed;
+            fake_block(block, none.needed);
+            const Did b = reads(nullptr, "countcold:1", {f}, {k}, false, nullptr, 4096*MiB, &lent);
+            const long misplaced = fake_misplaced(), places = fake_inblock();
+            const std::string wrong = fake_wrong();
+            fake_block(0, 0);
+            const double own = b.number("made its own ");
+            check(a.ok && b.ok && !misplaced && places > 0 && none.needed <= blockBytes && lent.needed <= none.needed && lent.used >= none.needed/100*95 && own == 0,
+                  "needs, keep "+std::to_string(keep)+(limited ? ", in parts of 4 MiB" : "")+", frames that take more than named: "+std::to_string(none.needed)+" told, a block of that: "+std::to_string(lent.needed)+" needed, "+
+                  std::to_string(lent.used)+" used, "+std::to_string(own)+" MiB made beside it, "+std::to_string(places)+" places in it, "+std::to_string(misplaced)+" of them wrong "+wrong+"; "+a.err+b.err+(own ? b.line : ""));
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        }
+        // (the reads with keep left their buffers in the slots)
+        gpuReleaseTiffBuffers();
+        Lends l;
+        l.gives = true;
+        l.when = S::AskAlways;
+        S given;
+        given.nothingCached = true;
+        l.serve = 9;
+        const Did c = reads(&l, "borrow:1,nvcount:0,countcold:1", {f}, {k}, false, nullptr, shortFree, &given);
+        S lent;
+        lent.base = (void*)(uintptr_t)block;
+        lent.bytes = given.needed;
+        const Did d = reads(nullptr, "countcold:1", {f}, {k}, false, nullptr, 4096*MiB, &lent);
+        check(c.ok && d.ok && l.asked == 1 && lent.needed <= given.needed, "needs, the same, lent a block in the middle of the read: "+told(l)+", "+std::to_string(given.needed)+" told, a block of that: "+
+              std::to_string(lent.needed)+" needed; "+c.err+d.err);
+        fake_names(3.05);
+        unlink(f.c_str());
     }
 }
 // (the groups beside a list in a file of their own, tests/gpuask_groups.txt: one that a merge of two changes to this file leaves out fails)
@@ -2451,10 +3069,10 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 9}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 14}, {"unread", unread, 34}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 15}, {"locks", locks, 6}, {"captured", captured, 12}, {"narrow", narrow, 6}};
+                                 {"grow", grow, 16}, {"unread", unread, 34}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

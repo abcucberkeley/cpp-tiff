@@ -830,7 +830,8 @@ class Clock:
         self.now += s
 
 
-clock = wr.time = Clock()
+clock = Clock()
+wr._now = clock.monotonic
 
 
 def relax():
@@ -1116,7 +1117,7 @@ def as_python_ends(how, value, name):
     # A program whose last read is made as Python ends. how: 'exit', in an exit function; 'garbage', by the finalizer of an object in a
     # reference cycle that it let go; 'line', the same, while a call of a daemon thread has the memory; 'local', by the finalizer of an
     # object in such a thread's own storage
-    wr.time = time
+    wr._now = time.perf_counter
     dev, A, lib = new(1088 * M, 600 * M, None if value == 'unset' else value)
     idle(A, 1024 * M)
     if name == 'CuPy':
@@ -2225,7 +2226,7 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
               f"behind (under way, in line) {stays}, blocks out {now}; the next read, {then or 'unset'}: {second}, without an interrupt {want}")
     for before in (0, 1) * 5:
         A, lib = lent('1', before)
-        wr._Lend.leave, wr.time = interrupted_leave, time
+        wr._Lend.leave, wr._now = interrupted_leave, time.perf_counter
         del entered[:]
         got, took, waited = [], [], []
 
@@ -2257,7 +2258,7 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
         first = read(out)
         behind.join(20)
         world.leaving = False
-        wr._Lend.leave, wr.time, sys._current_frames = whole_leave, clock, frames
+        wr._Lend.leave, wr._now, sys._current_frames = whole_leave, clock.monotonic, frames
         after = lib.calls[lib.calls.index('the other is in line') + 1:] if 'the other is in line' in lib.calls else None
         check('KeyboardInterrupt' in first[1] and entered == [before == 0] and waited == [True] and got == [''] and took[0] < 10 and after == [(0, 600 * M)] and
               not A.used and left() == [(0, 0)] and not world.frames,
@@ -2269,7 +2270,7 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
 # paused before the call leaves the line, since the next one in it then asks its allocator, whose frees would wait for that work; and
 # where it cannot be paused at all, the block is kept and the call leaves the line all the same
 class Ending:
-    device, turn = 0, None
+    device, turn, mark, lent = 0, None, None, False
 
     def give(self, lost=False, said=False):
         ending.append(('block', lost, said))
@@ -2308,7 +2309,7 @@ methods = ('admit', 'line_up', 'unqueue', 'leave', 'again', 'wake', 'wait')
 def in_the_line(k, again, only=None):
     # (only: the k-th point of this function alone)
     A, lib = lent('1', 1)
-    wr.time = time
+    wr._now = time.perf_counter
     n, me, entry, kept, go, gone, over = 0, [], [], [], threading.Event(), threading.Event(), threading.Event()
     errors = {}
 
@@ -2370,7 +2371,7 @@ def in_the_line(k, again, only=None):
     over.set()
     th[1].join(10)
     lib.short.clear()
-    wr.time = clock
+    wr._now = clock.monotonic
     return me, None if ok else (me, kept, stuck, left(), len(A.used), errors)
 
 
@@ -2461,7 +2462,7 @@ def native(f):
 out = Tensor()
 for start in (raw,) if sys.platform == 'win32' else (raw, native):
     A, lib = lent('1', 1)
-    t, wr.time, holds, looks = wr._lend_turn(0), time, threading.Event(), []
+    t, wr._now, holds, looks = wr._lend_turn(0), time.perf_counter, threading.Event(), []
     real_prune = wr._lend_prune
     wr._lend_prune = lambda *a: (looks.append(threading.get_ident()), real_prune(*a))[1]
 
@@ -2490,7 +2491,7 @@ for start in (raw,) if sys.platform == 'win32' else (raw, native):
     del lib.calls[:]
     began = time.monotonic()
     wr._read_gpu([('a.tif', [], out)], 'C', 1, None)
-    took, wr.time, wr._lend_prune = time.monotonic() - began, clock, real_prune
+    took, wr._now, wr._lend_prune = time.monotonic() - began, clock.monotonic, real_prune
     check(lib.calls == [(0, 600 * M)] and took < 5 and not t.queue and not A.used,
           f'7 an entry left by a thread of {"_thread" if start is raw else "C++ code"} that has ended: the next read {lib.calls}, {"at once" if took < 5 else took}')
 
@@ -3338,7 +3339,7 @@ for what, a, b, want in (('two blocks of one size', steps(False), steps(True), (
 
 # 8: the threads that read_tiff_batch keeps are none of the program's: beside them a short read borrows, but not while a batch runs, nor ever after
 # one was interrupted, whose requests go on there, and run code of the program's. What the requests held is let go of by the caller's thread
-sys.modules['cupy'], wr.time = cupy, clock
+sys.modules['cupy'], wr._now = cupy, clock.monotonic
 let_go, go, inside, on_host = [], threading.Event(), threading.Event(), wr.read_tiff
 
 

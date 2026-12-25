@@ -360,7 +360,7 @@ A call borrows what the last calls of its kind needed. A kind is a read or a wri
 
 The first call of a kind borrows nothing. It makes and frees its own buffers, once more slowly. So does a part that needs more than was borrowed. A write that borrows nothing does not move its kind's size for a need up to an eighth above it.
 
-CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it only for a block that an earlier call gave back, or for what is free on the GPU itself. Memory that only your own CuPy arrays left in the pool is therefore used only by a call that has failed for want of memory and runs once more.
+CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it for a block that an earlier call gave back, or for what is free on the GPU itself. A read also asks for memory that only your own CuPy arrays left in the pool, in a way that ends the request before the pool would ask the GPU. A write uses such memory only once it has failed for want of memory and runs once more.
 
 ### Waiting in line
 
@@ -374,13 +374,19 @@ A wait in line is limited to `CPPTIFF_GPU_TIMEOUT` if that is above 0, else to 3
 
 ### A second run
 
-A call that borrows, or a small one that uses the kept buffers, and fails with "Not enough GPU memory" runs once more by itself. It waits at the head of the line until no other borrowing call is under way, and asks its allocators for all it needed. An allocator that refuses gives its cache back to the GPU, where the library's own buffers can use it. If the call fails again, the error ends with what the allocators refused and lent.
+A call that borrows, or a small one that uses the kept buffers, and fails with "Not enough GPU memory" runs once more by itself. It waits at the head of the line until no other borrowing call is under way, and asks its allocators for all it needed. An allocator that refuses gives its cache back to the GPU, where the library's own buffers can use it. If the call fails again, the error ends with what the allocators refused and lent. A read is first made a last time as with `0`, in smaller parts or on the CPU, and mostly works then.
 
 ### Refusals
 
 An allocator empties its cache before it refuses a request. For PyTorch a refusal also counts as an out-of-memory event: it adds to `torch.cuda.memory_stats()['num_ooms']` and runs the out-of-memory observers registered with PyTorch.
 
 For a second after a refusal the allocator is not asked for as much again, unless it has more room by then. Under an artificial limit (`torch.cuda.set_per_process_memory_fraction`) calls can therefore be slower: leave borrowing off there.
+
+A read that is lent nothing goes as with `0`, and the library's buffers stay for the next one, also as with `0`. The next read on that GPU that borrows frees them as it ends, or a later one if other GPU calls are under way then.
+
+After such a read, those of its size go as with `0` at once for a while, without asking or waiting in line: 50 times what it lost of its own work, a minute at most, or if that is longer, 50 times all it lost with its waits or twice the last pause, both 5 s at most. Then one read asks again. A read that would fail without memory always asks, and a block lent to a read of that size or a larger one ends the pause.
+
+With `CPPTIFF_GPU_LEND=1`, the first read of a kind takes some ms longer and a read whose question is refused 3 to 8 ms. A lent read may take less time than with `0` or more: from 64 MiB on less on one GPU with 8 CPUs, 1.7 to 2.4 times as long on another with 16 CPUs (warm files). With nothing set, the library borrows only where it expects that to be faster.
 
 ### nvCOMP's start
 

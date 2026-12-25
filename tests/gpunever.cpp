@@ -7,6 +7,15 @@
 //        ask       askShort, as a wrapper before this switch                 alwaysby  the same with a lender whose when is AskAlways
 //        forecast, elsefails   a lender whose when is one of these
 //        small, tiny, nolend, noback, kind4   a lender that counts as none (too small, without a function, of an unknown kind), its when AskAlways
+//        kept      a scratch that lends nothing, on the library's kept buffers, its caller's allocators holding nothing
+//        kepttold  the same, but they may hold something: a read that is refused for that, or for want of memory, is made once more with no scratch,
+//                  none of theirs having come back, which the scratch says that its caller tells
+//      kept and kepttold leave what none leaves but for the number of driver calls, of looks at the free memory, and what is needed. Three kinds of
+//      step of kepttold may also say otherwise whether the free memory was asked and how often the parts were planned, each once in a program at most
+//      and all counted: a read made again, whose second try finds what its first one left (it makes no more calls and looks than none's read;
+//      where both fail it may not even say that it is short),
+//      the read in which nvCOMP starts, whose one look at whether the start fits spares it a plan (at most 3 calls and 1 look more than none's), and
+//      a read with CPPTIFF_GPU_STRICT with room, which may still ask for memory given back and so does not say what it wants (as many calls and looks)
 //      ask, forecast, elsefails and those that count as none leave after every step what none leaves, and alwaysby what always does: the same result and error text, values, GPU memory
 //      free, pinned bytes, host threads and line of CPPTIFF_GPU_PROFILE (but for its times), with the stand-in the same number of driver calls (one
 //      more for the context of a read with a lender), and no lender is ever asked. told: the program of ask with
@@ -94,7 +103,15 @@ struct Driver {
     int (*fill)(Ptr, unsigned char, size_t, void*) = (int(*)(Ptr, unsigned char, size_t, void*))f("cuMemsetD8Async");
     int (*wait)(void*) = (int(*)(void*))f("cuStreamSynchronize");
     long (*calls)() = (long(*)())f("fake_calls");
+    long (*looks)() = (long(*)())f("fake_queries");
     uint64_t (*pinned)() = (uint64_t(*)())f("fake_pinnedheld");
+    // (whether the stand-in's nvCOMP has started; on a GPU nothing says so, and no step may say other words)
+    int (*started)() = nullptr;
+    void findStarted(){
+        const char* const at = std::getenv("CPPTIFF_NVCOMP_LIBRARY");
+        void* const l = fake && at ? dlopen(at, RTLD_NOW) : nullptr;
+        if(l) started = (int(*)())dlsym(l, "fake_started");
+    }
     uint64_t freeNow() const { size_t a = 0, b = 0; info(&a, &b); return a; }
     // Leaves so much memory free, if there is more or the last hold can be given back: a block holds the rest. The stand-in is
     // told how much it has, since it fills each block it gives and takes back
@@ -153,14 +170,19 @@ static int program(const std::string &dir, const std::string &way, const int ste
     LenderFor lender(way == "forecast" ? S::ByForecast : way == "elsefails" ? S::ElseFails : S::AskAlways);
     const bool lends = way == "forecast" || way == "elsefails" || way == "alwaysby",
                isNone = way == "small" || way == "tiny" || way == "nolend" || way == "noback" || way == "kind4", always = way.rfind("always", 0) == 0;
+    const bool kept = way.rfind("kept", 0) == 0;
+    if(way == "kepttold" && d.f("fake_late")) ((void(*)(int))d.f("fake_late"))(1);
+    int again = 0;
     if(way == "small") lender.size = S::LenderLeast - 8;
     if(way == "tiny") lender.size = 40;
     if(way == "nolend") lender.lend = nullptr;
     if(way == "noback") lender.back = nullptr;
     if(way == "kind4") lender.kind = 4;
     int told = 0;
+    d.findStarted();
     for(int i = 0; i < steps; i++){
         uint32_t r[8];
+        const bool before = d.started && d.started();
         for(uint32_t &q : r) q = (uint32_t)g();
         const int64_t later = !d.fake || r[0] % 3 ? (int64_t)10000000000 : 0;
         stepAt = d.fake ? (stepAt ? stepAt : realNow()) + later : realNow() + clockShift + later;
@@ -172,9 +194,10 @@ static int program(const std::string &dir, const std::string &way, const int ste
         const File &f = files[r[3] % files.size()];
         int bad = 0;
         uint64_t sum = 0;
-        long calls = 0;
+        long calls = 0, tried = 0, looks = 0, triedLooks = 0;
         S s;
         if(d.calls) d.calls();
+        if(d.looks) d.looks();
         if(r[4] % 16 == 0){ gpuReleaseTiffBuffers(); what = "release"; if(d.calls) calls = d.calls(); }
         else if(r[4] % 16 == 1){
             what = "write";
@@ -195,19 +218,31 @@ static int program(const std::string &dir, const std::string &way, const int ste
                 s.nothingCached = r[6] % 3 != 0;
                 if(r[6] % 4 == 0){ s.base = (void*)(uintptr_t)block; s.bytes = (20 + r[6] % 280)*MiB; }
             }
+            if(kept){ s.keep = true; s.nothingCached = way == "kept"; s.tellsGivenBack = 1; }
             if(lends || isNone) s.lender = &lender;
             // (what an earlier call, or nobody, wrote there)
             lender.state = lender.reason = lender.ownBatches = lender.batches = 77;
             lender.askMs = lender.backMs = 77;
             if(d.calls) d.calls();
             bad = gpuReadTiff({GpuTiffRead{gone ? dir+"/never_gone.tif" : pathOf(dir, f), {}, (void*)(uintptr_t)out}}, flip, nullptr, 1 + (int)(r[7] % 2), err, way == "none" || way == "none2" ? nullptr : &s);
+            if(way == "kepttold" && bad && (err.find("Not enough GPU memory for this read") != std::string::npos || err.find("for nvCOMP's start on this GPU") != std::string::npos)){
+                again++;
+                if(d.calls) tried = d.calls();
+                if(d.looks) triedLooks = d.looks();
+                // (no work of the refused call left on the device: the copies it queued wait there until something waits for their stream)
+                if(d.f("fake_waiting") && ((long(*)())d.f("fake_waiting"))()) what += " WORK LEFT";
+                said.now();
+                err.clear();
+                bad = gpuReadTiff({GpuTiffRead{gone ? dir+"/never_gone.tif" : pathOf(dir, f), {}, (void*)(uintptr_t)out}}, flip, nullptr, 1 + (int)(r[7] % 2), err, nullptr);
+            }
             // (a read with a lender asks for its thread's context first: one call more)
             if(d.calls) calls = d.calls() - lends;
+            if(d.looks) looks = d.looks();
             told += s.isShort;
             if(lends && (lender.state != S::NotAsked || lender.reason != S::Off || lender.ownBatches > 1000 || lender.batches > 1000 || lender.askMs || lender.backMs ||
                          (!bad && !lender.ownBatches))) what += " LENDER "+std::to_string(lender.state)+" "+std::to_string(lender.reason)+" "+std::to_string(lender.ownBatches);
             if(isNone && (lender.state != 77 || lender.reason != 77 || lender.ownBatches != 77 || lender.batches != 77 || lender.askMs != 77 || lender.backMs != 77)) what += " WRITTEN TO";
-            if(!always && way != "told" && (s.isShort || s.needed || s.used || s.least)) what += " TOLD";
+            if(!always && !kept && way != "told" && (s.isShort || s.needed || s.used || s.least)) what += " TOLD";
             if(!bad){
                 d.fromGpu(got.data(), out, f.z*MiB, nullptr);
                 d.wait(nullptr);
@@ -221,10 +256,11 @@ static int program(const std::string &dir, const std::string &way, const int ste
         for(std::string* t : {&line, &err}) for(size_t k; (k = t->find("never_"+way+"_w")) != std::string::npos;) t->replace(k, way.size() + 8, "never__w");
         for(char &c : line) if(c == '\n') c = '~';
         for(char &c : err) if(c == '\n') c = '~';
-        std::printf("%d %s: %d '%s' values %llx, %llu bytes free, %llu pinned, %d threads, %ld driver calls, needed %llu used %llu startShort %d | %s\n", i, what.c_str(), bad, err.c_str(), (unsigned long long)sum,
-                    (unsigned long long)d.freeNow(), (unsigned long long)(d.pinned ? d.pinned() : 0), threadsNow(), calls, (unsigned long long)s.needed, (unsigned long long)s.used, (int)s.startShort, line.c_str());
+        std::printf("%d %s: %d '%s' values %llx, %llu bytes free, %llu pinned, %d threads, %ld driver calls, needed %llu used %llu startShort %d | %s%s\n", i, what.c_str(), bad, err.c_str(), (unsigned long long)sum,
+                    (unsigned long long)d.freeNow(), (unsigned long long)(d.pinned ? d.pinned() : 0), threadsNow(), calls, (unsigned long long)s.needed, (unsigned long long)s.used, (int)s.startShort, line.c_str(),
+                    (" | "+std::to_string(calls)+" calls and "+std::to_string(looks)+" looks, a try before "+std::to_string(tried)+" and "+std::to_string(triedLooks)+(!before && d.started && d.started() ? ", nvCOMP started" : "")).c_str());
     }
-    std::printf("told %d\n", told);
+    std::printf("told %d\n", kept ? again : told);
     std::fflush(stdout);
     _exit(0);
 }
@@ -295,7 +331,7 @@ int main(int argc, char** argv){
         char self[4096];
         const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
         self[n > 0 ? n : 0] = 0;
-        const std::vector<std::string> ways{"none", "none2", "ask", "forecast", "elsefails", "always", "always2", "alwaysby", "told", "small", "tiny", "nolend", "noback", "kind4"};
+        const std::vector<std::string> ways{"none", "none2", "ask", "forecast", "elsefails", "always", "always2", "alwaysby", "kept", "kepttold", "told", "small", "tiny", "nolend", "noback", "kind4"};
         std::vector<std::thread> runs;
         std::mutex m;
         for(const std::string &way : ways){
@@ -338,6 +374,39 @@ int main(int argc, char** argv){
             if(a != b && !off++) first = "\n       "+a+"\n       "+b;
         }
         check(!off && l.size() == (size_t)steps + 1, "E1 "+std::string(q.way)+": "+std::to_string(steps)+" steps, "+std::to_string(off)+" that leave something else than with "+q.name+first);
+    }
+    // (what is compared of a read whose caller is lent nothing: not what it is told of what it needs and of a short start, nor how often the driver was asked)
+    const auto left = [](const std::string &l){
+        return std::regex_replace(l, std::regex(", -?[0-9]+ driver calls, needed [0-9]+ used [0-9]+ startShort [01]| [|] lent 0 MiB[^~]*| [|] nvCOMP's start short of GPU memory: its strips decoded on the host|[0-9]+ free-memory queries so far(, )?| [|] -?[0-9]+ calls and [0-9]+ looks, a try before [0-9]+ and [0-9]+(, nvCOMP started)?$"), "");
+    };
+    // (the kinds of step named above: 1 made again, 2 nvCOMP's start, 3 strict with room, 0 none)
+    const auto named = [&](const std::string &l, const std::string &of){
+        const std::regex end("[|] (-?[0-9]+) calls and ([0-9]+) looks, a try before ([0-9]+) and [0-9]+(, nvCOMP started)?$"), plans("parts planned ([0-9]+) times"), asked("short: no \\([^)]*\\)");
+        std::smatch a, b, pa, pb;
+        if(!std::regex_search(l, a, end) || !std::regex_search(of, b, end)) return 0;
+        const std::string x = left(l), y = left(of);
+        const auto without = [&](const std::string &t, const bool both){ const std::string u = std::regex_replace(t, plans, ""); return both ? std::regex_replace(u, y.find(": 1 '") == std::string::npos ? asked : std::regex("short: (no|yes) \\([^)]*\\)"), "") : u; };
+        const int more = std::stoi(a[1]) - std::stoi(b[1]), looks = std::stoi(a[2]) - std::stoi(b[2]);
+        if(std::stoi(a[3]) > 0) return without(x, true) == without(y, true) && more <= 0 && looks <= 0 ? 1 : 0;
+        std::smatch room;
+        if(x.find(" strict: ") != std::string::npos && !more && !looks && x.find("short: no (not asked)") != std::string::npos &&
+           std::regex_search(y, room, std::regex("short: no \\(wants ([0-9]+) MiB, ([0-9]+) MiB free\\)")) && std::stoi(room[1]) < std::stoi(room[2]) &&
+           std::regex_replace(x, asked, "") == std::regex_replace(y, asked, "")) return 3;
+        const bool fewer = std::regex_search(x, pa, plans) && std::regex_search(y, pb, plans) && std::stoi(pa[1]) + 1 == std::stoi(pb[1]);
+        return without(x, false) == without(y, false) && fewer && a[4].matched && b[4].matched && more <= 3 && looks <= 1 ? 2 : 0;
+    };
+    for(const char* way : {"kept", "kepttold"}){
+        const std::vector<std::string> l = said[way];
+        std::string first;
+        int off = 0, kinds[4] = {};
+        for(size_t i = 0; i < (size_t)steps; i++){
+            const std::string a = i < l.size() ? left(l[i]) : "nothing", b = i < none.size() ? left(none[i]) : "nothing";
+            const int kind = a != b && !std::strcmp(way, "kepttold") && i < l.size() && i < none.size() ? named(l[i], none[i]) : 0;
+            if(kind && !kinds[kind]++) continue;
+            if(a != b && off++ < 3) first += "\n       "+a+"\n       "+b;
+        }
+        const int again = l.size() == (size_t)steps + 1 && !l.back().rfind("told ", 0) ? std::atoi(l.back().c_str() + 5) : -1;
+        check(!off && again >= 0, "E1 "+std::string(way)+": "+std::to_string(steps)+" steps, "+std::to_string(off)+" that leave something else than with none, "+std::to_string(again)+" reads made again; in other words: "+std::to_string(kinds[1])+" made again, "+std::to_string(kinds[2])+" that starts nvCOMP, "+std::to_string(kinds[3])+" strict with room"+first);
     }
     const std::vector<std::string> told = said["told"];
     const bool toldAll = !told.empty() && !told.back().rfind("told ", 0);
@@ -494,7 +563,7 @@ int main(int argc, char** argv){
     }
     check(e2.empty() && !asked, "E2 one lender for all these calls: not asked, for the switch is off, with the plan's parts after each"+(e2.empty() ? std::string() : ": WRONG"+e2));
     for(const File &f : files) unlink(pathOf(dir, f).c_str());
-    for(const char* w : {"none", "none2", "ask", "forecast", "elsefails", "always", "always2", "alwaysby", "told", "small", "tiny", "nolend", "noback", "kind4"}) unlink((dir+"/never_"+w+"_w.tif").c_str());
+    for(const char* w : {"none", "none2", "ask", "forecast", "elsefails", "always", "always2", "alwaysby", "kept", "kepttold", "told", "small", "tiny", "nolend", "noback", "kind4"}) unlink((dir+"/never_"+w+"_w.tif").c_str());
     std::printf("%d of %d GPU never-borrows checks passed\n", total_ - failures, total_);
     return failures ? 1 : 0;
 }

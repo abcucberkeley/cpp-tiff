@@ -1337,6 +1337,7 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
     // asked then whatever the call's own count says, unless memory is at ease and the call looks once more right before the
     // start, see FreeCount: a process's first reads asked here one after another, under this lock)
     // (spare: what must stay free beside them for the other calls, see lentWriteSpare; asked as with extra)
+    if(extra && fc.found && least + extra + spare > fc.found) throw NoGpuMemory(least + extra + spare, fc.found, extra);
     if(!fc.known || more > fc.bytes || spare || (extra && !(fc.looksAgain && atEase(c, fc, more + extra)))){
         const auto asked = std::chrono::steady_clock::now();
         const uint64_t f = askFreeMemory(a, c);
@@ -1370,6 +1371,7 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
         *w[i].p = q;
         *w[i].have = bytes;
         c.memOwn.store(true);
+        fc.made = true;
         fc.bytes -= std::min<uint64_t>(fc.bytes, bytes);
     }
     return grows;
@@ -2062,6 +2064,26 @@ bool nvBesideNow(const Ctx &c, const uint64_t bytes){
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() < until;
 }
 
+uint64_t nvKeptNow(const Ctx &c, const uint64_t bytes, bool &sure){
+    sure = c.nvKeptSure.load(std::memory_order_relaxed);
+    const int64_t until = c.nvKeptUntil.load(std::memory_order_relaxed);
+    if(!until || !bytes || bytes != c.nvKeptBytes.load(std::memory_order_relaxed)) return 0;
+    if(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() >= until) return 0;
+    return c.nvKeptFree.load(std::memory_order_relaxed);
+}
+
+void nvKeptFor(Ctx &c, const double seconds, const uint64_t bytes, const uint64_t freeB){
+    // (a read that planned by the figure found nothing itself: the second goes on from the last look)
+    bool sure = false;
+    const bool again = nvKeptNow(c, bytes, sure) != 0;
+    if(!bytes || !freeB || (again && sure)) return;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    c.nvKeptSure.store(again, std::memory_order_relaxed);
+    c.nvKeptBytes.store(bytes, std::memory_order_relaxed);
+    c.nvKeptFree.store(freeB, std::memory_order_relaxed);
+    c.nvKeptUntil.store(now + (int64_t)(seconds*1e9), std::memory_order_relaxed);
+}
+
 std::string giveBackWords(const std::string &kinds){
     return "; nvCOMP's "+kinds+" has not started on this GPU, and its start takes memory from the GPU itself: a caller whose "
            "allocator caches GPU memory gives that back to the device and calls once more (asked once for this GPU)";
@@ -2094,7 +2116,7 @@ static int64_t steadyNow(){
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
+std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3], const bool tells){
     if(!lending || !(want[0] || want[1] || want[2]) || markedAnywhere() || setAsideAnywhere()) return "";
     static const char* const names[3] = {"zstd decompressor", "deflate decompressor", "zstd compressor"};
     bool ask = false;
@@ -2107,7 +2129,7 @@ std::string giveBackKinds(Ctx &c, const bool lending, const bool want[3]){
     if(ask){
         // (looked at a second from now: where a read with no scratch found the start short, those after it do not look till then,
         // see nvShortFor)
-        nvGaveBack(c);
+        if(!tells) nvGaveBack(c);
         c.nvGivenFrom.store(steadyNow() + 1000000000);
     }
     return ask ? kinds : "";

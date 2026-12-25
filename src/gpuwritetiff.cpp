@@ -513,7 +513,7 @@ static uint8_t writeBody(const char* fileName, const void* data, const uint64_t 
                 // (b) a caller that lends, asked once a context to give its allocator's cache back: the sized error with
                 // the give-back words, the short second not started
                 const bool want[3] = {false, false, true};
-                const std::string kinds = giveBackKinds(c, lending, want);
+                const std::string kinds = giveBackKinds(c, lending, want, lending && scratch->tellsGivenBack);
                 if(!kinds.empty()){
                     noMemory = true;
                     throw GpuFail(noMemoryText(&c, "write", startNeed, f, freedIdle, false, false, false, startNeed, false, true, 0)+

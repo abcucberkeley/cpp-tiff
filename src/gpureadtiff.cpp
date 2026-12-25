@@ -49,7 +49,7 @@ using namespace ctcuda;
 #include "lendask.h"
 
 // (the struct as callers built with 1.10.0's header pass it: a later field takes some of reserved, see there)
-static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, lender) == 64 && offsetof(GpuTiffScratch, reserved) == 72 &&
+static_assert(sizeof(void*) != 8 || (sizeof(GpuTiffScratch) == 112 && offsetof(GpuTiffScratch, lender) == 64 && offsetof(GpuTiffScratch, letGo) == 72 && offsetof(GpuTiffScratch, tellsGivenBack) == 80 && offsetof(GpuTiffScratch, reserved) == 88 &&
                                     sizeof(GpuTiffScratch::Lender) == GpuTiffScratch::LenderLeast),
               "GpuTiffScratch has changed its size or its layout");
 
@@ -1316,6 +1316,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
     PartBufs bufs[2], mine[2];
     mine[0].from = mine[1].from = 2;
     uint64_t planNeed = 0, ownMade = 0, slotsHold = 0;
+    // (a kept read's scratch once it goes as one with none: only for what it is told, see below)
+    const GpuTiffScratch* kept = nullptr;
+    // (whether the GPU buffers it makes in its slots go as it ends, and what the slots held before it)
+    bool ownFreed = false;
+    CUdeviceptr slotsHeld[2][4] = {};
+    size_t slotsBytes[2][4] = {};
     // (borrows: the read runs in a block that its lender gave it, with askedScratch for its scratch from there on; for a caller that passed a scratch
     // of its own, needed is what the read's own plan takes, ownNeed, and used stays 0: that scratch had no block)
     bool borrows = false;
@@ -1485,6 +1491,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // allocators gave back (given): there one passed lent memory and not worth it goes to the CPU too, as in a program
         // that lends nothing (nvOnGivenBack). Later reads do none of this. Not with CPPTIFF_GPU_STRICT, where the CPU is no
         // answer
+        const uint64_t gpuOut = bGpuOut;
         bool asks = scratch != nullptr && !scratch->nothingCached, notWorth = false;
         const bool given = scratch && c.nvGivenLook.load(std::memory_order_relaxed);
         bool unused[NCodecs], onGiven = false;
@@ -1517,6 +1524,23 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                                         strips[Zstd] && strips[Deflate] ? "zstd and deflate" : strips[Zstd] ? "zstd" : "deflate");
                 startShortAny = true;
             }
+        }
+        // A read with a GpuTiffScratch but no block, that has nothing to ask its caller for: from here on as one with no scratch, whose way it then
+        // goes also where GPU memory is short, but that what it needs and startShort are reported (GpuTiffScratch's point 5) and that with keep false the GPU buffers it made are freed as it ends (ownFreed). So it is lent no block in this call: a
+        // caller sees by needed which reads to lend one. Not one that may still ask (nvCOMP's start short, the caller's allocators holding memory, not asked for that start before).
+        // (where the caller's allocators were asked to give memory back, one not worth the start is still judged by what is free without that, see nvOnGivenBack)
+        // (nor is there anything to ask for where the free memory holds the start by itself, looked at once here: if the driver refuses it all the same, the read goes to the CPU as with
+        // no scratch, and a later one asks. Not where the caller may lend the buffers beside the start (keep false), nor with CPPTIFF_GPU_STRICT, where that read would fail)
+        const bool lookFirst = scratch && !block && asks && scratch->keep && !strict;
+        bool mayAsk = false;
+        for(const int k : {Zstd, Deflate}) mayAsk = mayAsk || (asks && unused[k] && !c.nvGiveBackAsked[k].load() && !(lookFirst && shortLookFits(a, c, &shortLook, k)));
+        const bool mayGive = asks;
+        if(scratch && !block && !mayAsk){
+            kept = scratch;
+            ownFreed = !kept->keep;
+            scratch = nullptr;
+            toldShort = ToldShort();
+            asks = notWorth = false;
         }
         // (a read passed lent memory that asks its caller for nothing, in the second after a read no bigger found room in c for
         // the start but not for its buffers beside it: to the CPU at once, see nvBesideFor)
@@ -1685,6 +1709,27 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // asks nothing)
         bool askedNow = false;
         uint64_t freeMem = limitSet ? 0 : freeMemoryKnown(c);
+        // (a read with no block that goes as one with no scratch, in the second after such reads of its size found no room for nvCOMP's start: planned by what
+        // they found; and one that looked in this call already, by that. gpuOut: what the GPU was to decode)
+        // (only while a codec of the read has not started: one that another read started meanwhile, as memory came free, needs that room no more)
+        bool sure = false, starts = false;
+        for(const int k : {Zstd, Deflate}) starts = starts || (needs[k] && nvDecState(c, k).load() == NvNotUsed);
+        uint64_t foundFree = !kept || strict || onGiven || !starts ? 0 : startShortAny && shortLook.asked ? freeMemoryLast(c) : nvKeptNow(c, gpuOut, sure);
+        // (one look all the same, in the second of those reads, and in each that is worth the start and whose caller did not say that its allocators cache nothing, as
+        // in the short second: no more is free, and the call looks no more; more is news, and it goes on as with no scratch. Less is what buffers of the library
+        // hold, or what others took: no room all the more. Not where what counts is memory given back, see onGiven)
+        if(foundFree && (mayGive || !sure) && !startShortAny){
+            const uint64_t f = shortLook.asked ? freeMemoryLast(c) : askFreeMemory(a, c);
+            if(f > foundFree){
+                foundFree = 0;
+                askedNow = !limitSet;
+                freeMem = limitSet ? 0 : f;
+            }
+        }
+        if(foundFree && !limitSet){
+            freeMem = foundFree;
+            askedNow = true;
+        }
         // (a look at the free memory that the driver holds up is as long whichever way the read goes: not in what the forecast is taught)
         if(!limitSet && !freeMem){
             const Lending::Making making(lending);
@@ -1703,6 +1748,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(askedNow){ fc.known = f != 0; fc.bytes = f; }
         };
         noteFree(freeMem);
+        // (with the limit set the plan needs no figure: its reservations and again go by it)
+        fc.found = foundFree;
         // (a read that fills its block plans as for plenty of memory: GpuTiffScratch's point 14)
         auto planFor = [&](const uint64_t f){ return fill ? std::max(f, c.memTotal.load()) : f; };
         plan(planFor(freeMem));
@@ -1769,8 +1816,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; const CUevent &after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
-            const bool &memChanged; const bool &noMemory; PartBufs* mine; uint64_t &ownMade; int &nAside; CallInFlight* ending; const CallSlots &slotsOf;
+            const bool &memChanged; const uint64_t &foundFree; const FreeCount &fc; const bool &noMemory; const bool &ownFreed; const CUdeviceptr (*held)[4]; const size_t (*bytes)[4]; PartBufs* mine; uint64_t &ownMade; int &nAside; CallInFlight* ending; const CallSlots &slotsOf;
             Lending &lending; AfterBack &later;
+            // (the sizes too: a buffer let go of and made bigger can come back at the same address)
+            bool grew(const Slot &sl, const int k) const {
+                return sl.comp != held[k][0] || sl.dec != held[k][1] || sl.work != held[k][2] || sl.temp != held[k][3] ||
+                       sl.compBytes != bytes[k][0] || sl.decBytes != bytes[k][1] || sl.workBytes != bytes[k][2] || sl.tempBytes != bytes[k][3];
+            }
             ~Give(){
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++) lostK[k] = lostK[k] || slotsOf.lost[k] || testHook("slotlost", k);
@@ -1791,7 +1843,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     }
                     else if(fails(a->cuEventQuery(sl.done))) lostK[k] = true;
                 }
-                bool waitFailed = false;
+                bool waitFailed = false, gone = false;
                 std::string waitWhy;
                 if(wait[0] || wait[1]){
                     try{ waitForAll(a, wait, 2, timeout, "read", after); }
@@ -1813,7 +1865,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         // where nothing let go is ever freed: there they stay the slot's, for the next call)
                         // (a want of host memory there leaves the slot's buffers the slot's: dropDevice changes nothing when
                         // it throws, and this destructor must not throw)
-                        if(noMemory && !c.cannotTell.load()){ try{ dropDevice(*s[k], dev); } catch(...){} }
+                        // (nor does one whose caller lends but had no block for it, but for what the slots held before: see ownFreed)
+                        const bool goes = ownFreed && grew(*s[k], k);
+                        gone = gone || goes;
+                        if((noMemory || goes) && !c.cannotTell.load()){ try{ dropDevice(*s[k], dev); } catch(...){} }
                         giveSlot(c, *s[k]);
                     }
                 }
@@ -1841,22 +1896,31 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(lending.out()){
                     later.a = a; later.ctx = lending.events.ctx; later.c = &c;
                     later.dev.swap(dev); later.host.swap(host);
-                    later.hostRoute = hostRoute; later.hostKeep = hostKeep; later.changed = memChanged || made; later.idle = noMemory && !lostAny;
+                    later.hostRoute = hostRoute; later.hostKeep = hostKeep; later.changed = memChanged || made || gone; later.idle = noMemory && !lostAny;
                     later.ending = ending;
                     return;
                 }
-                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, memChanged || made, noMemory && !lostAny, ending, true); }
+                // (one that went by what the reads before it found, and made no buffer on the GPU: what its frees give back is added to the figure, the driver not asked)
+                const bool onlyFreed = foundFree && !fc.made && !lostAny;
+                try{ freeOrKeep(a, c, dev, host, hostRoute, hostKeep, (memChanged && !onlyFreed) || made || gone, noMemory && !lostAny, ending, true); }
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
-               memChanged, noMemory, mine, ownMade, mk.setAside, &inFlight, ownSlots, lending, keeps.after};
+               memChanged, foundFree, fc, noMemory, ownFreed, slotsHeld, slotsBytes, mine, ownMade, mk.setAside, &inFlight, ownSlots, lending, keeps.after};
         // A read short of GPU memory ends with none of the library's GPU buffers held, its slots' and the idle ones, and the free memory
         // asked anew: one that borrows (it fills a block, GpuTiffScratch's point 14), one that goes to the CPU, one in small parts,
         // and one that finds no room only later. So the library's state after it is the same whether the caller lends or not, and so is
         // then all that later reads hold: were it only less where a caller lends, it could be more after the next read, planned from
         // another state. (The one place that says so: freed as the read ends, see Give)
         auto holdNothing = [&](){ noMemory = memChanged = true; };
-        if(fill) holdNothing();
+        // (a caller that was refused memory for the reads before, and has it again: what they left goes, see GpuTiffScratch::letGo)
+        if(fill || (scratch && scratch->base && scratch->letGo)) holdNothing();
+        for(int k = 0; k < 2; k++){
+            const CUdeviceptr q[4] = {slots[k]->comp, slots[k]->dec, slots[k]->work, slots[k]->temp};
+            std::copy(q, q + 4, slotsHeld[k]);
+            const size_t n[4] = {slots[k]->compBytes, slots[k]->decBytes, slots[k]->workBytes, slots[k]->tempBytes};
+            std::copy(n, n + 4, slotsBytes[k]);
+        }
         // (a slot not set up yet allocates: the free memory asked before it does)
         bool cold = false;
         for(const Slot* sl : slots) cold = cold || !sl->stream || !sl->done || !sl->copied || !sl->small;
@@ -1887,7 +1951,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             dropDevice(*slots[0], dev);
             dropDevice(*slots[1], dev);
         }, turn, timeout, "read", reads.size() > 1,
-           laterDev, laterHost, freedIdle, noMemory, memChanged, scratch != nullptr && !scratch->nothingCached); }
+           laterDev, laterHost, freedIdle, noMemory, memChanged, (scratch && !scratch->nothingCached) || (kept && !kept->nothingCached)); }
         // (nvCOMP's temporary memory for part p's streams as planned: the most any of its codecs asks (most; 0: none),
         // asked on sl's stream where partFits has not asked, and kept in p; returns nvCOMP's status, 0 when it could say)
         // (counted: a read short of GPU memory by the size nvCOMP names plans its parts by what their zstd strips are thought to take, needPerByte for
@@ -2174,6 +2238,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (a later read: the halves where the buffers held take them, and the free memory would cut it or they do not take its parts. Three parts or more that fill the GPU by themselves, see
         // readPartLimit, and fit the buffers stay: of deflate, 3 of 87 MiB took less time than 2 of 128. Not of zstd,
         // whose halves took less time than 3 to 6 parts)
+        // (kept: a read in a block goes in the parts of the plan so far, more of them than the ones that a read with no block may choose below, and two that go
+        // side by side take more: told too, or a block of what was told would not hold them)
+        if(kept) planLent();
         bool halved = false;
         if(!cold && mayHalve && partMax != halfMost && slots[0]->decBytes + slots[1]->decBytes >= codecBytes && !(cutByFree() ? !zstd && parts.size() > 2 && partMax*codecUnits >= 4*(uint64_t)std::max(1, c.sms)*codecBytes && allFit() : allFit()) &&
            ifCut(halfMost, stagingFor(halfMost), 2, allFit)){
@@ -2221,7 +2288,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint64_t need = planLent();
             cold = !hostFits || (!slotsFit && !(lent.has() && need && need <= lent.room()));
         }
-        if(cold) askAgain();
+        if(cold){
+            const uint64_t was = partMax;
+            askAgain();
+            if(kept && partMax != was) planLent();
+        }
         // What a read with no scratch asks of the GPU's memory. want: what its parts as planned, two in flight, need beside the
         // slots' buffers; grown: the same as reservePart makes them at ease, a quarter bigger, with those that a later part outgrows, which stay until
         // the read ends; held: what the slots' hold; one: what the biggest part needs; all: its decoded bytes
@@ -2263,6 +2334,24 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         uint64_t slotMost[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
         Room room;
         uint64_t start = 0;
+        // The strips from a part on go to the CPU, by one of three ways (toHostDecode, toPinned, or from the start of the read). Where that is because a codec of theirs
+        // has not started here (codecUnstarted, asked before they go), and only there, what the caller is told is taken back in this one place: no block gives the
+        // start its memory, so needed counts the CPU's way from here on, and startShort is said (forStart: the start was short of memory, it did not fail for good):
+        // GpuTiffScratch's points 10 and 11. A read with no block says for how long the next ones like it need not look, see nvKeptFor
+        auto codecUnstarted = [&](const size_t from) -> bool {
+            const bool zstd = c.nvZstd.load() != NvStarted, deflate = c.nvDeflate.load() != NvStarted;
+            for(size_t i = from; (zstd || deflate) && i < units.size(); i++) if((zstd && units[i].how == GpuZstd) || (deflate && units[i].how == GpuDeflate)) return true;
+            return false;
+        };
+        auto toldOnHost = [&](const bool unstarted, const bool forStart){
+            if(unstarted){
+                startShortAny = startShortAny || forStart;
+                planNeed = 0;
+                lent.restart();
+                if(kept && forStart && !strict && !othersUnderWay(c)) nvKeptFor(c, 1.0, gpuOut, foundFree ? foundFree : limitSet ? freeMemoryLast(c) : freeUsed);
+            }
+            if(scratch || kept) planLent();
+        };
         if(cold && !scratch && freeUsed){
             // (start: what nvCOMP's first use here, by this read, must find free beside the parts)
             bool z = false, d = false;
@@ -2271,14 +2360,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             room = roomFor();
             // (what the library itself keeps is room too: where the parts have none beside it, it goes first, when no other call is
             // under way, whose slots keep theirs)
-            if(takes(room) + start > freeUsed && freesNow(c) && (room.held || holdsIdle(c))){
+            if(takes(room) + start > freeUsed && freesNow(c) && (room.held || (!foundFree && holdsIdle(c)))){
                 dropDevice(*slots[0], laterDev);
                 dropDevice(*slots[1], laterDev);
                 {
                     const Lending::Making making(lending);
                     freedIdle = makeRoom(a, c, laterDev, laterHost);
                     memChanged = true;
-                    noteFree(askFreeMemory(a, c));
+                    noteFree(foundFree ? foundFree : askFreeMemory(a, c));
                 }
                 room = roomFor();
             }
@@ -2447,6 +2536,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (the read's way is settled here, by the size nvCOMP names, but for a read planned by the count from the start: see toPinned. The count then only changes how a read that goes by the GPU does so. One
         // that goes by the CPU stays as it is, to the last call of the driver: a count that gave it room took up to 1.43 times as long on the GPU)
         const bool byGpu = strict || testHook("shortread", 2) || (!allThisWay && !testHook("shortread", 1) && (!byCpu || (ownWorth && smallest)));
+        // (what a kept read is told that it needs: its parts as planned by the size nvCOMP names, as those of a block are, not by the count and not
+        // as its own way cuts them to the free memory. By it a caller chooses the block of the next such read, which else would be cut as small)
+        if(kept && isShort) planLent();
         // (a read short by the size nvCOMP names, where zstd is all that the GPU decodes, nvCOMP has started here and is a build whose need zstdwork.h
         // counts: planned by the count from here on, where a look at some of its strips gives an estimate. isShort stays as it is. Not with an estimate
         // under a twentieth of the decoded bytes: such strips are stored almost as they are, and the CPU's way is little more than a copy)
@@ -3051,7 +3143,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         const uint64_t partlyMost = testHookNumber("partmost", 64) << 20;
         auto cutForParts = [&](const uint64_t piece){
             // (what a caller that passed a scratch is told that the read needs is the uncut parts')
-            if(scratch) planLent();
+            if(scratch || kept) planLent();
             const std::vector<Part> was = parts;
             const uint64_t need = planNeed;
             trying = onlySized = false;
@@ -3373,7 +3465,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         struct AskedAll { Lending &l; ~AskedAll(){ l.askedAll(); } };
         if(lending.who && ((isShort && !wholeByCount) || shortNow)){
             const AskedAll askedAll{lending};
-            if(shortNow) ownNeed = planLent();
+            if(shortNow || kept) ownNeed = std::max(planLent(), kept && isShort ? planNeed : 0);
             if(const uint64_t got = lending.second ? 0 : askToLend()) useBlock(got);
             if(!borrows) ahead = ReadAhead();
             // (as though it had not asked: the pinned buffers that its own way makes are others)
@@ -3389,7 +3481,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
         }
         if(isShort) holdNothing();
-        if(scratch && !partly.on) planLent();
+        if((scratch || kept) && !partly.on) planLent();
         memChanged = memChanged || cold;
         // (the part each slot last took, and the reads in it, for its check)
         long long inSlot[2] = {-1, -1};
@@ -3553,6 +3645,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 v.from = 0;
             };
             if(!scratch){
+                if(kept) lent.wantPart((uint64_t)k + 1, p.lent);
                 reservePart(p, sl);
                 slotView();
                 return;
@@ -3671,8 +3764,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (the part, by its place and its end, that was tried again as it was planned after a later shortfall: see again;
         // opened again where the part is planned anew, at the host route and at the call's turn, as the write's)
         size_t againPart = ~(size_t)0, againEnd = 0;
-        auto toHostDecode = [&](size_t pi){
+        auto toHostDecode = [&](size_t pi, const bool forStart){
             piecesCopied();
+            const bool unstarted = codecUnstarted(parts[pi].begin);
             const bool changed = hostUnits(parts[pi].begin);
             // (the strips decoded now, which the buffer all parts go through need not hold: each part then has its slot's own, which grows)
             if(window && window->hostBytes < oneUnit()) window = nullptr;
@@ -3690,7 +3784,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // part that found the start short wanted (Lent::restart): no block gives nvCOMP's start its memory, and a
             // caller told of the GPU route's need asked its allocator, about once a second while the start stayed
             // short, for a block the device could not give: GpuTiffScratch's point 10)
-            if(scratch){ planNeed = 0; lent.restart(); planLent(); }
+            toldOnHost(unstarted, forStart);
         };
         // The route of a read that finds too little GPU memory: from part pi on every strip is read, or decoded, by the CPU into the
         // slot's pinned buffer, and placed in the output from there: copied, where whole rows are only to be copied (joinedCopies),
@@ -3700,7 +3794,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // after it as with smaller parts on the GPU
         bool fromPinned = false;
         std::vector<Placed> copies;
-        auto toPinned = [&](const size_t pi){
+        auto toPinned = [&](const size_t pi, const bool startShort){
+            const bool unstarted = startShort && codecUnstarted(parts[pi].begin);
+            // (all strips go to the CPU here, but in a block only those of the codecs that have not started do: with others in the read, what that takes is told)
+            uint64_t inBlock = 0;
+            if(unstarted && kept){
+                hostUnits(parts[pi].begin);
+                if(std::any_of(units.begin() + (std::ptrdiff_t)parts[pi].begin, units.end(), [](const Planned &q){ return q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw; })){
+                    stagingLimit = soloStagingMax = std::min<uint64_t>(partMax, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
+                    cutFrom(pi, ~(uint64_t)0);
+                    planNeed = 0;
+                    planLent();
+                    inBlock = planNeed;
+                }
+            }
             noteReadFromPinned(c);
             hostUnits(parts[pi].begin, nullptr, true);
             packed = true;
@@ -3710,6 +3817,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             tightCap = 0;
             tight = exact = false;
             fromPinned = pinnedRoute = true;
+            // (else it is told what a block for the GPU's way takes)
+            toldOnHost(unstarted, true);
+            planNeed = std::max(planNeed, inBlock);
             holdNothing();
             if(freesNow(c)){
                 dropDevice(*slots[0], laterDev);
@@ -3750,12 +3860,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(worth){ tight = exact = true; tightCap = all; }
             }
             if(partly.on) nParts = parts.size();
-            else if(own.made ? own.cpu : allThisWay || testHook("shortread", 1) || (!worth && byCpu)) toPinned(0);
+            else if(own.made ? own.cpu : allThisWay || testHook("shortread", 1) || (!worth && byCpu)) toPinned(0, start != 0);
             // (nvCOMP not started, and this read not to start it: its strips decoded by the CPU, and placed from GPU buffers)
             else if(!worth && start){
+                const bool unstarted = codecUnstarted(0);
                 if(hostUnits(0, unused))
                     noteHostDecodeForMemory(nvStartShortWhy(both, start, has), unused[Zstd] && unused[Deflate] ? "zstd and deflate" : unused[Zstd] ? "zstd" : "deflate");
                 plan(plannedFor);
+                toldOnHost(unstarted, true);
             }
         }
         // (for tests, asked once for the call, not for each part: see startlost below)
@@ -3806,10 +3918,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!e.freeB && !scratch && !c.cannotTell.load()){ dropDevice(*slots[k], laterDev); fc.known = false; }
             if(fromBufs && scratch && !e.extra && parts[pi].lentNeed && parts[pi].lentNeed <= lent.room()) return;
             uint64_t need = e.need, freeB = e.freeB;
+            // (the driver refused a buffer although the figure of the reads before held it: that is old, and looked at from here on)
+            if(!e.freeB) foundFree = fc.found = 0;
             auto room = [&](){
                 { const Lending::Making making(lending); freedIdle = makeRoom(a, c, laterDev, laterHost); }
                 fc.known = false;
-                freeB = askFreeMemory(a, c);
+                freeB = foundFree ? foundFree : askFreeMemory(a, c);
             };
             if(first){
                 one = k;
@@ -3871,7 +3985,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (even its smallest part has no room: the CPU, quicker than a wait for the buffers that other calls hold. Not for a caller
             // that lends, which is told the sizes and calls once more with no scratch, nor with CPPTIFF_GPU_STRICT)
             if(!scratch && !strict && !fromPinned && !testHook("shortread", 2)){
-                toPinned(pi);
+                toPinned(pi, e.extra != 0);
                 return;
             }
             // (its smallest part: once, the other calls under way end first, and their buffers are freed for it; also
@@ -3925,7 +4039,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         want[1] = want[1] || (units[i].how == GpuDeflate && c.nvDeflate.load() == NvNotUsed);
                     }
                     // (every call passed lent memory, keep or not: a small call's caller can give its cache back too)
-                    const std::string kinds = giveBackKinds(c, asks, want);
+                    const std::string kinds = giveBackKinds(c, asks, want, asks && scratch->tellsGivenBack);
                     if(!kinds.empty()){
                         noMemory = true;
                         throw GpuFail(noMemoryText(&c, "read", need, freeB, freedIdle, false, reads.size() > 1, false, e.extra, false,
@@ -3953,8 +4067,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                                       why+" (CPPTIFF_GPU_STRICT)");
                     }
                     noteHostDecodeForMemory(why, z && d ? "zstd and deflate" : z ? "zstd" : "deflate");
-                    startShortAny = true;
-                    toHostDecode(pi);
+                    toHostDecode(pi, true);
                     return;
                 }
             }
@@ -3985,7 +4098,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     partly.on = false;
                     counted = ownCounted;
                     ahead = ReadAhead();
-                    toPinned(pi);
+                    toPinned(pi, start != 0);
                 }
             }
             const int k = tight ? one : (int)(pi % 2);
@@ -4184,7 +4297,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         throw GpuFail("\""+rs[units[p.begin].read].r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "
                                       "nvCOMP is not available ("+why+") (CPPTIFF_GPU_STRICT)");
                     noteNoNvcomp(why, zLost ? "GPU reads on that GPU decode zstd strips" : "GPU reads on that GPU decode deflate strips");
-                    toHostDecode(pi);
+                    toHostDecode(pi, false);
                     continue;
                 }
             }
@@ -4193,8 +4306,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // and in a context marked "cannot tell", where the read's own would never be freed; else the read's own, which
             // bufs then takes; the block's place is not grown)
             PartBufs &pb = bufs[k];
-            // (told to the caller whether or not the buffer at hand holds it, as the read's own, made a quarter larger, may: the next block then does)
-            if(scratch){
+            // (told to the caller whether or not the buffer at hand holds it, as the read's own, made a quarter larger, may: the next block then does.
+            // A read that its caller passed a scratch without a block is told the same: that caller chooses the next block by it)
+            if(scratch || kept){
                 const size_t need[4] = {(size_t)p.staging, (size_t)std::max<uint64_t>(p.decoded, 16), workOf(p), tempMost};
                 const LentPart all = lentPart(need);
                 if(all.front + all.rest > p.lentNeed) lent.wantPart((uint64_t)k + 1, all);
@@ -4202,8 +4316,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (first in the block lent, beside the part's other buffers, where it has the room)
             if(scratch && tempMost > pb.b[3]){
                 const uint64_t more = al4k(tempMost) - al4k(pb.b[3]);
-                // (not the place at the block's end, which could grow only before its strips)
-                if(pb.from == 1 && pb.b[3] && !hookTempRoom && !lent.atEnd((uint64_t)k + 1) && lent.grow((uint64_t)k + 1, more)){
+                // (for tests, CPPTIFF_GPU_TEST_FAIL=lentgrow:0: a block with no room for that)
+                if(pb.from == 1 && pb.b[3] && !hookTempRoom && !testHook("lentgrow", 0) && lent.grow((uint64_t)k + 1, more)){
+                    // (the place at the block's end grows at its start: its strips, of which none is there yet, and what follows them begin that much earlier)
+                    if(lent.atEnd((uint64_t)k + 1)){ pb.p[1] -= more; pb.p[3] -= more; }
                     pb.b[3] = tempMost;
                 }
             }
@@ -4322,9 +4438,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                             throw GpuFail("\""+rs[units[p.begin].read].r->fileName+"\": its zstd or deflate strips would be decoded on the host, since "+
                                           why+" (CPPTIFF_GPU_STRICT)");
                         nvShortFor(c, 1.0, start, f);
-                        startShortAny = true;
                         noteHostDecodeForMemory(why, zstd ? "zstd" : "deflate");
-                        toHostDecode(pi);
+                        toHostDecode(pi, true);
                         continue;
                     }
                     slowStartForTests();
@@ -4464,7 +4579,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 const bool zLost = nActive[Zstd] > 0 && c.nvZstd.load() == NvCannotStart;
                 noteNoNvcomp(nvCannotStartWhy(zLost ? "zstd decompressor" : "deflate decompressor"),
                              zLost ? "GPU reads on that GPU decode zstd strips" : "GPU reads on that GPU decode deflate strips");
-                toHostDecode(pi);
+                toHostDecode(pi, false);
                 continue;
             }
             // (no memory for the kernels to run in, let go and taken: see Ctx::roomM. The read's GPU work ended, its buffers
@@ -4554,7 +4669,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         tCpu = secondsSince(t0);
         tAll = secondsSince(caller.start);
         // (what its slots hold, for CPPTIFF_GPU_PROFILE's lent part: before they are given back)
-        if(scratch && profile)
+        if((scratch || kept) && profile)
             for(const Slot* sl : slots) slotsHold += sl->compBytes + sl->decBytes + sl->workBytes + sl->tempBytes;
         done = true;
     }
@@ -4563,7 +4678,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // help with: none is expected, as every reservation is tried again where it is made. Give has run, with
         // noMemory unset: such a read keeps its buffers, as any other failed read does)
         // (or for the context's own setup, before the read was counted in it: see context)
-        errString = gpuText(!entered ? noContextText("read", e.freeB, reads.size() > 1, scratch != nullptr && !scratch->nothingCached)
+        errString = gpuText(!entered ? noContextText("read", e.freeB, reads.size() > 1, (scratch && !scratch->nothingCached) || (kept && !kept->nothingCached))
                                      : noMemoryText(entered, "read", e.need, e.freeB, false, false, reads.size() > 1, false, e.extra, false,
                                                     scratch && !scratch->keep, lent.room()));
     }
@@ -4609,7 +4724,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                           (nPieces ? " | through pinned memory in "+std::to_string(nPieces)+" pieces" : std::string())+
                           (pinnedRoute ? std::string(" | short of GPU memory: strips decoded on the host and placed from pinned memory, no GPU buffers (")+std::to_string(pinnedParts)+" parts, "+
                                         std::to_string(copiedParts)+" by "+std::to_string(nCopies)+" copies, the others by the kernels)" : std::string())).c_str(),
-                         lentProfile(scratch, lent, std::max(planNeed, lent.needed), ownMade, slotsHold).c_str());
+                         lentProfile(scratch ? scratch : kept, lent, std::max(planNeed, lent.needed), ownMade, slotsHold).c_str());
         } catch(...){}
         return 0;
     }

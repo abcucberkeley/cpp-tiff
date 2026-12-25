@@ -345,7 +345,8 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    error that says "its work may still write into out" (a write: "read the data"), that work may still use the
 //    block too: keep it alive and do not reuse it, as out.
 // 5. needed and used are set on every return, errors included. {nullptr, 0, keep = true} is a call that behaves as
-//    with no scratch and reports needed.
+//    with no scratch and reports needed: what its parts take as planned by the size nvCOMP names, before they are cut to the free memory. So does a read with keep false and no block, but that the GPU buffers it made are freed as it ends. Not
+//    a read that has something to ask its caller for (point 9): it takes the smaller count of its parts, and may end with the sized error
 // 6. A block that is not device memory of the outputs' context fails the call before anything is queued ("GPU read:
 //    the GPU memory lent to this read (GpuTiffScratch) is not ...", a write's after its file's name; its context found
 //    as the outputs' is: memory of PyTorch's expandable segments or CuPy's async pool counts as the device's primary
@@ -376,6 +377,9 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    error for a caller that lends and the asked-once state of point 9 untouched; a setup's error without the give-back
 //    words. And whatever the caller says, a read decoded on the CPU for want of nvCOMP's start reports as needed what
 //    that route needed, not the GPU route's plan, as a write does: no block gives the start its memory (point 8).
+//    Such a read with no block goes the way of one with no scratch, and saves only its look at the free memory: reads of one size
+//    after two that found no room for the start plan for a second by what the second of those found. The second itself looks once, and so does
+//    each read worth the start (point 12) whose caller did not say nothingCached: more than before, and it goes on as with no scratch.
 // 11. startShort (set by the call, keep or not, on every return): the call sent its zstd or deflate work to the CPU
 //    because nvCOMP's start found too little GPU memory (a read's strips decoded on the host, a write's compressed on the
 //    host), whether it then worked or failed. Not set where nvCOMP's start had failed there for good, or where
@@ -390,7 +394,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    other read, any caller's and keep or not, goes as in point 10: in one call, with nothing asked, its strips decoded on
 //    the CPU into the block it was lent, unless the device by itself has the room that a read with no scratch needs for the
 //    start. Not with CPPTIFF_GPU_STRICT=1, where every read asks. Once nvCOMP has started there, the GPU decodes every read,
-//    but where it started on memory given back (asked for as above, or said with gpuTiffGaveBack), or with room there for the
+//    but where it started on memory given back (asked for as above, but not of a caller that tellsGivenBack, or said with gpuTiffGaveBack), or with room there for the
 //    start alone, the read's buffers in the block (point 9): a read with a GpuTiffScratch that is not worth it still goes to the CPU then, startShort not set, as it would without that memory. That ends once the
 //    start and the read's buffers, as much as they can take, fit in the free memory beside all that was given back, less what
 //    has been taken of it since, looked at once a second at most. What is taken counts as taken of it whoever takes it, and a
@@ -548,10 +552,17 @@ struct GpuTiffScratch {
     enum : uint64_t { LenderLeast = 104 };   // the size of the first released Lender
     // (it took the first of the places below. null: as without it. See point 15)
     Lender* lender = nullptr;
+    // (1: a read passed a block ends with none of the library's GPU buffers held, the idle ones freed if no other call is under way in the
+    // context then. For a caller whose reads before were lent nothing and went on kept buffers. 0, as reserved says: as without it)
+    uint64_t letGo = 0;
+    // (1: the caller tells of all memory that its allocators give back to the device, with gpuTiffGaveBack, and only of that. Asking for it (point 9)
+    // then marks nothing by itself, so that a question in vain leaves no trace: see point 12. 0: what was asked for counts as given back. A caller that sets it and
+    // does not call gpuTiffGaveBack has its small reads start nvCOMP in the memory that it gave back)
+    uint64_t tellsGivenBack = 0;
     // Zero, and ignored for now: room for a later release's fields, which take its place, so that a caller built with this
     // header still passes a struct as big as the library reads and writes. Each such field's zero must mean what a call
     // does today. None goes in the padding after the bools above: a caller built with this header need not zero it
-    uint64_t reserved[5] = {};
+    uint64_t reserved[3] = {};
 };
 // gpuReadTiff with GPU memory lent for its GPU buffers (scratch; nullptr: none, as the call above), and with the outputs'
 // numbers of bytes (outBytes: one for each of reads, as the caller made them by a look at the files of its own, getTiffInfo's

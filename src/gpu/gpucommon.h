@@ -272,6 +272,11 @@ struct Ctx {
     // but not its buffers' beside it (nvBesideNow, nvBesideFor): its need in all, the start's part of it, the free memory
     std::atomic<int64_t> nvBesideUntil{0};
     std::atomic<uint64_t> nvBesideBytes{0}, nvBesideNeed{0}, nvBesideStart{0}, nvBesideFree{0};
+    // The free memory that reads with a scratch and no block, whose strips decode to nvKeptBytes, went to the CPU by, as nvCOMP's start had no room (nvKeptNow,
+    // nvKeptFor), until this steady-clock time; nvKeptSure: the last of them found the library's buffers made by the one before
+    std::atomic<int64_t> nvKeptUntil{0};
+    std::atomic<uint64_t> nvKeptBytes{0}, nvKeptFree{0};
+    std::atomic<bool> nvKeptSure{false};
     // Whether a slot was ever set aside here: no read here borrows after that (GpuTiffScratch's point 13)
     std::atomic<bool> hadLost{false};
     // Whether a caller that lends was asked to give its allocator's cache back to the device for nvCOMP's start here
@@ -459,6 +464,11 @@ void nvShortFor(Ctx &c, double seconds, uint64_t need, uint64_t freeB);
 // passed no lent memory, and writes look for themselves
 void nvBesideFor(Ctx &c, double seconds, uint64_t bytes, uint64_t need, uint64_t start, uint64_t freeB);
 bool nvBesideNow(const Ctx &c, uint64_t bytes);
+// A read passed a scratch and no block, whose strips decode to bytes, went to the CPU as one with no scratch by freeB, the free memory it found: for seconds
+// from now those of the same size plan by that (nvKeptNow: the figure, 0 for none), and so go the same way without asking the driver, but
+// for one look by the second, since the first may have made buffers after its own (sure: from the third on)
+void nvKeptFor(Ctx &c, double seconds, uint64_t bytes, uint64_t freeB);
+uint64_t nvKeptNow(const Ctx &c, uint64_t bytes, bool &sure);
 // The words a call that lends gets, appended to noMemoryText's, when nvCOMP's start (kinds: "zstd decompressor", ...,
 // joined by " and ") is short of GPU memory in its context and a caller's cache could hold it (said once a context and
 // kind): "; nvCOMP's <kinds> has not started on this GPU, and its start takes memory from the GPU itself: a caller whose
@@ -467,8 +477,9 @@ bool nvBesideNow(const Ctx &c, uint64_t bytes);
 std::string giveBackWords(const std::string &kinds);
 // Case b of a call short of GPU memory for nvCOMP's start: a call that lends (lending), no context with set-aside work,
 // and the give-back not yet asked in c for one of the kinds (0 zstd's decompressor, 1 deflate's, 2 the compressor) of
-// want: those kinds marked asked, and their names; empty when the call is not to ask
-std::string giveBackKinds(Ctx &c, bool lending, const bool want[3]);
+// want: those kinds marked asked, and their names; empty when the call is not to ask. tells: the caller says itself what it gave back
+// (GpuTiffScratch::tellsGivenBack), else it counts as given back once asked for
+std::string giveBackKinds(Ctx &c, bool lending, const bool want[3], bool tells = false);
 // The caller's allocators gave GPU memory back to the device (or are asked to now), in c or in every context of device: a lent
 // read that is not worth nvCOMP's start (startWorth) decodes on the CPU from here on where a program that lends nothing would
 // still be short of it, whichever codecs have started on that memory
@@ -926,8 +937,10 @@ size_t grownBytes(size_t need, bool exact);
 
 // A call's count of the GPU's free memory, for the checks before its buffers are made: what it last asked of the
 // driver, less what it has allocated since (known false: not asked in this call, or changed by frees since)
+// found: what calls like this one found just before, 0 for none (nvKeptNow): where that has no room for the buffers and nvCOMP's start, the driver is not asked. Where
+// it has, it is, so that no start goes by that figure
 // looksAgain: the call looks at the room for nvCOMP's start once more, right before the start (startRoom, reads)
-struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; double lookMs = 0; };   // (lookMs: what the looks at the free memory took in all)
+struct FreeCount { bool known = false; uint64_t bytes = 0; bool looksAgain = false; double lookMs = 0; uint64_t found = 0; bool made = false; };   // (lookMs: what the looks at the free memory took in all; made: a buffer was made)
 // Whether that count holds bytes 8 times over for each call under way in c: memory at ease, where a call relies on its count
 // and asks the driver nothing more (reserveDevice), and a read makes its buffers in turn (MakeTurn). (The calls counted: of 16
 // first reads at once, each found 8 times its own buffers and nvCOMP's start free, which all of them together did not have)

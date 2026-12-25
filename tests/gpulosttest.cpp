@@ -513,9 +513,20 @@ int main(int argc, char** argv){
                         if(f < (32ull << 20) + step || A->cuMemAlloc(&pf, step)){ step /= 2; continue; }
                         fill.push_back(pf);
                     }
+                    // (kept to the GPU, CPPTIFF_GPU_STRICT=1; without that the same read goes by the CPU: its values and what it is told below)
                     std::string eB;
                     GpuTiffScratch sc;
+                    const char* const strictIs = std::getenv("CPPTIFF_GPU_STRICT");
+                    const std::string strictThen = strictIs ? strictIs : "";
+                    setenv("CPPTIFF_GPU_STRICT", "1", 1);
                     const uint8_t rB = gpuReadTiff({GpuTiffRead{pB, {}, (void*)(uintptr_t)oB}}, false, nullptr, 4, eB, &sc);
+                    unsetenv("CPPTIFF_GPU_STRICT");
+                    std::string eH;
+                    GpuTiffScratch scH;
+                    ck(A->cuMemsetD8Async(oB, 0, (size_t)BW*BH*2, nullptr), "cuMemsetD8Async");
+                    const uint8_t rH = gpuReadTiff({GpuTiffRead{pB, {}, (void*)(uintptr_t)oB}}, false, nullptr, 4, eH, &scH);
+                    ck(A->cuStreamSynchronize(nullptr), "cuStreamSynchronize");
+                    if(strictIs) setenv("CPPTIFF_GPU_STRICT", strictThen.c_str(), 1);
                     for(CUdeviceptr pf : fill) A->cuMemFree(pf);
                     size_t fAfter = 0;
                     ck(A->cuMemGetInfo(&fAfter, &tot), "cuMemGetInfo");
@@ -526,6 +537,9 @@ int main(int argc, char** argv){
                     const bool ok2 = !r2 && right(oM, d256);
                     size_t f2 = 0;
                     ck(A->cuMemGetInfo(&f2, &tot), "cuMemGetInfo");
+                    const bool okH = !rH && right(oB, std::vector<uint16_t>((size_t)BW*BH, 7)), toldH = scH.needed >= (uint64_t)BW*BH*2;
+                    check(okH && toldH, "marked: the same read not kept to the GPU: " + (rH ? "FAILED: " + eH.substr(0, 120) : std::string("values ") + (okH ? "right" : "WRONG")) +
+                          ", needed " + std::to_string(scH.needed >> 20) + " MiB" + (toldH ? "" : ", LESS than its strip of 512"));
                     // (the marked context's words, the own context's clause, and no advice to free memory or ask an allocator
                     // again, nor the give-back words: each would wait for that context's work)
                     const bool words = eB.find("cpp-tiff keeps its own GPU buffers in this CUDA context, where work it cannot ask about may "
