@@ -4364,20 +4364,23 @@ int main(int argc, char** argv){
               "again, in " + std::to_string(good) + " of 20 rounds (longest wait " + std::to_string(longest) + " s)" + bad);
     }
     // X5 the gate per context: while a call in A waits for room, the gate of B stays down and B's calls through it go on
-    // (no round over 50 ms), while the same loop in A makes no round until A's waiter has tried again (madeRoom)
+    // (as those of C, where nothing is asked, in the same time), while the same loop in A makes no round until A's waiter has tried again (madeRoom)
     {
         using clk = std::chrono::steady_clock;
-        Ctx A, B;
+        Ctx A, B, C;
         std::atomic<bool> stop{false};
-        std::atomic<int> roundsA{0}, roundsB{0};
-        std::atomic<double> longestB{0};
-        auto loop = [&](Ctx &c, std::atomic<int> &rounds, bool timeIt){
+        std::atomic<int> roundsA{0}, roundsB{0}, roundsC{0};
+        std::atomic<double> longestA{0}, longestB{0}, longestC{0};
+        std::atomic<int> gateUp{0};           // (how often a call in B or C found its gate up)
+        auto loop = [&](Ctx &c, std::atomic<int> &rounds, std::atomic<double> &longest){
             while(!stop.load()){
                 const auto t0 = clk::now();
-                if(roomWantedNow(c)) waitAtGate(c, 5);
-                { CallInFlight cf; cf.enter(c); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
-                const double d = std::chrono::duration<double>(clk::now() - t0).count();
-                if(timeIt && d > longestB.load()) longestB = d;
+                if(roomWantedNow(c)){ if(&c != &A) gateUp++; waitAtGate(c, 5); }
+                CallInFlight cf;
+                cf.enter(c);
+                const double d = std::chrono::duration<double>(clk::now() - t0).count();   // (the way in, not the sleep, which a busy machine makes longer)
+                if(d > longest.load()) longest = d;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 rounds++;
             }
         };
@@ -4396,21 +4399,13 @@ int main(int argc, char** argv){
         const auto t0 = clk::now();
         while(!roomWantedNow(A) && std::chrono::duration<double>(clk::now() - t0).count() < 5) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const bool downInB = !roomWantedNow(B);
-        // (B's loop alone first, 0.3 s: its rounds, which a sleep of 2 ms makes about 150, or about 19 with the 15.6 ms
-        // timer Windows has by default)
-        int alone = 0;
-        {
-            std::atomic<int> n{0};
-            std::thread t([&](){ loop(B, n, false); });
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
-            stop = true;
-            t.join();
-            stop = false;
-            alone = n.load();
-        }
-        std::thread lb([&](){ loop(B, roundsB, true); }), la([&](){ loop(A, roundsA, false); });
+        // (C's loop beside B's, in the same 0.3 s: how many rounds a loop makes then, about 150 with sleeps of 2 ms, or about 19 with the 15.6 ms timer
+        // Windows has by default, or as few as a busy machine's sleeps leave)
+        std::thread lb([&](){ loop(B, roundsB, longestB); }), la([&](){ loop(A, roundsA, longestA); }), lc([&](){ loop(C, roundsC, longestC); });
+        while(!roundsC.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const int bFrom = roundsB.load(), cFrom = roundsC.load();
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        const int a0 = roundsA.load(), b0 = roundsB.load();
+        const int a0 = roundsA.load(), b0 = roundsB.load() - bFrom, c0 = roundsC.load() - cFrom;
         stays.end();                          // (the waiter gets its turn, the gate stays up until madeRoom)
         while(phase.load() != 1 && std::chrono::duration<double>(clk::now() - t0).count() < 10) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -4424,9 +4419,10 @@ int main(int argc, char** argv){
         stop = true;
         lb.join();
         la.join();
-        check(downInB && b0 >= alone/2 && longestB.load() < 0.1 && a0 == 0 && a1 == 0 && a2 > 0,
-              "X5 while a call in A waits for room: B's gate down, B's calls go on (" + std::to_string(b0) + " rounds in 0.3 s, alone " + std::to_string(alone) + ", the longest " +
-              std::to_string(longestB.load()) + " s); A's calls wait at A's gate (" + std::to_string(a0) + ", " + std::to_string(a1) + " rounds) until "
+        lc.join();
+        check(downInB && !gateUp.load() && b0 > 0 && b0 >= c0/2 && longestB.load() < 0.1 && a0 == 0 && a1 == 0 && a2 > 0,
+              "X5 while a call in A waits for room: B's gate down, B's calls go on (" + std::to_string(b0) + " rounds in 0.3 s, C's beside it " + std::to_string(c0) + ", the longest way in " +
+              std::to_string(longestB.load()) + " s, C's " + std::to_string(longestC.load()) + " s, their gates found up " + std::to_string(gateUp.load()) + " times); A's calls wait at A's gate (" + std::to_string(a0) + ", " + std::to_string(a1) + " rounds) until "
               "its madeRoom, then go on (" + std::to_string(a2) + ")");
     }
     // Q1-Q5 gpuTiffSetAsideOn across contexts of one device (7 here, so that the contexts of the checks above, on device 0,
