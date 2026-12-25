@@ -1911,7 +1911,8 @@ def _lend_idle_clear(m, device):
     # for that GPU forgotten (asked again by the next call there, see _lend_nothing_cached), and PyTorch's counts emptied.
     # CuPy's stay: a block the caller holds a piece of then stays in the pool and is whole again once that is let go, and
     # uncounted it was lent to no write any more on a device short of memory. A count of a block that is gone is not gone
-    # by unless the pool's free bytes hold as much (_lend_has), and then costs one refused request
+    # by unless the pool's free bytes hold as much (_lend_has), and then costs one request, ended before the pool asks the
+    # device (take_held)
     _lend_nothing.pop(device, None)
     if m == 'cupy':
         return
@@ -2599,9 +2600,8 @@ class _Lend:
             if self.frm == 'cupy' and self.device in _lend_outgrown and not _lend_has(self.frm, self.device, want):
                 self.outgrown()
             # (a counted block of CuPy's pool is gone by only where the pool's free bytes hold it, as _lend_cupy_holds
-            # has it: its chunk freed or split behind the count, the pool asked for it asks the device and, short, frees
-            # its chunks and collects garbage before it refuses. Else the item stays, and the write asks as for a block
-            # not counted; here and below)
+            # has it, and then asked for so that a pool without it, its chunk split behind the count, asks no device: see
+            # take_held. Else the item stays, and the write asks as for a block not counted; here and below)
             if t.queue:
                 # (an entry left by an interrupt goes: otherwise only a call that lines up drops it, and no write would
                 # borrow until then)
@@ -2945,8 +2945,12 @@ class _Lend:
         # A block of n bytes of the allocator frm, on the call's stream; False when it has none to give (a refusal:
         # noted, so that for a second it is not asked for as much again at once, and the count of blocks given back to
         # that allocator there emptied). known: admit took an item of the count for it already
-        if not (fits and not known and self.frm == 'cupy'):
+        if not fits or self.frm != 'cupy':
             return self.take_now(n, known)
+        if known:
+            got = self.take_held(n, True)
+            if got is not None:
+                return got
         # (fits, a call's first run and its turn in the line: CuPy's pool is asked only for a block it holds, see
         # _lend_cupy_holds, or a read's of what else it holds idle, see take_idle; else it has refused nothing and freed nothing. The run once more
         # asks whatever it holds, as its refusal is what gives the pool's memory back to the device)
@@ -2974,10 +2978,7 @@ class _Lend:
                     # (left held by an interrupt, which Python 3.9 can do, or a very slow request: the calls after this one
                     # get a new lock, rather than wait 2 s each for the life of the process)
                     _lend_cupy_locks.pop(self.device, None)
-            holds = _lend_cupy_holds(self.device, n)
-            if not holds:
-                return self.take_idle(n)
-            return self.take_now(n, holds == 1)
+            return self.take_cupy(n)
         finally:
             try:
                 if lk is not None:
@@ -2989,6 +2990,15 @@ class _Lend:
                 if lk is not None:
                     asking.discard(me)
 
+    def take_cupy(self, n):
+        # A block that CuPy's pool holds or the device has room for (see _lend_cupy_holds). One counted as given back that is not there whole any more
+        # (its chunk split for a smaller block that is still out, while the pool's other free bytes add up to as much) is off the count, and looked again
+        while True:
+            holds = _lend_cupy_holds(self.device, n)
+            got = self.take_held(n, True) if holds == 1 else self.take_now(n) if holds else self.take_idle(n)
+            if got is not None:
+                return got
+
     def take_idle(self, n):
         # A block for a read of what CuPy's pool holds idle otherwise, such as the program's own freed arrays (see take_held). Not of a pool with a
         # limit: a request beyond that is refused, and what the pool holds idle given back, before it would ask the device, where the hook acts
@@ -2997,12 +3007,12 @@ class _Lend:
         self.asked.append((n, False))
         return False
 
-    def take_held(self, n):
+    def take_held(self, n, known=False):
         # take_now of what CuPy's pool holds: with a hook that ends the request before the pool asks the device, so that a miss (None) gives nothing
         # back, collects nothing, and is no refusal to go by for a second
         try:
             with _lend_idle_hook():
-                return self.take_now(n)
+                return self.take_now(n, known)
         except _IdleMiss:
             return None
 
@@ -3052,7 +3062,7 @@ class _Lend:
             if self.held is not None or self.grant or not _lend_refusal(e):
                 # (not a refusal: the block is here, or no allocator raises this: it came from a signal handler, as an
                 # alarm's TimeoutError does)
-                if known and self.held is None and not self.grant:
+                if known and self.held is None and not self.grant and type(e) is not _IdleMiss:
                     # (the block counted on is still the allocator's: back in the count, else on a full GPU the calls after
                     # this one would find no block there to ask for)
                     _lend_idle.setdefault((m, self.device, n), []).append(0.0)

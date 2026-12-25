@@ -34,7 +34,7 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     # (one process a group: what a group switches off stays so)
     GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside again againbeside door'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=11, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=8, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
+    WANT = dict(values=12, loop=4, never=11, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=10, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -71,7 +71,7 @@ class Cache:
     # An allocator: segments of the driver's, and which bytes of them are used. A request is served from the smallest idle piece that holds it, else
     # the device is asked
     def __init__(self):
-        self.segs, self.used, self.made, self.gone, self.took, self.back = {}, {}, 0, 0, 0, {}
+        self.segs, self.used, self.made, self.gone, self.took, self.back, self.tried = {}, {}, 0, 0, 0, {}, 0
 
     def idle(self):
         got = []
@@ -90,6 +90,7 @@ class Cache:
         if not fits:
             if piece_only is not None:
                 piece_only()
+            self.tried += 1
             a = ctypes.c_uint64()
             if cuda.cuMemAlloc_v2(ctypes.byref(a), ctypes.c_size_t(n)):
                 raise OutOfMemoryError('CUDA out of memory')
@@ -2040,7 +2041,7 @@ def uncounted():
             d.clear()
         os.environ.pop('CPPTIFF_GPU_LEND', None)
         cache.give_back()
-        out = begin(Array, piece=0, switch='')
+        out = world.out = begin(Array, piece=0, switch='')
         os.environ['CPPTIFF_GPU_LEND'] = switch
         os.environ.update({'CPPTIFF_GPU_STRICT': '1'} if strict else {})
         wr._lend_env()
@@ -2108,6 +2109,37 @@ def uncounted():
           f'uncounted: twice 213 MiB idle in a pool with a limit of 500: with 1 {ways[0]}, with 0 {ways[1]}, {sum(cache.segs.values()) >> 20} MiB held after, {cache.gone - gone[0]} bytes given back')
     ways = [scene(switch, 0, False, (12,)) for switch in '01'][::-1]
     check(all(x[0] and not x[1] for x in ways[0]) and ways[0] == ways[1] and sum(cache.segs.values()) == 12 * M and not cache.gone - gone[0], f'uncounted: 12 MiB idle: with 1 {ways[0]}, with 0 {ways[1]}, {sum(cache.segs.values()) >> 20} MiB held after')
+
+    # A block of the wrapper's own that it counts as given back, whose chunk the program has split since, with another piece idle, together more than the block: a call finds it
+    # gone with nothing asked of the device and nothing given back, and it is off the count; a read then borrows a smaller piece, a write none. The write (here its request alone:
+    # the stand-in of nvCOMP does not compress) takes it where it is whole
+    scene('1', 0, False, (), n=0)
+    for i in range(2):
+        read(world.out, 4096 * M)
+    size, = [k[2] for k, v in wr._lend_idle.items() if v]
+
+    def write():
+        lent = wr._Lend(world.out, 'w', VALUES.nbytes, 0)
+        lent.want = size
+        cuda.fake_free(4 * M)
+        lent.admit()
+        n = lent.bytes
+        lent.give()
+        lent.leave()
+        return n
+    whole = write()
+    cpptiff.gpu_release_buffers()
+    cuda.fake_free(4096 * M)
+    part = cache.malloc(size // 2)
+    cache.free(cache.malloc(size // 4 * 3))
+    for what, call in (('read', lambda: borrowed(read(world.out, 4 * M))), ('write', write)):
+        wr._lend_idle.clear()
+        wr._lend_idle[('cupy', 0, size)] = [0.0]
+        tried, had, held = cache.tried, cache.gone, sum(cache.segs.values())
+        got = call(), cache.tried - tried, cache.gone - had, sum(cache.segs.values()) - held, wr._lend_idle[('cupy', 0, size)]
+        check(whole == size and got == (what == 'read', 0, 0, 0, []),
+              f'uncounted: a {what}, the block of {size >> 20} MiB counted as given back split since: (borrowed, requests of the device, bytes given back, held more, the count) {got}; a write of the whole one {whole >> 20} MiB')
+    cache.free(part)
 
 
 def after():
