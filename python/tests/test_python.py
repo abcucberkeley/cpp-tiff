@@ -3835,7 +3835,7 @@ print(json.dumps(res))
         name = f"{label}, CPPTIFF_GPU_LEND {value or 'not set'}{', CUPY_CUDA_PER_THREAD_DEFAULT_STREAM=1' if ptds else ''}{'' if lzw else ', LZW as it is'}"
         env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM'}
         env.update({'CPPTIFF_GPU_LEND': value} if value else {}, **({'CUPY_CUDA_PER_THREAD_DEFAULT_STREAM': '1'} if ptds else {}),
-                   **({'CPPTIFF_GPU_TEST_FAIL': 'shortread:0,lzwborrows:0,borrow:1'} if lzw else BORROWS))
+                   **{'CPPTIFF_GPU_TEST_FAIL': 'shortread:0,lzwborrows:0,borrow:1' if lzw else 'borrow:2'})
         try:
             child = subprocess.run([sys.executable, '-c', code, tmp, str(int(have_torch)), *hows], env=env, capture_output=True, text=True, timeout=300)
             check(child.returncode == 0, f"{name}: the child ended with {child.returncode}: {child.stderr[-800:]}")
@@ -3848,8 +3848,10 @@ print(json.dumps(res))
             return
         check(not r['changed'], f"{name}, CuPy {r['cupy']}: CHANGED by {len(r['changed'])} of {r['calls']} calls: {r['changed'][:3]}")
         check(not r['wrong'], f"{name}: WRONG {r['wrong'][:3]}")
-        # (not set: from CuPy only on its default streams, which one of the two short reads with memory idle is on; 1: on the others too)
-        least = 0 if value == '0' or not lzw else len(hows) if value else sum(how in ('none', 'Stream.null.use()', 'Stream.ptds.use()') for how in hows)
+        # (not set: from CuPy only on its legacy default stream, which one of the two short reads with memory idle is on, not on the one it has for
+        # each thread: the library asks on a thread of its own, where that is another stream; 1: on the others too. LZW as it is: a kind that the
+        # library's forecast, which borrow:2 switches on, never borrows for)
+        least = 0 if value == '0' or not lzw else len(hows) if value else 0 if ptds else sum(how in ('none', 'Stream.null.use()') for how in hows)
         check(r['borrowed'] == least or value == '1' and r['borrowed'] > least, f"{name}: {r['borrowed']} reads borrowed, {least} expected")
         calls += r['calls']
         seen = f"CuPy {r['cupy']}, {r['gpus']} GPU(s), {calls} calls"
@@ -10311,6 +10313,10 @@ def test_idle():
     child = run_child([sys.executable, path], capture_output=True, text=True, timeout=300)
     bad = [x for x in child.stdout.splitlines() if x.startswith('FAIL')]
     check(not bad, f"idle memory: {bad[:3]}")
+    # (how late alarms come on this machine, also where all is well: the interrupted reads hang on it)
+    for x in child.stdout.splitlines():
+        if 'alarms here come' in x:
+            print(f"idle memory  {x[:300]}")
     print(f"idle memory  {'OK' if child.returncode == 0 and not bad else 'FAIL'}")
 
 

@@ -779,6 +779,21 @@ def alarms_end(before):
     signal.signal(signal.SIGALRM, before)
 
 
+def alarms_late(n=30):
+    # How late alarms come here, in seconds: the middle one and the latest of n, each waited for by a loop of Python's as the reads are
+    late, came = [], []
+    before = signal.signal(signal.SIGALRM, lambda number, frame: came.append(time.perf_counter()))
+    for _ in range(n):
+        del came[:]
+        began = time.perf_counter()
+        signal.setitimer(signal.ITIMER_REAL, 1e-5)
+        while not came and time.perf_counter() - began < 1:
+            pass
+        late.append((came or [time.perf_counter()])[0] - began - 1e-5)
+    alarms_end(before)
+    return sorted(late)[n // 2], max(late)
+
+
 def in_library(frame):
     while frame is not None and not isinstance(frame.f_locals.get('self'), Library):
         frame = frame.f_back
@@ -1715,9 +1730,20 @@ for what in ('as the block goes back', 'as the capture mode is relaxed'):
         keep = None
         gc.enable()
 if hasattr(signal, 'setitimer'):
-    # (a number of reads, and no more than 5 s of them)
+    # (a number of alarms, and no more than 5 s of them. An alarm can come later than a read of these takes, by milliseconds on a busy machine: so there is one read after
+    # another until it comes, and it falls anywhere in one of them, in its first and last steps too)
+    late = alarms_late()
+    late_text = f'alarms here come {1e3 * late[0]:.3f} ms late, {1e3 * late[1]:.3f} at most'
     g, hits, left, until, real_alarm = random.Random(1), 0, [], time.monotonic() + 5, signal.signal(signal.SIGALRM, interrupt)
-    took = 0
+    took = reads = between = lent = 0
+
+    # (a function of its own: on Python 3.13 an exception that arrives just at the jump back of a loop directly inside "try" is not caught by it)
+    def read_on():
+        global reads, inside
+        while time.monotonic() < until + 1:
+            reads, inside = reads + 1, True
+            wr._read_gpu([('a.tif', [], Tensor())], 'C', 1, None)
+            inside = False
     for i in range(1000):
         if time.monotonic() > until:
             break
@@ -1730,22 +1756,25 @@ if hasattr(signal, 'setitimer'):
                 wr._read_gpu([('a.tif', [], Tensor())], 'C', 1, None)
                 took = min(took or 9, time.perf_counter() - began)
                 continue
+            inside = False
             try:
                 armed[0] = True
                 signal.setitimer(signal.ITIMER_REAL, g.uniform(1e-5, 1.3 * took))
-                wr._read_gpu([('a.tif', [], Tensor())], 'C', 1, None)
+                read_on()
             finally:
                 armed[0] = False
                 signal.setitimer(signal.ITIMER_REAL, 0)
         except KeyboardInterrupt:
-            hits += 1
+            hits, between = hits + inside, between + (not inside)
+        lent += sum(c[0] == 36 for c in lib.calls)
         if A.used or not gc.isenabled() or current.kept:
             left.append((i, len(A.used), gc.isenabled(), current.kept[:]))
             gc.enable()
     alarms_end(real_alarm)
-    check(hits and not left, f'7 {i + 1} reads, {hits} of them interrupted at random moments: a block out or collections off after {len(left)} {left[:3]}')
+    check(hits and not left, f'7 {reads} reads of {1e3 * took:.3f} ms, {lent} of them lent to, {hits} interrupted at random moments ({between} alarms between two; {late_text}): '
+          f'a block out or collections off after {len(left)} {left[:3]}')
     # (CPPTIFF_GPU_LEND=1, an allocator that refuses beside many refusals noted before, old and recent: the thread's capture mode is put back)
-    mode, hits, left, until = [0], 0, 0, time.monotonic() + 3
+    mode, hits, left, asked, until = [0], 0, 0, 0, time.monotonic() + 3
 
     # (the binding's pybind11_gpu_relaxed runs its function in one call of C and sets the mode back in it: so does Context.run. The other two
     # functions are for a wrapper that sets it back itself)
@@ -1758,24 +1787,34 @@ if hasattr(signal, 'setitimer'):
         raise MemoryError('out of memory')
     real_alarm, none = signal.signal(signal.SIGALRM, interrupt), lambda *a: None
     take_now = types.FunctionType(wr._Lend.take_now.__code__, dict(
-        vars(wr), pybind11_gpu_relaxed=as_relaxed.run, pybind11_gpu_relax_capture_mode=lambda: mode.__setitem__(0, 1) or 0, pybind11_gpu_restore_capture_mode=lambda m: mode.__setitem__(0, m), _lend_alloc=no_memory, _lend_refusal=lambda e: True,
+        vars(wr), pybind11_gpu_relaxed=as_relaxed.run, pybind11_gpu_relax_capture_mode=lambda: mode.__setitem__(0, 1) or 0, pybind11_gpu_restore_capture_mode=lambda m: mode.__setitem__(0, m), _lend_alloc=no_memory, _lend_refusal=lambda e: isinstance(e, MemoryError),
         _lend_idle_clear=none, pybind11_gpu_gave_back=none, _lend_holds=lambda *a: (0, 0), _lend_idle_pop=none, _lend_cupy_requested={}, _lend_refused={}), 'take_now', wr._Lend.take_now.__defaults__)
     take_asked = types.FunctionType(wr._Lend.take_asked.__code__, take_now.__globals__)
-    while time.monotonic() < until:
-        take_now.__globals__['_lend_refused'][('cupy', 0)] = {i: (0.0 if i % 2 else 1e12, 0) for i in range(1000)}
-        mode[0] = 0
-        try:
-            armed[0] = True
-            signal.setitimer(signal.ITIMER_REAL, 3e-5)
+    # (one request after another until the alarm comes, as above, each with its refusals noted anew)
+    noted = {i: (0.0 if i % 2 else 1e12, 0) for i in range(1000)}
+
+    def ask_on():
+        global asked, inside
+        while time.monotonic() < until + 1:
+            take_now.__globals__['_lend_refused'][('cupy', 0)] = noted.copy()
+            mode[0] = 0
             asks = types.SimpleNamespace(frm='cupy', device=0, stream=0, held=None, grant=None, room=0, refusals=0, asked=[])
             asks.take_asked = lambda n, known: take_asked(asks, n, known)
+            asked, inside = asked + 1, True
             take_now(asks, M)
+            inside = False
+    while time.monotonic() < until:
+        inside = False
+        try:
+            armed[0] = True
+            signal.setitimer(signal.ITIMER_REAL, g.uniform(3e-5, 3e-4))
+            ask_on()
             armed[0] = False
         except KeyboardInterrupt:
             armed[0] = False
-            hits, left = hits + 1, left + mode[0]
+            hits, left = hits + inside, left + mode[0]
     alarms_end(real_alarm)
-    check(hits > 100 and not left and not strict, f'7 {hits} refused requests of CPPTIFF_GPU_LEND=1 interrupted at random moments: the capture mode left relaxed after {left}, '
+    check(hits > 100 and not left and not strict, f'7 {hits} of {asked} refused requests of CPPTIFF_GPU_LEND=1 interrupted at random moments ({late_text}): the capture mode left relaxed after {left}, '
           f'not relaxed in {len(strict)}')
 
 # 7: Ctrl+C just as the thread's capture mode has been relaxed, planted there: pending as a function of C returns, before what it returned is
