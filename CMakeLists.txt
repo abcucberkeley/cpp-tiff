@@ -803,4 +803,7 @@ if(BUILD_TESTS)
         add_dependencies(unloadTest fakemex)
         add_test(NAME unload COMMAND unloadTest ${CMAKE_CURRENT_BINARY_DIR}/unloadTest.tif 1 3 1 check)
     endif()
+    # A test that finds nothing here to run on (no GPU, say) ends with 77, and ctest then says "Skipped" in place of "Passed"
+    get_property(cpptiff_tests DIRECTORY PROPERTY TESTS)
+    set_tests_properties(${cpptiff_tests} PROPERTIES SKIP_RETURN_CODE 77)
 endif()

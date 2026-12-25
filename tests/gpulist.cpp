@@ -23,7 +23,7 @@
 #include "tiffio.h"
 typedef unsigned long long Ptr;
 #ifndef __GLIBC__
-int main(){ std::printf("skipped: this test counts glibc's malloc\n"); return 0; }
+int main(){ std::printf("skipped: this test counts glibc's malloc\n"); return 77; }
 #else
 // (the sizes asked for from `least` bytes up, in the order asked)
 static std::atomic<bool> counting{false};

@@ -146,6 +146,12 @@ def refused():              # a program without other threads borrows all the sa
 def filtered():             # the same, with the call really refused
     idle = compile('0', '', 'eval'); is_(f7.filter(310), 0, 'the filter'); is_(f7.count((), (), idle), 0, 'alone'); e = rests(); is_(f7.count((), (), idle), -3, 'beside another thread'); no('process_vm_readv')
 @scene
+def costs():                # what a question takes: the middle one of the last five that are less than 5 s old, the lower of two. The lender and the library must say the same
+    # (cpp-tiff runs these scenes too, and its library has no such rule: said by name there. In cpp-zarr it must be there)
+    if f7.costs([]) is None: is_(os.path.isdir(os.path.dirname(H)+'/cppzarr'), False, 'src/gpu/questioncosts.h is missing in cpp-zarr'); print('costs LEFT OUT: this library has no src/gpu/questioncosts.h'); return
+    got = f7.costs([(100, -1), (100, 30), (100, 1), (100, 2), (100, 40), (100, 3), (100, 50), (3900, 60), (850, -1), (5000, -1), (10, 9)])
+    is_([x for x, y in got], [0, 30, 1, 2, 2, 3, 3, 40, 40, 0, 9], 'by the lender'); is_([y for x, y in got], [x for x, y in got], 'by the library')
+@scene
 def counted():              # AtRest::others
     e = threading.Event(); t = threading.Thread(target=e.wait, daemon=True); t.start(); time.sleep(.03); idle = threading.Condition.wait.__code__; other = sleeps.__code__
     is_(f7.count((), (), idle), 1, 'one'); is_(f7.count((), (t.ident,), idle), 0, 'ours'); is_(f7.count((), (t.ident,), other), -1, 'ours, busy'); is_(f7.count((t.ident,), (), idle), 1, 'quiet'); is_(f7.count((12345,), (), idle), -2, 'quiet, in none')

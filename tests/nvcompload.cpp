@@ -33,19 +33,19 @@ int main(int argc, char** argv){
     const char* real = std::getenv("CPPTIFF_NVCOMP_LIBRARY");
     const std::string realPath = real ? real : "";
     std::string why;
-    if(!gpuReadTiffAvailable(why)){ std::printf("nvCOMP load test %s skipped: %s\n", mode.c_str(), why.c_str()); return 0; }
+    if(!gpuReadTiffAvailable(why)){ std::printf("nvCOMP load test %s skipped: %s\n", mode.c_str(), why.c_str()); return 77; }
     std::string version;
     if(mode == "refused"){
         unsetenv("CPPTIFF_NVCOMP_LIBRARY");
         gpuReadTiffSetNvcompLibrary(fake);
         const bool ok = gpuTiffNvcompVersion(version, why);
-        if(ok){ std::printf("nvCOMP load test refused skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
+        if(ok){ std::printf("nvCOMP load test refused skipped: the system's nvCOMP %s was found\n", version.c_str()); return 77; }
         const bool good = why.find("4.0.0") != std::string::npos && why.find("5 or 6") != std::string::npos;
         std::printf("%s  refused: %s\n", good ? "ok  " : "FAIL", why.c_str());
         return good ? 0 : 1;
     }
     if(mode == "fallback"){
-        if(realPath.empty()){ std::printf("nvCOMP load test fallback skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
+        if(realPath.empty()){ std::printf("nvCOMP load test fallback skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 77; }
         gpuReadTiffSetNvcompLibrary(fake);
         const bool ok = gpuTiffNvcompVersion(version, why);
         const bool good = ok && (version[0] == '5' || version[0] == '6');
@@ -55,7 +55,7 @@ int main(int argc, char** argv){
     if(mode == "note" || mode == "off" || mode == "device"){
         bool runs = true;
         if(mode == "device"){
-            if(realPath.empty()){ std::printf("nvCOMP load test device skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
+            if(realPath.empty()){ std::printf("nvCOMP load test device skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 77; }
             // (whether it runs here, by this test's own load of it: a CUDA 13 build needs compute capability 7.5 and a
             // driver for CUDA 13)
             const Api* A0 = api(&why);
@@ -75,7 +75,7 @@ int main(int argc, char** argv){
             if(!good) return 1;
         }
         else if(mode == "off"){
-            if(realPath.empty()){ std::printf("nvCOMP load test off skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 0; }
+            if(realPath.empty()){ std::printf("nvCOMP load test off skipped: CPPTIFF_NVCOMP_LIBRARY is not set\n"); return 77; }
             setenv("CPPTIFF_NVCOMP", "0", 1);
             const bool ok = gpuTiffNvcompVersion(version, why);
             if(ok || why != "turned off by CPPTIFF_NVCOMP=0"){
@@ -85,7 +85,7 @@ int main(int argc, char** argv){
         }
         else{
             setenv("CPPTIFF_NVCOMP_LIBRARY", (dir + "/no_such_libnvcomp.so.6").c_str(), 1);
-            if(gpuTiffNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 0; }
+            if(gpuTiffNvcompVersion(version, why)){ std::printf("nvCOMP load test note skipped: the system's nvCOMP %s was found\n", version.c_str()); return 77; }
         }
         const Api* A = api(&why);
         CUdevice dev = 0; CUcontext ctx = nullptr; CUdeviceptr d = 0;

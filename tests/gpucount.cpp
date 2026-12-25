@@ -524,7 +524,7 @@ int main(int argc, char** argv){
     // sized: zstd's frames say how many bytes they hold)
     for(const bool sized : {true, false}){
         const uint64_t y = 480, z = 100, rows = 128, n = 4;
-        File f{p + "whole.tif", std::vector<uint16_t>(X*y*z)};
+        File f{p + "whole.tif", std::vector<uint16_t>(X*y*z), y};
         std::mt19937 rnd(3);
         TIFF* const t = TIFFOpen(f.path.c_str(), "w");
         bool ok = t != nullptr, looked = false;
@@ -558,7 +558,7 @@ int main(int argc, char** argv){
     // C14
     auto shortLast = [&](const uint64_t z, const bool whole){
         const uint64_t y = 513, rows = 512;
-        File f{p + "last.tif", std::vector<uint16_t>(X*y*z)};
+        File f{p + "last.tif", std::vector<uint16_t>(X*y*z), y};
         std::mt19937 rnd(5);
         TIFF* const t = TIFFOpen(f.path.c_str(), "w");
         bool ok = t != nullptr;

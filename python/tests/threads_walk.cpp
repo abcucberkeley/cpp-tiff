@@ -5,6 +5,10 @@
 static long Pids = 0;
 #define getpid() (Pids++, getpid())
 #include "threads_at_rest.h"
+#if __has_include("../../src/gpu/questioncosts.h")
+#include "../../src/gpu/questioncosts.h"
+#define COSTS
+#endif
 // (Missed: of the loans at whose end engine's thread had wanted the GIL for 1 to 4 ms, so that it was surely in the first of its waits of 5 ms)
 #define HELDUP const bool all = !Rule || Questions::asksWhoWaits(1 << 20); Looked += all; const double wants = Asked ? now_()-Asked : 0; Held = held = OthersTime::heldUp(me, all); Missed += wants > 1 && wants < 4 && !held;
 #include <thread>
@@ -32,6 +36,19 @@ F(now){ const Questions::Hold h(0); return PyLong_FromLong(h ? h.steps(1 << 20).
 F(rule){ unsigned long long order = 1; if(!PyArg_ParseTuple(a, "i|K", &Rule, &order)) return nullptr;
     { const Questions::Hold h(0); if(h) h.steps(1 << 20) = Questions::Steps(order); }
     Py_RETURN_NONE; }
+// costs([(ms passed, ms that a question then took, or -1)]): after each what the lender takes off a read's own way for the next question (Questions::last), and what the library takes off
+// an offer's time for it (gpuaskwhen::Costs): by one rule, or a loan is held against its own way with that once too often or too seldom.
+// (None: a library that has no such file)
+#ifdef COSTS
+F(costs){ PyObject *l; if(!PyArg_ParseTuple(a, "O!", &PyList_Type, &l)) return nullptr; gpuaskwhen::Costs of; PyObject *out = PyList_New(0);
+    const auto now = []{ return gpuaskwhen::Costs::Time(std::chrono::duration_cast<gpuaskwhen::Costs::Time::duration>(std::chrono::duration<double, std::milli>(Questions::clock()))); };
+    for(Py_ssize_t i = 0; out && i < PyList_GET_SIZE(l); i++){ double passed, took, look = -1; if(!PyArg_ParseTuple(PyList_GET_ITEM(l, i), "dd", &passed, &took)){ Py_CLEAR(out); break; }
+        Questions::ahead() = Questions::ahead()+passed; if(took >= 0){ Questions::asked(took); of.took(took, now()); }
+        const bool known = Questions::last(look); PyObject *x = Py_BuildValue("(dd)", known ? look : -1., of.last(now())); if(!x || PyList_Append(out, x)) Py_CLEAR(out); Py_XDECREF(x); }
+    return out; }
+#else
+F(costs){ Py_RETURN_NONE; }
+#endif
 F(held){ return PyLong_FromLong(Held); }
 F(looked){ const int n = Looked; Looked = 0; return PyLong_FromLong(n); }
 F(missed){ const int n = Missed; Missed = 0; return PyLong_FromLong(n); }
@@ -288,7 +305,7 @@ F(cost){ PyObject *q; int n; if(!PyArg_ParseTuple(a, "Oi", &q, &n)) return nullp
     for(int k = 0; k < 4; k++){ std::sort(of[k].begin(), of[k].end()); r[k] = of[k][4]; } return Py_BuildValue("(idddd)", yes, r[0], r[1], r[2], r[3]); }
 #define M(n) {#n, n, METH_VARARGS, ""}
 static PyMethodDef d[] = {M(step), M(rule), M(held), M(pauses), M(ahead), M(clocks), M(serve), M(spins), M(alone), M(look), M(bare), M(crash), M(begins), M(states), M(gone), M(keeps), M(grow), M(give), M(done), M(once), M(done1), M(quits), M(ended), M(omp), M(others),
-    M(now), M(heldup), M(looked), M(missed), M(found), M(pids), M(count), M(refuses), M(why), M(forked), M(walk), M(heldcost), M(planted), M(place), M(moved), M(leftover), M(stackOf), M(number), M(traces), M(fake), M(here), M(seen),
+    M(now), M(costs), M(heldup), M(looked), M(missed), M(found), M(pids), M(count), M(refuses), M(why), M(forked), M(walk), M(heldcost), M(planted), M(place), M(moved), M(leftover), M(stackOf), M(number), M(traces), M(fake), M(here), M(seen),
     M(calls_), M(cost), M(stays), M(leaves), M(idles), M(handed), M(cancel), M(engine), M(engined), M(quick), M(asker), M(within), M(depth), M(lookdeep), M(ensures), M(slow), M(made), M(churn), M(later), M(filter),
     {nullptr, nullptr, 0, nullptr}};
 static PyModuleDef md = {PyModuleDef_HEAD_INIT, "threads_walk_lib", nullptr, -1, d, nullptr, nullptr, nullptr, nullptr};

@@ -62,7 +62,7 @@ int main(int argc, char** argv){
     if(mode == "failedparent"){
         setenv("CUDA_VISIBLE_DEVICES", "", 1);
         std::string pw, cw;
-        if(gpuReadTiffAvailable(pw)){ printf("GPU fork test failedparent skipped: the driver started with CUDA hidden\n"); return 0; }
+        if(gpuReadTiffAvailable(pw)){ printf("GPU fork test failedparent skipped: the driver started with CUDA hidden\n"); return 77; }
         fflush(stdout);
         int fd[2];
         if(pipe(fd)) return 1;
@@ -86,7 +86,7 @@ int main(int argc, char** argv){
         return good ? 0 : 1;
     }
     // (RLIMIT_NPROC does not hold for root)
-    if(mode == "nothreads" && geteuid() == 0){ printf("GPU fork test nothreads skipped: running as root\n"); return 0; }
+    if(mode == "nothreads" && geteuid() == 0){ printf("GPU fork test nothreads skipped: running as root\n"); return 77; }
     // (whether there is a GPU, asked in a child of its own: asked here, the driver would be started in this process,
     // and the clean case's child could not use it)
     if(mode != "nothreads" && mode != "failedparent"){
@@ -99,7 +99,7 @@ int main(int argc, char** argv){
         }
         if(WEXITSTATUS(pst)){
             printf("GPU fork test %s skipped: no GPU or NVIDIA driver here\n", mode.c_str());
-            return 0;
+            return 77;
         }
     }
     const uint64_t x = 700, y = 600, z = 24;

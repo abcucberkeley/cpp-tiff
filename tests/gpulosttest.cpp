@@ -79,7 +79,7 @@ static int clearWithin(double limit){
 int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     std::string why;
-    if(!gpuReadTiffAvailable(why)){ std::printf("GPU lost-work tests skipped: %s\n", why.c_str()); return 0; }
+    if(!gpuReadTiffAvailable(why)){ std::printf("GPU lost-work tests skipped: %s\n", why.c_str()); return 77; }
     A = api(&why);
     CUdevice dev = 0;
     CUcontext primary = nullptr;

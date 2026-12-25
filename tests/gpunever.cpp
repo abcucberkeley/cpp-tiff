@@ -330,7 +330,7 @@ int main(int argc, char** argv){
         if(WIFEXITED(st) && WEXITSTATUS(st) == 77){
             std::printf("GPU never-borrows tests skipped: no NVIDIA GPU or driver here\n");
             for(const File &f : files) unlink(pathOf(dir, f).c_str());
-            return 0;
+            return 77;
         }
         check(WIFEXITED(st) && !WEXITSTATUS(st), "E4 a child made by fork(), 1, 2 and 4 threads: the context and the thread of the program's thread (wait status "+std::to_string(st)+")");
     }

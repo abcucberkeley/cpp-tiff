@@ -173,7 +173,7 @@ ones: Linux, Parallel Computing Toolbox), linked to `install` by RPATH. The rele
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 30 (skipped GPU tests show "Passed")
+ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 30 (GPU tests with no GPU show "Skipped")
 PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```

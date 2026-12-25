@@ -11520,30 +11520,35 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         want = [cpptiff.read_tiff(gpu_files[2], [1]), cpptiff.read_tiff(gpu_files[3], [0]), cpptiff.read_tiff(gpu_files[2], [2, 4])]
         check(not turns.names and all(np.array_equal(cupy.asnumpy(g, order="A"), w) for g, w in zip(got, want)), "GPU batch of a path that names another file each time")
         # (a file cut short: its good slices by a range, and the error for the whole of it, whichever is asked first)
+        sound = os.environ.get('CPPTIFF_TEST_SOUND') == '1'
+        if sound:
+            print("CPPTIFF_TEST_SOUND=1: left out on the GPU: a file cut short in a batch, an ImageJ stack claiming 2^40 slices, and "
+                  "of GPU errors the damaged file and the one claiming 2^20 x 2^20 pixels")
         cutp = os.path.join(tmp, "gpu_cut.tif")
         data = np.arange(6*40*50, dtype=np.uint16).reshape(6, 40, 50)
-        cpptiff.write_tiff(cutp, data, "lzw")
-        with open(cutp, "r+b") as fh:
-            head = fh.read(16)
-            big = head[2] == 43
-            at = struct.unpack("<Q", head[8:16])[0] if big else struct.unpack("<I", head[4:8])[0]
-            for k in range(4):
-                fh.seek(at)
-                link = at + (8 + struct.unpack("<Q", fh.read(8))[0]*20 if big else 2 + struct.unpack("<H", fh.read(2))[0]*12)
+        if not sound:
+            cpptiff.write_tiff(cutp, data, "lzw")
+            with open(cutp, "r+b") as fh:
+                head = fh.read(16)
+                big = head[2] == 43
+                at = struct.unpack("<Q", head[8:16])[0] if big else struct.unpack("<I", head[4:8])[0]
+                for k in range(4):
+                    fh.seek(at)
+                    link = at + (8 + struct.unpack("<Q", fh.read(8))[0]*20 if big else 2 + struct.unpack("<H", fh.read(2))[0]*12)
+                    fh.seek(link)
+                    at = struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<I", fh.read(4))[0]
                 fh.seek(link)
-                at = struct.unpack("<Q", fh.read(8))[0] if big else struct.unpack("<I", fh.read(4))[0]
-            fh.seek(link)
-            fh.write(struct.pack("<Q" if big else "<I", os.path.getsize(cutp) + 1000))
-        got = cpptiff.read_tiff_batch([(cutp, [0]), (cutp, [0, 4])], gpu=True)
-        check(np.array_equal(cupy.asnumpy(got[1]), data[:4]), "GPU batch of a file cut short: the slices there are")
-        texts = []
-        for read in (lambda: cpptiff.read_tiff(cutp), lambda: cpptiff.read_tiff_batch([(cutp, [0]), cutp], gpu=True), lambda: cpptiff.read_tiff_batch([cutp, (cutp, [0])], gpu=True)):
-            try:
-                read()
-                check(False, "GPU batch of a file cut short did not raise")
-            except cpptiff.CutShortError as e:
-                texts.append((e.slices, str(e)))
-        check(len(texts) == 3 and texts[0][0] == 4 and len(set(texts)) == 1, f"GPU batch of a file cut short: its errors {texts}")
+                fh.write(struct.pack("<Q" if big else "<I", os.path.getsize(cutp) + 1000))
+            got = cpptiff.read_tiff_batch([(cutp, [0]), (cutp, [0, 4])], gpu=True)
+            check(np.array_equal(cupy.asnumpy(got[1]), data[:4]), "GPU batch of a file cut short: the slices there are")
+            texts = []
+            for read in (lambda: cpptiff.read_tiff(cutp), lambda: cpptiff.read_tiff_batch([(cutp, [0]), cutp], gpu=True), lambda: cpptiff.read_tiff_batch([cutp, (cutp, [0])], gpu=True)):
+                try:
+                    read()
+                    check(False, "GPU batch of a file cut short did not raise")
+                except cpptiff.CutShortError as e:
+                    texts.append((e.slices, str(e)))
+            check(len(texts) == 3 and texts[0][0] == 4 and len(set(texts)) == 1, f"GPU batch of a file cut short: its errors {texts}")
         # Planar color (a fixture the writer cannot make)
         pp = os.path.join(tmp, "gpu_planar.tif")
         plan = (rng_g.random((3, 16, 20, 3))*60000).astype(np.uint16)
@@ -11555,14 +11560,15 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         raises(ValueError, lambda: cpptiff.read_tiff(gpu_files[2], out=cupy.empty((5, 37, 50), dtype=np.uint16, order="F")), "GPU out not C-contiguous")
         # An ImageJ stack claiming 2^40 slices: gpu=True gives the reader's error before it makes an array of 4 PB for it
         # (it failed for want of GPU memory)
-        ijp = os.path.join(tmp, "gpu_ij_claims.tif")
-        write_imagej_crafted(ijp, (np.arange(2 * 64 * 32) % 999).astype(np.uint16).reshape(2, 64, 32), False, str(1 << 40))
-        try:
-            cpptiff.read_tiff(ijp, gpu=True)
-            check(False, "GPU read of an ImageJ stack claiming 2^40 slices: no error")
-        except Exception as e:
-            check('ends before its image data does' in str(e), f"GPU read of an ImageJ stack claiming 2^40 slices: {type(e).__name__}: {str(e)[:100]}")
-        os.remove(ijp)
+        if not sound:
+            ijp = os.path.join(tmp, "gpu_ij_claims.tif")
+            write_imagej_crafted(ijp, (np.arange(2 * 64 * 32) % 999).astype(np.uint16).reshape(2, 64, 32), False, str(1 << 40))
+            try:
+                cpptiff.read_tiff(ijp, gpu=True)
+                check(False, "GPU read of an ImageJ stack claiming 2^40 slices: no error")
+            except Exception as e:
+                check('ends before its image data does' in str(e), f"GPU read of an ImageJ stack claiming 2^40 slices: {type(e).__name__}: {str(e)[:100]}")
+            os.remove(ijp)
         print(f"GPU reads checked{' (and into PyTorch tensors)' if torch is not None else ''}")
 
         # GPU writes: CuPy arrays (and PyTorch tensors) written from the GPU, every data type, gray and color, one
@@ -11937,34 +11943,36 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
                                                   f'{type(e).__name__} {e}'))
             finally:
                 del os.environ['CPPTIFF_GPU_STRICT']
-        cpptiff.write_tiff(zp, za, 'lzw')
-        with open(zp, 'r+b') as f:
-            f.truncate(os.path.getsize(zp)//2)
-        try:
-            cpptiff.read_tiff(zp, gpu=True)
-            kinds.append('damaged: no error')
-        except Exception as e:
-            kinds.append('damaged ' + ('RuntimeError' if type(e) is RuntimeError else type(e).__name__))
-        huge = os.path.join(tmp, "gpu_huge.tif")
-        # (a file of 2^20 x 2^20 16-bit pixels, one LZW strip of 8 bytes: read_tiff(gpu=True) makes a CuPy array of 2 TiB
-        # for it first, which CuPy cannot)
-        n_e, x_e = 8, 1 << 20
-        ents = [(256, 4, 1, x_e), (257, 4, 1, x_e), (258, 3, 1, 16), (259, 3, 1, 5), (262, 3, 1, 1),
-                (273, 4, 1, 8 + 2 + n_e * 12 + 4), (278, 4, 1, x_e), (279, 4, 1, 8)]
-        with open(huge, 'wb') as f:
-            f.write(b'II' + struct.pack('<HI', 42, 8) + struct.pack('<H', n_e) +
-                    b''.join(struct.pack('<HHII', t, ty, c, v) if ty == 4 else struct.pack('<HHIHH', t, ty, c, v, 0) for t, ty, c, v in ents) +
-                    struct.pack('<I', 0) + b'\x80\x00\x20\x40\x00\x00\x00\x00')
-        try:
-            cpptiff.read_tiff(huge, gpu=True)
-            kinds.append('huge: no error')
-        except Exception as e:
-            kinds.append('huge ' + ('GpuError' if isinstance(e, cpptiff.GpuError) and not e.work_may_still_run else type(e).__name__))
-        os.remove(zp)
-        os.remove(huge)
-        want_kinds = (['strict GpuError', 'strict GpuError'] if nv is None else []) + ['damaged RuntimeError', 'huge GpuError']
+        if not sound:
+            cpptiff.write_tiff(zp, za, 'lzw')
+            with open(zp, 'r+b') as f:
+                f.truncate(os.path.getsize(zp)//2)
+            try:
+                cpptiff.read_tiff(zp, gpu=True)
+                kinds.append('damaged: no error')
+            except Exception as e:
+                kinds.append('damaged ' + ('RuntimeError' if type(e) is RuntimeError else type(e).__name__))
+            huge = os.path.join(tmp, "gpu_huge.tif")
+            # (a file of 2^20 x 2^20 16-bit pixels, one LZW strip of 8 bytes: read_tiff(gpu=True) makes a CuPy array of 2 TiB
+            # for it first, which CuPy cannot)
+            n_e, x_e = 8, 1 << 20
+            ents = [(256, 4, 1, x_e), (257, 4, 1, x_e), (258, 3, 1, 16), (259, 3, 1, 5), (262, 3, 1, 1),
+                    (273, 4, 1, 8 + 2 + n_e * 12 + 4), (278, 4, 1, x_e), (279, 4, 1, 8)]
+            with open(huge, 'wb') as f:
+                f.write(b'II' + struct.pack('<HI', 42, 8) + struct.pack('<H', n_e) +
+                        b''.join(struct.pack('<HHII', t, ty, c, v) if ty == 4 else struct.pack('<HHIHH', t, ty, c, v, 0) for t, ty, c, v in ents) +
+                        struct.pack('<I', 0) + b'\x80\x00\x20\x40\x00\x00\x00\x00')
+            try:
+                cpptiff.read_tiff(huge, gpu=True)
+                kinds.append('huge: no error')
+            except Exception as e:
+                kinds.append('huge ' + ('GpuError' if isinstance(e, cpptiff.GpuError) and not e.work_may_still_run else type(e).__name__))
+            os.remove(zp)
+            os.remove(huge)
+        want_kinds = (['strict GpuError', 'strict GpuError'] if nv is None else []) + ([] if sound else ['damaged RuntimeError', 'huge GpuError'])
         check(kinds == want_kinds, f"GPU error kinds: {kinds}")
-        print(f"GPU errors (cpptiff.GpuError: timeouts{', strict' if nv is None else ''}, CuPy's out of memory; a damaged file not) OK")
+        rest = "the rest left out" if sound else "CuPy's out of memory; a damaged file not"
+        print(f"GPU errors (cpptiff.GpuError: timeouts{', strict' if nv is None else ''}, {rest}) OK")
         test_gpu_load(tmp, 'nvcomp')
         test_gpu_capture(tmp, torch is not None)
         test_gpu_read_streams(tmp, torch is not None)

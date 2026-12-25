@@ -236,9 +236,9 @@ int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     const bool keep0 = argc > 2 && std::string(argv[2]) == "keep0";
     std::string why;
-    if(!gpuReadTiffAvailable(why)){ std::printf("GPU warm-call tests skipped: %s\n", why.c_str()); return 0; }
+    if(!gpuReadTiffAvailable(why)){ std::printf("GPU warm-call tests skipped: %s\n", why.c_str()); return 77; }
     A = api(&why);
-    if(!A){ std::printf("GPU warm-call tests skipped: %s\n", why.c_str()); return 0; }
+    if(!A){ std::printf("GPU warm-call tests skipped: %s\n", why.c_str()); return 77; }
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");

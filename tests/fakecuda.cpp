@@ -543,7 +543,7 @@ static bool within(const P d, const size_t n){ std::lock_guard<std::mutex> g(M);
     // (but on through memory mapped piece after piece)
     P end = it->first + it->second.n;
     while(d + n > end && it->second.handle >= 0 && ++it != mem.end() && it->first == end && it->second.handle >= 0) end += it->second.n;
-    return d >= (P)0 && d < end && d + n <= end; }
+    return d < end && d + n <= end; }
 // (the allocation at p made two that touch, the first of n bytes, and with n 0 one again, as it has to be when it is freed)
 X void fake_split(P p, size_t n){
     std::lock_guard<std::mutex> g(M);

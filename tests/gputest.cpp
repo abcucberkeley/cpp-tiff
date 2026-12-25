@@ -9,9 +9,10 @@
 // files with 16 threads under a limit of 512 open files. Without nvCOMP, zstd and deflate strips are decoded on the host
 // (in strict mode such a read fails). Apart (capture): reads and writes beside CUDA graph captures (captureChecks).
 // Exits 0 with a message when this machine has no NVIDIA GPU or driver.
-// Usage: gpuTest <scratch folder> [damaged | big | capture]   (damaged: only the damaged and crafted files; big: also a
-// strip that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory; capture: only the
-// checks beside CUDA graph captures, see captureChecks)
+// Usage: gpuTest <scratch folder> [damaged | sound | big | capture]   (damaged: only the damaged and crafted files;
+// sound: everything but those, for a GPU that others work on too, since a damaged file can leave a GPU's decoder unusable;
+// big: also a strip that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory; capture: only
+// the checks beside CUDA graph captures, see captureChecks; any other word is an error, and nothing is read)
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -941,7 +942,7 @@ int main(int argc, char** argv){
     blockLimit();
     if(!gpuReadTiffAvailable(why)){
         std::printf("GPU tests skipped: %s\n", why.c_str());
-        return failures ? 1 : 0;
+        return failures ? 1 : 77;
     }
     A = api(&why);
     CUdevice dev = 0;
@@ -950,13 +951,18 @@ int main(int argc, char** argv){
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
     const std::string mode = argc > 2 ? argv[2] : "";
+    if(!mode.empty() && mode != "damaged" && mode != "sound" && mode != "big" && mode != "capture"){
+        std::printf("FAIL  no such mode: %s (damaged, sound, big or capture)\n", mode.c_str());
+        return 1;
+    }
     // (gpuTest <dir> capture: the capture checks only, in a process of their own, before the library's first GPU call)
     if(mode == "capture"){
         captureChecks(dir);
         std::printf("\n%d/%d GPU capture checks passed\n", total - failures, total);
         return failures ? 1 : 0;
     }
-    const bool onlyDamaged = mode == "damaged";
+    const bool onlyDamaged = mode == "damaged", sound = mode == "sound";
+    if(sound) std::printf("sound: the damaged and crafted files are left out (their checks: gpuTest <folder> damaged)\n");
     if(!onlyDamaged) outputChecksHere();
     std::string nvWhy;
     const bool haveNv = nvcomp(A, &nvWhy) && nvcompRunsHere(A);
@@ -1149,6 +1155,7 @@ int main(int argc, char** argv){
 
     }  // (!onlyDamaged)
 
+    if(!sound){
     // A stack whose list of directories breaks off after its second slice: a GPU read of all of it fails, saying so, and
     // one of those slices works
     {
@@ -1222,7 +1229,9 @@ int main(int argc, char** argv){
         std::remove(path.c_str());
     }
 
-    // A slice's short last strip, stored with its rows and with all the rows of the others (some writers do), decoded on the GPU
+    }  // (!sound)
+
+    // A slice's short last strip, stored with its rows and (not in the sound mode, being made by hand) with all the rows of the others (some writers do), decoded on the GPU
     for(const uint16_t comp : {(uint16_t)COMPRESSION_ZSTD, (uint16_t)COMPRESSION_ADOBE_DEFLATE, (uint16_t)COMPRESSION_LZW})
         for(const uint16_t pred : {(uint16_t)PREDICTOR_NONE, (uint16_t)PREDICTOR_HORIZONTAL})
             for(const uint64_t rps : {(uint64_t)37, (uint64_t)256, (uint64_t)1024})
@@ -1234,6 +1243,7 @@ int main(int argc, char** argv){
                         const std::string label = std::string(comp == COMPRESSION_ZSTD ? "zstd" : comp == COMPRESSION_LZW ? "LZW" : "deflate")+(pred == PREDICTOR_HORIZONTAL ? " predictor" : "")+
                                                   ", "+std::to_string(spp)+" samples, "+std::to_string(rps)+" rows a strip, a last strip of "+std::to_string(rows)+" rows";
                         for(const bool whole : {false, true}){
+                            if(whole && sound) continue;
                             const std::string path = dir + "/gpu_last_" + std::to_string(fileNo++) + ".tif";
                             if(whole) s.y = (y + rps - 1)/rps*rps;
                             if(!(whole ? writeStoredWhole(path, s, make(s), y) : writeStack(path, s, make(s)))){ std::printf("FAIL  could not write %s\n", path.c_str()); failures++; continue; }
@@ -1242,6 +1252,7 @@ int main(int argc, char** argv){
                         }
                     }
 
+    if(!sound){
     // zstd strips: a frame whose first block claims more bytes than a block holds (the CPU read fails, and the GPU read
     // goes to it: frames are checked before nvCOMP is given them); a frame followed by 4 bytes more (the CPU reader reads it, and the GPU read reads it on the CPU)
     {
@@ -1435,6 +1446,8 @@ int main(int argc, char** argv){
         std::remove(wide.c_str());
     }
 
+    }  // (!sound)
+
     // A failure after part n's GPU work was queued (CPPTIFF_GPU_TEST_FAIL=part:n; parts of 1 MB): the read returns once
     // the work queued on both slots has finished, and writes nothing into its output after (that work, still running
     // when the call returned, wrote there), and the slots are used again by the reads after
@@ -1461,6 +1474,7 @@ int main(int argc, char** argv){
         std::remove(path.c_str());
     }
 
+    if(!sound){
     // zstd frames with a content checksum (XXH64, which nvCOMP does not check and libtiff's zstd does): read on the CPU,
     // which checks it, so that a frame damaged inside its entropy-coded data, which still decodes to the strip's size,
     // fails as the CPU read fails (on the GPU it read as data), and an undamaged one reads as on the CPU
@@ -1525,6 +1539,8 @@ int main(int argc, char** argv){
         else for(bool flip : {false, true}) compare({path}, {{}}, flip, label + (flip ? " flip" : ""));
         std::remove(path.c_str());
     }
+
+    }  // (!sound)
 
     // CPPTIFF_GPU_TIMEOUT times the call's own GPU work only: a read and a write on a stream where a kernel spins for 4 s
     // first, with a timeout of 1 s, succeed (the clock started at the call: the read failed after 1 s, its buffers were
@@ -1926,8 +1942,8 @@ int main(int argc, char** argv){
             paths.push_back(p);
             ranges.push_back(i % 7 == 0 ? std::vector<uint64_t>{1, 3} : std::vector<uint64_t>{});
         }
-        // (file 500 rewritten with bytes after each zstd frame: see above)
-        if(made){
+        // (file 500 rewritten with bytes after each zstd frame: see above; not in the sound mode)
+        if(made && !sound){
             const Spec s{24, 16, 4, 1, 16, 1, COMPRESSION_ZSTD, PREDICTOR_NONE, 4, 0, false, false};
             const std::vector<uint8_t> d = make(s);
             const std::string tmp = dir + "/gpu_many_tmp.tif";

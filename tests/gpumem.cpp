@@ -228,9 +228,9 @@ int main(int argc, char** argv){
     const std::string dir = argc > 1 ? argv[1] : ".";
     const bool hostMode = argc > 2 && std::string(argv[2]) == "host";
     std::string why;
-    if(!gpuReadTiffAvailable(why)){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 0; }
+    if(!gpuReadTiffAvailable(why)){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 77; }
     A = api(&why);
-    if(!A){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 0; }
+    if(!A){ std::printf("GPU memory tests skipped: %s\n", why.c_str()); return 77; }
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
@@ -245,7 +245,7 @@ int main(int argc, char** argv){
     ck(A->cuMemGetInfo(&free0, &totalMem), "cuMemGetInfo");
     if(free0 < 6*GiB){
         std::printf("GPU memory tests skipped: %s of %s free (another process is using the GPU; 6 GiB needed)\n", mib(free0).c_str(), mib(totalMem).c_str());
-        return 0;
+        return 77;
     }
     std::printf("GPU memory tests%s: %s of %s free\n", hostMode ? " (host)" : "", mib(free0).c_str(), mib(totalMem).c_str());
     hooks("");

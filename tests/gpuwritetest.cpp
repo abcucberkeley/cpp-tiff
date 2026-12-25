@@ -207,7 +207,7 @@ int main(int argc, char** argv){
     std::string why;
     if(!gpuWriteTiffAvailable(why)){
         std::printf("GPU write tests skipped: %s\n", why.c_str());
-        return 0;
+        return 77;
     }
     A = api(&why);
     CUdevice dev = 0;
