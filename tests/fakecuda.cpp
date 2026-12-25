@@ -314,6 +314,31 @@ static void placed(void* q, const Place p, const int kind){    // (0: front, 1: 
 X void fake_work_at(P at, size_t n, void* q){ placed(q, {at, n}, 2); }
 static void partChecked(void* q){ std::lock_guard<std::mutex> g(Bm); if(watched.n && runs.count(q)) runs[q].checked = true; }
 static void partSeen(void* q){ std::lock_guard<std::mutex> g(Bm); if(watched.n && runs.count(q) && runs[q].checked) runs[q].over = true; }
+// (whether queued work of a part in the block has not ended: by the streams of its copies, its strips and nvCOMP's memory, and whether what is on them goes on, see fake_hang)
+X int fake_blockinuse(){ std::lock_guard<std::mutex> g(Bm); for(auto &x : runs) if(x.first && (!x.second.front.empty() || !x.second.rest.empty() || x.second.temp.n) && busy(((Stream*)x.first)->work)) return 1; return 0; }
+// (fake_stop: of the copies into the block from now on the first n are queued, the last of them, and all work after it, without end where hung is 1. how 0: the next call on its
+// stream, or the first copy with n 0, says an error and queues nothing; 1: that copy's own call says one, though it is queued; 2: no call does. fake_stopped: the copies seen, and
+// whether it came to that)
+static std::atomic<long> stopAfter{-1}, stopSeen{0};
+static std::atomic<int> howStop{0}, hungStop{0};
+static std::atomic<bool> stopDone{false};
+static std::atomic<void*> stopNext{nullptr};
+X void fake_stop(long n, int how, int hung_){ howStop = how; hungStop = hung_; stopSeen = 0; stopDone = false; stopNext = nullptr; stopAfter = n; }
+X int fake_stopped(long* seen){ *seen = stopSeen; return stopDone; }
+static bool stopsHere(void* q){ if(!q || stopNext != q) return false; stopNext = nullptr; return true; }
+// (before a copy is queued: 1 it is not and its call says an error, 2 it is and its call says one all the same)
+static int stopCopy(void* q, const Place p){
+    if(stopsHere(q)) return 1;
+    if(stopAfter < 0) return 0;
+    { std::lock_guard<std::mutex> g(Bm); if(!watched.n || !crosses(p, watched)) return 0; }
+    if(!stopAfter){ stopAfter = -1; stopDone = true; return 1; }
+    if(++stopSeen < stopAfter) return 0;
+    stopAfter = -1;
+    stopDone = true;
+    if(hungStop) fake_hang(1);
+    if(howStop == 0) stopNext = q;
+    return howStop == 1 ? 2 : 0;
+}
 // (the thread that makes the n-th copy to the device from now on ended there, by an unwinding from outside; 0: none)
 static std::atomic<long> exitAt{0};
 // (launches refused for want of memory for the kernels: of those of from now on, count from the first-th on; count 0: none)
@@ -580,12 +605,12 @@ X const void* fake_meant(P p){
 }
 static void pageableWaits(const void*, size_t);
 // (without work only the tables, the small copies)
-X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ called(__func__); if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("copy to", n); pageableWaits(s, n); placed(q, {d, n}, 0); if(exitAt > 0 && --exitAt == 0) pthread_exit(nullptr); settle(untilOf(q)); copies++; queue(q);
-    if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return 0; }
+X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ called(__func__); if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("copy to", n); pageableWaits(s, n); const int stops = stopCopy(q, {d, n}); if(stops == 1) return 999; placed(q, {d, n}, 0); if(exitAt > 0 && --exitAt == 0) pthread_exit(nullptr); settle(untilOf(q)); copies++; queue(q);
+    if(q && late){ std::lock_guard<std::mutex> g(Q); Stream* const t = (Stream*)q; if(t->copies.empty()) waiting.push_back(t); t->copies.push_back({d, s, n}); return stops ? 999 : 0; }
     const bool now = works || n < 1u << 20;
     copied(d, s, n, now);
     if(now) std::memcpy((void*)d, s, n);
-    return 0;
+    return stops ? 999 : 0;
 }
 X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ called(__func__); if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; note("copy from", n); settle(untilOf(q)); queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
 static std::atomic<long> slowCheck{0};
@@ -601,7 +626,7 @@ static void slowCheckHere(){
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     checkOver = true;
 }
-X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ called(__func__); if(ended) return ended; if(v == 0xa5) slowCheckHere(); if(gone(q)) return 400; if(!within(d, n)) return 1; note("memset", n); placed(q, {d, n}, 0); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ called(__func__); if(ended) return ended; if(v == 0xa5) slowCheckHere(); if(gone(q)) return 400; if(!within(d, n)) return 1; if(stopsHere(q)) return 999; note("memset", n); placed(q, {d, n}, 0); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
 X R cuStreamSynchronize(void* s){ called(__func__);
     if(ended) return ended;
     if(gone(s)) return 400;
@@ -620,7 +645,7 @@ X R cuStreamCreate(void** s, unsigned flags){ called(__func__); if(ended) return
 struct E : Stream { Clock::time_point until; bool times = false, set = false; };    // (work: that before it on its stream; until: when that ends)
 X R cuStreamWaitEvent(void* s, void* e, unsigned){ called(__func__); if(ended) return ended; if(gone(s) || gone(e)) return 400; note("cuStreamWaitEvent"); if(timed){ std::lock_guard<std::mutex> g(K); untils[s] = std::max(untils[s], ((E*)e)->until); } endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
 X R cuEventCreate(void** e, unsigned flags){ called(__func__); if(ended) return ended; note(flags & 2 ? "cuEventCreate" : "cuEventCreate timed"); if(!cur) noContext++; if(refusedMake(flags & 2 ? 1 : 0)) return 2; E* const x = new E; x->times = !(flags & 2); *e = x; eventsLeft++; return 0; }
-X R cuEventRecord(void* e, void* s){ called(__func__); if(ended) return ended; if(gone(s) || gone(e)) return 400; note("cuEventRecord"); { std::lock_guard<std::mutex> g(W); seenRecords += s == seenStream; } if(spoils(s)) return 901;
+X R cuEventRecord(void* e, void* s){ called(__func__); if(ended) return ended; if(gone(s) || gone(e)) return 400; if(stopsHere(s)) return 999; note("cuEventRecord"); { std::lock_guard<std::mutex> g(W); seenRecords += s == seenStream; } if(spoils(s)) return 901;
     ((E*)e)->until = std::max(Clock::now(), untilOf(s)); ((E*)e)->set = true; { std::lock_guard<std::mutex> g(Q); ((E*)e)->of = (Stream*)s; ((E*)e)->upTo = s ? ((Stream*)s)->copies.size() : 0; ((E*)e)->asked = false; } ((E*)e)->work = s ? ((Stream*)s)->work.load() : 0; return 0; }
 X R cuEventSynchronize(void* e){ called(__func__); if(ended) return ended; settle(((E*)e)->until); endsBefore(e); return 0; }
 X R cuEventQuery(void* e){ called(__func__);
@@ -892,6 +917,7 @@ X void fake_nolaunch(long after){ launchesGood = after; }
 X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void* q, void** a, void**){ called(__func__);
     if(ended) return ended;
     if(launchesGood >= 0 && !launchesGood--) return 2;
+    if(stopsHere(q)) return 999;
     if(endsAfter > 0 && --endsAfter == 0){ ended = endsWith.load(); return 0; }
     if(gone(q) || ((F*)f)->born != resets) return 400;
     if(holdHere == 1) holdHere = 2;

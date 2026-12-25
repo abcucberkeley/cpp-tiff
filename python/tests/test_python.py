@@ -10419,7 +10419,9 @@ def test_lender():
     child = run_child([sys.executable, path], capture_output=True, text=True, timeout=2000)
     lines = child.stdout.splitlines()
     skipped = [x for x in lines if x.startswith('skipped')]
-    check(child.returncode == 0, f"idle memory beside other threads: exit code {child.returncode}, {lines[-1:]} {child.stderr[-400:]}")
+    # (each failed check's own line, with what it got: the last line only names them)
+    bad = [x for x in lines if x.startswith('FAIL')]
+    check(child.returncode == 0, f"idle memory beside other threads: exit code {child.returncode}, {lines[-1:]} {bad[:5]} {child.stderr[-400:]}")
     print("idle memory beside other threads  " + (skipped[0] if skipped and child.returncode == 0 else 'OK' if child.returncode == 0 else 'FAIL') + ''.join([f'  {x}' for x in lines[-1:] if ';' in x]))
 
 

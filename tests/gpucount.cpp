@@ -176,6 +176,7 @@ int main(int argc, char** argv){
     const auto refused = (long(*)())fn(lib, "fake_refused"), allocs = (long(*)())fn(lib, "fake_allocs"), calls = (long(*)())fn(lib, "fake_drivercalls"), queries = (long(*)())fn(lib, "fake_queries");
     const auto pinnedMost = (void(*)(uint64_t))fn(lib, "fake_pinned");
     const auto late = (void(*)(int))fn(lib, "fake_late");
+    const auto strays = (long(*)())fn(lib, "fake_strays");
     const auto reset = (void(*)())fn(lib, "fake_reset");
     const auto take = (int(*)(Ptr*, size_t))fn(lib, "cuMemAlloc_v2");
     const auto release = (int(*)(Ptr))fn(lib, "cuMemFree_v2");
@@ -212,6 +213,7 @@ int main(int argc, char** argv){
         unsigned long long wants = 0, count = 0, freeB = 0, parts = 0;
         std::string way, err;
         long refused = 0, made = 0, calls = 0;
+        long strays = 0;       // (marks and strips that the read's kernels were given outside the memory that it holds)
         uint64_t peak = 0, kept = 0;
         int batches = 0, few = 0, most = 0, onCpu = 0;     // (onCpu: reads that the CPU took)
         size_t strips = 0;     // (the zstd strips in all calls)
@@ -247,7 +249,7 @@ int main(int argc, char** argv){
         std::memset((void*)out, 1, at);
         if(!stay) setFree((uint64_t)(mb*(double)MiB));
         const uint64_t before = used();
-        refused(); allocs(); calls(); queries();
+        refused(); allocs(); calls(); queries(); strays();
         clearBatches(1);
         leastRoom(); leastFront();
         const std::string log = dir + "/line.txt";
@@ -261,7 +263,7 @@ int main(int argc, char** argv){
         dup2(was, 2);
         close(was);
         close(to);
-        w.refused = refused(); w.made = allocs(); w.calls = calls() + queries(); w.peak = peak() - std::min(before, peak()); w.kept = used() - std::min(used(), before);
+        w.strays = strays(); w.refused = refused(); w.made = allocs(); w.calls = calls() + queries(); w.peak = peak() - std::min(before, peak()); w.kept = used() - std::min(used(), before);
         std::string text;
         if(FILE* q = std::fopen(log.c_str(), "r")){ char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, q))) text.append(b, n); std::fclose(q); }
         at = 0;
@@ -319,11 +321,11 @@ int main(int argc, char** argv){
         return w;
     };
     auto shown = [](const Went &w){
-        return " " + w.way + (w.isShort ? ", short" : "") + ", wants " + std::to_string(w.wants) + " MiB" + (w.counted ? ", " + std::to_string(w.count) + " counted" : "") + ", " + std::to_string(w.parts) + " parts in " +
+        return (w.strays ? " " + std::to_string(w.strays) + " OUTSIDE ITS MEMORY," : "") + " " + w.way + (w.isShort ? ", short" : "") + ", wants " + std::to_string(w.wants) + " MiB" + (w.counted ? ", " + std::to_string(w.count) + " counted" : "") + ", " + std::to_string(w.parts) + " parts in " +
                std::to_string(w.batches) + " calls, at most " + std::to_string(w.most) + ", " + std::to_string(w.made) + " buffers, " + std::to_string(w.refused) + " refused, " + std::to_string(w.few) + " given too little, " + (w.batches ? std::to_string(w.behind >> 10) + " KiB end room, " + std::to_string(w.front >> 10) + " KiB in front, " : "") +
                std::to_string(w.kept >> 20) + " MiB kept, " + std::to_string(w.calls) + " driver calls " + w.err.substr(0, 200);
     };
-    auto fine = [](const Went &w){ return w.ok && w.line && !w.few && !w.noRoom; };
+    auto fine = [](const Went &w){ return w.ok && w.line && !w.few && !w.noRoom && !w.strays; };
     Ptr out = output(256*MiB);
     const std::string p = dir + "/gpucount_";
     const File cam = make(p + "cam.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Camera; });
@@ -676,7 +678,7 @@ int main(int argc, char** argv){
                 split += w.small && w.batches > (int)w.parts;
                 alone += w.lastAlone;
                 most = std::max(most, (int)w.most);
-                if(!w.ok || !w.line || w.few || w.noRoom || (w.small && w.small != 256*w.parts)) wrong += " " + std::to_string(mb).substr(0, 5) + " MiB, refused " + std::to_string(refusedAt) + ":" + shown(w);
+                if(!fine(w) || (w.small && w.small != 256*w.parts)) wrong += " " + std::to_string(mb).substr(0, 5) + " MiB, refused " + std::to_string(refusedAt) + ":" + shown(w);
             };
             for(int k = -1; k < 8; k++) one(c.mb, k);
             for(double mb = 7; mb < 11; mb += 0.1) for(const int k : {-1, 2}) one(mb, k);
@@ -694,7 +696,7 @@ int main(int argc, char** argv){
             const Went w = read({&f}, out, 8.9, 1);
             with += w.small > 0;
             alone += w.lastAlone;
-            if(!w.ok || !w.line || w.few || w.noRoom || w.small != 256*w.parts) wrong += " " + std::to_string(x) + " wide:" + shown(w);
+            if(!fine(w) || w.small != 256*w.parts) wrong += " " + std::to_string(x) + " wide:" + shown(w);
             unlink(f.path.c_str());
         }
         check(wrong.empty() && with && alone, "C14 images of 1 to 128 x 513: " + std::to_string(with) + " reads with small frames, " + std::to_string(alone) + " with one alone in a call" + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));

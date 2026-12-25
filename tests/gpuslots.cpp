@@ -119,8 +119,11 @@ static Ctx* listed(){
     catch(const std::exception &e){ std::printf("(no context: %s)\n", e.what()); return nullptr; }
 }
 // (T10's process: eight threads that take and give back slots and the turn in a listed context, as reads do, for as long as the
-// process runs, which ends through exit(7) ms after the first turn, or exit(8) where 4 s bring none)
+// process runs, which ends through exit(7) ms after the first turn, or exit(8) where 4 s bring none. Its two times on stdout, by the clock that all processes share:
+// when it began and when it called exit(). A program file on network storage can take seconds to load, which is no wait of exit()'s)
+static double nowSeconds(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static int exitBesideReads(const int ms){
+    double at[2] = {nowSeconds(), 0};
     Ctx* const c = listed();
     if(!c) return 8;
     static std::atomic<int> turns{0};
@@ -140,7 +143,10 @@ static int exitBesideReads(const int ms){
     // (a busy machine may start the threads only after the shortest ms, 3: one of 40 children did so on a Mac)
     for(int i = 0; i < 2000 && !turns; i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-    std::exit(turns ? 7 : 8);
+    const int code = turns ? 7 : 8;
+    at[1] = nowSeconds();
+    if(write(1, at, sizeof at) != (ssize_t)sizeof at) return 9;
+    std::exit(code);
 }
 // (how a child ended, -1 where it had not after limit seconds and was killed; s: the seconds it took)
 static int endOf(const pid_t pid, const double limit, double &s){
@@ -4955,26 +4961,40 @@ int main(int argc, char** argv){
                   std::to_string(longest) + " s at most)");
         }
         {
-            int good = 0;
-            double longest = 0;
+            // (three that fail are enough: each can take the whole limit)
+            int good = 0, bad = 0;
+            double longest = 0, start = 0;
             std::string how;
-            for(int i = 0; i < 40; i++){
+            for(int i = 0; i < 40 && bad < 3; i++){
                 std::fflush(stdout);
                 const std::string ms = std::to_string(3 + i % 20);
+                int ends[2];
+                if(pipe(ends)) break;
+                const double from = nowSeconds();
                 const pid_t pid = fork();
                 if(!pid){
+                    dup2(ends[1], 1);
+                    close(ends[0]);
+                    close(ends[1]);
                     execl(argv[0], argv[0], "exit-beside-reads", ms.c_str(), (char*)nullptr);
                     _exit(9);
                 }
-                double s = 0;
-                const int st = pid > 0 ? endOf(pid, 5, s) : -1;
-                const bool ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7 && s < makeTurnSeconds/2;
+                close(ends[1]);
+                double s = 0, at[2] = {0, 0};
+                const int st = pid > 0 ? endOf(pid, 60, s) : -1;
+                const double to = nowSeconds();
+                const bool told = read(ends[0], at, sizeof at) == (ssize_t)sizeof at;
+                close(ends[0]);
+                const double took = told ? to - at[1] : -1;
+                const bool ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7 && told && took < makeTurnSeconds/2;
                 good += ok;
-                if(!ok) how += " " + std::to_string(st);
-                longest = std::max(longest, s);
+                bad += !ok;
+                if(!ok) how += " " + std::to_string(st) + " (" + std::to_string(s) + " s, of them " + (told ? std::to_string(at[0] - from) + " to begin and " + std::to_string(took) + " in exit()" : "exit() not called") + ")";
+                longest = std::max(longest, took);
+                if(told) start = std::max(start, at[0] - from);
             }
-            check(good == 40, "T10 a process ends through exit() beside eight threads' reads, unharmed and with no wait for them (" + std::to_string(good) + " of 40, " +
-                  std::to_string(longest) + " s at most" + (how.empty() ? std::string() : "; status" + how) + ")");
+            check(good == 40, "T10 a process ends through exit() beside eight threads' reads, unharmed and with no wait for them (" + std::to_string(good) + " of 40, exit() " +
+                  std::to_string(longest) + " s at most; to begin " + std::to_string(start) + " s at most" + (how.empty() ? std::string() : "; status" + how) + ")");
         }
 #endif
     }

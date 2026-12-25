@@ -25,6 +25,8 @@
 //   offered   an offer's ms: how long the block is out, without the asking
 //   ends      the ways a read ends, by failures at given places and blocks that will not do: what back is told, how many runs, the values or 0's error
 //   lost, lostused, escaped, escapedearly, unwound, hung   the same, where work may still run or an exception leaves the read
+//   inuse     a read that stops after 0, 1, 2, ... copies into its block, with their work ended in time or not: told that it may still run exactly when the stand-in's own queue
+//             still has work in the block; the upload in pieces, whole, and from the second part on of a read that is asked for part by part
 //   grow      strips that need more of nvCOMP's memory than planned, one that fits nowhere, no memory for the kernels
 //   damage    a wrong size, a mark changed, bytes changed that are not the read's: the block is back before the CPU reads a file
 //   inside    a lender that reads and writes itself while another thread's read waits for its turn; another's read with room while lend waits
@@ -1572,6 +1574,77 @@ static void hung(){
     const Did d = read(&l, "borrow:1", s);
     fake_log(0);
     check(!d.ok && told(l) == "lend back 5/0 (5/0)" && runsOf(d) == 1 && l.calledOut.empty(), "hung: "+told(l)+", out:"+l.calledOut+"; "+d.err);
+}
+// (one stop, in a process of its own, since a program whose work was set aside is not asked about a block again: INUSE_STOP holds which way, how it stops, whether its work
+// goes on, and after how many copies. Its line: the copies seen, whether it stopped, what the stand-in says of the block as it goes back and what its lender is told then, by
+// blocks, how the read ended)
+struct InUse { const char* name; Kind kind; bool parts; uint64_t freeB; long least, most; };
+static const InUse inuseWays[] = {{"in pieces", {16, 0, 1, false, 0, 64, 1}, false, 60*MiB, 3, 1000}, {"whole", {16, 0, 1, false, 0, 16}, false, 20*MiB, 1, 1},
+    {"from the second part on", {16, 0, 1, false, 0, 64, 1}, true, 20*MiB, 2, 1000}};
+static void inuseStop(const char* what){
+    F(void, fake_stop, long, int, int);
+    F(int, fake_stopped, long*);
+    F(int, fake_blockinuse, void);
+    int way = 0, how = 0, hung = 0;
+    long n = 0, seen = 0;
+    if(std::sscanf(what, "%d %d %d %ld", &way, &how, &hung, &n) != 4) return;
+    const InUse &w = inuseWays[way];
+    setenv("CPPTIFF_GPU_TIMEOUT", "0.3", 1);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const std::vector<Kind> k{w.kind};
+    const std::vector<std::string> f{make(w.kind, 0)};
+    Lends l;
+    l.gives = l.watches = true;
+    l.unread = w.parts;
+    l.fits = 1;
+    (w.parts ? l.twice : l.inside) = [&]{ if(!w.parts || l.parts.size() == 2) fake_stop(n, how, hung); };
+    std::string busy;
+    l.inBack = [&]{ busy += fake_blockinuse() ? "1" : "0"; fake_hang(0); };
+    const Did d = reads(&l, w.parts ? "borrow:1,partmost:16" : "borrow:1", f, k, false, s, w.freeB);
+    fake_log(0);
+    const int stopped = fake_stopped(&seen);
+    std::string told_;
+    for(size_t at = 0; (at = l.did.find("back ", at)) != std::string::npos; at += 5) told_ += l.did[at + 5];
+    std::printf("STOP %ld %d %s %s %s\n", seen, stopped, busy.empty() ? "-" : busy.c_str(), told_.empty() ? "-" : told_.c_str(), d.ok ? "right" : "failed");
+    if(!d.ok || busy.empty()) std::printf("%s | %s\n", d.err.c_str(), d.line.c_str());
+    for(auto &x : f) unlink(x.c_str());
+}
+static void inuse(){
+    if(const char* const what = std::getenv("INUSE_STOP")){ inuseStop(what); std::fflush(stdout); unlink(errPath.c_str()); _exit(0); }
+    char self[4096] = "";
+    if(readlink("/proc/self/exe", self, sizeof self - 1) < 0) return;
+    for(size_t way = 0; way < sizeof inuseWays/sizeof inuseWays[0]; way++) for(const int hung : {0, 1}) for(const int how : {0, 1, 2}){
+        if(!hung && how == 2) continue;      // (nothing would stop it)
+        const InUse &w = inuseWays[way];
+        long stops = 0, used = 0, most = 0;
+        std::string wrong, all;
+        for(long n = how == 0 ? 0 : 1; n < 100; n++){
+            const std::string run = "INUSE_STOP='" + std::to_string(way) + " " + std::to_string(how) + " " + std::to_string(hung) + " " + std::to_string(n) + "' '" + self + "' '" + folder + "' in inuse";
+            std::string text;
+            if(FILE* const q = popen(run.c_str(), "r")){ char b[4096]; size_t got; while((got = std::fread(b, 1, sizeof b, q))) text.append(b, got); pclose(q); }
+            long seen = 0;
+            int stopped = 0;
+            char busy[100] = "", told_[100] = "", end[10] = "";
+            const size_t at = text.find("STOP ");
+            const bool read = at != std::string::npos && std::sscanf(text.c_str() + at, "STOP %ld %d %99s %99s %9s", &seen, &stopped, busy, told_, end) == 5;
+            // (each block's lender is told that work may still run in it exactly when the stand-in's queue has some. And the stand-in's own word is as the stop was made: a
+            // copy or more in the block, and their work going on)
+            const size_t blocks = std::strlen(busy);
+            bool same = read && blocks && blocks == std::strlen(told_) && busy[0] != '-';
+            for(size_t i = 0; same && i < blocks; i++) same = (told_[i] - '0' == (int)S::MayRun) == (busy[i] == '1');
+            const bool now = same && busy[blocks - 1] == '1';
+            if(!same || now != (stopped && hung && n > 0) || std::strcmp(end, now ? "failed" : "right")) wrong += " after " + std::to_string(n) + ": " + text.substr(0, 600);
+            most = std::max(most, seen);
+            if(!stopped) break;
+            stops++;
+            used += now;
+            all += std::string(" ") + told_;
+        }
+        check(wrong.empty() && most >= w.least && most <= w.most && stops == most + (how == 0) && used == (hung ? most : 0), std::string("inuse, the upload ") + w.name + ", " + (how == 0 ? "the call after a copy fails" : how == 1 ? "a copy's own call fails" : "no call fails") +
+              (hung ? ", its work goes on: " : ", its work ended: ") + std::to_string(most) + " copies, " + std::to_string(stops) + " stops, " + std::to_string(used) + " with the block in use, told" + all + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+    }
 }
 static void unwound(){
     warm();
@@ -3734,13 +3807,13 @@ int main(int argc, char** argv){
     struct Group { const char* name; void (*run)(); int checks; };
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 15}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
-                                 {"serve", serve, 24}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"serve", serve, 24}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1}, {"inuse", inuse, 15},
                                  {"grow", grow, 16}, {"unread", unread, 50}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){
             if(cuInit(0) || cuDevicePrimaryCtxRetain(&ctx, 0) || cuCtxSetCurrent(ctx) || cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ std::printf("FAIL no stand-in\n"); return 1; }
-            errPath = dir+"/ask_"+std::string(x.name)+".txt";
+            errPath = dir+"/ask_"+std::string(x.name)+(std::getenv("INUSE_STOP") ? "_"+std::to_string(getpid()) : "")+".txt";
             errTo = open(errPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0600);
             const int was = dup(2);
             dup2(errTo, 2);

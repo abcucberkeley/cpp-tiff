@@ -14,6 +14,7 @@ escaped 1
 escapedearly 1
 grow 16
 hung 1
+inuse 15
 inside 7
 locks 6
 lost 2
