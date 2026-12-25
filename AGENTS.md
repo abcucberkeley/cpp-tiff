@@ -92,7 +92,7 @@ int main(){
 | `CPPTIFF_GPU_KEEP_MB` | most pinned staging a host-decoding GPU read keeps (default min(1024, memory/8); 0: none): `docs/gpu-memory.md` |
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | any value but `0`: print where each GPU call's time went (stderr) |
-| `CPPTIFF_GPU_LEND` | unset: a Python read short of GPU memory borrows what PyTorch/CuPy hold idle where that is expected to be faster; `1`: all GPU calls borrow it, and PyTorch's/CuPy's own allocations can then fail; `0`: none |
+| `CPPTIFF_GPU_LEND` | unset: a Python read short of GPU memory borrows what PyTorch/CuPy hold idle where that should be faster; `1`: all GPU calls borrow it, and PyTorch's/CuPy's own allocations can then fail; `0`: none |
 | `CPPTIFF_GPU_ROOM` | MiB of room for zstd parts (`0`: none) |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread reads also go to the child's helper thread |
 
@@ -173,15 +173,15 @@ ones: Linux, Parallel Computing Toolbox), linked to `install` by RPATH. The rele
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 30 (GPU tests with no GPU show "Skipped")
+ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 30 (GPU tests without one: "Skipped")
 PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
 - CTest names: `roundtrip`, `growing`, `growing_map` (Linux), `forkunload` and `exitbeside` (not Windows), `nothrow`, `firstfork` and `rewritten` (Linux), `unload` (Windows), `gpuslots`, and the GPU group below.
-- MATLAB (licensed; CI: R2024b): under a minute with the MEX build; ends "MATLAB tests PASSED".
-- The C++ and Python tests use the first visible NVIDIA GPU, some also the second, and fill much of its memory.
-  On a shared machine, or to skip them: `CUDA_VISIBLE_DEVICES=`.
+- MATLAB (licensed; CI: R2024b): a minute with the MEX build; ends "MATLAB tests PASSED".
+- The C++ and Python tests use the first visible NVIDIA GPU (some the second too) and fill much of its memory.
+  Skip them: `CUDA_VISIBLE_DEVICES=`. Shared GPU: `CPPTIFF_TEST_SOUND=1`.
 - No linter or formatter. A change adds a test (`tests/` or `python/tests/test_python.py`) and updates `README.md`.
   Before a commit the C++ and Python tests pass, after `mexSrc/` changes MATLAB's, after library changes also
   `bash .github/scripts/check_exports.sh install/lib/libcppTiff.so` and

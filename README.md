@@ -135,7 +135,9 @@ By default every call uses all CPUs (or OMP_NUM_THREADS). num_threads sets the t
 
 **Free-threaded Python** (3.14t, 3.15t): importing cpptiff turns the GIL on again, and Python says so in a RuntimeWarning, unless you start it with `PYTHON_GIL=0` or `-X gil=0`. With the GIL off, cpp-tiff is tested only in part.
 
-**Before the program ends,** join the threads that read or write. A call that a daemon thread is still in is cut off as the process ends, and a write then leaves an unfinished file. A GPU call that is still in nvCOMP then can crash.
+**Several interpreters in one process:** on Python 3.9 to 3.11 cpptiff can't be imported only in a second interpreter of a process: the import waits for good, as with any pybind11 module.
+
+**Before the program ends,** join the threads that read or write. A call that a daemon thread is still in is cut off as the process ends, and a write then leaves an unfinished file. A GPU call that is still in nvCOMP at that moment can crash. On Windows, let running reads and writes finish before the program ends: ending it while the compiler's thread libraries start or end threads can hang the process.
 ````
 import numpy as np
 import cpptiff
@@ -169,7 +171,7 @@ version, why = cpptiff.gpu_nvcomp_version()
 - **Where the work is done.** A TIFF slice is stored in strips (or tiles), each compressed on its own. zstd and deflate strips are decompressed with nvCOMP, NVIDIA's compression library, and LZW strips with cpp-tiff's own GPU decoder. Other compressions, and zstd and deflate without nvCOMP, are decompressed on the CPU.
 - **out** must be in this machine's byte order (a big-endian CuPy view raises ValueError). The outs of a batch must all be on one GPU.
 - **Order of GPU work.** A CUDA stream is a queue of GPU work. A read starts after the work already queued on the current stream of out's library: PyTorch's for a tensor, CuPy's for a CuPy array and for gpu=True. For other memory it is the stream its `__cuda_array_interface__` names. Pass `stream=` to choose another; gpu=True then makes its array on that stream. A batch goes on its first out's stream and waits on the GPU for the other outs' streams.
-- **Damaged files** fail as they do in read_tiff, as far as the checks find the damage. zstd strips usually hold no checksum (libtiff's and cpp-tiff's do not), so damage inside one can give wrong values without an error, on the CPU too; nvCOMP checks less than the CPU's decoder does.
+- **Damaged files** fail as they do in read_tiff, as far as the checks find the damage. zstd strips usually hold no checksum (libtiff's and cpp-tiff's do not), so a damaged zstd file often gives wrong values without an error, on the CPU too, and on the GPU somewhat more often still; the wrong values can differ between the two. Sound files are not affected.
 
 #### Write from GPU memory
 write_tiff also takes data in GPU memory: a CuPy array, a PyTorch CUDA tensor, or anything with `__cuda_array_interface__`. Linux only for now
@@ -238,9 +240,9 @@ An allocator is the part of PyTorch or CuPy that hands out GPU memory; it caches
 
 **With the variable not set,** a read into a PyTorch tensor (PyTorch 2.3 or later) or CuPy array (CuPy 13.0 or later) borrows only where none of your program's code can ask for GPU memory before the borrowed memory is back:
 
-- **Who borrows:** a program that reads on its main thread, such as a training loop that reads between its steps.
+- **Who borrows:** a program that reads on its main thread, such as a training loop that reads between its steps. Reads made on another thread than the main one, such as napari's workers, borrow only with `CPPTIFF_GPU_LEND=1`.
 - **Beside other Python threads,** as those of tqdm, Jupyter or a `DataLoader`, a read borrows only while each of them waits in a way that cpp-tiff knows to run nothing: in `queue.get`, `Event.wait`, a lock, a socket, `time.sleep` and other functions of Python's, or in one of a few libraries' (as ZeroMQ's in Jupyter). None of them runs until the memory is back: the read keeps the GIL (Python's lock) for that time. A longer read borrows and gives back once for each of its parts, and the threads run between them. Nothing is borrowed beside a thread that runs Python code and was not started by the `threading` module, such as one of `_thread` or a Qt `QThread`.
-- **What the other threads lose:** a part borrows only if that is expected to take less than 200 ms, and to save more time than the other threads worked lately for each read. So nothing is borrowed beside a thread that computes for about as long as a read takes. A program whose main thread then waits for one of the threads can still take a little longer. If a part takes more than 2 s, the others run again, a message says so once, and the process borrows beside other threads no more.
+- **What the other threads lose:** a part borrows only if that is expected to take less than 200 ms, and to save more time than the other threads worked lately for each read. So nothing is borrowed beside a thread that computes for about as long as a read takes. A program that then waits for one of them can take longer by up to that read's time; `CPPTIFF_GPU_LEND=0` turns borrowing off. If a part takes more than 2 s, the others run again, a message says so once, and the process borrows beside other threads no more.
 - **Who doesn't borrow:** reads on another thread than the main one, inside `backward()`, under a debugger or profiler that uses `sys.monitoring`, with an audit hook (`sys.addaudithook`), or while a callback of PyTorch's `torch.cuda._gpu_trace` is set; any read with `CPPTIFF_GPU_PART_MAX_MB` set; and any in a Python that runs without the GIL (`PYTHON_GIL=0`).
 - **`DataLoader`:** its workers are processes of their own and read there. The threads that it runs in your process wait most of the time, and your own reads can borrow beside them.
 - **What cannot be seen:** threads that C++ code starts, while they run no Python code (`torch.jit.fork`, `torch.distributed.rpc`, a C library's callback threads); and code run by a C library through `Py_AddPendingCall`, or by `sys.remote_exec`. A C library's thread that sleeps in C and calls back into Python during the read isn't seen. Set `CPPTIFF_GPU_LEND=0` if any of these allocates through PyTorch or CuPy.
@@ -275,13 +277,14 @@ With no variable set, GPU reads and writes use the library's own buffers and kee
 - **A Python read with too little free GPU memory** borrows memory that PyTorch or CuPy hold idle if that makes it faster (never for LZW or deflate), where nothing else in the program can need it meanwhile (see above). `CPPTIFF_GPU_LEND=0` turns that off.
 - **Short of GPU memory,** a call goes on in smaller parts, and a read on the CPU if need be, where it failed at once. Such a read keeps no GPU buffers. If a write still fails, the text of the GpuError is new: "Not enough GPU memory for this write (...)".
 - **Without room for nvCOMP to start,** zstd and deflate are done on the CPU, with a line on stderr, where the call failed or went to the CPU without saying so. `CPPTIFF_GPU_STRICT=1`, which made calls fail only where nvCOMP was missing, now makes these fail too.
+- **GPU reads of zstd data** check more before the GPU decodes it. Images with many repeats, such as labels and masks in strips or tiles of 1 MiB or more, can take longer with few CPU threads.
 - **After a timeout,** calls on the process's other GPUs go on, where all GPU calls failed.
 - **A call on a stream that is being captured** into a CUDA graph raises GpuError, where it ran and made the capture invalid.
 - **Memory whose `__cuda_array_interface__` names stream 0,** as out or as the data to write, raises GpuError, where it raised ValueError.
 - **A big-endian CuPy view as out** raises ValueError, where it was filled with bytes in the wrong order.
 
 #### GPU settings
-Environment variables. Set them before the process's first GPU call, `gpu_nvcomp_version()` included: in the shell, with `os.environ` in Python or with `setenv` in MATLAB. Some are read only once. Sizes are in MB. A size or time that is not a number is ignored with a warning.
+Environment variables. Set them before the process's first GPU call, `gpu_nvcomp_version()` included: in the shell, with `os.environ` in Python or with `setenv` in MATLAB. Some are read only once. Sizes are in MB. A size or time that is not a number is ignored, with a warning except for `CPPTIFF_GPU_ROOM`.
 
 | Variable | What it does |
 |---|---|
@@ -294,11 +297,11 @@ Environment variables. Set them before the process's first GPU call, `gpu_nvcomp
 | `CPPTIFF_GPU_WRITE_PART_MB` | The most a write takes from the GPU at once, at least 1. Default: 256, for zstd up to 2048, less on a full GPU |
 | `CPPTIFF_GPU_KEEP_MB` | Limits the pinned host memory kept by reads that decompress on the CPU. Default: 1024, or an eighth of the memory if that is less. |
 | `CPPTIFF_GPU_LEND` | Not set: only a Python read short of GPU memory borrows, from what PyTorch or CuPy hold idle, where that is expected to be faster, never for LZW or deflate files; `1`: calls borrow whenever they can; `0`: never (see above) |
-| `CPPTIFF_GPU_ROOM` | Linux: the most room, in MiB of GPU addresses, that the buffers for zstd parts get beside their own bytes. Reads of such files make it after a while: it saves time, and takes 16 or 64 MiB of GPU memory, once a GPU for the process. Default: 2048; `0`: none |
+| `CPPTIFF_GPU_ROOM` | Linux: how many MiB of GPU addresses each GPU buffer for zstd parts may reserve on top of its size, which saves time in later reads. Takes 16 or 64 MiB of GPU memory, once a GPU for the process. Default: 2048; `0`: none |
 | `CPPTIFF_GPU_PROFILE` | `1`, or any other value but `0`: print on stderr where each call's time went, how big its parts were, and whether a read was short of GPU memory |
 
 #### Processes made by fork()
-Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. In such a child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called.
+Processes made by fork() (multiprocessing's default on Linux before Python 3.14, PyTorch's DataLoader workers) can read and write with several threads, also after their parent did. Import cpptiff before forking: a child that imports it only after the fork, from a parent that ran OpenMP code with several threads on the same OpenMP runtime, can still hang at its first call with several threads. On macOS, fork only while no other thread reads or writes. In a forked child, calls with several threads run on a thread the child starts for them, which costs a little per call; calls with one thread run where they are called.
 
 Give each worker its share of the CPUs as num_threads (see "Several processes on the same CPUs" above), or 1 for workers that make many small reads. CPPTIFF_FORK_DIRECT=0 sends the reads of one thread to the child's thread too.
 
@@ -351,7 +354,7 @@ gpureadtiff.h reads files straight into GPU memory, decompressing on the GPU, an
 - **Building** needs nothing more. The library loads the NVIDIA driver when a GPU read or write first needs it, and nvCOMP (version 5 or 6) when one first has zstd or deflate strips to decompress or zstd strips to compress. It builds and runs without either; without nvCOMP those are done on the CPU.
 - **nvCOMP:** `pip install "nvidia-libnvcomp-cu12>=5,<7"`, or set CPPTIFF_NVCOMP_LIBRARY to its libnvcomp file.
 - **GPU memory:** the library keeps its GPU buffers for the next call, and gpuReleaseTiffBuffers() frees them. A program whose own allocator caches GPU memory can lend a call some of it instead (GpuTiffScratch, gpureadtiff.h).
-- **Before the program ends:** A C or C++ program should end or join its threads that read or write GPU memory before main returns: nvCOMP can't be used any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them before the program ends.
+- **Before the program ends:** A C or C++ program should end or join its threads that read or write GPU memory before main returns: nvCOMP can't be used any more once the program is exiting, and a call still in it can crash. The same holds for daemon threads in Python: join them before the program ends. On Linux, do not unload the library (dlclose) after a call with several threads.
 - **Bindings** whose own GPU calls belong to a read or write set the calling thread's CUDA stream capture mode to relaxed around them with gpuTiffRelaxCaptureMode() and set it back with gpuTiffRestoreCaptureMode(), as the Python wrapper does.
 - **In a child made by fork()** a stream given as CU_STREAM_PER_THREAD (2) is waited for before the call, which runs on another thread. The call then orders its work after the legacy default stream.
 
@@ -418,7 +421,7 @@ im = rand(100,100,100);
 parallelWriteTiff('path/to/file.tif',im);
 ````
 
-The data can be of any integer class, single or double: convert logical masks first, as in uint8(mask). Sparse matrices and complex data give an error: pass full(data) or real(data). Folders that are missing are made. Text arguments are one 'char' vector or one "string". If a write fails, for example on a full disk, the error says why (not in every case: not when memory runs out, for one). The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds only whole slices: those finished by then, of which the last few can be missing.
+The data can be of any integer class, single or double: convert logical masks first, as in uint8(mask). Sparse matrices and complex data give an error: pass full(data) or real(data). Folders that are missing are made. Text arguments are one 'char' vector or one "string". If a write fails, for example on a full disk, the error usually says why (but not when memory runs out, for one). The optional third to fifth arguments are the mode ('w' writes a new file, 'wc' a new file of the classic layout, 'a' appends slices to an existing one), the compression ('lzw' by default, 'zstd' or 'none') and the tile size (0 by default for strips, or a multiple of 16 for square tiles). 'w' writes every slice's directory at the start of the file, before the image data, so that readers find them all at once instead of one after each slice's data (much faster to open a stack of many slices from network storage); the file is the same TIFF to every reader (libtiff, MATLAB, Fiji and Bio-Formats read it as they read the classic layout), and a write cut short holds only whole slices: those finished by then, of which the last few can be missing.
 
 'wc' writes each directory after its slice's data, as cpp-tiff wrote 'w' before. On macOS 'w' writes the classic layout, as 'wc' does, because there linking each finished slice made the write wait for the disk at its end; 'wf' puts the directories first there.
 

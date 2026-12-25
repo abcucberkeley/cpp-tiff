@@ -53,7 +53,7 @@
 // calls on any GPU of the machine (see gpuReleaseTiffBuffers);
 // CPPTIFF_GPU_PROFILE's line ends with the limit, that free memory and the process's queries; a read short of GPU memory
 // cuts its parts below it, see gpuReleaseTiffBuffers); CPPTIFF_GPU_LZW=0 (LZW
-// strips are decoded on the host instead); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
+// strips are decoded on the host instead); CPPTIFF_GPU_ROOM (Linux, MiB, 0: none; see README.md); CPPTIFF_GPU_STRICT=1 (a read whose zstd or deflate strips would be
 // decoded on the host for want of nvCOMP, not found, refused, turned off, lacking deflate decompression, not running
 // on this GPU or under this driver (a CUDA 13 build) or unable to start on this GPU (see gpuReleaseTiffBuffers), or
 // that nvCOMP said it had decoded without writing anything about them, fails instead; reads that go to the
@@ -290,8 +290,8 @@ struct GpuTiffRead {
 // once it had its context, from its work or from the making of its error's text (that context then marked "cannot
 // tell", see gpuTiffSetAsideOn, whether or not work of it may still run). Treat any exception from it as an error that
 // says its work may still write into out.
-// (It does not know the outputs' sizes: a file changed by another program after its output was made for it is read as it
-// is now, past the output's end if it needs more. The call with outBytes, at the end of this file, takes them.)
+// (It does not know the outputs' sizes: let no other program change a file between the making of its output and this
+// call. The call with outBytes, at the end of this file, checks that.)
 uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threads,
                     std::string &errString);
 
@@ -404,7 +404,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    has been taken of it since, looked at once a second at most. What is taken counts as taken of it whoever takes it, and a
 //    program that afterwards empties its allocator's cache itself has nothing more come free by it: such reads then stay on the
 //    CPU, where a program that lends nothing may have room for them on the GPU, until as much other memory comes free.
-// 13. askShort (a read; a block passed with it is ignored): the read goes as one with no scratch, at the same cost, but where
+// 13. askShort (answered only under a test hook, see point 15; a read; a block passed with it is ignored): the read goes as one with no scratch, at the same cost, but where
 //    its parts as planned, two in flight, have no room (what they need is more than the device has free with the library's idle
 //    buffers let go, which they are then). It then returns 1 before it makes a GPU buffer or queues any work, with isShort set, in
 //    needed what a read like it with plenty of memory needs (point 14's parts), in used the memory it would have had for its
@@ -438,11 +438,11 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    strips are decoded on the CPU, into the block (with CPPTIFF_GPU_STRICT=1 it fails with "Not enough GPU memory for this read
 //    (", nothing made or queued).
 // 15. lender (a read; a write ignores it, and a read passed a block uses the block): whom a read that is short may ask for memory
-//    itself, in the middle of the call (GpuTiffScratch::Lender says how), and only if the library's switch says so.
-//    The switch says never: no read asks, state is NotAsked and reason Off, and askShort (point 13) is not answered either: a read
-//    that sets it, or a lender whose when is not AskAlways, goes in every step as one with no scratch, and one whose when is AskAlways as
-//    if lender were null, but that a read with a lender first asks the driver for its thread's context (one cuCtxGetCurrent more). (For tests, CPPTIFF_GPU_TEST_FAIL=borrow:3: askShort answered as point 13 says; borrow:1 and borrow:2, the
-//    switch at always and at the library's forecast: reads then ask, and go as follows.)
+//    itself, in the middle of the call (GpuTiffScratch::Lender says how). When it asks, the lender's when says: with ByForecast, the
+//    default, only where the library expects a block to be faster. A read that asks nobody goes as one with no scratch (with AskAlways as
+//    if lender were null), but that a read with a lender first asks the driver for its thread's context (one cuCtxGetCurrent more).
+//    askShort (point 13) is not answered: a read that sets it goes in every step as one with no scratch. (For tests, CPPTIFF_GPU_TEST_FAIL=
+//    borrow:0: no read asks, state is NotAsked and reason Off; borrow:1: wherever there is an offer; borrow:3: askShort answered, no lender asked.)
 //    A read that was given a block runs in it, holds nothing while it is out, frees and asks for no GPU memory until it is back, and keeps no
 //    GPU buffers after, as one that is short and was given nothing. If it fails in the block, or before it used it, and nothing of its work may
 //    still run, it is made once more without one, by the way it would have gone; so its errors are those of a read that borrows nothing.
@@ -495,7 +495,7 @@ struct GpuTiffScratch {
                                      // a CPU they use is above 1 - ms/zeroMs
     };
     // What became of the call's last question. MayRun: the read's work may still use the pieces: keep them alive and unused for good. Off:
-    // the library's switch says never. Unread, which lend sets as it returns 0: a piece would serve, but only a read that has nothing left
+    // no read asks, which only a test hook says. Unread, which lend sets as it returns 0: a piece would serve, but only a read that has nothing left
     // to read from storage; the library then reads the first part and asks once more, or each part in turn, one question for each (see part). lend writes the bytes of the offer that would have fitted
     // into pieces[0], with no address: 0 there, or fewer than the first offer's, and the library neither reads nor asks again. Busy: other work came onto the caller's stream
     // during a question that said it was empty: the pieces go back unused. TakenBack: the lender took them back by itself, see claim.
