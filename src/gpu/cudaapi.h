@@ -84,6 +84,13 @@ struct Api {
     // CaptureRelaxed), and whether a stream is being captured (see checkCallerStream in gpucommon.h)
     CUresult (*cuThreadExchangeStreamCaptureMode)(int*) = nullptr;
     CUresult (*cuStreamIsCapturing)(CUstream, int*) = nullptr;
+    // (optional: physical memory that is mapped nowhere, all three or none, see roomProven; and the size of the driver's print buffer, both or
+    // neither, see printMemoryThere)
+    CUresult (*cuMemCreate)(unsigned long long*, size_t, const void*, unsigned long long) = nullptr;
+    CUresult (*cuMemRelease)(unsigned long long) = nullptr;
+    CUresult (*cuMemGetAllocationGranularity)(size_t*, const void*, unsigned int) = nullptr;
+    CUresult (*cuCtxGetLimit)(size_t*, int) = nullptr;
+    CUresult (*cuCtxSetLimit)(int, size_t) = nullptr;
     // (for tests; null when the driver lacks them: a capture begun in a mode and ended, its graph instantiated,
     // launched and destroyed)
     CUresult (*cuStreamBeginCapture)(CUstream, int) = nullptr;

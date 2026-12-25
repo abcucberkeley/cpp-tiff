@@ -263,6 +263,16 @@ struct Ctx {
     // nvCOMP's own start takes it then, as before)
     CUmodule startModule = nullptr;
     std::atomic<int> startMemory{0};
+    // (StartFree: a kernel that prints has run here, so the driver has that memory, see printMemoryThere. startRefused: the module's load was
+    // refused: not tried again in this context. noSign: the driver refused memory to it, to our kernels or to nvCOMP's start: it can have let go
+    // of that memory, which the sign wouldn't tell: not asked any more here, and the memory counted, see memoryRefused)
+    std::atomic<bool> startRefused{false}, noSign{false};
+    // By codec, for the reads after a start that the count in full would not have made (see SmallerStart): what they count beside their parts
+    // (startMark; 0: nothing), as if nvCOMP had not started, until as much is free (startMarkUntil) as that count would have needed for the
+    // read that started it
+    // (startMarkLeast: the least that a read of that codec since needs beside its output, its buffers not counted as there: one of them for which there
+    // was room beside the count in full would have started nvCOMP by that count)
+    std::atomic<uint64_t> startMark[NCodecs]{}, startMarkUntil[NCodecs]{}, startMarkLeast[NCodecs]{};
     // The short second (nvShortNow, nvShortFor): until this steady-clock time (nanoseconds), a codec not started here is
     // taken as short of GPU memory for its start without asking the driver, its work done on the CPU (a strict call
     // fails); and the need and free memory last seen short, for the reason given
@@ -299,7 +309,7 @@ struct Ctx {
 };
 
 enum : int { NvNotUsed = 0, NvStarted = 1, NvCannotStart = 2 };
-enum : int { StartNotTaken = 0, StartTaken = 1, StartOther = 2 };
+enum : int { StartNotTaken = 0, StartTaken = 1, StartOther = 2, StartFree = 3 };
 inline std::atomic<int>& nvDecState(Ctx &c, int codec){ return codec == Zstd ? c.nvZstd : c.nvDeflate; }
 // The GPU memory a context's first use of nvCOMP must find free beyond the call's own buffers: 16 MiB (a first use
 // takes 2, and with up to 5.9 MiB counted free one failed), and while zstd's decompressor is among the first uses 0.5
@@ -310,17 +320,39 @@ inline std::atomic<int>& nvDecState(Ctx &c, int codec){ return codec == Zstd ? c
 // Not counted: in a context made by cuCtxCreate, while its device's primary one is not active, nvCOMP's start makes that
 // one too (308 MiB on a TITAN V, 422 on an A100); a start that fails there leaves the codec to the host (NvStartFailed)
 const uint64_t nvStartBase = (uint64_t)16 << 20, nvStartPerSm = (uint64_t)512 << 10, nvStartEager = (uint64_t)24 << 20;
-// (fresh: as in a context where nvCOMP has started nothing yet)
-inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor, const bool fresh = false){
-    const uint64_t zstds = fresh || c.startMemory.load(std::memory_order_relaxed) != StartTaken ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0;
+// The smaller count of nvCOMP's start: 4 MiB in place of the 16, since a piece of memory as big as the count is taken from the driver and given back
+// right before the start (roomProven), and nothing for the memory of kernels that print where a sign of the driver's says that it is there
+// (printMemoryThere). Only while a read on this thread says so: one that goes whole, and whose strips the GPU decodes sooner than its CPUs. All
+// else counts in full: other reads, those in lent memory, writes. on: set and taken back by the read
+struct SmallerStart {
+    bool on = false, pieceRefused = false;   // (pieceRefused: counted once a read, see roomProven)
+    SmallerStart* before;
+    SmallerStart();
+    ~SmallerStart();
+    SmallerStart(const SmallerStart&) = delete;
+    SmallerStart& operator=(const SmallerStart&) = delete;
+};
+bool smallerStart();
+void memoryRefused(Ctx &c);
+// (16 MiB, or 4 by the smaller count where the driver can prove them)
+uint64_t startBase(const Ctx &c);
+// What the start is counted to need beside its base (fresh: as in a context where nvCOMP has started nothing yet)
+inline uint64_t nvStartBeside(const Ctx &c, const bool zstdDecompressor, const bool fresh = false){
+    const int has = c.startMemory.load(std::memory_order_relaxed);
+    const uint64_t zstds = fresh || !(has == StartTaken || (has == StartFree && smallerStart())) ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0;
     if(c.eager){
         const bool first = c.nvZstd.load(std::memory_order_relaxed) != NvStarted && c.nvDeflate.load(std::memory_order_relaxed) != NvStarted &&
                            c.nvComp.load(std::memory_order_relaxed) != NvStarted;
-        if(!first && !fresh) return nvStartBase;
-        return nvStartBase + nvStartEager + zstds;
+        if(!first && !fresh) return 0;
+        return nvStartEager + zstds;
     }
     // (zstd's share once: not again when the start's memory was taken, see startRoom)
-    return nvStartBase + (zstdDecompressor ? zstds : 0);
+    return zstdDecompressor ? zstds : 0;
+}
+// (the smaller count in whole pages, as the piece that proves it is made of them: with 75.6 MiB free for a count of 75 the driver refuses one of 76)
+inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor, const bool fresh = false){
+    const uint64_t page = (uint64_t)2 << 20, base = startBase(c), need = base + nvStartBeside(c, zstdDecompressor, fresh);
+    return base == nvStartBase ? need : (need + page - 1)/page*page;
 }
 // What reserveDevice is given as extra for a part in c that uses nvCOMP's zstd decompressor (zstd), its deflate
 // decompressor (deflate) or its zstd compressor (comp): nvStartNeed once for the part when any of those has not started
@@ -431,18 +463,19 @@ bool kernelsBack(const Api* a, Ctx &c, CUstream s);
 // they would wait for that work
 std::string kernelsTakenText(const std::string &what);
 // (under c's room lock and its NvStartGuard) The room of nvCOMP's start in c: nvStartNeed free (else StartShort, freeB the
-// free memory then), and, for zstd's decompressor, the memory its start makes the driver add to the kernels' taken already
-// by the load of a module of our own (startPtx in gpucommon.cpp): a load that finds no room changes nothing for good, where
-// nvCOMP keeps a start that found none for the rest of the process. StartRefused: the driver refused it that memory twice
-// although it reported enough free (freeB: after that). NoKernelMemory is thrown where the kernels' memory is gone. With
-// startAtEase more free, the module is not loaded, as its load makes a process's first zstd read 2 to 6 ms longer (1 to 40 ms
-// where CUDA's compile cache is in a home folder on network storage). On an RTX 6000 Ada, warm zstd reads of 32 MiB after it
-// also took 1.03 to 1.04 times as long one at a time, the same with the module unloaded again, but 1.01 times eight at once,
-// and zstd writes 1.00 times; on a TITAN V such reads took 1.003 times as long (LZW and other sizes: not measured). The
-// start's room is then safe unless other code takes that much between this look and the end of the start, which waits for
-// the GPU work under way in the context (20 ms with none; 5.7 s behind a kernel of 6 s on an A100). Where other code does,
-// the start fails and the codec stays on the CPU for the rest of the process, as in 1.9.1 at any amount of free memory
-constexpr uint64_t startAtEase = (uint64_t)1 << 30;
+// free memory then). First this call's own GPU work and its caller's before it are waited for, with CPPTIFF_GPU_TIMEOUT
+// (besideEnds), whatever is free: the start waits for all of the context's work inside nvCOMP, that on other streams too, with no
+// limit (20 ms with none; 5.7 s behind a kernel of 6 s on an A100). With as much free as the
+// count in full (16 MiB, and zstd's share unless it is known to be there) it is then made as in 1.9.1: safe unless other code
+// takes that much between this look and its end; where other code does, it fails and the codec stays on the CPU for the rest of
+// the process, as in 1.9.1 at any amount of free memory. With less, by the smaller count (SmallerStart): for zstd's
+// decompressor the memory that its start makes the driver add to the kernels' taken by the load of a module of our own
+// (startPtx in gpucommon.cpp), where it isn't there yet: a load that finds no room changes nothing for good, where nvCOMP
+// keeps a start that found none for the rest of the process; then as much as the start is counted to need taken from the
+// driver and given back (roomProven), and started only where the driver shows it as free again. StartRefused: the driver
+// refused the module that memory although it reported enough free (freeB: after that). NoKernelMemory is thrown where the
+// kernels' memory is gone. The module's load takes 1 to 40 ms, the latter where CUDA's compile cache is in a home folder on
+// network storage
 enum : int { StartReady = 0, StartShort = 1, StartRefused = 2 };
 int startRoom(const Api* a, Ctx &c, CUstream s, bool zstdDecompressor, uint64_t &freeB);
 // nvCOMP's start found too little GPU memory in c (need bytes, freeB free) after the call made room: for seconds from
@@ -603,6 +636,13 @@ bool startWorth(int codec, uint64_t strips, uint64_t bytes, int cpus);
 // such as tiles: the CPUs decode the others whatever the parts hold. One CPU took 0.81 to 0.86 times as long as the GPU with small parts there on
 // a TITAN V, 0.86 to 0.90 on an RTX 6000 and 0.92 to 0.94 on a B200. (These numbers are nowhere else: the tests take their cases from them)
 constexpr double partStreams[NCodecs + 1] = {60, 24, 0};   // (zstd, deflate, LZW: always)
+// The most zstd streams that a strip counts for where a read that goes whole asks whether it may start nvCOMP by the smaller count (SmallerStart): big
+// strips count for less there than their blocks of 128 KiB. Of whole reads in strips of 1 MiB on an A100 the GPU took 1.7 to 2 times as long as 4 and 5
+// CPUs with 8 strips and more for each, where every block counted. No limit on GPUs of compute capability 8.9: on an RTX 6000 Ada reads of 8 and 12
+// strips a CPU took 1.16 to 1.57 times as long as 1.9.1, which has no such question, with the limit and 0.99 to 1.00 without it. cc: major * 10 +
+// minor; the limit for any that is not known. Reads in parts count every block: there the kind of data and the GPU decide, and with a limit of 4 more
+// of the cells timed would have lost by it than gained
+constexpr double startStripStreams(const int cc){ return cc == 89 ? 1e9 : 4; }
 // How a read short of GPU memory uses what is free itself, where the GPU decodes it, and when it borrows instead (see cutToRoom and twoParts in
 // gpureadtiff.cpp). It sends two parts at a time, as a read in a block does, so that one is read and copied while the other is decoded, but
 // only where each of the two holds this many zstd streams: the GPU takes about as long for a part with fewer, and one part at a time of twice

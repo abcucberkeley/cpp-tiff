@@ -175,8 +175,8 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // setup finds no pinned host memory for its checks: "Not enough pinned host memory for this read (cuMemHostAlloc, for
 // its setup)").
 // nvCOMP's start: nvCOMP sets itself up in a CUDA context at its first use of each codec there (2 MiB of GPU memory,
-// and at its first zstd decompression 0.445 MiB a multiprocessor more: 38 MiB on a TITAN V, 50 on an A100), and it
-// keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP
+// and at its first zstd decompression up to 0.5 MiB a multiprocessor more, which the driver keeps for kernels that can
+// print, unless one has run there already: 38 MiB on a TITAN V, 50 on an A100, 70 on a B200), and it keeps a start that found no GPU memory for the rest of the process (status 1000, also once memory is free; nvCOMP
 // 6.0 and 6.1 on a TITAN V, 5.3 and 6.1 on an A100). So a call that would be a context's first use of an nvCOMP
 // codec with less than 16 MiB free beyond its own buffers, and 0.5 MiB a multiprocessor more for zstd's decompressor
 // (56 MiB on a TITAN V, 70 on an A100; 24 more, for whichever codec comes first, where the driver loads modules eagerly,
@@ -194,9 +194,13 @@ void gpuReadTiffSetNvcompLibrary(const std::string &path);
 // CPU). Such a first use also waits, inside nvCOMP and outside CPPTIFF_GPU_TIMEOUT, for the
 // GPU work already under way in its context, as the driver then does every GPU memory allocation there. While a start is
 // made, the library's other calls in that context take no GPU memory (they wait up to CPPTIFF_GPU_TIMEOUT, by default 30
-// s, and then go on), and, with less than 1 GiB free beyond it, the memory zstd's start needs is first taken by loading a
-// small module of the library's own, whose kernel is never launched: refused, it is tried again a second later, the strips
-// meanwhile decoded on the host. In a context the caller made with cuCtxCreate, while the device's primary one is not
+// s, and then go on). A read that goes in one part, with no lent memory, and whose strips the GPU decodes clearly sooner
+// than its CPUs (60 zstd or 24 deflate streams a CPU) starts nvCOMP with less: 4 MiB in place of 16, and zstd's share only
+// where no kernel that can print has run in the context (not where modules load eagerly). The share is then first taken by
+// loading a small module of the library's own, whose kernel is never launched, and a piece of the size of the start's need
+// is taken from the driver and given back: where either is refused, the strips are decoded on the host, and later reads try
+// again (once three such pieces were refused, only with the amounts above). The reads after such a start are planned as if
+// nvCOMP had not started, until as much is free as those amounts and that read needed. In a context the caller made with cuCtxCreate, while the device's primary one is not
 // active, nvCOMP's start also makes the primary one (308 MiB on a TITAN V, 422 on an A100), which is not in those figures.
 // Where a start fails all the same, that call and the later ones in that context do without that part of nvCOMP, as where
 // it is not installed (said once on stderr); with CPPTIFF_GPU_STRICT=1 they fail, the first with "nvCOMP's zstd

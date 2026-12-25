@@ -2434,27 +2434,62 @@ int main(int argc, char** argv){
                           std::to_string(wrong) + " wrong, done after " + secs(took) + (e.empty() ? std::string() : ": " + e.substr(0, 170)));
                     done(cx);
                 }
-                // N17
+                // N17 (that module is asked for only by a read that starts nvCOMP by the smaller count: one that goes whole, of many strips for its 2 threads,
+                // with less free beside its buffers than the count in full. scarce: the most free memory, in steps of 4 MiB, with which it goes to the CPU
+                // as the module is refused, and to nvCOMP as it isn't)
+                auto readTwo = [&](CUdeviceptr out){
+                    blank(out, ZS*slice);
+                    err.clear();
+                    const uint8_t r = gpuReadTiff({GpuTiffRead{pS[0], {}, (void*)(uintptr_t)out}}, false, nullptr, 2, err);
+                    line = lastLine();
+                    return r;
+                };
+                uint64_t scarce = 0;
+                {
+                    int tried = 0, wrong = 0;
+                    bool goes = true, nv = false;
+                    for(uint64_t t = startN + 260*MiB; goes && t > startN; t -= 4*MiB){
+                        for(const int refused : {1, 0}){
+                            if(!refused && goes) break;
+                            CUcontext cx = nullptr;
+                            CUdeviceptr o = 0, src = 0;
+                            fresh(cx, o, src);
+                            const std::vector<CUdeviceptr> os = outputs(1);
+                            std::vector<CUdeviceptr> blocks = fillTo(t);
+                            hooks(refused ? "startmodule:2" : "");
+                            const uint8_t r = readTwo(os[0]);
+                            hooks("");
+                            (refused ? goes : nv) = !r && byNvcomp();
+                            wrong += r || !right(os[0], ZS);
+                            tried++;
+                            scarce = t;
+                            unfill(blocks);
+                            done(cx);
+                        }
+                    }
+                    check(!goes && nv && scarce < startN + 260*MiB && !wrong, "N17 the premise: a read that nvCOMP decodes with " + mib(scarce) + " free goes to the CPU where the start's module is refused, not with 4 MiB more: " +
+                          std::to_string(tried) + " reads, " + std::to_string(wrong) + " failed or wrong" + (goes ? ", NEVER TO THE CPU" : nv ? "" : ", NOT NVCOMP'S EITHER"));
+                }
                 for(const char* st : {"", "1"}) for(const char* hook : {"startmodule:2", "startmodule:218"}){
                     const bool memory = hook[12] == '2' && !hook[13];
                     if(*st && !memory) continue;
                     CUcontext cx = nullptr;
                     CUdeviceptr o = 0, src = 0;
                     fresh(cx, o, src);
+                    const std::vector<CUdeviceptr> os = outputs(1);
                     strictAs(st);
-                    // (room for the read, and not so much that the module is not loaded: startAtEase)
-                    std::vector<CUdeviceptr> blocks = fillTo(startN + 300*MiB);
+                    std::vector<CUdeviceptr> blocks = fillTo(scarce);
                     hooks(hook);
-                    const uint8_t r1 = read(pV, o, ZV);
+                    const uint8_t r1 = readTwo(os[0]);
                     const std::string e1 = err;
-                    const bool ok1 = !r1 && right(o, ZV) && byNvcomp() == !memory;
+                    const bool v1 = !r1 && right(os[0], ZS), ok1 = v1 && byNvcomp() == !memory;
                     hooks("");
                     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-                    const uint8_t r2 = read(pV, o, ZV);
-                    const bool ok2 = !r2 && right(o, ZV) && byNvcomp();
+                    const uint8_t r2 = readTwo(os[0]);
+                    const bool ok2 = !r2 && right(os[0], ZS) && byNvcomp();
                     strictAs(nullptr);
                     check((*st ? r1 && has(e1, "GPU memory is too short for nvCOMP's start on this GPU") && has(e1, "(CPPTIFF_GPU_STRICT)") : ok1) && ok2,
-                          std::string("N17 the start's module refused (") + hook + (*st ? ", strict" : "") + "): " + (r1 ? e1.substr(0, 150) : ok1 ? std::string("right") : std::string("WRONG")) +
+                          std::string("N17 the start's module refused (") + hook + (*st ? ", strict" : "") + "): " + (r1 ? e1.substr(0, 150) : ok1 ? std::string("right") : v1 ? std::string("NOT THE WAY EXPECTED, the values right") : std::string("WRONG VALUES")) +
                           "; a second later: " + (ok2 ? "nvCOMP's" : "WRONG: " + err.substr(0, 120)));
                     unfill(blocks);
                     done(cx);

@@ -43,6 +43,14 @@
 //      that work
 //   R28 a read whose parts go through one pinned buffer, in pieces, beside another call, where a read that has ended left GPU buffers that would hold them
 //      and a smaller pinned one: right, and nothing written past a pinned buffer (behind which the stand-in keeps memory that nothing may touch)
+//   R29 (with clock) the reads after one that started nvCOMP by the smaller count, where the count in full would not have: one that the CPU decodes sooner is planned as
+//      if nvCOMP had not started, until a read for which the count in full had room has come by
+//   R33 (with clock) after such a start a read with a GpuTiffScratch and no block that goes by the CPU is told what the GPU's way takes, which a block then holds, and
+//      not that nvCOMP's start was short
+//   R34 (with clock) one that started both zstd's and deflate's decompressor so, or deflate's alone: the reads after it go as in R29
+//   R35 (with clock) reads with a GpuTiffScratch and no block, the first of which finds that start short once its stream is made: the next go the same way by what it
+//      found, the second with one look at the free memory and the third with none
+//   R30, R32 (with clock) a read that the smaller count does not help goes as without it, in parts and whole: by the free memory asked before its call made its stream
 //   R12 a read that fails with copies queued, by the CPU's way and in a block, returns once they are made: nothing is written after it
 #include <algorithm>
 #include <atomic>
@@ -154,20 +162,43 @@ int main(int argc, char** argv){
     };
     // (files of a strip a slice, of so many MiB each: small once stored, or noise)
     struct Strips { std::string path; std::vector<std::vector<uint8_t>> v; };
-    auto stripFile = [&](const std::string &name, const int codec, const std::vector<int> &sizes, const bool noise){
+    auto stripFile = [&](const std::string &name, const int codec, const std::vector<int> &sizes, const bool noise, const size_t unit = 1 << 20){
         Strips f{dir + "/" + name + ".tif", {}};
         TIFF* t = TIFFOpen(f.path.c_str(), "w");
         uint32_t n = 1;
         for(const int m : sizes){
-            f.v.emplace_back((size_t)m*MiB);
+            f.v.emplace_back((size_t)m*unit);
             for(size_t i = 0; i < f.v.back().size(); i++){
                 if(noise){ n ^= n << 13; n ^= n >> 17; n ^= n << 5; }
                 f.v.back()[i] = (uint8_t)(noise ? n : (i >> 12) + f.v.size()*(i%7 == 0));
             }
             if(!t) break;
-            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 8192u); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)m*128); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 8);
-            TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)m*128); TIFFSetField(t, TIFFTAG_COMPRESSION, codec); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 8192u); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)(m*unit/8192)); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 8);
+            TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)(m*unit/8192)); TIFFSetField(t, TIFFTAG_COMPRESSION, codec); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
             if(TIFFWriteEncodedStrip(t, 0, f.v.back().data(), (tmsize_t)f.v.back().size()) < 0){ std::printf("FAIL no file\n"); std::exit(1); }
+            TIFFWriteDirectory(t);
+        }
+        if(!t){ std::printf("FAIL no file\n"); std::exit(1); }
+        TIFFClose(t);
+        return f;
+    };
+    // (the same of tiles: slices of 4096 x 3072 bytes, noise, in two zstd tiles each)
+    auto tileFile = [&](const std::string &name, const int slices){
+        Strips f{dir + "/" + name + ".tif", {}};
+        TIFF* t = TIFFOpen(f.path.c_str(), "w");
+        uint32_t n = 1;
+        const size_t w = 4096, h = 3072, tw = w/2;
+        for(int z = 0; z < slices && t; z++){
+            f.v.emplace_back(w*h);
+            for(uint8_t &q : f.v.back()){ n ^= n << 13; n ^= n >> 17; n ^= n << 5; q = (uint8_t)n; }
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)w); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)h); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 8);
+            TIFFSetField(t, TIFFTAG_TILEWIDTH, (uint32_t)tw); TIFFSetField(t, TIFFTAG_TILELENGTH, (uint32_t)h); TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD);
+            TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+            for(size_t k = 0; k < 2; k++){
+                std::vector<uint8_t> tile(tw*h);
+                for(size_t y = 0; y < h; y++) std::memcpy(&tile[y*tw], &f.v.back()[y*w + k*tw], tw);
+                if(TIFFWriteEncodedTile(t, (uint32_t)k, tile.data(), (tmsize_t)tile.size()) < 0){ std::printf("FAIL no file\n"); std::exit(1); }
+            }
             TIFFWriteDirectory(t);
         }
         if(!t){ std::printf("FAIL no file\n"); std::exit(1); }
@@ -449,22 +480,19 @@ int main(int argc, char** argv){
                   std::string("R26 a ") + (writes ? "write" : "strict read") + " with nothing to free behind its caller's work, which never ends: " + (strict ? "NO ERROR" : "an error") + " after " + std::to_string(took).substr(0, 4) + " s, set aside " +
                   std::to_string(aside) + (text.find("Not enough GPU memory") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)) + (next ? "" : ", the next read: " + e.substr(0, 200)));
         }
-        // (nvCOMP's start with so little free that the library loads a module for it, right behind a look: a new context, its kernels loaded by a read before)
+        // (nvCOMP's start on a GPU that has stopped: nvCOMP waits in there for the context's GPU work, with no limit, so the library waits for it before, with
+        // one, whatever is free. A new context, its kernels loaded by a read before. With 130 MiB free, more than the start as counted in full, no module is
+        // loaded for it: nvCOMP finds there the memory that the module would take)
         const auto reset = (void(*)())fn("fake_reset");
-        const auto modules = (long(*)())fn("fake_modules");
-        const Strips n = stripFile("gpushortstopz", COMPRESSION_ZSTD, {4, 4, 4, 4}, true);
+        const auto modules = (long(*)())fn("fake_modules"), asked = (long(*)())fn("fake_queries");
         long loaded[2] = {0, 0}, waited = 0;
         bool done[2] = {false, false}, warm = true;
         double took[2] = {0, 0};
         std::string text;
-        for(const int stops : {0, 1}){
-            reset();
-            output(out, 32*MiB);
-            warm = readStrips({&f}, out, nullptr) && warm;
-            setFree(130*MiB);
-            who("shortread:0");
+        auto start = [&](const Strips &n, const uint64_t free, const int stops){
             modules();
             waits();
+            setFree(free);
             if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
             const auto t0 = std::chrono::steady_clock::now();
             done[stops] = readStrips({&n}, out, nullptr);
@@ -474,14 +502,223 @@ int main(int argc, char** argv){
             waited += waits();
             hang(0);
             unsetenv("CPPTIFF_GPU_TIMEOUT");
+        };
+        auto stopped = [&](const Strips &n, const uint64_t free, const int module){
+            setFree(ease);
+            const bool next = readStrips({&n}, out, nullptr);
+            check(warm && done[0] && loaded[0] == module && !done[1] && !loaded[1] && !waited && took[1] < took[0] + 1.9 && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && next,
+                  "R26 nvCOMP's start on a GPU that has stopped, a time limit of 1 s, " + std::to_string(free/MiB) + " MiB free: " + std::to_string(loaded[0]) + " module loaded where it goes on, " + std::to_string(loaded[1]) + " where not, " + (done[1] ? "NO ERROR" : "an error") + " after " +
+                  std::to_string(took[1]).substr(0, 3) + " s" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
+        };
+        const Strips four = stripFile("gpushortstopz", COMPRESSION_ZSTD, {4, 4, 4, 4}, true);
+        for(const int stops : {0, 1}){
+            reset();
+            output(out, 32*MiB);
+            warm = readStrips({&f}, out, nullptr) && warm;
+            who("shortread:0");
+            start(four, 130*MiB, stops);
             who("");
         }
-        setFree(ease);
-        const bool next = readStrips({&n}, out, nullptr);
-        check(warm && done[0] && loaded[0] == 1 && !done[1] && !loaded[1] && !waited && took[1] < took[0] + 1.9 && text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos && next,
-              "R26 nvCOMP's start on a GPU that has stopped, a time limit of 1 s: " + std::to_string(loaded[0]) + " module loaded where it goes on, " + std::to_string(loaded[1]) + " where not, " + (done[1] ? "NO ERROR" : "an error") + " after " +
-              std::to_string(took[1]).substr(0, 3) + " s" + (next ? "" : ", the next read: " + e.substr(0, 200)) + (text.find("within CPPTIFF_GPU_TIMEOUT") != std::string::npos ? "" : ", ANOTHER ERROR: " + text.substr(0, 200)));
-        unlink(n.path.c_str());
+        stopped(four, 130*MiB, 0);
+        // (and with so little that the library loads a module for the start, right behind a look. A read that goes whole, of more strips than its two
+        // threads decode as soon as the GPU, with room beside it for the smaller count of the start and not for the one in full: the most free memory, in
+        // steps of 4 MiB, with which it loads that module. Only where the driver loads modules as they are used, and with nothing held by the library, whose
+        // buffers would hold the whole read)
+        const auto lazy = (void(*)(int))fn("fake_lazy");
+        lazy(1);
+        const Strips n = stripFile("gpushortstopy", COMPRESSION_ZSTD, std::vector<int>(32, 1), true);
+        auto scarcely = [&](const uint64_t free, const int stops){
+            reset();
+            output(out, 32*MiB);
+            warm = readStrips({&f}, out, nullptr) && warm;
+            gpuReleaseTiffBuffers();
+            start(n, free, stops);
+        };
+        uint64_t scarce = 260*MiB;
+        waited = 0;
+        do scarcely(scarce -= 4*MiB, 0); while(!loaded[0] && scarce > 60*MiB);
+        scarcely(scarce, 1);
+        stopped(n, scarce, 1);
+        // (R29. most: the most free memory, in steps of 4 MiB, with which a read of 36 strips starts nvCOMP by the smaller count and one of two strips, of as
+        // many bytes, then goes by the CPU, as where nvCOMP has not started: both are too small for the GPU in parts. less: strips that the CPU decodes slower
+        // than the GPU, of so few bytes that the count in full would have started nvCOMP with them. fake_decodes: nvCOMP's calls. 42 MiB: what a start takes
+        // with these multiprocessors)
+        void* const nvLib = dlopen(std::getenv("CPPTIFF_NVCOMP_LIBRARY") ? std::getenv("CPPTIFF_NVCOMP_LIBRARY") : "", RTLD_NOW | RTLD_NOLOAD);
+        const auto decodes = nvLib ? (long(*)())dlsym(nvLib, "fake_decodes") : nullptr;
+        const auto starts = nvLib ? (void(*)(size_t))dlsym(nvLib, "fake_start") : nullptr;
+        const auto streamPage = (void(*)(int))fn("fake_streampage");
+        const size_t quarter = 256 << 10;
+        const Strips big = stripFile("gpushortmark0", COMPRESSION_ZSTD, std::vector<int>(36, 3), true, quarter), less = stripFile("gpushortmark1", COMPRESSION_ZSTD, std::vector<int>(30, 2), true, quarter),
+                     few = stripFile("gpushortmark2", COMPRESSION_ZSTD, {54, 54}, true, quarter), many = stripFile("gpushortmark3", COMPRESSION_ZSTD, std::vector<int>(40, 1), true);
+        std::string failed;
+        // (a new context, its first reads: which of them nvCOMP decoded, G, and which the CPU, C)
+        auto ways = [&](const uint64_t free, const std::vector<const Strips*> &files, const bool page, const bool first = false, const uint64_t outBytes = (uint64_t)40 << 20){
+            std::string by;
+            reset();
+            output(out, outBytes);
+            // (first: the context's first reads. Else its kernels are loaded, and nothing is held)
+            if(!first && !readStrips({&f}, out, nullptr)) failed += " the read before";
+            gpuReleaseTiffBuffers();
+            setFree(free);
+            streamPage(page);
+            modules();
+            for(const Strips* q : files){
+                decodes();
+                if(!readStrips({q}, out, nullptr)) failed += " " + std::to_string(free/MiB) + " MiB: " + e.substr(0, 150);
+                by += decodes() ? 'G' : 'C';
+            }
+            streamPage(0);
+            return by;
+        };
+        if(!decodes || !starts || !streamPage) failed = " the stand-in is not the one expected";
+        else{
+            uint64_t most = 400*MiB;
+            starts(42*MiB);
+            do most -= 4*MiB; while(ways(most, {&big, &few}, false) != "GC" && most > 100*MiB);
+            const std::string kept = ways(most, {&big, &few, &big, &few}, false), gone = ways(most, {&big, &less, &few, &big}, false);
+            check(failed.empty() && kept == "GCGC" && gone == "GGGG", "R29 " + std::to_string(most/MiB) + " MiB free: 36 strips start nvCOMP by the smaller count, then two strips: " + kept +
+                  " (GCGC), with 30 strips read between them: " + gone + " (GGGG)" + failed);
+            // (R33. After such a start, with 14, 40 and 60 MiB free since: reads that the CPU decodes sooner, one of strips that are only copied and one of tiles, which the
+            // kernels place, each with a GpuTiffScratch and no block. It is told what the GPU's way takes, and not that nvCOMP's start was short, and the same
+            // read then goes to nvCOMP in a block of just that size. With nvCOMP not started the first is told that its start was short, and the first of tiles, whose strips the
+            // CPU decodes and the GPU places, says so on stderr, once a process: none of those after a start does)
+            failed.clear();
+            std::string tells;
+            int notes[2] = {0, 0};
+            Ptr block = 0;
+            auto told = [&](const Strips &q, const bool started, const bool keep, const uint64_t left){
+                reset();
+                output(out, 40*MiB);
+                output(block, 300*MiB);
+                if(!readStrips({&f}, out, nullptr)) failed += " the read before";
+                gpuReleaseTiffBuffers();
+                setFree(most);
+                decodes();
+                if(started && (!readStrips({&big}, out, nullptr) || !decodes())) failed += " nvCOMP did not start";
+                gpuReleaseTiffBuffers();
+                setFree(left);
+                GpuTiffScratch s, b;
+                s.nothingCached = b.nothingCached = true;
+                s.keep = b.keep = keep;
+                bool ok = false;
+                notes[started] += said("cpp-tiff: a GPU read decoded its zstd strips on the CPU, since GPU memory is too short for nvCOMP's start", [&]{ ok = readStrips({&q}, out, &s); });
+                ok = ok && !decodes() && s.startShort == !started && s.needed > 0;
+                tells += " | " + std::to_string(s.needed/MiB) + " MiB" + (s.startShort ? ", its start short" : "") + (ok ? "" : " (WRONG: " + e.substr(0, 150) + ")");
+                if(!started || !s.needed) return ok;
+                b.base = (void*)(uintptr_t)block;
+                b.bytes = s.needed;
+                const bool lent = readStrips({&q}, out, &b) && decodes() && b.used > 0 && b.used <= s.needed && b.needed <= s.needed;
+                tells += ", in a block of that " + (lent ? std::string("right") : "WRONG: " + (e.empty() ? std::to_string(b.used/MiB) + " MiB used, " + std::to_string(b.needed/MiB) + " needed" : e.substr(0, 150)));
+                return ok && lent;
+            };
+            const Strips tiled = tileFile("gpushortmark6", 2);
+            bool all = true;
+            for(const bool keep : {true, false}){
+                for(const int left : {14, 40, 60}) for(const Strips* q : {&few, &tiled}) all = told(*q, true, keep, left*MiB) && all;
+                for(const Strips* q : {&few, &tiled}) all = told(*q, false, keep, 14*MiB) && all;
+            }
+            unlink(tiled.path.c_str());
+            check(all && notes[true] == 0 && notes[false] == 1 && failed.empty(), "R33 reads with a GpuTiffScratch and no block after a start by the smaller count, 14, 40 and 60 MiB free, and with nvCOMP not started (strips, tiles each), kept and not; said on stderr that its start was short " +
+                  std::to_string(notes[true]) + " (0) and " + std::to_string(notes[false]) + " times (1)" + tells + failed);
+            // (R34. One call that starts both decompressors by the smaller count, of zstd and deflate strips: two deflate strips then go by the CPU too. both: the most
+            // free memory, in steps of 4 MiB, with which it does. then: 4 MiB less than the most with which the two go by the CPU where nvCOMP has not started, as the
+            // mark counts 2 MiB less than that start. 20 MiB for each start, both of which the smaller count then holds. alone: the same as both, for a call of the deflate strips
+            // alone, whose start takes 2 MiB, and two smaller strips after it, 40 MiB free)
+            failed.clear();
+            const Strips flats = stripFile("gpushortmark7", COMPRESSION_ADOBE_DEFLATE, std::vector<int>(52, 1), true, quarter), flat2 = stripFile("gpushortmark8", COMPRESSION_ADOBE_DEFLATE, {40, 40}, true, quarter), flat3 = stripFile("gpushortmark9", COMPRESSION_ADOBE_DEFLATE, {20, 20}, true, quarter);
+            auto after = [&](const uint64_t free, const uint64_t then, const std::vector<const Strips*> &start, const std::vector<const Strips*> &next){
+                std::string by;
+                reset();
+                output(out, 40*MiB);
+                if(!readStrips({&f}, out, nullptr)) failed += " the read before";
+                gpuReleaseTiffBuffers();
+                setFree(free);
+                decodes();
+                if(!start.empty()){
+                    if(!readStrips(start, out, nullptr)) failed += " " + std::to_string(free/MiB) + " MiB: " + e.substr(0, 150);
+                    by += decodes() ? 'G' : 'C';
+                    gpuReleaseTiffBuffers();
+                }
+                for(const Strips* q : next){
+                    setFree(then);
+                    if(!readStrips({q}, out, nullptr)) failed += " " + std::to_string(then/MiB) + " MiB then: " + e.substr(0, 150);
+                    by += decodes() ? 'G' : 'C';
+                    gpuReleaseTiffBuffers();
+                }
+                return by;
+            };
+            uint64_t both = 400*MiB, alone = 400*MiB, then = 200*MiB;
+            const std::vector<const Strips*> two = {&big, &flats}, one = {&flats}, each = {&flat2, &few}, smaller = {&flat3};
+            starts(20*MiB);
+            while(after(0, then, {}, each)[0] != 'C' && then > 20*MiB) then -= 2*MiB;
+            then -= 4*MiB;
+            do both -= 4*MiB; while(after(both, then, two, each).substr(0, 2) != "GC" && both > 100*MiB);
+            const std::string marked = after(both, then, two, each), beside = after(both + 200*MiB, then, two, each);
+            starts(2*MiB);
+            do alone -= 4*MiB; while(after(alone, 40*MiB, one, smaller) != "GC" && alone > 40*MiB);
+            const std::string flat = after(alone + 200*MiB, 40*MiB, one, smaller);
+            starts(42*MiB);
+            for(const Strips* q : {&flats, &flat2, &flat3}) unlink(q->path.c_str());
+            check(failed.empty() && then > 20*MiB && both > 100*MiB && marked == "GCC" && beside.substr(0, 2) == "GG" && alone > 40*MiB && flat == "GG", "R34 " + std::to_string(both/MiB) + " MiB free: zstd and deflate strips in one call start nvCOMP by the smaller count, then with " +
+                  std::to_string(then/MiB) + " MiB two deflate strips and two of zstd: " + marked + " (GCC), after a start with 200 MiB more: " + beside + " (GG); deflate alone so with " +
+                  std::to_string(alone/MiB) + " MiB free, the next with 40 by the CPU, with 200 more at the start: " + flat + " (GG)" + failed);
+            // (R35. edge: the least free memory, in steps of 1 MiB, with which three such reads of 36 strips go to nvCOMP by the smaller count, the first the context's first.
+            // With a page for its stream they go by the CPU. looks: their questions for the free memory, the first's more or fewer)
+            failed.clear();
+            std::string looks;
+            auto three = [&](const uint64_t free, const bool page){
+                std::string by;
+                reset();
+                output(out, 40*MiB);
+                setFree(free);
+                streamPage(page);
+                modules();
+                looks.clear();
+                for(int i = 0; i < 3; i++){
+                    GpuTiffScratch s;
+                    s.keep = s.nothingCached = true;
+                    asked();
+                    decodes();
+                    if(!readStrips({&big}, out, &s)) failed += " " + std::to_string(free/MiB) + " MiB: " + e.substr(0, 150);
+                    by += decodes() ? 'G' : 'C';
+                    if(i) looks += (looks.empty() ? "" : ", ") + std::to_string(asked());
+                }
+                streamPage(0);
+                return by;
+            };
+            uint64_t edge = 40*MiB;
+            while(three(edge, false) != "GGG" && edge < 200*MiB) edge += MiB;
+            const std::string paged = three(edge, true);
+            check(failed.empty() && edge < 200*MiB && paged == "CCC" && looks == "1, 0", "R35 three reads with a GpuTiffScratch and no block, nvCOMP not started, " + std::to_string(edge/MiB) + " MiB free, of which the first's stream takes a page: " + paged +
+                  " (CCC), looks at the free memory of the second and third " + looks + " (1, 0)" + failed);
+            // (R30. least: the least with which that read goes to nvCOMP in parts beside the count in full, its stream taking nothing. With a page for the
+            // stream the start finds less than was planned, and the read goes on in smaller parts)
+            failed.clear();
+            starts(0);
+            uint64_t least = 60*MiB;
+            while(ways(least, {&many}, false, true) != "G" && least < 400*MiB) least += 2*MiB;
+            const std::string page = ways(least, {&many}, true, true), under = ways(least - 4*MiB, {&many}, true, true);
+            check(failed.empty() && least < 400*MiB && page == "G" && under == "C", "R30 40 strips go to nvCOMP in parts from " + std::to_string(least/MiB) + " MiB free on, where the stream takes a page of it: " + page +
+                  " (G), with 4 MiB less " + under + " (C)" + failed);
+            // (R32. deflate strips, which go whole or not at all: where the stream's page leaves less than was planned with, which the whole pages that the
+            // read's buffers are counted in still hold. enough: the least with which nvCOMP decodes them, the stream taking nothing. 8 strips of noise
+            // with a MiB more than that; and 64 that get small, for which two parts are planned first, and one then, as that much free holds it)
+            for(const int n : {8, 64}){
+                failed.clear();
+                const Strips flat = stripFile("gpushortmark5", COMPRESSION_ADOBE_DEFLATE, std::vector<int>(n, 1), n == 8);
+                auto goes = [&](const uint64_t free, const bool page){ return ways(free, {&flat}, page, true, 72*MiB); };
+                uint64_t enough = n*MiB;
+                while(goes(enough, false) != "G" && enough < 200*MiB) enough += 8*MiB;
+                while(goes(enough - MiB, false) == "G") enough -= MiB;
+                const std::string whole = (n == 8 ? "" : goes(enough, true)) + goes(enough + MiB, true);
+                unlink(flat.path.c_str());
+                check(failed.empty() && enough < 200*MiB && whole == (n == 8 ? "G" : "GG"), "R32 " + std::to_string(n) + " deflate strips go to nvCOMP from " + std::to_string(enough/MiB) + " MiB free on, " +
+                      (n == 8 ? "with 1 MiB more too" : "and just so") + " where the stream takes a page: " + whole + (n == 8 ? " (G)" : " (GG)") + failed);
+            }
+        }
+        for(const Strips* q : {&big, &less, &few, &many}) unlink(q->path.c_str());
+        lazy(0);
+        for(const Strips* q : {&four, &n}) unlink(q->path.c_str());
         release(out);
         unlink(w.c_str());
         unlink(f.path.c_str());

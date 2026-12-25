@@ -318,6 +318,10 @@ X void fake_moduletakes(size_t bytes){ moduleTakes = bytes; }
 X R cuModuleLoadDataEx(void** m, const void*, unsigned, int*, void**){ calls++; if(ended) return ended; note("cuModuleLoad"); if(const R u = unsafe()) return u; behind();
     { std::lock_guard<std::mutex> g(M); if(moduleTakes && loadedIn == resets){ if(used() + outside + moduleTakes > total) return 2; outside += moduleTakes; } loadedIn = resets; }
     modules++; *m = new int; return 0; }
+// (whether modules load as they are first used, as drivers do from 12.2 on. Else at once, for contexts whose kernels load after it was said)
+static std::atomic<bool> lazyLoading{false};
+X void fake_lazy(int on){ lazyLoading = on != 0; }
+X R cuModuleGetLoadingMode(int* mode){ *mode = lazyLoading ? 2 : 1; return 0; }
 X R cuModuleUnload(void*){ calls++; note("cuModuleUnload"); return 0; }
 X R cuModuleGetFunction(void** f, void*, const char* n){ calls++; *f = new F{n}; return 0; }
 // (each buffer of 1 MiB or more takes so many ms to make, and each to free)
@@ -391,6 +395,10 @@ X R cuMemFree_v2(P p){ calls++;
     else std::free((void*)p);
     return 0;
 }
+// (a piece of physical memory, mapped nowhere: taken from what is free, and given back)
+X R cuMemGetAllocationGranularity(size_t* unit, const void*, int){ calls++; if(ended) return ended; *unit = 2u << 20; return 0; }
+X R cuMemCreate(unsigned long long* h, size_t n, const void*, unsigned long long){ calls++; if(ended) return ended; note("cuMemCreate", n); std::lock_guard<std::mutex> g(M); if(outside + used() + n > total) return 2; outside += n; *h = n; return 0; }
+X R cuMemRelease(unsigned long long h){ calls++; std::lock_guard<std::mutex> g(M); outside -= h < outside ? h : outside; return 0; }
 X R cuMemGetInfo_v2(size_t* f, size_t* t){ calls++; if(ended) return ended; note("cuMemGetInfo"); queries++; std::lock_guard<std::mutex> g(M); *t = total; const uint64_t u = outside + used(); *f = total > u ? total - u : 0; return 0; }
 X R cuMemGetAddressRange_v2(P* b, size_t* n, P p){ calls++; std::lock_guard<std::mutex> g(M); auto it = mem.upper_bound(p); if(it == mem.begin()) return 1; --it; if(b) *b = it->first; if(n) *n = it->second.n; return 0; }
 // (pinned buffers of more than n bytes refused from now on; ~0: none)
@@ -475,7 +483,10 @@ X R cuStreamSynchronize(void* s){ calls++;
     return 0;
 }
 X R cuStreamQuery(void* s){ calls++; if(ended) return ended; { std::lock_guard<std::mutex> g(W); seenQueries += s == seenStream; } if(const R u = unsafe()) return u; if(timed && Clock::now() < untilOf(s, true)) return 600; if(!gone(s)) ends(s); return gone(s) ? 400 : s && busy(((Stream*)s)->work) ? 600 : 0; }
-X R cuStreamCreate(void** s, unsigned flags){ calls++; if(ended) return ended; note("cuStreamCreate"); if(const R u = unsafe()) return u; if(refusedMake(2)) return 2; *s = new Stream; if(!(flags & 1)){ std::lock_guard<std::mutex> g(K); blocking.insert(*s); } return 0; }
+// (the next stream made takes a page of device memory, as a context's first does on some GPUs, and keeps it)
+static std::atomic<bool> streamPage{false};
+X void fake_streampage(int on){ streamPage = on != 0; }
+X R cuStreamCreate(void** s, unsigned flags){ calls++; if(ended) return ended; note("cuStreamCreate"); if(const R u = unsafe()) return u; if(refusedMake(2)) return 2; if(streamPage.exchange(false)){ std::lock_guard<std::mutex> g(M); outside += 2u << 20; } *s = new Stream; if(!(flags & 1)){ std::lock_guard<std::mutex> g(K); blocking.insert(*s); } return 0; }
 struct E : Stream { Clock::time_point until; bool times = false, set = false; };    // (work: that before it on its stream; until: when that ends)
 X R cuStreamWaitEvent(void* s, void* e, unsigned){ calls++; if(ended) return ended; if(gone(s) || gone(e)) return 400; note("cuStreamWaitEvent"); if(timed){ std::lock_guard<std::mutex> g(K); untils[s] = std::max(untils[s], ((E*)e)->until); } endsBefore(e); if(s && busy(((E*)e)->work)) queue(s, true); return 0; }
 X R cuEventCreate(void** e, unsigned flags){ calls++; if(ended) return ended; note(flags & 2 ? "cuEventCreate" : "cuEventCreate timed"); if(!cur) noContext++; if(refusedMake(flags & 2 ? 1 : 0)) return 2; E* const x = new E; x->times = !(flags & 2); *e = x; eventsLeft++; return 0; }

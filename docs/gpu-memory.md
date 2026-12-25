@@ -8,7 +8,7 @@ By default a call takes only GPU memory that is free on the device, and keeps it
 
 - **What it leaves alone:** memory that PyTorch or CuPy hold, in use or cached. The one exception gives it back: a read that finds too little free memory may use an idle piece of that cache until it returns (after a timeout, until a later cpp-tiff call finds that its GPU work has ended), where nothing else in your program can ask for it meanwhile ([details](#idle-memory-for-a-read-that-is-short)). `CPPTIFF_GPU_LEND=0` turns that off, and for now the library does so by itself.
 - **What it keeps:** its working buffers, for example 1.5 GiB after a read of a 256 MiB zstd stack ([more figures](#buffers-the-library-keeps)). Your program has that much less until `cpptiff.gpu_release_buffers()` frees them. Each process has buffers of its own.
-- **What stays taken until the process ends:** the memory of its setup (about 4 MiB were enough) and of [nvCOMP's start](#nvcomps-start) (2 MiB for each codec; for reading zstd 38 MiB on a TITAN V and 50 MiB on an A100), once for each process and GPU. The process's CUDA context comes on top, but it is not cpp-tiff's: PyTorch or CuPy make it with the array you pass, or that `gpu=True` returns.
+- **What stays taken until the process ends:** the memory of its setup (about 4 MiB were enough) and of [nvCOMP's start](#nvcomps-start) (2 MiB for each codec; for reading zstd 38 to 70 MiB on the GPUs we measured, unless the program has already run a kernel that can print, such as a PyTorch sum), once for each process and GPU. The process's CUDA context comes on top, but it is not cpp-tiff's: PyTorch or CuPy make it with the array you pass, or that `gpu=True` returns.
 - **When the GPU is nearly full:** a read works in smaller parts or on the CPU, with the same values, and then keeps no GPU buffers. A write works in smaller parts too; if even the smallest has no room, a zstd write compresses on the CPU, and any other raises `GpuError` ([details](#when-the-gpu-is-short-of-memory)).
 
 **If your own code runs out of GPU memory after a read,** it may lack what the library keeps for the next one. Then do one of these:
@@ -132,7 +132,7 @@ On a 12 GB GPU a read of a 512 MiB zstd stack, which keeps 3.1 GiB when there is
 
 A process's first GPU read on a GPU needs about 4 MiB of free memory there for its setup, with `CPPTIFF_GPU_LEND=0` as well. Below that it fails with "for its setup" in [the error](#the-error), also where the CPU could do the work, and so do later reads until there is room. So in a program that fills the GPU, make one small read before that. (Measured on three GPUs with the CUDA context and the output already there: 2 MiB that can be allocated were enough, and a full GPU still reports 1 to 2 MiB as free. A first write needs its setup too, which we did not measure.)
 
-A read that is short of GPU memory takes some of it for good only where decompressing on the GPU is clearly faster: the 38 to 50 MiB of [nvCOMP's start](#nvcomps-start), once for each process and GPU.
+A read that is short of GPU memory takes some of it for good only where decompressing on the GPU is clearly faster: the 38 to 70 MiB of [nvCOMP's start](#nvcomps-start), once for each process and GPU.
 
 ### zstd reads planned by the count
 
@@ -196,19 +196,27 @@ cpp-tiff takes that memory back before it allocates. If other code has taken it 
 
 ## nvCOMP's start
 
-nvCOMP sets itself up at its first use on each GPU, separately for zstd decompression, deflate decompression and zstd compression. This start takes GPU memory that is never given back: 2 MiB, and for zstd decompression 0.445 MiB more for each multiprocessor.
+nvCOMP sets itself up at its first use on each GPU, separately for zstd decompression, deflate decompression and zstd compression. This start takes GPU memory that is never given back: 2 MiB, and for zstd decompression up to 0.5 MiB more for each multiprocessor. The driver keeps that second amount for kernels that can print or check, and once for each process and GPU. So a program that has run such a kernel, for example a sum or a conversion to float in PyTorch, has it already, and the start takes 2 MiB.
 
 If a start finds no memory, nvCOMP stays unusable for that codec in the process (its status 1000), even after memory is freed. This was measured with nvCOMP 6.0 and 6.1 on a TITAN V and 5.3 and 6.1 on an A100.
 
 So cpp-tiff starts nvCOMP only when enough GPU memory is free beside the call's own buffers:
 
-| | Rule | TITAN V | A100 |
-|---|---|---|---|
-| zstd decompression takes | 2 MiB and 0.445 MiB per multiprocessor | 38 MiB | 50 MiB |
-| cpp-tiff wants free for it | 16 MiB and 0.5 MiB per multiprocessor | 56 MiB | 70 MiB |
-| wanted for deflate or zstd compression | 16 MiB | 16 MiB | 16 MiB |
+| | Rule | TITAN V | RTX 6000 Ada | A100 | B200 |
+|---|---|---|---|---|---|
+| zstd decompression takes | 2 MiB and up to 0.5 MiB per multiprocessor | 38 MiB | 46 MiB | 50 MiB | 70 MiB |
+| cpp-tiff wants free for it | 16 MiB and 0.5 MiB per multiprocessor | 56 MiB | 87 MiB | 70 MiB | 90 MiB |
+| wanted for deflate or zstd compression | 16 MiB | 16 MiB | 16 MiB | 16 MiB | 16 MiB |
 
-With `CUDA_MODULE_LOADING=EAGER` the first codec to start, whichever it is, takes the zstd row and 24 MiB more.
+**A read that gains clearly from the GPU** needs less: 4 MiB in place of 16, and 0.5 MiB per multiprocessor only where no kernel that can print has run in the program yet. Such a read
+
+- goes in one part;
+- has at least 60 zstd or 24 deflate strips for each CPU thread it uses, where every 128 KiB of a big strip counts as one, up to 4 for each strip (without that limit on GPUs of compute capability 8.9);
+- is lent no memory.
+
+Before such a start the library makes sure that the memory is there: it takes a piece of that size from the driver and gives it back. If the driver refuses it, the read goes to the CPU as below, and later reads try again; after three refusals in a process only with the amounts in the table free. After such a start later reads go as if nvCOMP had not started, until as much memory is free as the table asks for beside the read's own buffers.
+
+With `CUDA_MODULE_LOADING=EAGER` the first codec to start, whichever it is, takes the zstd row and 24 MiB more, and every read needs the amounts in the table.
 
 A call that finds less makes room as described above, but does not wait for other calls (with `CPPTIFF_GPU_STRICT=1` it does). If the start is still short, that codec's work is done on the CPU: a read decompresses its strips there, a write compresses them there. For a second the other calls on that GPU do the same without asking the driver; then the start is tried again.
 
@@ -218,7 +226,9 @@ Memory that PyTorch or CuPy cache does not count as free. In a process whose cac
 
 Some special cases:
 
-- **Other kernels** of the process may already have made the room that a start takes. cpp-tiff cannot tell, so a first zstd read may use the CPU where nvCOMP could have started.
+- **A PyTorch program that has run no kernel yet, or only certain ones** such as inference or simple arithmetic, and has little more GPU memory free than the first start needs can have its zstd reads done on the CPU, where 1.9.1 used the GPU, until it runs another kernel such as a sum or a conversion to float. For a stack of 16 MiB in strips of 32 KiB, read with 5 CPU threads, that is with about 102 to 126 MiB free on a TITAN V, 102 to 158 on an RTX 6000 Ada, 101 to 140 on an A100 of 80 GB and 106 to 162 on a B200. One such kernel is enough, for example `torch.ones(1, device="cuda").sum()`.
+- **In a CuPy program** none of the computing we tried changes this: such reads stay on the CPU until more GPU memory is free, for that stack about 128 MiB on a TITAN V, 160 on an RTX 6000 Ada, 141 on an A100 of 80 GB and 164 on a B200. 1.9.1 ran out of memory there with less than about 140, 148, 151 and 176 MiB free and used the GPU with more, so on the RTX 6000 Ada from about 12 MiB less than now.
+- **Other calls under way:** a read near these limits can then go to the CPU although one with a little less memory free went to the GPU.
 - **Waiting.** A first use waits, inside nvCOMP, for the GPU work already under way in its context. `CPPTIFF_GPU_TIMEOUT` does not count this: it took 5.7 s behind a kernel of 6 s on an A100. The driver holds up all GPU memory allocations in that context meanwhile, your own too.
 - **Other calls** of the library take no GPU memory on that GPU while a start is made. They wait up to `CPPTIFF_GPU_TIMEOUT`, by default 30 s, and then go on.
 - **A start that fails all the same** leaves that codec to the CPU on that GPU for the rest of the process. This can happen even where memory was plentiful when the call looked, if the program or another process fills the GPU while the start waits for running GPU work. With `CPPTIFF_GPU_STRICT=1` the calls fail, the first with "GPU: nvCOMP's zstd decompressor could not start on this GPU (status 1000 at its first use there, as when GPU memory is short), and nvCOMP does not let it start there again in this process: ...".
@@ -321,7 +331,7 @@ This section is about `CPPTIFF_GPU_LEND` not set. **For now this borrowing is sw
   - CuPy's pool has a limit, or is a class of the program's own made from `MemoryPool`;
   - `CPPTIFF_GPU_PART_MAX_MB` is set, or the read needs less than 16 MiB;
   - work of a timed-out call may still run. After a call that timed out, reads in this process borrow nothing more on that GPU, and nothing on its other GPUs until the work has ended and one more call has run on that GPU.
-- **nvCOMP's start** takes GPU memory for good, so a read that borrows never makes it. Until nvCOMP has started for zstd or deflate, short reads of such files go as with `0`: on the CPU, or, where the GPU is clearly faster, in small parts that start nvCOMP. The next zstd reads can then borrow. A program that fills the GPU before its first compressed read may therefore borrow nothing: make one read first, while there is room.
+- **nvCOMP's start** takes GPU memory for good, so a read that borrows never makes it. Until nvCOMP has started for zstd or deflate, short reads of such files go as with `0`: on the CPU, or, where the GPU is clearly faster, whole or in small parts that start nvCOMP. The next zstd reads can then borrow; after a start with less free than [the table](#nvcomps-start) asks for, only once that much is free. A program that fills the GPU before its first compressed read may therefore borrow nothing: make one read first, while there is room.
 - **What stays free for your program** is the same as with `0` after every call, but for the cases [below](#when-your-program-can-have-less-memory-than-with-0): a short read keeps none of the library's GPU buffers, whether it borrowed or not.
 - **What never borrows:** a read whose strips the GPU neither decompresses nor rearranges, such as uncompressed ones read into a row-major output. It needs no GPU memory ([above](#reads-without-room)). Nor does a read of LZW or deflate strips alone: more memory did not make the GPU decompress them faster in our tests. Memory is borrowed only for arrays in the GPU's primary CUDA context, and not while a context of the program's own is current on that GPU. With CuPy, memory is borrowed by default only on its legacy default stream; with `CPPTIFF_GPU_LEND=1` on the others too, so delete no CuPy stream whose work still runs. As with any request to the pool, free no array that work on another stream or in another context still uses (PyTorch: `record_stream`): the pool counts its memory as free at once, and a read may borrow it.
 - **If an allocator does not hand out an idle piece as expected,** the block is given back and reads on that GPU stop borrowing, with one line on stderr. If it fails in a way cpp-tiff does not know, as after an update of PyTorch or CuPy, borrowing from it ends the same way, with one Python warning.

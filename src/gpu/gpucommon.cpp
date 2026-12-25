@@ -1377,12 +1377,56 @@ bool reserveDevice(const Api* a, Ctx &c, const CUstream s, const Want* w, const 
     return grows;
 }
 
+static thread_local SmallerStart* smaller = nullptr;
+SmallerStart::SmallerStart() : before(smaller) { smaller = this; }
+SmallerStart::~SmallerStart(){ smaller = before; }
+bool smallerStart(){ return smaller && smaller->on; }
+void memoryRefused(Ctx &c){
+    c.noSign.store(true);
+    int was = StartFree;
+    c.startMemory.compare_exchange_strong(was, StartNotTaken);
+}
+// (a driver that gives no such piece isn't asked again in this process, and 16 MiB are counted)
+static std::atomic<bool> noPiece{false};
+uint64_t startBase(const Ctx &c){
+    return smallerStart() && !noPiece.load(std::memory_order_relaxed) && c.api && c.api->cuMemCreate ? (uint64_t)4 << 20 : nvStartBase;
+}
+
+// Whether the driver has the memory for kernels that print already, so that nvCOMP's zstd decompressor finds it there: 1 yes, 0 no or not known,
+// -1 not to be told. The driver is asked to set the size of its print buffer to what it is, which it refuses once such a kernel has run. 1 has
+// always meant that the memory is there; 0 often stands where it is, too
+static int printMemoryThere(const Api* a){
+    static std::atomic<bool> stop{false};
+    // (outside the relaxed mode the second call spoils a CUDA graph capture under way in any thread: not asked where the driver has no such mode)
+    if(!a || !a->cuCtxGetLimit || !a->cuThreadExchangeStreamCaptureMode || stop.load()) return -1;
+    const CaptureRelaxed relaxed(a);
+    size_t n = 0, now = 0;
+    if(a->cuCtxGetLimit(&n, 1 /* CU_LIMIT_PRINTF_FIFO_SIZE */) || !n) return -1;
+    const CUresult r = a->cuCtxSetLimit(1, n);
+    if(r) return r == 1 /* CUDA_ERROR_INVALID_VALUE */ ? 1 : -1;
+    // (it was set: read back, as a driver may round it. Not the size it had: that one set again, and not asked any more)
+    if(a->cuCtxGetLimit(&now, 1) || now != n){
+        a->cuCtxSetLimit(1, n);
+        stop.store(true);
+        return -1;
+    }
+    return 0;
+}
+
 uint64_t nvStartExtra(Ctx &c, const bool zstd, const bool deflate, const bool comp){
     const bool z = zstd && c.nvZstd.load(std::memory_order_relaxed) == NvNotUsed;
     const bool any = z || (deflate && c.nvDeflate.load(std::memory_order_relaxed) == NvNotUsed) ||
                      (comp && c.nvComp.load(std::memory_order_relaxed) == NvNotUsed);
     // (the test hook asked only where there is a reserve to give: a warm call reads the states and nothing else)
     if(!any || testHook("nvstart", 0)) return 0;
+    // (the sign asked where the smaller count depends on it)
+    if(smallerStart() && (c.nvZstd.load() == NvCannotStart || c.nvDeflate.load() == NvCannotStart || c.nvComp.load() == NvCannotStart)) memoryRefused(c);
+    if(smallerStart() && z && !c.noSign.load() && (c.startMemory.load() == StartNotTaken || c.startMemory.load() == StartOther) &&
+       printMemoryThere(c.api) == 1){
+        c.startMemory.store(StartFree);
+        // (memory refused in another thread since noSign was looked at: that takes the sign back)
+        if(c.noSign.load()) memoryRefused(c);
+    }
     return nvStartNeed(c, z);
 }
 
@@ -1454,7 +1498,8 @@ bool kernelsHere(const Api* a, Ctx &c, const CUstream s){
     void* args[] = {&none, &none, &none, &n, &none, &none, &none, &n, &none, &zero, &zero, &none};
     const CUresult r = a->cuLaunchKernel(c.check, 1, 1, 1, 256, 1, 1, 0, s, args, nullptr);
     if(!r) queuedBeside(s);
-    return r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */;
+    if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) memoryRefused(c);
+    return r != 2;
 }
 
 bool kernelsBack(const Api* a, Ctx &c, const CUstream s){
@@ -1482,7 +1527,7 @@ namespace {
 // as its module is loaded. With it loaded, nvCOMP's starts found all they need with 1.6 MiB free on a TITAN V and 0.9 on
 // an A100 (nvCOMP 5.3, 6.0 and 6.1, NVIDIA's driver 580.173.02; with eager module loading 12 to 20 MiB more, see
 // nvStartNeed). It takes what zstd's start takes without it, 38 and 50 MiB in all, and 4 to 37 ms once a context, and is
-// loaded only where memory is short (startAtEase). Its kernel is never launched, so it prints nothing, and the output and
+// loaded only where less is free than the start is counted to need in full (startRoom). Its kernel is never launched, so it prints nothing, and the output and
 // the buffer of a caller's own printf stay as they were. A driver on which it does nothing, or that refuses it, leaves
 // nvCOMP's start as it was: made under the room lock, with nvStartNeed free
 const char* const startPtx = R"CTPTX(
@@ -1515,37 +1560,74 @@ DONE:
 )CTPTX";
 }  // namespace
 
+// Whether the memory that nvCOMP's start is counted to need can really be had: as much taken from the driver and given back at once, as physical
+// memory that is mapped nowhere, which waits for no GPU work, where cuMemFree waits for all of the context's. Then looked at once more: started only
+// where the driver shows it as free again. Refused for memory, or not shown again, three times in a process, once a call at most, or any other answer:
+// not asked for any more, and the count takes 16 MiB (startBase)
+static bool roomProven(const Api* a, Ctx &c, const uint64_t need, uint64_t &freeB){
+    struct { int type, handleTypes, at, device; void* handleMeta; unsigned char compression, rdma; unsigned short usage; unsigned char reserved[4]; } p = {};   // (CUmemAllocationProp)
+    p.type = p.at = 1;   // (pinned, on a device)
+    CUdevice d = 0;
+    size_t unit = 0;
+    unsigned long long h = 0;
+    // (for tests, CPPTIFF_GPU_TEST_FAIL=startpiece:<error>: refused so; startrelease:1: not given back; startback:0: not shown as free after)
+    CUresult r = a->cuCtxGetDevice(&d);
+    p.device = (int)d;
+    if(!r) r = a->cuMemGetAllocationGranularity(&unit, &p, 0 /* minimum */);
+    if(!r && !unit) r = 1;
+    if(!r) r = testHook("startpiece", 2) ? 2 : testHook("startpiece", 801) ? 801 : a->cuMemCreate(&h, (size_t)((need + unit - 1)/unit*unit), &p, 0);
+    const bool had = !r;
+    if(!r) r = a->cuMemRelease(h);
+    if(!r && testHook("startrelease", 1)) r = 1;
+    if(!r) freeB = testHook("startback", 0) ? 1 : askFreeMemory(a, c);
+    static std::atomic<int> putOff{0};
+    if(r && (had || r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */)) noPiece.store(true);
+    else if((r || freeB < need) && smaller && !smaller->pieceRefused){
+        smaller->pieceRefused = true;
+        if(++putOff >= 3) noPiece.store(true);
+    }
+    return !r && freeB >= need;
+}
+
 int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompressor, uint64_t &freeB){
     const char* const gone = "cuLaunchKernel: out of memory";
     if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
     // (what follows waits for the context's GPU work, the look too, and with no limit: a module's load, nvCOMP's start)
     besideEnds(a);
     freeB = askFreeMemory(a, c);
+    // (scarce: less than the start as counted in full)
+    const auto close = [&](){ return !freeB || freeB < nvStartBase + nvStartBeside(c, zstdDecompressor); };
+    bool scarce = close();
     // (a failed query (0) is not taken as short: unknown, as elsewhere)
     if(freeB && freeB < nvStartNeed(c, zstdDecompressor)) return StartShort;
-    if(!(zstdDecompressor || c.eager) || c.startMemory.load() != StartNotTaken || freeB >= nvStartNeed(c, true) + startAtEase) return StartReady;
-    for(int i = 0; i < 2; i++){
+    // (only where memory is scarce: else the start has room for that memory too)
+    if(zstdDecompressor && scarce && c.startMemory.load() == StartNotTaken && !c.startRefused.load()){
         CUmodule m = nullptr;
         // (for tests, CPPTIFF_GPU_TEST_FAIL=startmodule:<error>: the driver refuses the module with that error)
         const CUresult r = testHook("startmodule", 2) ? 2 : testHook("startmodule", 218) ? 218 : a->cuModuleLoadDataEx(&m, startPtx, 0, nullptr, nullptr);
         if(!r){
             c.startModule = m;
-            // (whether it took that memory: half of it at least gone from what was free)
             c.memOwn.store(true);
+            // (whether it took that memory: half of it at least gone from what was free. Else it can be there already, or come only as such a kernel
+            // runs, or something else took what is gone: counted on, until the sign says that it is there)
             const uint64_t now = askFreeMemory(a, c);
             c.startMemory.store(freeB && now && freeB >= now + nvStartPerSm*(uint64_t)std::max(c.sms, 1)/2 ? StartTaken : StartOther);
-            return StartReady;
+            freeB = now;
         }
-        // (a load that failed can have let go of the kernels' memory: taken back at once)
-        if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
-        besideEnds(a);
-        if(r != 2 /* CUDA_ERROR_OUT_OF_MEMORY */){
+        else{
+            // (a load that failed can have let go of the kernels' memory: taken back at once, and not tried again in this context)
+            c.startRefused.store(true);
+            memoryRefused(c);
+            if(!kernelsHere(a, c, s)) throw NoKernelMemory(gone);
+            besideEnds(a);
+            freeB = askFreeMemory(a, c);
+            if(r == 2 /* CUDA_ERROR_OUT_OF_MEMORY */) return StartRefused;
             c.startMemory.store(StartOther);
-            return StartReady;
         }
+        scarce = close();
+        if(freeB && freeB < nvStartNeed(c, zstdDecompressor)) return StartShort;
     }
-    freeB = askFreeMemory(a, c);
-    return StartRefused;
+    return !scarce || !freeB || roomProven(a, c, nvStartNeed(c, zstdDecompressor), freeB) ? StartReady : StartShort;
 }
 
 // (a start failed in the process: nvCOMP's next call, of any codec and in any context, may return its error once)

@@ -3050,6 +3050,31 @@ int main(int argc, char** argv){
                 if(allocMs.load()) std::this_thread::sleep_for(std::chrono::milliseconds(allocMs.load()));
                 return plainAlloc(p, n);
             };
+            // (the size of the print buffer: set to what it is, or refused with signError once a kernel that prints has run; rounded: read back otherwise. The
+            // piece (p) that a short start takes first, refused with pieceError (P), and its release (r), refused with backError (R), after which it stays
+            // taken; or given back only later, with pieceStays)
+            static int signError = 0, pieceError = 0, backError = 0;
+            static uint64_t pieceTaken = 0;
+            static bool pieceStays = false;
+            static size_t printSize = 0, printRounded = 0;
+            k.cuThreadExchangeStreamCaptureMode = +[](int*) -> CUresult { return 0; };
+            k.cuCtxGetDevice = +[](CUdevice* v) -> CUresult { *v = 0; return 0; };
+            k.cuCtxGetLimit = +[](size_t* n, int) -> CUresult { *n = printSize; return 0; };
+            k.cuCtxSetLimit = +[](int, size_t n) -> CUresult { log += 'g'; if(!signError) printSize = printRounded && n == 1048576 ? printRounded : n; return (CUresult)signError; };
+            k.cuMemGetAllocationGranularity = +[](size_t* n, const void*, unsigned) -> CUresult { *n = (size_t)2 << 20; return 0; };
+            k.cuMemCreate = +[](unsigned long long* h, size_t n, const void*, unsigned long long) -> CUresult {
+                if(pieceError || used + n > capacity){ log += 'P'; return (CUresult)(pieceError ? pieceError : 2); }
+                used += n;
+                pieceTaken = n;
+                *h = 1;
+                log += 'p';
+                return 0;
+            };
+            k.cuMemRelease = +[](unsigned long long) -> CUresult {
+                log += backError ? 'R' : 'r';
+                if(!backError && !pieceStays) used -= pieceTaken;
+                return (CUresult)backError;
+            };
             auto kernels = [](Ctx &c){ c.sms = 80; c.check = (CUfunction)(uintptr_t)0x7000; kernelsThere = true; letsGo = false; moduleFails = 0; moduleError = 2; };
             // K1 a reservation takes the kernels' memory back before it asks what is free, and so leaves it: of 281 MiB free
             // once it was let go, 250 of them the kernels', a buffer of 100 MiB is not made; one of 20 is. So does
@@ -3183,108 +3208,242 @@ int main(int argc, char** argv){
                 check(had && made && waited >= 0.35 && waited < 5 && got && !still && RoomLock(c).holds(),
                       "K3 a call that waits for the room lock goes on without it after its limit (" + std::to_string((int)(waited*1000)) + " ms), and has it where it is let go before");
             }
-            // K4 the room of zstd's start: too little free, nothing loaded; enough, the start's module loaded, once a context,
-            // its share of the reserve (40 MiB on 80 multiprocessors) then no longer asked; deflate's and the compressor's
-            // starts load nothing, nor does zstd's with 1 GiB more free. The module can print and launches nothing
+            // (a context whose kernels print or not: the sign; and what a start is counted to need, the sign asked where it is)
+            auto fresh = [&](Ctx &c, const int sign){ kernels(c); c.api = &k; signError = sign; pieceError = backError = 0; pieceStays = false; printSize = 1048576; printRounded = 0; };
+            const uint64_t mib = (uint64_t)1 << 20;
+            // K4 the room of nvCOMP's start. In full: 16 MiB, and 40 more (80 multiprocessors) for zstd's decompressor; with as much free it is made at
+            // once, a look and no module. By the smaller count (SmallerStart, on): 4 in place of the 16, and the 40 not where the sign says that they are
+            // there; else our module's load takes them; then a piece as big as the need is had and given back, and the start made where it shows as free
             {
-                Ctx c, other;
-                kernels(c);
-                kernels(other);
-                const uint64_t mib = (uint64_t)1 << 20;
                 kernelRoom = 250*mib;
                 moduleRoom = 38*mib;
-                device(55*mib, 0);
                 uint64_t f = 0;
-                const int g1 = startRoom(&k, c, true, f);
-                const bool ok1 = g1 == StartShort && f == 55*mib && log == "lq" && c.startMemory.load() == StartNotTaken && nvStartNeed(c, true) == 56*mib;
+                Ctx c;
+                fresh(c, 0);
+                device(55*mib, 0);
+                const bool a1 = startRoom(&k, c, true, f) == StartShort && f == 55*mib && log == "lq" && nvStartNeed(c, true) == 56*mib;
                 device(56*mib, 0);
-                const int g2 = startRoom(&k, c, true, f);
+                const bool a2 = startRoom(&k, c, true, f) == StartReady && log == "lq" && !c.startModule && c.startMemory.load() == StartNotTaken;
+                device(15*mib, 0);
+                const bool a3 = startRoom(&k, c, false, f) == StartShort && log == "lq";
+                device(16*mib, 0);
+                const bool a4 = startRoom(&k, c, false, f) == StartReady && log == "lq" && nvStartExtra(c, false, false, true) == 16*mib;
+                check(a1 && a2 && a3 && a4, "K4 nvCOMP's start counted in full: short with 55 MiB free, made at once with 56, deflate's with 16, no module loaded");
+                // (no sign: 44, our module, then 4 of the 6 left)
+                SmallerStart small;
+                small.on = true;
+                device(43*mib, 0);
+                const bool b1 = nvStartExtra(c, true, false) == 44*mib && startRoom(&k, c, true, f) == StartShort && log == "glq";
+                device(44*mib, 0);
+                const bool b2 = startRoom(&k, c, true, f) == StartReady && log == "lqmqprq" && c.startMemory.load() == StartTaken && c.startModule && f == 6*mib &&
+                                nvStartNeed(c, true) == 4*mib && loadedPtx.find("vprintf") != std::string::npos;
                 const std::string l2 = log;
-                const bool ok2 = g2 == StartReady && l2 == "lqmq" && c.startMemory.load() == StartTaken && c.startModule && nvStartNeed(c, true) == 16*mib &&
-                                 loadedPtx.find("vprintf") != std::string::npos;
-                log.clear();
-                const int g3 = startRoom(&k, c, true, f);
-                const bool ok3 = g3 == StartReady && log == "lq" && f == 18*mib;
-                log.clear();
-                const int g4 = startRoom(&k, other, false, f);
-                const bool ok4 = g4 == StartReady && log == "lq" && other.startMemory.load() == StartNotTaken;
-                Ctx ease, near;
-                kernels(ease);
-                kernels(near);
-                device(56*mib + startAtEase, 0);
-                const int g5 = startRoom(&k, ease, true, f);
-                const std::string l5 = log;
-                device(56*mib + startAtEase - 1, 0);
-                const int g6 = startRoom(&k, near, true, f);
-                const bool ok5 = g5 == StartReady && l5 == "lq" && ease.startMemory.load() == StartNotTaken && g6 == StartReady && log == "lqmq";
-                // (a module that takes nothing, as where other kernels had made the room, or on another driver: loaded
-                // once, and the reserve still whole)
-                Ctx none;
-                kernels(none);
+                // (with room for the count in full nothing of it)
+                Ctx d;
+                fresh(d, 0);
+                device(56*mib, 0);
+                const bool b3 = startRoom(&k, d, true, f) == StartReady && log == "lq" && !d.startModule;
+                check(b1 && b2 && b3, "K4 zstd's start by the smaller count, no sign: short with 43 MiB free, with 44 after our module and a piece of memory (" + l2 + "), with 56 at once");
+                // (the sign: 4, no module; only while the count is the smaller one)
+                Ctx e;
+                fresh(e, 1);
+                device(3*mib, 0);
+                const bool c1 = nvStartExtra(e, true, false) == 4*mib && e.startMemory.load() == StartFree && startRoom(&k, e, true, f) == StartShort && log == "glq";
+                device(4*mib, 0);
+                const bool c2 = startRoom(&k, e, true, f) == StartReady && log == "lqprq" && !e.startModule;
+                const std::string l3 = log;
+                small.on = false;
+                const bool c3 = nvStartNeed(e, true) == 56*mib && nvStartNeed(e, false) == 16*mib && nvStartExtra(e, false, false, true) == 16*mib;
+                small.on = true;
+                check(c1 && c2 && c3, "K4 with the sign: short with 3 MiB free, made with 4, a piece and no module (" + l3 + "); all else counts 56 and 16 there");
+                // (deflate's: 4, no sign asked and no module)
+                Ctx g;
+                fresh(g, 0);
+                device(4*mib, 0);
+                const bool d1 = nvStartExtra(g, false, true) == 4*mib && startRoom(&k, g, false, f) == StartReady && log == "lqprq" && g.startMemory.load() == StartNotTaken;
+                check(d1, "K4 deflate's start by the smaller count: with 4 MiB free, a piece and neither the sign nor the module (" + log + ")");
+                // (a load that takes less than half of the 40: counted on, until the sign says that they are there)
+                Ctx h;
+                fresh(h, 0);
                 moduleRoom = 0;
-                device(100*mib, 0);
-                const int g7 = startRoom(&k, none, true, f);
-                const bool ok6 = g7 == StartReady && none.startMemory.load() == StartOther && nvStartNeed(none, true) == 56*mib && startRoom(&k, none, true, f) == StartReady && log == "lqmqlq";
-                // (eager module loading: 24 MiB more and zstd's share for the first codec, deflate's too, whose module is
-                // loaded as zstd's is; then 16)
-                Ctx eager;
-                kernels(eager);
-                eager.eager = true;
+                device(44*mib, 0);
+                const bool e1 = startRoom(&k, h, true, f) == StartReady && log == "lqmqprq" && h.startMemory.load() == StartOther && nvStartExtra(h, true, false) == 44*mib;
+                signError = 1;
+                const bool e2 = nvStartExtra(h, true, false) == 4*mib && h.startMemory.load() == StartFree;
                 moduleRoom = 38*mib;
+                check(e1 && e2, "K4 a module whose load takes nothing: the 40 MiB counted on, until the sign says that they are there");
+                // (another error than CUDA_ERROR_INVALID_VALUE is no sign; nor is any asked where the driver has no relaxed capture mode)
+                Ctx x, y;
+                fresh(x, 400);
+                const bool g1 = nvStartExtra(x, true, false) == 44*mib && x.startMemory.load() == StartNotTaken;
+                Api old = k;
+                old.cuThreadExchangeStreamCaptureMode = nullptr;
+                fresh(y, 1);
+                y.api = &old;
+                log.clear();
+                const bool g2 = nvStartExtra(y, true, false) == 44*mib && log.empty();
+                check(g1 && g2, "K4 the sign is one error alone, and not asked for without the relaxed capture mode");
+                // (eager module loading, which reads leave in full: 24 MiB more and zstd's 40 for the first codec, deflate's too; then 16)
+                small.on = false;
+                Ctx eager;
+                fresh(eager, 0);
+                eager.eager = true;
                 const bool n1 = nvStartNeed(eager, true) == 80*mib && nvStartNeed(eager, false) == 80*mib && nvStartExtra(eager, false, true) == 80*mib &&
                                 nvStartExtra(eager, false, false, true) == 80*mib;
                 device(79*mib, 0);
                 const int g8 = startRoom(&k, eager, false, f);
                 device(80*mib, 0);
                 const int g9 = startRoom(&k, eager, false, f);
-                const bool n2 = nvStartNeed(eager, false) == 40*mib;
                 eager.nvDeflate.store(NvStarted);
-                const bool ok7 = n1 && g8 == StartShort && g9 == StartReady && log == "lqmq" && n2 && nvStartNeed(eager, true) == 16*mib && nvStartNeed(eager, false) == 16*mib;
-                check(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7, "K4 the room of nvCOMP's start: short with 55 MiB free, its memory taken by a module's load with 56, once, and not for deflate's (" + l2 + ")");
+                check(n1 && g8 == StartShort && g9 == StartReady && log == "lq" && nvStartNeed(eager, true) == 16*mib && nvStartNeed(eager, false) == 16*mib,
+                      "K4 modules loaded eagerly: 80 MiB for the first start, 16 for the next");
             }
-            // K5 a refused load changes nothing for good: refused once, tried again at once; twice, the start put off, the
-            // kernels' memory, which the load let go of, back each time before anything else; then loaded by a later call. An
-            // error that is not want of memory: the module not tried again, nvCOMP's start as before. The kernels' memory
-            // gone, taken by others: NoKernelMemory
+            // K5 memory refused. Our module's load: the kernels' memory, which it let go of, back at once, the start put off, the load not tried again in this
+            // context, nor the sign asked: the 40 MiB can be gone. So after our kernels found no room, or a start of nvCOMP's failed. An error that is not want of
+            // memory: the start goes on, the 40 counted
             {
-                const uint64_t mib = (uint64_t)1 << 20;
                 kernelRoom = 250*mib;
                 moduleRoom = 38*mib;
+                uint64_t f = 0;
+                SmallerStart small;
+                small.on = true;
                 Ctx c;
-                kernels(c);
-                device(350*mib, 250*mib);
+                fresh(c, 0);
+                device(300*mib, 250*mib);
                 letsGo = true;
                 moduleFails = 1;
-                uint64_t f = 0;
                 const int g1 = startRoom(&k, c, true, f);
                 const std::string l1 = log;
-                Ctx d;
-                kernels(d);
-                device(350*mib, 250*mib);
-                letsGo = true;
-                moduleFails = 2;
-                const int g2 = startRoom(&k, d, true, f);
+                const bool ok1 = g1 == StartRefused && l1 == "lqnlq" && c.startMemory.load() == StartNotTaken && kernelsThere && used == 250*mib && f == 50*mib;
+                letsGo = false;
+                log.clear();
+                const bool ok2 = startRoom(&k, c, true, f) == StartReady && log == "lqprq" && !c.startModule;
                 const std::string l2 = log;
-                const bool ok2 = g2 == StartRefused && d.startMemory.load() == StartNotTaken && kernelsThere && used == 250*mib && f == 100*mib;
-                const int g3 = startRoom(&k, d, true, f);
-                const bool ok3 = g3 == StartReady && d.startMemory.load() == StartTaken;
+                signError = 1;
+                log.clear();
+                const bool ok3 = nvStartExtra(c, true, false) == 44*mib && log.empty();
+                check(ok1 && ok2 && ok3, "K5 our module refused: the kernels' memory back at once, the start put off (" + l1 + "), then made without it (" + l2 + "), the sign not asked any more");
                 Ctx e;
-                kernels(e);
-                device(350*mib, 250*mib);
+                fresh(e, 0);
+                device(300*mib, 250*mib);
                 moduleFails = 1;
                 moduleError = 218;
-                const int g4 = startRoom(&k, e, true, f);
-                log.clear();
-                const int g5 = startRoom(&k, e, true, f);
-                const bool ok4 = g4 == StartReady && g5 == StartReady && log == "lq" && e.startMemory.load() == StartOther && nvStartNeed(e, true) == 56*mib;
+                const bool ok4 = startRoom(&k, e, true, f) == StartReady && log == "lqnlqprq" && e.startMemory.load() == StartOther && nvStartNeed(e, true) == 44*mib;
+                moduleError = 2;
+                check(ok4, "K5 our module refused with another error than want of memory: the start goes on, its 40 MiB counted");
+                // (the kernels' memory gone, taken by others: NoKernelMemory; and what the sign had said is forgotten)
                 Ctx g;
-                kernels(g);
-                device(350*mib, 250*mib);
+                fresh(g, 1);
+                const bool there = nvStartExtra(g, true, false) == 4*mib;
+                device(300*mib, 250*mib);
                 kernelsThere = false;
                 bool gone = false;
                 try{ startRoom(&k, g, true, f); } catch(const NoKernelMemory &x){ gone = std::string(x.what()) == "GPU: cuLaunchKernel: out of memory"; }
-                check(g1 == StartReady && l1 == "lqnlmq" && ok2 && l2 == "lqnlnlq" && ok3 && ok4 && gone,
-                      "K5 a load refused changes nothing for good, the kernels' memory back at once (" + l1 + ", " + l2 + ")");
+                const bool ok5 = there && gone && nvStartExtra(g, true, false) == 44*mib;
+                kernelsThere = true;
+                // (deflate's start failed here for good: zstd's counts the 40 again)
+                Ctx h;
+                fresh(h, 1);
+                const bool was = nvStartExtra(h, true, false) == 4*mib;
+                h.nvDeflate.store(NvCannotStart);
+                const bool ok6 = was && nvStartExtra(h, true, false) == 44*mib;
+                check(ok5 && ok6, "K5 after our kernels found no room, or a start failed, the sign counts no more");
+            }
+            // K8 the piece taken and given back before a short start: refused for want of memory, or not shown as free afterwards: the start put off, counted once a
+            // read; the third in a process ends the asking, and 16 MiB are counted. A driver without one of the calls: 16. Refused with another error, or its
+            // release refused: 16 from then on, each in a child process, as it lasts. The count in whole pages
+            {
+                uint64_t f = 0;
+#if !defined(_WIN32)
+                auto child = [&](const std::function<bool()> &does){
+                    const pid_t pid = fork();
+                    if(!pid) _exit(does() ? 0 : 1);
+                    int how = 1;
+                    return pid > 0 && waitpid(pid, &how, 0) == pid && WIFEXITED(how) && !WEXITSTATUS(how);
+                };
+                auto lasts = [&](const int refused, const int back){
+                    Ctx c;
+                    fresh(c, 0);
+                    pieceError = refused;
+                    backError = back;
+                    SmallerStart small;
+                    small.on = true;
+                    device(100*mib, 90*mib);
+                    const bool off = startRoom(&k, c, false, f) == StartShort && nvStartNeed(c, false) == 16*mib;
+                    pieceError = backError = 0;
+                    device(100*mib, 84*mib);
+                    return off && startRoom(&k, c, false, f) == StartReady && log == "lq";
+                };
+                const bool other = child([&](){ return lasts(801, 0); }), release = child([&](){ return lasts(0, 1); });
+                check(other && release, "K8 the piece refused with another error than want of memory, or its release: put off, and 16 MiB counted from then on");
+                const bool rounded = child([&](){
+                    Ctx c, d;
+                    fresh(c, 0);
+                    printRounded = 2097152;
+                    SmallerStart small;
+                    small.on = true;
+                    log.clear();
+                    const bool back = nvStartExtra(c, true, false) == 44*mib && log == "gg";
+                    log.clear();
+                    d.sms = 80;
+                    d.api = &k;
+                    return back && nvStartExtra(d, true, false) == 44*mib && log.empty();
+                });
+                check(rounded, "K8 a driver that rounds the print buffer's size: the size asked for again, and the sign not asked for any more");
+#endif
+                {
+                    // (142 multiprocessors: 4 + 71 MiB, and the piece is made of pages of 2: 76. Counted as 75 it was asked for with 75 free, and refused)
+                    Ctx odd;
+                    fresh(odd, 0);
+                    odd.sms = 142;
+                    const uint64_t full = nvStartNeed(odd, true);
+                    SmallerStart small;
+                    small.on = true;
+                    device(200*mib, 125*mib);
+                    const bool off = startRoom(&k, odd, true, f) == StartShort && log == "lq";
+                    device(200*mib, 124*mib);
+                    check(full == 87*mib && nvStartNeed(odd, true) == 76*mib && off && startRoom(&k, odd, true, f) == StartReady,
+                          "K8 the smaller count in whole pages, as its piece is: with a MiB less free nothing is loaded and no piece asked for (" + log + ")");
+                }
+                Ctx c;
+                fresh(c, 0);
+                auto read = [&](const bool twice){
+                    SmallerStart small;
+                    small.on = true;
+                    device(100*mib, 94*mib);   // (6 free: 2 while the piece is taken)
+                    const int g = startRoom(&k, c, false, f);
+                    if(twice) startRoom(&k, c, false, f);
+                    return g;
+                };
+                {
+                    // (loadApi leaves cuMemCreate out where one of the other two is missing)
+                    Api none = k;
+                    none.cuMemCreate = nullptr;
+                    Ctx w;
+                    fresh(w, 0);
+                    w.api = &none;
+                    SmallerStart small;
+                    small.on = true;
+                    device(100*mib, 84*mib);
+                    check(nvStartNeed(w, false) == 16*mib && startRoom(&none, w, false, f) == StartReady && log == "lq", "K8 a driver without the piece: 16 MiB counted, and none asked for");
+                }
+                pieceError = 2;
+                const bool one_ = read(true) == StartShort && log == "lqPlqP";
+                pieceError = 0;
+                const bool made = read(false) == StartReady && log == "lqprq";
+                pieceStays = true;
+                const bool two = read(false) == StartShort && log == "lqprq";
+                pieceStays = false;
+                const bool still = read(false) == StartReady;
+                pieceError = 2;
+                const bool three = read(false) == StartShort;
+                pieceError = 0;
+                const bool over = read(false) == StartShort && log == "lq";
+                SmallerStart small;
+                small.on = true;
+                check(one_ && made && two && still && three && over && nvStartNeed(c, false) == 16*mib,
+                      "K8 the piece refused, twice in one read, then not shown as free, then refused: the start put off each time and made in between; after the third 16 MiB counted (" +
+                      std::to_string(one_) + std::to_string(made) + std::to_string(two) + std::to_string(still) + std::to_string(three) + std::to_string(over) + ")");
             }
             // K6 launch: CUDA_ERROR_OUT_OF_MEMORY is NoKernelMemory, another error a plain GpuFail. kernelsBack: true once
             // the memory is there again, looked for each 2 ms with the lock let go in between; false after 0.1 s
