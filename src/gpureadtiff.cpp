@@ -191,11 +191,12 @@ struct Bits {
 
 // Whether bytes start a zstd FSE table description (RFC 8878 4.1.1) that zstd accepts: an
 // accuracy log of at most maxLog, probabilities that add up, symbols up to maxSymbol; used, its
-// bytes
-bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int maxSymbol, uint64_t &used){
+// bytes; codes, those it has, a bit each (under 64)
+bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int maxSymbol, uint64_t &used, uint64_t &codes){
     Bits r{p, n, 0};
     const int log = (int)r.get(4)+5;
     if(log > maxLog) return false;
+    codes = 0;
     int remaining = (1 << log)+1, threshold = 1 << log, nbBits = log+1, symbol = 0;
     bool zero = false;
     while(true){
@@ -216,6 +217,7 @@ bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int 
         }
         count--;
         remaining -= count >= 0 ? count : -count;
+        if(count && symbol < 64) codes |= (uint64_t)1 << symbol;
         symbol++;
         zero = count == 0;
         if(remaining < threshold){
@@ -233,13 +235,17 @@ bool fseTableOk(const uint8_t* p, const uint64_t n, const int maxLog, const int 
 }
 
 // What a zstd frame's blocks have set up for the blocks after them
-struct ZstdFrameState { bool huffman = false, seqTables = false; };
+struct ZstdFrameState { bool huffman = false, seqTables = false; cpptiff_zstdcheck::SeqTables tables; cpptiff_zstdcheck::Reach allows; };
+
+// What a frame's headers tell of it: how far its offsets and lengths could reach, and the bytes that it makes, least to most
+struct ZstdAllows { cpptiff_zstdcheck::Reach reach; uint64_t least = 0, most = 0; };
 
 // Whether a compressed zstd block (RFC 8878 3.1.1.3) is laid out as zstd decodes it: its literals
 // section (the header, a Huffman tree description that zstd accepts, the streams' sizes and end
 // marks) and its sequences section (their number, a mode and table description for each kind of
 // symbol, the bitstream's end mark), within the block, and no more output than a block holds.
-bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, ZstdFrameState &st, const bool trees){
+// most: the bytes that the frame makes at most. st.allows: how far the block could reach, added up
+bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax, const uint64_t most, ZstdFrameState &st, const bool trees){
     const uint8_t* const end = b+size;
     // ---- literals
     const int ltype = b[0] & 3, sf = (b[0] >> 2) & 3;
@@ -270,7 +276,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
             const uint8_t h = l[0];
             if(h < 128){
                 uint64_t used = 0;
-                if(h == 0 || 1+(uint64_t)h > comp || !(trees ? cpptiff_zstdcheck::fseWeightsOk(l+1, h) : fseTableOk(l+1, h, 6, 255, used))) return false;
+                uint64_t codes = 0;
+                if(h == 0 || 1+(uint64_t)h > comp || !(trees ? cpptiff_zstdcheck::fseWeightsOk(l+1, h) : fseTableOk(l+1, h, 6, 255, used, codes))) return false;
                 tree = 1+(uint64_t)h;
             }
             else{
@@ -322,27 +329,40 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
         if(s >= end) return false;
         nseq = ((nseq-0x80) << 8)+*s++;
     }
-    if(nseq == 0) return s == end;
+    if(nseq == 0){ st.allows.block(regen, 0, st.tables, 0); return s == end; }
     // (every sequence makes at least 3 bytes)
     if(regen+3*nseq > blockMax) return false;
     if(s >= end || (*s & 3)) return false;
     const uint8_t modes = *s++;
     static const int maxLog[3] = {9, 8, 9}, maxSym[3] = {35, 31, 52};
+    using namespace cpptiff_zstdcheck;
+    SeqTable* const tables[3] = {&st.tables.literals, &st.tables.offsets, &st.tables.matches};
     for(int k = 0; k < 3; k++){
         const int mode = (modes >> (6-2*k)) & 3;
-        if(mode == 1){
+        if(mode == 3){ if(!st.seqTables) return false; continue; }   // (repeats a table no block had)
+        SeqTable &t = *tables[k];
+        t.set(mode == 0 ? SeqTable::Predefined : mode == 1 ? SeqTable::OneCode : SeqTable::Described, s, (uint64_t)(end-s));
+        uint64_t names = 0;
+        if(mode == 0) names = ((uint64_t)2 << (k == Offsets ? 28 : maxSym[k])) - 1;
+        else if(mode == 1){
             if(s >= end || *s > maxSym[k]) return false;
-            s++;
+            names = (uint64_t)1 << *s++;
         }
-        else if(mode == 2){
+        else{
             uint64_t used = 0;
-            if(!fseTableOk(s, (uint64_t)(end-s), maxLog[k], maxSym[k], used)) return false;
+            if(!fseTableOk(s, (uint64_t)(end-s), maxLog[k], maxSym[k], used, names)) return false;
             s += used;
         }
-        else if(mode == 3 && !st.seqTables) return false;   // (repeats a table no block had)
+        t.names((SeqKind)k, names);
     }
     st.seqTables = true;
-    return s < end && end[-1] != 0;
+    if(s >= end || end[-1] == 0) return false;
+    // (the predefined offsets' highest code names 512 MiB, whatever the block's sequences use: theirs are read, all of them, or the block is refused)
+    uint64_t codes = 0;
+    if(st.tables.offsets.kind == SeqTable::Predefined &&
+       !walkSequences<Walk::Offsets>(s, (uint64_t)(end-s), nseq, st.tables.literals, st.tables.offsets, st.tables.matches, most, codes, nullptr)) return false;
+    st.allows.block(regen, nseq, st.tables, codes);
+    return true;
 }
 
 // Whether a zstd stream is one whole frame that decodes to `least` to `room` bytes (the same but for a short last strip,
@@ -357,7 +377,8 @@ bool zstdBlockOk(const uint8_t* b, const uint64_t size, const uint64_t blockMax,
 // work: what the frame holds, counted by zstdwork.h's addFrame, for nvCOMP's temporary memory (zstdWorkNeed). A frame it
 // does not understand fails here too: a file with a frame whose need is not known is read on the CPU.
 // trees: whether its Huffman trees of coded weights are followed to the end too (zstdcheck.h), not only their tables' descriptions
-bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const uint64_t room, cpptiff_forecast::Work &work, const bool trees){
+// allows: how far the frame could reach from its place (Reach::staysIn), for a frame that is fine so far
+bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const uint64_t room, cpptiff_forecast::Work &work, const bool trees, ZstdAllows &allows){
     if(n < 9 || rd32(p) != 0xFD2FB528u) return false;
     const uint8_t fhd = p[4];
     if(fhd & 0x08) return false;                               // (reserved)
@@ -396,14 +417,14 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const
         if(type == 3) return false;                            // (reserved)
         if(type == 0){                                         // raw
             if(size > blockMax || q+size > n) return false;
-            q += size; made += size; upTo += size;
+            st.allows.bytes(size); q += size; made += size; upTo += size;
         }
         else if(type == 1){                                    // one byte, repeated
             if(size > blockMax || q+1 > n) return false;
-            q += 1; made += size; upTo += size;
+            st.allows.bytes(size); q += 1; made += size; upTo += size;
         }
         else{                                                  // compressed
-            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, st, trees)) return false;
+            if(size == 0 || size > blockMax || q+size > n || !zstdBlockOk(p+q, size, blockMax, fcsBytes ? said : room, st, trees)) return false;
             q += size;
             upTo += blockMax;
             exact = false;
@@ -413,7 +434,25 @@ bool zstdFrameOk(const uint8_t* p, const uint64_t n, const uint64_t least, const
     }
     // (no checksum follows: frames with one were refused above)
     if(q != n || upTo < (fcsBytes ? said : least)) return false;
+    allows.reach = st.allows;
+    allows.least = fcsBytes ? said : least;
+    allows.most = fcsBytes ? said : room;
     return cpptiff_forecast::addFrame(work, p, (size_t)n, fcsBytes ? said : exact ? made : room);
+}
+
+// Whether such a frame's sequences, followed, make the bytes it is to make (followFrame; of a frame that does not say
+// its size, least or most: a file's last strip can have either). From then on it is known to stay in its place. The
+// tables, 50 KB, for the call alone: neither on the stack nor kept with a thread, whose stack would then hold them in
+// a program linked to the library, in each of its threads. (No memory for them: false, and the read goes to the CPU)
+bool zstdFollowed(const uint8_t* const p, const uint64_t n, ZstdAllows &allows){
+    const std::unique_ptr<cpptiff_zstdcheck::FollowTables> tables(new(std::nothrow) cpptiff_zstdcheck::FollowTables());
+    if(!tables) return false;
+    cpptiff_zstdcheck::Followed made;
+    const auto comesOut = [&](const uint64_t size){ return cpptiff_zstdcheck::followFrame(p, n, size, *tables, 0, &made); };
+    if(!(allows.least < allows.most && comesOut(allows.least)) && !comesOut(allows.most)) return false;
+    allows.reach.front = 0;
+    allows.reach.most = made.at;
+    return true;
 }
 
 // The version whose line of zstdwork.h's table gives the frames' shares for the nvCOMP loaded; 0 for a build the table was
@@ -686,6 +725,7 @@ struct Part {
     uint64_t staging = 0, decoded = 0;
     uint64_t behind = 0;                              // (the room between its last strip and the end mark that comes on top of endGap, for a part planned by the count: see tempAsk)
     uint64_t endMark = 0;                             // (for the check of nvCOMP's output; 0: none)
+    bool roomy = false;                               // (decoded into a buffer with room around it, see roomAround)
     uint64_t unitsAt = 0, listAt = 0, arraysAt = 0;   // (offsets in the staging: the unit table, the predictor list, nvCOMP's arrays)
     uint32_t nGpu[NKinds] = {0, 0, 0}, nList = 0;
     uint64_t maxChunk[NKinds] = {0, 0, 0}, total[NKinds] = {0, 0, 0};
@@ -699,6 +739,13 @@ struct Part {
     uint64_t lentNeed = 0;                            // (and the bytes of both: see GpuTiffScratch)
 };
 
+// The room in front of part p's decoded strips: its zstd strips are the first in the buffer
+uint64_t frontOf(const Part &p){ return p.nGpu[Zstd] ? frontGap(p.maxChunk[Zstd]) : 0; }
+// Where the end mark of part p goes in its buffers v, counted from the start of the buffer of the decoded strips: at the end of a buffer of the library's own,
+// which may be bigger than the part; in lent memory where layOut has it, since the part's other buffers follow (the same place by
+// either formula, since a part's buffers there are as big as asked, to the byte)
+uint64_t endOf(const Part &p, const PartBufs &v){ return v.from == 1 ? p.endMark : v.b[1]/16*16 - markBytes; }
+
 int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
 
 // Lays out part p's staging: the GPU codecs' stored bytes (zstd's, then deflate's, aligned as nvCOMP asks; a
@@ -707,13 +754,16 @@ int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
 // strips that follow each other in the output do in the staging too, see joinedCopies. p is new, laid out once: it adds to p's counts, and p.decoded
 // is without the room of p.behind, which comes later
 void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packed){
-    uint64_t off = 0, dec = 0;
     // (only the passes that find something: most files' strips are all of one kind)
     bool has[4] = {false, false, false, false};
+    uint64_t most = 0;   // (its biggest zstd strip)
     for(size_t i = p.begin; i < p.end; i++){
         const auto how = units[i].how;
         has[how == GpuZstd ? 0 : how == GpuDeflate ? 1 : how == GpuLzw ? 2 : 3] = true;
+        if(how == GpuZstd) most = std::max(most, units[i].decoded);
     }
+    // (see frontOf)
+    uint64_t off = 0, dec = has[0] ? frontGap(most) : 0;
     for(int pass = 0; pass < 4; pass++)
         if(has[pass]) for(size_t i = p.begin; i < p.end; i++){
             Planned &q = units[i];
@@ -805,7 +855,7 @@ Part sized(const std::vector<Weight> &w, const size_t begin, const size_t end, c
         p.total[x.kind] += x.decoded;
         if(x.kind == Zstd && x.least < x.decoded){ p.cutRoom += x.decoded; p.cutOver += x.decoded - x.least; }
     }
-    uint64_t off = 0, dec = 0;
+    uint64_t off = 0, dec = frontOf(p);
     for(const int k : {(int)Zstd, (int)Deflate, (int)LzwKind, 3}) if(in[k]) off = (k == Deflate ? alignUp(off + 2, alignIn[k]) - 2 : alignUp(off, alignIn[k])) + in[k];
     for(const int k : {(int)Zstd, (int)Deflate, (int)LzwKind}) if(p.nGpu[k]) dec = alignUp(dec, alignOut[k]) + out[k];
     const uint64_t gpu = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
@@ -1766,7 +1816,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         };
         // (and one that the figure kept cuts into more parts than it need have asks now: see couldBeFewer)
         uint64_t staged = 0, decoded = 0;
-        for(const Part &p : parts){ staged += p.staging; decoded += p.decoded; }
+        for(const Part &p : parts){ staged += p.staging; decoded += p.decoded - frontOf(p); }
         if(byRows) decoded -= std::min(decoded, codecBytes - imageBytes);
         if(couldBeFewer(parts.size(), std::max(staged, decoded), partMax, limitFor(c.memTotal.load()))) askAgain();
         uint64_t totalBytes = 0;
@@ -2056,7 +2106,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (kept: that one's staging and output are its CPU route's, each of the decoded size and a quarter, and it holds them
             // where the start has to find its room)
             const Part &p = parts[0];
-            const uint64_t kept = 2*grownBytes(p.decoded, false) - std::min<uint64_t>(p.staging, p.decoded) - p.decoded;
+            const uint64_t strips = p.decoded - frontOf(p), kept = 2*grownBytes(strips, false) - std::min<uint64_t>(p.staging, strips) - strips;
             if(nvOnGivenBack(a, c, unused, nvStartNeed(c, unused[Zstd], true) + p.lentNeed + kept)){
                 hostUnits(0, unused);
                 plan(freeUsed);
@@ -2068,7 +2118,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // whether they have room)
         auto cutToRoom = [&](const uint64_t room, const uint64_t slack, const uint64_t least, const std::function<uint64_t()> &need) -> bool {
             uint64_t all = 0;
-            for(const Part &p : parts) all = std::max({all, p.staging, p.decoded - p.behind});
+            for(const Part &p : parts) all = std::max({all, p.staging, p.decoded - p.behind - frontOf(p)});
             auto cut = [&](const uint64_t to){
                 all = to;
                 parts.clear();
@@ -2081,7 +2131,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // it all, since such a read needs as much as ever while its parts are cut to more than that)
             // (fixed: what two parts keep of it however small they are cut)
             uint64_t n = need(), staging = 0, decoded = 0, fixed = 0;
-            for(const Part &p : parts){ staging += p.staging; decoded += p.decoded - p.behind; fixed = std::max(fixed, p.behind); }
+            for(const Part &p : parts){ staging += p.staging; decoded += p.decoded - p.behind - frontOf(p); fixed = std::max(fixed, p.behind + frontOf(p)); }
             fixed *= std::min<size_t>(parts.size(), 2);
             for(int i = 0; i < 8 && n > room + slack && all > least; i++){
                 const uint64_t half = std::min(all, std::max(staging, decoded)/2 + 1);
@@ -2182,6 +2232,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     p.total[codec] += u.decoded;
                     if(codec == Zstd && u.least < u.decoded){ p.cutRoom += u.decoded; p.cutOver += u.decoded - u.least; }
                 }
+                p.decoded += frontOf(p);
                 if(p.nGpu[Zstd] + p.nGpu[Deflate]){ p.endMark = p.decoded/16*16 + endGap; p.decoded = p.endMark + markBytes; }
             }
             parts.swap(q);
@@ -2350,7 +2401,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         made[i] = grownBytes((size_t)need[i], false);
                         q.grown += pages(made[i]);
                     }
-                    q.all = std::max(q.all, p.decoded - p.behind);
+                    q.all = std::max(q.all, p.decoded - p.behind - frontOf(p));
                 }
                 for(int i = 0; i < 4; i++){
                     q.held += pages(has[i]);
@@ -2586,11 +2637,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (the least a read short of GPU memory cuts its parts to: 8 MiB, or a quarter of its limit when that is less)
         const uint64_t minPart = std::min<uint64_t>((uint64_t)8 << 20, std::max<uint64_t>(1, partMax/4));
         bool allThisWay = !scratch && !parts.empty() && testHook("shortread", 3);
-        // (what of a part, as now planned, does not get less as it is cut: the room between its strips and the end mark. Left out on both sides of a share where the
+        // (what of a part, as now planned, does not get less as it is cut: the room in front of and behind its strips. Left out on both sides of a share where the
         // parts are planned by the count, since it can be MiBs there)
         auto behindMost = [&](){
             uint64_t most = 0;
-            for(const Part &p : parts) most = std::max(most, p.behind + (p.endMark ? endGap + markBytes : 0));
+            for(const Part &p : parts) most = std::max(most, p.behind + (p.endMark ? endGap + markBytes : 0) + frontOf(p));
             return most;
         };
         // (how much of its biggest part has room, one in flight, with avail bytes free for the parts)
@@ -2607,7 +2658,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // read with 14 to 18 MiB free, whose part of 8 MiB has room, the CPU route's two buffers of 80 MiB for its one of 7)
         auto leastShare = [&](){
             uint64_t all = 1;
-            for(const Part &p : parts) all = std::max({all, p.staging, p.decoded - p.behind});
+            for(const Part &p : parts) all = std::max({all, p.staging, p.decoded - p.behind - frontOf(p)});
             return std::min(1.0, (double)std::max(minPart, oneUnit())/(double)all);
         };
         auto smallestFits = [&](){
@@ -2699,16 +2750,18 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     de += onGpu ? q.decoded + 64 : 0;
                 }
                 // (what a part takes whatever its size, see layOut)
-                const double fixed = p.endMark ? (double)(endGap + markBytes) : 0;
-                part = std::max(part, fixed + ((double)p.lentNeed - fixed)*std::min(1.0, (double)smallest/(double)std::max(st, de)));
+                const double fixed = p.endMark ? (double)(endGap + markBytes + frontOf(p)) : 0;
+                const double size = std::min(1.0, (double)smallest/(double)std::max(st, de));
+                part = std::max(part, fixed + ((double)p.lentNeed - fixed)*size);
             }
             const uint64_t own = freeUsed + room.held, least = std::max(own + own/4, (uint64_t)part + 8192);
             if(!orCpu || !codecBytes) return least;
             uint64_t biggest = 0, two = 0, prev = 0;
             for(const Part &p : parts){
-                biggest = std::max(biggest, p.decoded);
-                two = std::max(two, prev + p.decoded);
-                prev = p.decoded;
+                const uint64_t strips = p.decoded - frontOf(p);
+                biggest = std::max(biggest, strips);
+                two = std::max(two, prev + strips);
+                prev = strips;
             }
             // (a part's share of the read's strips in a block of planNeed bytes, which holds the two parts next to each other that take the most, and in
             // a smaller one, whose parts are cut anew to be about equal, two in flight: half of what two such parts hold, or of all where one part does)
@@ -2730,7 +2783,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (a smaller part in place of p, which needs so much GPU memory of which so much is free: its bytes, at most half of p's; 0 where it is as small
         // as a part gets)
         auto smaller = [&](const Part &p, const uint64_t need, const uint64_t freeB) -> uint64_t {
-            const uint64_t all = std::max(p.staging, p.decoded);
+            const uint64_t all = std::max(p.staging, p.decoded - frontOf(p));
             if(p.end - p.begin < 2 || all <= minPart) return 0;
             uint64_t cap = all/2;
             if(need && freeB && freeB < need) cap = std::min<uint64_t>(cap, (uint64_t)((double)all*(double)freeB/(double)need*0.9));
@@ -2953,12 +3006,15 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         };
         // (tasks first to last of part p of us, their strips put where byte at of the part's staging is at to. readBad: the reads with a strip that cannot be read; stripWork: what
         // each zstd strip of the part takes, by its place in the part; holds, if not null: what all of them hold, for the forecast)
+        // (place: the room in front of the part's decode buffer and where its end mark goes; look: where the zstd strips go whose headers allow more than that place has room for)
+        struct Place { uint64_t front, end; };
+        struct Look { size_t i; ZstdAllows allows; uint64_t front; };     // (front: what followSome was told is in front)
         auto fillTasks = [&](const std::vector<Planned> &us, const Part &p, const Tasks &tasks, const size_t first, const size_t last, uint8_t* const to, const uint64_t at, const bool decodes, const bool trees,
-                         std::atomic<uint8_t>* const readBad, std::vector<uint64_t> &stripWork, cpptiff_forecast::Work* const holds){
+                         std::atomic<uint8_t>* const readBad, std::vector<uint64_t> &stripWork, cpptiff_forecast::Work* const holds, const Place &place, std::vector<Look> &look){
         const int64_t run = decodes ? 1 : std::max<int64_t>(1, (int64_t)(last - first)/(4*(int64_t)threads));
         const uint32_t countVersion = zstdCountVersion(a);
         const bool notKnown = testHook("nvcount", 1);
-        const bool noTree = trees && testHook("trees", 0);
+        const bool noTree = trees && testHook("trees", 0), tellGaps = testHook("gaps", 0);
         // (for tests, CPPTIFF_GPU_TEST_FAIL=slowread:<ms>: every eighth of the reads sleeps so long, as one that waits for its storage)
         // (nap:<us>: the call's first read sleeps so long, as one that waits for another thread's of the same page)
         const uint64_t slow = testHookNumber("slowread", 0), nap = p.begin ? 0 : testHookNumber("nap", 0);
@@ -2996,7 +3052,17 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 // nvCOMP does not check its input, so frames are checked first)
                 if(ok && q.how == GpuZstd) {
                     cpptiff_forecast::Work w;
-                    ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w, trees) && !noTree;
+                    ZstdAllows may;
+                    ok = zstdFrameOk(dst, q.stored, q.least, q.decoded, w, trees, may) && !noTree;
+                    const uint64_t inFrontOf = place.front + q.decOff, size = place.front + place.end;
+                    const bool stays = may.reach.staysIn(inFrontOf, size);
+                    if(ok && !stays){
+                        #pragma omp critical(cpptiffLook)
+                        look.push_back({tasks[(size_t)ti].first, may, 0});
+                    }
+                    // (for tests, CPPTIFF_GPU_TEST_FAIL=gaps:0: said for each strip, and nothing fails)
+                    if(tellGaps) std::fprintf(stderr, "cpptiff test hook gaps: %llu behind, %llu in front, %llu decoded, up to %llu on, %llu back, %s%s\n", (unsigned long long)(size - inFrontOf),
+                                              (unsigned long long)inFrontOf, (unsigned long long)q.decoded, (unsigned long long)may.reach.most, (unsigned long long)may.reach.front, stays ? "stays" : "looked at", may.reach.staysIn(may.reach.front, may.reach.front + may.reach.most) ? "" : ", not known");
                     const uint64_t need = ok && !notKnown ? cpptiff_forecast::workBytes(w, countVersion, 0) : 0;
                     // (0: a need that is not known)
                     ok = need != 0;
@@ -3008,6 +3074,51 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         }
         for(const cpptiff_forecast::Work &w : held) addWork(*holds, w);
+        };
+        // (the sequences of the strips in look followed, once all are read, by the same threads: the reading goes in long runs of neighbours, and most of
+        // these strips are neighbours, at the part's end. The biggest first, one at a time, small ones in short runs. One that does not come out
+        // at its size sends its read to the CPU, as a damaged header does)
+        auto followLooks = [&](const std::vector<Planned> &us, std::vector<Look> &look, uint8_t* const to, const uint64_t at, std::atomic<uint8_t>* const readBad){
+            if(look.empty()) return;
+            std::sort(look.begin(), look.end(), [&](const Look &x, const Look &y){ return us[x.i].stored != us[y.i].stored ? us[x.i].stored > us[y.i].stored : x.i < y.i; });
+            const int64_t few = std::max<int64_t>(1, std::min<int64_t>((int64_t)look.size()/(8*(int64_t)threads), (int64_t)(((uint64_t)256 << 10)/std::max<uint64_t>(us[look[0].i].decoded, 1))));
+            std::atomic<int64_t> nextLook{0};
+            const bool tellGaps = testHook("gaps", 0), noFollow = testHook("follow", 0);     // (for tests: follow:0, a strip followed is refused)
+            #pragma omp parallel num_threads(threads)
+            {
+            // (each thread takes `few` of them in turn, and has two on their way at once while there are enough for all)
+            // (the tables: see zstdFollowed. A thread without memory for them takes none; those that none took go to the CPU, below)
+            const std::unique_ptr<cpptiff_zstdcheck::FollowTables> tables(new(std::nothrow) cpptiff_zstdcheck::FollowTables());
+            const int64_t all = (int64_t)look.size();
+            int64_t mine = 0, end = 0;
+            const auto looked = [&](const Look &l, const bool ok){
+                if(!ok || noFollow) readBad[us[l.i].read] = 1;
+                if(tellGaps) std::fprintf(stderr, "cpptiff test hook gaps: followed, %llu in front, held to %llu\n", (unsigned long long)us[l.i].decOff, (unsigned long long)l.front);
+            };
+            if(tables) cpptiff_zstdcheck::followSome([&](cpptiff_zstdcheck::FrameAt &a, const bool second) -> int64_t {
+                while(true){
+                    if(mine == end){
+                        if(second && nextLook.load(std::memory_order_relaxed) + few*threads > all) return -1;
+                        mine = nextLook.fetch_add(few, std::memory_order_relaxed);
+                        end = std::min(mine + few, all);
+                        if(mine >= all){ mine = end = 0; return -1; }
+                    }
+                    Look &l = look[(size_t)mine++];
+                    const Planned &q = us[l.i];
+                    if(readBad[q.read]) continue;
+                    a = {to + (q.stage - at), q.stored, l.allows.least, 0};
+                    l.front = a.inFront;
+                    return mine - 1;
+                }
+            }, [&](const int64_t i, const bool ok, const cpptiff_zstdcheck::Followed &made){
+                Look &l = look[(size_t)i];
+                const Planned &q = us[l.i];
+                if(!ok && l.allows.least < l.allows.most) return looked(l, zstdFollowed(to + (q.stage - at), q.stored, l.allows));
+                if(ok){ l.allows.reach.front = 0; l.allows.reach.most = made.at; }
+                looked(l, ok);
+            }, *tables);
+            }
+            for(size_t i = (size_t)std::max<int64_t>(nextLook.load(), 0); i < look.size(); i++) readBad[us[look[i].i].read] = 1;
         };
         // The bytes of a part, units first to last, read before its block is asked for: where the lender holds up the program's other threads while the block is
         // out, nothing may be read from storage then. Into the pinned buffer that all parts go through, at the places that they have in a part of a block
@@ -3030,7 +3141,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             for(size_t i = 0; i < rs.size(); i++) bad[i] = 0;
             ahead.work.resize(p.nGpu[Zstd] ? last - first : 0);
             const Tasks tasks = tasksOf(ahead.units, p, (uint64_t)4 << 20);
-            fillTasks(ahead.units, p, tasks, 0, tasks.size(), window->host, 0, false, true, bad.get(), ahead.work, &ahead.holds);
+            std::vector<Look> look;
+            // (in the block the part's own layout: no room around it)
+            fillTasks(ahead.units, p, tasks, 0, tasks.size(), window->host, 0, false, true, bad.get(), ahead.work, &ahead.holds, {0, p.endMark}, look);
+            followLooks(ahead.units, look, window->host, 0, bad.get());
             tFill += secondsSince(tf);
             for(size_t i = 0; i < rs.size(); i++) if(bad[i]) return false;
             return ahead.there = true;
@@ -3038,8 +3152,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (whether part p of the plan there is now has the strips just where they were read to)
         auto asRead = [&](const Part &p){
             const Part &q = ahead.part;
-            if(p.begin != q.begin || p.end != q.end || p.staging != q.staging || p.unitsAt != q.unitsAt) return false;
-            for(size_t i = p.begin; i < p.end; i++) if(units[i].stage != ahead.units[i].stage || units[i].how != ahead.units[i].how) return false;
+            if(p.begin != q.begin || p.end != q.end || p.staging != q.staging || p.unitsAt != q.unitsAt || p.endMark < q.endMark) return false;
+            for(size_t i = p.begin; i < p.end; i++) if(units[i].stage != ahead.units[i].stage || units[i].how != ahead.units[i].how || units[i].decOff != ahead.units[i].decOff) return false;
             return true;
         };
         // The ways through a block that a read may offer its lender, fewest parts first. Reckoned from sums over the units first to last, which are
@@ -3148,7 +3262,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     const bool nv = y.n[Zstd] - x.n[Zstd] + y.n[Deflate] - x.n[Deflate] > 0;
                     // (between the codecs' strips layOut rounds up once more each)
                     const uint64_t staging = alignUp(y.staged - x.staged + 16 + in[Zstd] + in[Deflate], 64) + (end - from)*sizeof(Unit) + alignUp((uint64_t)(y.lists - x.lists)*4, 64) + 40*gpu;
-                    const uint64_t decoded = y.room - x.room + (all.n[Zstd] && all.n[Deflate] ? out[Deflate] : 0) + (nv ? 16 + endGap + behind + markBytes : 0);
+                    const uint64_t decoded = y.room - x.room + (y.n[Zstd] > x.n[Zstd] ? frontGap(biggest[Zstd]) : 0) + (all.n[Zstd] && all.n[Deflate] ? out[Deflate] : 0) + (nv ? 16 + endGap + behind + markBytes : 0);
                     const size_t need[4] = {(size_t)staging, (size_t)std::max<uint64_t>(decoded, 16), (size_t)(64 + alignUp(gpu*8, 64) + alignUp(gpu*4, 64)), nv ? temp : 0};
                     needs.push_back(lentPart(need));
                     from = end;
@@ -3669,14 +3783,15 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const uint32_t bad = checkOf[k] ? found[0] : 0;
             checkOf[k] = 0;
             if(bad){
-                const bool endFailed = bad >> 31;
+                // (in a buffer with room what lies behind the end mark is the buffer's own: such a read is made again as for any other bad strip)
+                const bool roomy = parts[(size_t)inSlot[k]].roomy, endFailed = bad >> 31 && !roomy;
                 if(noReport && !endFailed && strict) throw GpuFail("nvCOMP could not decompress a strip ("+nvReportWhy(nvNoReport, 0, 0)+") (CPPTIFF_GPU_STRICT)");
                 if(noReport) noteNoReport();
                 // (streams that could not be decompressed whole, or whose check failed: every read of the call is read again on the
                 // CPU, whichever part and slot its strips were in)
                 for(auto &q : rs) q.cpu = true;
                 // (what an error then advises: not for a part with none of nvCOMP's strips, nor where nvCOMP found no memory to run in)
-                checkFailed = checkFailed || endFailed || (parts[(size_t)inSlot[k]].endMark && !noReport);
+                checkFailed = checkFailed || endFailed || (parts[(size_t)inSlot[k]].endMark && !noReport && !roomy);
                 if(endFailed){
                     // (the file whose strip is the last in the part's decode buffer)
                     const Part &p = parts[(size_t)inSlot[k]];
@@ -3704,6 +3819,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             size_t need[4];
             needsOf(p, sl, need);
             for(int i = 0; i < 4; i++) need[i] = std::max<size_t>(need[i], slotMost[&sl == slots[1]][i]);
+            // (with room around the decoded strips, where strips had to be followed for want of it)
+            if(p.nGpu[Zstd] && !tight && !exact && !scratch) memChanged |= roomAround(a, c, sl, need, nvStartExtra(c, true, p.nGpu[Deflate] > 0), fc, laterDev);
             const Want w[4] = {{&sl.comp, &sl.compBytes, need[0], grownBytes(need[0], false)},
                                {&sl.dec, &sl.decBytes, need[1], grownBytes(need[1], false), decWhole(p)},
                                {&sl.work, &sl.workBytes, need[2], grownBytes(need[2], false)},
@@ -3990,7 +4107,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // that room alone is not cut later, see again; and only a read worth it takes that memory, which stays taken)
             if(worth && start){
                 uint64_t all = 0;
-                for(const Part &p : parts) all = std::max({all, p.staging, p.decoded});
+                for(const Part &p : parts) all = std::max({all, p.staging, p.decoded - frontOf(p)});
                 for(int i = 0; i < 8 && room.one > avail && all > minPart; i++){
                     all = std::max<uint64_t>(minPart, (uint64_t)((double)all*0.95*(double)avail/(double)room.one));
                     cutFrom(0, all);
@@ -4047,7 +4164,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     againEnd = p.end;
                     return;
                 }
-                const uint64_t all = std::max(p.staging, p.decoded);
+                const uint64_t all = std::max(p.staging, p.decoded - frontOf(p));
                 uint64_t cap = all/2;
                 if(alone > lent.room()) cap = std::min<uint64_t>(cap, (uint64_t)(0.9*(double)all*(double)lent.room()/(double)alone));
                 cap = std::max<uint64_t>(cap, minPart);
@@ -4260,6 +4377,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (the entry gate, raised by a turn, let down only once a reservation has made the part's buffers: a call that
             // starts meanwhile waits until then, cpp-zarr's 52f6ff5)
             // (the turn given back before again, which may wait for other calls)
+            // (whether the driver takes room around the decoded strips, found out with no turn held: other reads go on meanwhile)
+            if(!fromPinned && parts[pi].nGpu[Zstd] && !tight && !exact && !scratch && !turn.held){
+                size_t need[4];
+                needsOf(parts[pi], sl, need);
+                roomTry(a, c, sl, need, nvStartExtra(c, true, parts[pi].nGpu[Deflate] > 0), fc);
+            }
             MakeTurn making;
             const bool stripsFirst = !fromPinned && takeTurn(making, parts[pi], sl);
             if(!stripsFirst && !fromPinned){
@@ -4298,7 +4421,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                         one = slots[1 - k]->hostBytes > sl.hostBytes ? 1 - k : k;
                     }
                     else{
-                        // (half of what its strips count in cutParts, where half of its buffers, with the room between the strips and the end mark, is no less than all of them)
+                        // (half of what its strips count in cutParts, where half of its buffers, with the room in front of and behind the strips, is no less than all of them)
                         const uint64_t buffers = std::max(p.staging, p.decoded)/2;
                         uint64_t st = 0, de = 0;
                         for(size_t i = p.begin; i < p.end; i++){
@@ -4326,10 +4449,60 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!keepSet) hostRoute = hostRoute || decodes;
             Tasks tasks = tasksOf(units, p, inPieces ? std::min((uint64_t)4 << 20, half - 64) : (uint64_t)4 << 20);
             // (zstd's frames checked more fully, see zstdFrameOk, for a part in lent memory, or that may go there where its strips are read
-            // before its buffers are made; not for one in the read's own: 0.6 us a tree, 8 KiB strips read in 1.1 to 1.2 times the time)
+            // before its buffers are made. For one in the read's own only the trees' descriptions, as in 1.9.1: following the trees takes
+            // 0.4 to 0.8 us each, and a file can have over 100 a MiB)
             const bool trees = stripsFirst ? lent.has() : !fromPinned && bufs[k].from == 1;
             auto fill = [&](const size_t first, const size_t last, uint8_t* const to, const uint64_t at){
-                fillTasks(units, p, tasks, first, last, to, at, decodes, trees, readBad.get(), stripWork, nullptr);
+                // (the end mark's place, for the room behind each strip: where the strips are read before the part's buffers are made, the least that it will be)
+                // (and the room around the slot's own buffer, see roomAround: none around any other, nor where the part's buffer is still to be made)
+                const bool made = p.nGpu[Zstd] && !stripsFirst && !fromPinned;
+                cpptiff_gpuroom::Room around = made && bufs[k].from == 0 ? roomOf(c, bufs[k].p[1]) : cpptiff_gpuroom::Room{0, 0, 0};
+                uint64_t own = made ? bufs[k].b[1] : p.decoded;
+                p.roomy = around.own != 0;
+                uint64_t end = !p.nGpu[Zstd] ? 0 : stripsFirst ? p.endMark : around.behind ? own + around.behind : endOf(p, bufs[k]);
+                // (want: which length of room the strips followed would have needed, 0: none that there is; wanted: the time they took, reckoned. Where such a buffer may be made)
+                const bool roomMay = p.nGpu[Zstd] && !scratch && !tight && roomAtMost() > 0;
+                int want = 0;
+                uint64_t wanted = 0;
+                std::vector<Look> look;
+                fillTasks(units, p, tasks, first, last, to, at, decodes, trees, readBad.get(), stripWork, nullptr, {around.front, end}, look);
+                if(!look.empty()){
+                    auto wants = [&](){
+                        want = 0;
+                        wanted = 0;
+                        if(roomMay) for(const Look &l : look){
+                            const cpptiff_zstdcheck::Reach &r = l.allows.reach;
+                            const uint64_t at = units[l.i].decOff, past = r.most > own - at ? r.most - (own - at) : 0;
+                            const int length = roomLengthFor(r.front > at ? r.front - at : 0, past);
+                            if(!length) continue;
+                            want = std::max(want, length);
+                            // (one thread's; its blocks make 128 KiB each at the most)
+                            wanted += 8*r.sequences + 1300*((units[l.i].decoded + 131071)/131072);
+                        }
+                    };
+                    wants();
+                    // (the room made here, before any is followed and with none of the part's work queued, where following them takes longer than that: the buffer made anew,
+                    // the old one freed as the read ends, with the memory for both, for every other part's and for nvCOMP's start, see roomEase. Refused, they are followed)
+                    if(want && made && !inPieces && bufs[k].from == 0 && !turn.held && roomNow(c, wanted/(uint64_t)std::min<int64_t>(threads, (int64_t)look.size()))){
+                        size_t need[4];
+                        needsOf(p, sl, need);
+                        const uint64_t extra = nvStartExtra(c, true, p.nGpu[Deflate] > 0);
+                        noteFollowed(c, 0, want);
+                        roomTry(a, c, sl, need, extra, fc, true);
+                        if(roomAround(a, c, sl, need, extra, fc, laterDev, true)){
+                            memChanged = true;
+                            bufs[k].p[1] = sl.dec;
+                            bufs[k].b[1] = own = sl.decBytes;
+                            around = roomOf(c, sl.dec);
+                            p.roomy = around.own != 0;
+                            end = around.behind ? own + around.behind : endOf(p, bufs[k]);
+                            look.erase(std::remove_if(look.begin(), look.end(), [&](const Look &l){ return l.allows.reach.staysIn(around.front + units[l.i].decOff, around.front + end); }), look.end());
+                            wants();
+                        }
+                    }
+                }
+                followLooks(units, look, to, at, readBad.get());
+                if(want) noteFollowed(c, wanted, want);
             };
             // (read before the block was asked for: never a second time while it is out)
             if(ahead.there){
@@ -4619,7 +4792,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 // (for the check of nvCOMP's output)
                 uint32_t nMarked = nActive[Zstd] + nActive[Deflate];
                 // (at the end of the buffer where that is our own, however big it is, and in lent memory at the end of the part's room)
-                CUdeviceptr endMark = !nMarked ? 0 : pb.p[1] + (pb.from == 1 ? p.endMark : pb.b[1]/16*16 - markBytes);
+                CUdeviceptr endMark = !nMarked ? 0 : pb.p[1] + endOf(p, pb);
                 uint64_t keyA = 0, keyB = 0;
                 if(nMarked){
                     markKeys(keyA, keyB);

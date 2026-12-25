@@ -37,6 +37,8 @@ Some words used below:
 
 The library keeps the GPU buffers and the pinned memory of a call for the next one. A read or write has buffers for two parts, so that one can be read or written while the GPU works on the other.
 
+On Linux, a program that reads zstd files may get slightly larger buffers for its zstd parts: in its first read if that is big enough, or after a few. The read that makes such a buffer keeps the one it replaces until it ends. They take 16 or 64 MiB more GPU memory each, at most a quarter of what the part's buffers take, and are made only where four times that and three times the part's buffers are free. They also reserve up to 2 GiB of GPU addresses each, which take no memory. `CPPTIFF_GPU_ROOM=0` turns it off. After a reset of the CUDA context, such buffers stay taken until the process ends if their read had timed out or was still running.
+
 | GPU | Call | GPU memory kept |
 |---|---|---|
 | TITAN V, nvCOMP 6.0 | read of a 256 MiB zstd stack | 1.5 GiB |
@@ -478,7 +480,7 @@ Work on one stream can wait for a long kernel on another, since the driver sprea
 
 ## Damaged files
 
-- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. A file with a frame whose need of memory cpp-tiff cannot tell is read on the CPU too. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop. For a read that borrows GPU memory the check also follows each Huffman tree to its end.
+- **zstd:** the structure of each frame is checked before nvCOMP is given it. Frames with a content checksum are read on the CPU, which checks it; nvCOMP does not. A file with a frame whose need of memory cpp-tiff cannot tell is read on the CPU too. Without a checksum, damage inside the compressed data can give wrong values without an error, on the GPU possibly also where the CPU's decoder would stop. For a read that borrows GPU memory the check also follows each Huffman tree to its end. Damage inside the compressed data can also make the GPU unusable for the process, as in earlier versions; only a new process helps.
 - **deflate:** each strip's Adler-32 checksum is checked on the GPU, since nvCOMP checks none.
 - **nvCOMP's output is checked before it is used:** for zstd and deflate strips the library checks each strip's status, size and output. If a check fails, every file of the call is read again on the CPU. If the CPU cannot read a file either, the error says that the file is damaged and that a new process should be started. The same advice comes with "The GPU decoder failed on ...".
 - **`CPPTIFF_GPU_TIMEOUT` and nvCOMP:** the time limit cannot end a read whose nvCOMP work is the process's first and does not come back, which a damaged file can cause. After a read that the limit ended, the process may not end by itself either. SIGTERM ends it in both cases.

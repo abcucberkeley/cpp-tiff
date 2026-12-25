@@ -98,6 +98,58 @@ static bool stillValid(const Api* a, const Ctx &x){
     return !a->cuPointerGetAttribute(&id, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x.sentinel) && id == x.sentinelId;
 }
 
+namespace {
+// The buffers with room around them (gpuroom.h), each marked with the context it was made for (its Ctx, which is never freed): by its address alone one could be
+// taken for a plain one that went with a context's reset, whose address the driver has given again. owners: the same ones, for letGoStale. Never destroyed: nothing
+// is let go as the process ends
+struct RoomOwner { CUdeviceptr p; const Ctx* c; };
+struct RoomList { cpptiff_gpuroom::Rooms rooms; std::mutex m; std::vector<RoomOwner> owners; };
+RoomList &roomList(){ static RoomList &r = *new RoomList; return r; }
+// ended: as Rooms::letGo's
+cpptiff_gpuroom::Let letGoRoom(const Api* a, const Ctx &c, const CUdeviceptr p, const bool ended){
+    RoomList &r = roomList();
+    // (its entry goes first: once it is let go its address can be another buffer's of c's)
+    bool had = false;
+    {
+        std::lock_guard<std::mutex> g(r.m);
+        for(size_t i = 0; i < r.owners.size() && !had; i++) if(r.owners[i].p == p && r.owners[i].c == &c){ r.owners[i] = r.owners.back(); r.owners.pop_back(); had = true; }
+    }
+    const cpptiff_gpuroom::Let l = r.rooms.letGo(a->room, p, &c, [&]{ return ended; });
+    if(l == cpptiff_gpuroom::Let::Kept && had){
+        std::lock_guard<std::mutex> g(r.m);
+        // (a want of host memory here: it is not let go at a reset, that is all)
+        try{ r.owners.push_back({p, &c}); } catch(...){}
+    }
+    return l;
+}
+// (under x.m) Those of a context found reset: their memory is the device's and outlives it, and the work that used them went with it. Not where the driver answers the
+// question for its sentinel with another error, as after one that ended the context, whose work may still run; not a slot's that a call holds: that goes when this
+// is next asked, by gpuReleaseTiffBuffers; and never a slot's that was set aside and whose work was not seen to end: whether a reset ends work that does not end by
+// itself is not known, and nothing else may be at those addresses meanwhile
+void letGoStale(Ctx &x){
+    if(!x.api || !x.api->room.all() || !x.sentinel) return;
+    unsigned long long id = 0;
+    const CUresult r = x.api->cuPointerGetAttribute(&id, 7 /* CU_POINTER_ATTRIBUTE_BUFFER_ID */, x.sentinel);
+    if(r ? r != 1 /* CUDA_ERROR_INVALID_VALUE */ : id == x.sentinelId) return;
+    x.laterRooms.clear();
+    for(;;){
+        CUdeviceptr p = 0;
+        {
+            RoomList &l = roomList();
+            std::lock_guard<std::mutex> g(l.m);
+            for(const RoomOwner &o : l.owners){
+                bool held = o.c != &x;
+                for(auto &s : x.slots) held = held || ((s->busy || s->neverSeen) && s->dec == o.p);
+                if(!held){ p = o.p; break; }
+            }
+        }
+        if(!p || letGoRoom(x.api, x, p, true) != cpptiff_gpuroom::Let::Gone) return;
+    }
+}
+}  // namespace
+
+cpptiff_gpuroom::Room roomOf(const Ctx &c, const CUdeviceptr p){ return p ? roomList().rooms.of(p, &c) : cpptiff_gpuroom::Room{0, 0, 0}; }
+
 // A context found reset: kept, not freed, in case a call still holds it (its kernels and buffers went with the reset,
 // and are never used again); its set-aside slots' work went with the reset too, and holds nothing up (dead), and the
 // buffers kept for later are gone. (Under ctxMutex.)
@@ -107,6 +159,7 @@ static void markStale(Ctx &x){
     for(auto &s : x.slots) if(s->lost){ s->lost = false; s->dead = true; x.lostCount--; setAsideTotal--; }
     for(auto &s : x.writeSlots) if(s->lost){ s->lost = false; s->dead = true; s->lostAlsoOn = nullptr; x.lostCount--; setAsideTotal--; }
     if(x.cannotTell.exchange(false)) cannotTellTotal--;
+    letGoStale(x);
     x.laterDev.clear();
     x.laterHost.clear();
 }
@@ -610,8 +663,11 @@ void ZstdPlace::out(const bool worked){
 }
 
 namespace {
+void notSeenToEnd(Slot &s, const bool yes){ s.neverSeen = yes; }
+void notSeenToEnd(WriteSlot&, bool){}
 template <typename S>
 void setAsideLocked(Ctx &c, S &s){
+    notSeenToEnd(s, true);
     // (a slot of a context found reset meanwhile: its work went with the reset, and the slot is never used again)
     if(c.stale) s.dead = true;
     else if(!s.lost){
@@ -646,7 +702,10 @@ bool stillLost(const Api* a, Ctx &c, S &s, CUstream also){
     setAsideTotal--;
     // (its GPU buffers freed by the next call that ends alone: with a block lent it had none, see hadLost. A want of host memory
     // leaves them the slot's)
-    if(!s.dead){ try{ dropDevice(s, c.laterDev); } catch(...){} }
+    if(!s.dead){
+        notSeenToEnd(s, false);
+        try{ dropDevice(s, c.laterDev); } catch(...){}
+    }
     return false;
 }
 }  // namespace
@@ -805,6 +864,7 @@ std::string heldLocks(Ctx &c){
     look(ctxMutex, "ctxMutex");
     look(primaryMutex, "primaryMutex");
     look(loadLock(), "loadMutex");
+    look(roomList().m, "RoomList::m");
     bool making;
     { std::lock_guard<std::mutex> g(c.m); making = c.making != 0; }
     if(making) held += (held.empty() ? "" : ", ")+std::string("Ctx::making");
@@ -850,19 +910,66 @@ void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev){
 }
 
 namespace {
+// (counted from the start again; after a refusal, or once it was let go for want of memory, room is due after twice as much as before, which stays so)
+void roomAnswer(Ctx &c, const bool made){
+    c.followedNs.store(0);
+    if(!made) c.roomDue.store(std::min<uint64_t>(2*c.roomDue.load(), 1280000000));
+}
+// (c current, c.m held) Whether the work on the streams of all of c's slots has ended, those set aside among them. A stream can say for a moment after its event that it is not
+// ready: asked again for 2 ms at most, all of them together. Any answer but that it has ended is a no
+bool streamsEnded(const Api* a, Ctx &c){
+    if(!stillValid(a, c)) return false;
+    const auto from = std::chrono::steady_clock::now();
+    const auto ended = [&](const CUstream s){
+        if(!s) return true;
+        for(;;){
+            const CUresult r = a->cuStreamQuery(s);
+            if(r != 600 /* CUDA_ERROR_NOT_READY */) return !r;
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+            if(t > 2e-3) return false;
+            if(t > 100e-6) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    };
+    for(auto &s : c.slots) if(!ended(s->stream)) return false;
+    for(auto &s : c.writeSlots) if(!ended(s->stream)) return false;
+    return true;
+}
+// (c current, c.m held, no part under way in c) The GPU buffers in dev freed: plain ones by cuMemFree, which waits for the context's work, and those with room around them, with any
+// kept before, once the work on all of c's streams has ended: the one place where these go, but for a context found reset. Those whose work has not ended are kept for the next
+// free (c.laterRooms; for a want of host memory left as they are, until the context is reset). dev is cleared. some: whether any was freed, all: whether none was kept
+void freeAll(const Api* a, Ctx &c, std::vector<uint64_t> &dev, bool &some, bool &all){
+    bool listed = true;
+    try{ c.laterRooms.reserve(c.laterRooms.size() + dev.size()); } catch(...){ listed = false; }
+    some = false;
+    for(const uint64_t d : dev){
+        if(roomOf(c, (CUdeviceptr)d).own){ if(listed) c.laterRooms.push_back(d); continue; }
+        a->cuMemFree((CUdeviceptr)d);
+        some = true;
+    }
+    dev.clear();
+    const bool ended = !c.laterRooms.empty() && streamsEnded(a, c);
+    size_t kept = 0;
+    for(const uint64_t d : c.laterRooms){
+        if(letGoRoom(a, c, (CUdeviceptr)d, ended) == cpptiff_gpuroom::Let::Kept) c.laterRooms[kept++] = d;
+        else some = true;
+    }
+    c.laterRooms.resize(kept);
+    all = !kept;
+}
 // The idle slots' buffers of a context (c current, c.m held), and those kept for later, freed
 void freeIdle(const Api* a, Ctx &x){
-    for(const uint64_t d : x.laterDev) a->cuMemFree((CUdeviceptr)d);
     for(const uint64_t h : x.laterHost) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
-    x.laterDev.clear();
     x.laterHost.clear();
     // (a slot no call holds has finished its GPU work: slots are given back once it has, or set aside)
     for(auto &s : x.slots){
         if(s->busy || s->lost || s->dead) continue;
-        for(CUdeviceptr* p : {&s->comp, &s->dec, &s->temp, &s->work}) if(*p){ a->cuMemFree(*p); *p = 0; }
+        // (for a want of host memory it keeps them)
+        try{ dropDevice(*s, x.laterDev); } catch(...){ continue; }
         if(s->host){ a->cuMemFreeHost(s->host); s->host = nullptr; }
-        s->compBytes = s->decBytes = s->tempBytes = s->workBytes = s->hostBytes = 0;
+        s->hostBytes = 0;
     }
+    bool some, all;
+    freeAll(a, x, x.laterDev, some, all);
     for(auto &s : x.writeSlots){
         if(s->busy || s->lost || s->dead) continue;
         for(CUdeviceptr* p : {&s->in, &s->out, &s->temp, &s->work, &s->packed}) if(*p){ a->cuMemFree(*p); *p = 0; }
@@ -954,6 +1061,7 @@ void releaseBuffers(const Api* a){
         ~AllLocked(){ for(auto &x : ctxs) x->m.unlock(); }
     } locked;
     for(auto &x : ctxs){
+        if(x->stale) letGoStale(*x);
         if(x->stale || !stillValid(a, *x)) continue;
         CtxScope scope(a, x->ctx);
         // (a context whose set-aside work may still run keeps everything: a free there would wait for that work, which
@@ -1074,12 +1182,14 @@ void moveAll(std::vector<uint64_t> &from, std::vector<uint64_t> &to){
 }
 // The most that freeing these buffers gives the device back: each GPU buffer's size to the 2 MiB the driver hands memory
 // out by, and 2 MiB for a pinned buffer's page tables. 0 where the driver does not say a size
-uint64_t givenBack(const Api* a, const std::vector<uint64_t> &dev, const std::vector<uint64_t> &host){
+uint64_t givenBack(const Api* a, const Ctx &c, const std::vector<uint64_t> &dev, const std::vector<uint64_t> &host){
     const uint64_t two = (uint64_t)2 << 20;
     uint64_t t = two*host.size();
     for(const uint64_t d : dev){
         CUdeviceptr at = 0;
         size_t n = 0;
+        // (the block behind the room goes with the last buffer that has it: not told here)
+        if(roomOf(c, (CUdeviceptr)d).own) return 0;
         if(!a->cuMemGetAddressRange || a->cuMemGetAddressRange(&at, &n, (CUdeviceptr)d) || !n) return 0;
         t += alignUp(n, two);
     }
@@ -1111,11 +1221,20 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     // GPU work, and every call takes the contexts' lock first. Else that lock is let go, c's waited for, and the
     // buffers kept for later, freed by a call that ends alone.)
     std::unique_lock<std::mutex> gc(c.m, std::try_to_lock);
+    // (buffers with room that a read short of memory lets go, its own and, looked at, the idle slots')
+    const auto roomShort = [&](const bool slots){
+        bool some = false;
+        if(idle) for(const uint64_t d : dev) some = some || roomOf(c, (CUdeviceptr)d).own;
+        if(idle && slots) for(auto &s : c.slots) some = some || (!s->busy && !s->lost && !s->dead && roomOf(c, s->dec).own);
+        if(some) roomAnswer(c, false);
+    };
     if(!gc.owns_lock()){
         g.unlock();
         gc.lock();
+        roomShort(false);
         stale = c.stale;
         if(!c.stale) keepLater(c, dev, host);
+        else letGoStale(c);
         dev.clear();
         host.clear();
         if(contended) *contended = true;
@@ -1128,11 +1247,13 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     // all it has each time it ends, and looks once more right before: it leaves them alone then, and the next call finds the context so)
     stale = c.stale || (idle && !stillValid(a, c));
     if(stale){
+        letGoStale(c);
         dev.clear();
         host.clear();
         if(ending) ending->end();
         return;
     }
+    roomShort(true);
     // (whether no other call is under way: beside the caller itself, which is counted, but a call at its end that has
     // left the counts already (one that comes here a second time): that one frees only with no call at all under way)
     const int self = ending && !ending->countedIn(c) ? 0 : 1;
@@ -1175,12 +1296,13 @@ void freeOrKeepLocked(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vec
     // start meanwhile meet the entry gate)
     if(idle && testHook("roomdelay", 0)) std::this_thread::sleep_for(std::chrono::seconds(1));
     // (pinned buffers alone leave the figure of the free memory as it is: they take next to none of it)
-    freed = !dev.empty();
-    if(given) *given = givenBack(a, dev, host);
-    for(const uint64_t d : dev) a->cuMemFree((CUdeviceptr)d);
+    if(given) *given = givenBack(a, c, dev, host);
+    bool all = true;
+    freeAll(a, c, dev, freed, all);
+    // (one kept is not freed: what the caller then says and counts on is as beside other calls)
+    if(!all) now = false;
     for(const uint64_t h : host) a->cuMemFreeHost(reinterpret_cast<void*>((uintptr_t)h));
-    if(!dev.empty()) c.memOwn.store(true);
-    dev.clear();
+    if(freed) c.memOwn.store(true);
     host.clear();
     // (a call that ends leaves the counts only now, its frees made and the context's lock still held: a call that waits
     // for the others' end (RoomTurn) goes on once the memory is back and its own frees can have the lock. Out of the
@@ -1224,7 +1346,7 @@ void freeOrKeep(const Api* a, Ctx &c, std::vector<uint64_t> &dev, std::vector<ui
 
 bool holdsIdle(Ctx &c){
     std::lock_guard<std::mutex> g(c.m);
-    bool some = !c.laterDev.empty();
+    bool some = !c.laterDev.empty() || !c.laterRooms.empty();
     for(auto &s : c.slots) some = some || (!s->busy && !s->lost && !s->dead && (s->comp || s->dec || s->temp || s->work));
     for(auto &s : c.writeSlots) some = some || (!s->busy && !s->lost && !s->dead && (s->in || s->out || s->temp || s->work || s->packed));
     return some;
@@ -1411,6 +1533,139 @@ static int printMemoryThere(const Api* a){
         return -1;
     }
     return 0;
+}
+
+uint64_t roomAtMost(){
+#ifdef __linux__
+    // (tried on Linux alone)
+    const char* const e = std::getenv("CPPTIFF_GPU_ROOM");
+    if(!e || !*e) return roomMost;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(e, &end, 10);
+    return *end || n > roomMost >> 20 ? roomMost : (uint64_t)n << 20;
+#else
+    return 0;
+#endif
+}
+
+namespace {
+// The lengths a buffer's room can have, each in 16 or 32 pieces, as every piece costs the driver a call: the block behind them all is 16, 64 and 64 MiB
+struct RoomLength { uint64_t front, behind; size_t pieces; };
+const RoomLength roomLengths[3] = {{(uint64_t)16 << 20, (uint64_t)256 << 20, 16}, {(uint64_t)64 << 20, (uint64_t)1024 << 20, 16}, {(uint64_t)64 << 20, roomMost, 32}};
+}  // namespace
+
+int roomLengthFor(const uint64_t front, const uint64_t behind){
+    const uint64_t most = roomAtMost();
+    for(int i = 0; i < 3 && most; i++) if(front <= roomLengths[i].front && behind <= std::min(roomLengths[i].behind, most)) return i + 1;
+    return 0;
+}
+
+void noteFollowed(Ctx &c, const uint64_t ns, const int length){
+    if(!length) return;
+    c.followedNs += ns;
+    int was = c.roomWant.load();
+    while(was < length && !c.roomWant.compare_exchange_weak(was, length)){}
+}
+
+namespace {
+// What is made next of the slot's buffer for decoded strips, where a part needs need of its four (its staging's copy, the strips, statuses, nvCOMP's): how many bytes, and with which
+// length of room. false: nothing. Made anew once following took long enough (roomMark), or where the buffer has room and must grow. The block of memory behind the room is a
+// quarter at most of what the slot's four buffers hold with the part's: a shorter room where it would be more, or none. Not where work was ever set aside, since whether that ended
+// may never have been known, nor without a sentinel (a reset goes unseen)
+struct RoomPlan { size_t bytes; uint64_t part, front, behind; size_t pieces; };
+bool roomPlan(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], const bool now, RoomPlan &w){
+    const int want = c.roomWant.load();
+    const uint64_t most = roomAtMost();
+    if(!want || !most || !a->room.all() || !c.sentinel || c.cannotTell.load() || c.hadLost.load() || setAsideIn(c)) return false;
+    const cpptiff_gpuroom::Room there = roomOf(c, sl.dec);
+    const bool due = now || c.followedNs.load() > c.roomDue.load() || testHook("room", 0), grows = there.own && need[1] > sl.decBytes;
+    if(!due && !grows) return false;
+    const auto after = [](const size_t have, const size_t n){ return n > have ? grownBytes(n, false) : have; };
+    w.bytes = after(sl.decBytes, need[1]);
+    w.part = (uint64_t)after(sl.compBytes, need[0]) + w.bytes + after(sl.workBytes, need[2]) + after(sl.tempBytes, need[3]);
+    for(int i = want - 1; i >= 0; i--){
+        const RoomLength &l = roomLengths[i];
+        w.front = l.front;
+        w.behind = std::min(l.behind, most);
+        w.pieces = l.pieces;
+        if(!grows && there.behind >= w.behind && there.front >= w.front) return false;
+        if(3*(std::max(w.front, w.behind)/w.pieces) <= w.part) return true;
+    }
+    return false;
+}
+// (free memory for the block four times over, the part's buffers three times, the other part's and those that go only as the read ends among them, and nvCOMP's start)
+bool roomEase(const Api* a, Ctx &c, const RoomPlan &w, const uint64_t extra, FreeCount &fc){
+    fc.bytes = askFreeMemory(a, c);
+    fc.known = fc.bytes != 0;
+    return fc.known && fc.bytes >= 4*(uint64_t)roomList().rooms.takes(a->room, c.device, w.front, w.behind, w.pieces) + 3*w.part + extra;
+}
+}  // namespace
+
+bool roomNow(const Ctx &c, const uint64_t ns){
+    const uint64_t takes = std::max(roomMakeNs + (c.roomTried.load() ? 0 : roomTryNs), std::min<uint64_t>(testHookNumber("roomtook", c.roomTook.load()/1000000)*1000000, 1000000000));
+    // (for tests, roomnow:0: always; roomtook:<ms> in place of the time measured)
+    return testHook("roomnow", 0) || ns/1000*20000 > roomNowTimes*takes/1000*(c.roomDue.load()/1000);
+}
+
+void roomTry(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], const uint64_t extra, FreeCount &fc, const bool now){
+    RoomPlan w;
+    // (not in a read that goes by what the reads before it found: the driver is not asked)
+    if(fc.found || c.roomTried.load() || !roomPlan(a, c, sl, need, now, w) || c.roomTrying.exchange(true)) return;
+    bool yes = roomEase(a, c, w, extra, fc);
+    if(yes && !c.roomStream){
+        std::lock_guard<std::mutex> g(c.m);
+        yes = !a->cuStreamCreate(&c.roomStream, 1 /* CU_STREAM_NON_BLOCKING */);
+    }
+    // (no lock held, and not in the turn to make buffers: a process's first can take 0.4 s)
+    const auto t0 = std::chrono::steady_clock::now();
+    try{ yes = yes && roomList().rooms.usable(a->room, c.device, c.roomStream); }
+    catch(...){ yes = false; }
+    c.roomTook.store((uint64_t)std::chrono::nanoseconds(std::chrono::steady_clock::now() - t0).count());
+    // (what was free before it says nothing now)
+    fc.known = false;
+    if(yes) c.roomTried.store(true);
+    else roomAnswer(c, false);
+    c.roomTrying.store(false);
+}
+
+bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], const uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, const bool now){
+    RoomPlan w;
+    if(fc.found || !c.roomTried.load() || !roomPlan(a, c, sl, need, now, w)) return false;
+    RoomList &r = roomList();
+    roomFor(dev, 1);
+    {
+        // (its entry's place first)
+        std::lock_guard<std::mutex> g(r.m);
+        if(r.owners.size() + 8 > r.owners.capacity()) r.owners.reserve(2*r.owners.size() + 16);
+    }
+    bool made = false;
+    {
+        // (tried alone: another call makes its buffers, and the next part asks again)
+        RoomLock room;
+        room.held = std::unique_lock<std::mutex>(c.roomM, std::try_to_lock);
+        if(!room.holds()) return false;
+        kernelsHere(a, c, sl.stream);
+        if(roomEase(a, c, w, extra, fc)){
+            CUdeviceptr q = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            made = !r.rooms.make(a->room, c.device, &c, w.bytes, w.front, w.behind, w.pieces, q);
+            c.roomTook.store((uint64_t)std::chrono::nanoseconds(std::chrono::steady_clock::now() - t0).count());
+            fc.known = false;
+            if(made){
+                {
+                    std::lock_guard<std::mutex> g(r.m);
+                    try{ r.owners.push_back({q, &c}); } catch(...){}
+                }
+                if(sl.dec) dev.push_back((uint64_t)sl.dec);
+                sl.dec = q;
+                sl.decBytes = w.bytes;
+                c.memOwn.store(true);
+                fc.made = true;
+            }
+        }
+    }
+    roomAnswer(c, made);
+    return made;
 }
 
 uint64_t nvStartExtra(Ctx &c, const bool zstd, const bool deflate, const bool comp){

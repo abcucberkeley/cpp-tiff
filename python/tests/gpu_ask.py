@@ -2084,9 +2084,10 @@ def after():
 
 
 def steady():
-    # CPPTIFF_GPU_LEND=1, 20 reads short of memory, their allocator with one idle piece a little above what they need: each borrows it, and the device is never
+    # CPPTIFF_GPU_LEND=1, 20 reads short of memory, their allocator with one idle piece of just what they need: each borrows it, and the device is never
     # asked, which would empty the allocator's cache. The file is read in two parts of unequal size: a block has a front for each, both as big as the
-    # larger part's, so that it takes 310 MiB, where the parts by themselves take 286. If that figure grows, reads that found their block idle find none
+    # larger part's, so that it takes 312 MiB (310 before the buffers of a zstd part were made a little larger), where the parts by themselves take 286. If that
+    # figure grows, reads that found their block idle find none
     make_cupy()
     malloc = cache.malloc
     for kind, name in ((Tensor, 'PyTorch'), (Array, 'CuPy')):
@@ -2108,7 +2109,7 @@ def steady():
         cache.malloc = noted
         got = [read(out) for _ in range(20)]
         cache.malloc = malloc
-        check(first[0] and all(map(borrowed, got)) and cache.made == made and len(took) == 20 and max(took) <= 310,
+        check(first[0] and all(map(borrowed, got)) and cache.made == made and len(took) == 20 and max(took) <= 312,
               f'steady: {name}, 312 MiB idle: {sum(map(borrowed, got))} of 20 reads borrow, blocks of {sorted(set(took))} MiB asked for, {cache.made - made} of the device')
     os.environ.pop('CPPTIFF_GPU_LEND', None)
 

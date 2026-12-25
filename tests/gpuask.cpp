@@ -541,7 +541,12 @@ static void parts(){
 // (the numbers: of the reads of the library before this plan was made, on this stand-in)
 // (32 KiB strips of zstd, 39040 KiB free: whether a read goes by the GPU is settled by the size that nvCOMP names, not by what its strips are thought to
 // take, since a count that gave such a read room took up to 1.43 times as long on the GPU as the CPU does)
+// (the amounts are that library's too. In each of these reads one part is under way at a time, so that one buffer for decoded strips has inFront KiB more
+// than it had, for the room in front of zstd strips, see frontGap: once, not once a part, and a read with two parts under way would need it twice. With
+// so much more free the parts are those of then. It is the most that a change of parts moves by: a part is cut by a share of what is free in what it
+// needs, so that such a change comes 448 to 896 KiB later, and only the smallest part has to have room for all of it)
 static void edge(){
+    const int inFront = 1024;
     const int Z_ = COMPRESSION_ZSTD, L_ = COMPRESSION_LZW;
     struct Cell { int kib, parts; };    // (parts 0: by the CPU)
     struct Kind { Sort sort; std::vector<Cell> cells; };
@@ -568,7 +573,8 @@ static void edge(){
         if(gpuReadTiff(rs, false, nullptr, 2, err)) check(false, "edge: a read with room: "+err);
         for(const Cell &c : k.cells){
             gpuReleaseTiffBuffers();
-            fake_free((uint64_t)c.kib << 10);
+            const int kib = c.kib + (k.sort.codec == Z_ ? inFront : 0);
+            fake_free((uint64_t)kib << 10);
             std::memset((void*)(uintptr_t)out, 0, Z*MiB);
             said();
             fake_log(1);
@@ -579,7 +585,7 @@ static void edge(){
             const std::string line = said();
             const size_t at = line.find(" reads in ");
             const int parts = line.find("strips decoded on the host") != std::string::npos ? 0 : at == std::string::npos ? -1 : std::atoi(line.c_str() + at + 10);
-            check(ok && parts == c.parts && (made > 0) == (c.parts > 0), std::string("edge, ")+k.sort.what+", "+std::to_string(c.kib)+" KiB free: "+std::to_string(parts)+" parts, "+std::to_string(c.parts)+" wanted, "+std::to_string(made)+" GPU buffers asked for; "+err+(parts == c.parts ? "" : line));
+            check(ok && parts == c.parts && (made > 0) == (c.parts > 0), std::string("edge, ")+k.sort.what+", "+std::to_string(kib)+" KiB free: "+std::to_string(parts)+" parts, "+std::to_string(c.parts)+" wanted, "+std::to_string(made)+" GPU buffers asked for; "+err+(parts == c.parts ? "" : line));
         }
         unlink(file.c_str());
     }
@@ -1659,6 +1665,19 @@ static void unread(){
     const std::vector<std::string> f{make(k[0], number++)};
     Did z = reads(nullptr, "", f, k, false, s, shortFree);
     const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
+    // (strips read before the second question are looked at as fully as in the block: with one of them refused, by its trees or by its sequences, there is no second
+    // question, nothing is lent, and the values are right by the read's own way)
+    for(const char* const hook : {"", ",trees:0", ",follow:0"}) for(const uint64_t freeB : {byCpu, shortFree}) for(const bool flip : {false, true}){
+        const std::string h = hook;
+        Lends l;
+        l.gives = l.watches = l.unread = true;
+        const Did d = reads(&l, ("borrow:1"+h).c_str(), f, k, flip, s, freeB);
+        fake_log(0);
+        const std::string want = h.empty() ? "lend lend back 3/0" : "lend";
+        check(d.ok && l.did == want && (h.empty() ? fake_inblock() > 0 : !fake_inblock() && !l.given), "unread, strips read first"+(h.empty() ? "" : ", one refused"+h)+", "+std::to_string(freeB/MiB)+" MiB free"+(flip ? ", MATLAB's order: " : ": ")+told(l)+
+              ", in the block "+std::to_string(fake_inblock())+"; "+d.err+d.line);
+        fake_block(0, 0);
+    }
     // (no reading: no piece told, one a byte too small for the first offer, one for a smaller offer, one for a first offer of two parts. The next read asks at once)
     for(int what = 0; what < 4; what++){
         for(int again = 0; again < 2; again++){
@@ -2444,10 +2463,10 @@ static void locks(){
         for(auto &q : f) unlink(q.c_str());
     }
     // (a new lock in the GPU sources: into heldLocks in gpucommon.cpp, and its number here. Not looked at: the fork handling's, held only while a thread starts, the
-    // lender's thread's, let go as the lender is called, and planRead's own, which ends with it)
+    // lender's thread's, let go as the lender is called, planRead's own, which ends with it, and gpuroom.h's, held for its lists alone and let go before anything is called)
     int found = 0;
     std::string where;
-    for(const char* name : {"gpureadtiff.cpp", "gpuwritetiff.cpp", "lendask.h", "forksafety.cpp", "gpu/gpucommon.h", "gpu/gpucommon.cpp", "gpu/cudaapi.h", "gpu/cudaapi.cpp", "gpu/lender_form.h", "gpu/lendkept.h"}){
+    for(const char* name : {"gpureadtiff.cpp", "gpuwritetiff.cpp", "lendask.h", "forksafety.cpp", "gpu/gpucommon.h", "gpu/gpucommon.cpp", "gpu/cudaapi.h", "gpu/cudaapi.cpp", "gpu/lender_form.h", "gpu/lendkept.h", "gpu/gpuroom.h"}){
         FILE* const file = std::fopen((std::string(GPUASK_SOURCES)+"/"+name).c_str(), "r");
         if(!file){ check(false, std::string("locks: no ")+name); continue; }
         char line[4096];
@@ -2467,7 +2486,7 @@ static void locks(){
         found += here;
         if(here) where += std::string(" ")+name+" "+std::to_string(here);
     }
-    check(found == 13, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
+    check(found == 15, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
 }
 
 // Over the free memory in steps of half a MiB, from none to more than a read needs: the way and the parts told of a read's own way are those it runs, and those of
@@ -3239,7 +3258,7 @@ int main(int argc, char** argv){
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 16}, {"unread", unread, 34}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
+                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

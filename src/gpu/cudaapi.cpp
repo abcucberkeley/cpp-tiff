@@ -1,11 +1,13 @@
 #include "cudaapi.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 // (without windows.h's min and max macros, which the std::min and std::max calls would expand)
@@ -156,6 +158,25 @@ bool loadDriver(Api &a, std::string &why){
         if(!get(lib, a.cuGraphLaunch, "cuGraphLaunch")) a.cuGraphLaunch = nullptr;
         if(!get(lib, a.cuGraphExecDestroy, "cuGraphExecDestroy")) a.cuGraphExecDestroy = nullptr;
         if(!get(lib, a.cuGraphDestroy, "cuGraphDestroy")) a.cuGraphDestroy = nullptr;
+        // (all of them or none, see gpuroom.h)
+        if(!get(lib, a.room.reserve, "cuMemAddressReserve") || !get(lib, a.room.unreserve, "cuMemAddressFree") || !get(lib, a.room.create, "cuMemCreate") ||
+           !get(lib, a.room.release, "cuMemRelease") || !get(lib, a.room.map, "cuMemMap") || !get(lib, a.room.unmap, "cuMemUnmap") ||
+           !get(lib, a.room.access, "cuMemSetAccess") || !get(lib, a.room.granularity, "cuMemGetAllocationGranularity"))
+            a.room = cpptiff_gpuroom::Calls();
+        a.room.set = a.cuMemsetD8Async;
+        a.room.back = a.cuMemcpyDtoHAsync;
+        a.room.attribute = a.cuDeviceGetAttribute;
+        a.room.pointer = [](void* v, int what, cpptiff_gpuroom::Ptr p){ return (int)loaded.cuPointerGetAttribute(v, what, p); };
+        // (for gpuroom.h's try alone: asked for 1 s at most)
+        a.room.wait = [](void* s) -> int {
+            const auto from = std::chrono::steady_clock::now();
+            for(;;){
+                const CUresult r = loaded.cuStreamQuery(s);
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+                if(r != 600 /* CUDA_ERROR_NOT_READY */ || t > 1) return r;
+                if(t > 100e-6) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        };
     }
     if(!ok){
         why = "the NVIDIA driver (libcuda) lacks functions cpp-tiff needs: it may be too old";

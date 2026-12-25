@@ -68,6 +68,8 @@ const uint64_t reserveMost = (uint64_t)4 << 20;
 // (nvCOMP's output is checked before it is used: kernels.cu's ct_mark and ct_check)
 // (endGap: the least room between a part's strips and the end mark, since nvCOMP's output is checked before it is used)
 const uint64_t markBytes = 16, endGap = (uint64_t)1 << 20;
+// (the room in front of the decoded strips of a part with zstd strips, in a buffer of the library's own and in lent memory, by the biggest of them, of most bytes)
+inline uint64_t frontGap(const uint64_t /*most*/){ return (uint64_t)1 << 20; }
 void markKeys(uint64_t &a, uint64_t &b);
 // What a read's error ends with where that check failed
 const char* const startAnewText = "Don't rely on what this process holds on the GPU any more: start a new process.";
@@ -77,6 +79,7 @@ struct Slot {
     bool busy = false;
     bool lost = false;               // (set aside: its GPU work may still run; reused once lostWorkPendingLocked sees it ended)
     bool dead = false;               // (its stream could not be queried, or its context was reset: never used again)
+    bool neverSeen = false;          // (set aside, and its work not seen to end since: its buffer with room stays for good where the context is then reset, see letGoStale)
     uint8_t* host = nullptr;         // pinned staging: stored bytes, units decoded on the host, tables
     size_t hostBytes = 0;
     bool hostGrown = false;          // (host last grown by a read's part that decodes units on the host: see freeOrKeep)
@@ -198,6 +201,16 @@ struct Ctx {
     // (buffers calls outgrew while a slot of this context was set aside or another call was under way in it, GPU and
     // pinned host memory: freed once neither is so, see freeOrKeep)
     std::vector<uint64_t> laterDev, laterHost;
+    // (those with room around them, see roomAround, whose work had not ended when they were to be freed)
+    std::vector<uint64_t> laterRooms;
+    // The room around the decoded strips of zstd in this context's slots (see roomAround): the time that strips which room would have served took to follow, reckoned, since
+    // room was last made or refused; after how much it is due; which length they needed (roomLengthFor; 0: none); whether the driver takes such room, found once by roomTry
+    // while no other call waits for it, and a stream of its own to try it on
+    std::atomic<uint64_t> followedNs{0}, roomDue{20000000};
+    std::atomic<int> roomWant{0};
+    std::atomic<bool> roomTried{false}, roomTrying{false};
+    CUstream roomStream = nullptr;
+    std::atomic<uint64_t> roomTook{0};       // (ns that the last try or making took, for roomNow)
     // The GPU reads and writes under way in this context (CallInFlight::enter); those of them that wait for the others'
     // end for want of GPU memory, and the lock of the one that then goes on (RoomTurn); and the calls that wait for
     // room and have not yet tried again (the entry gate: roomWantedNow). Per context, since a free waits for the GPU
@@ -1007,6 +1020,34 @@ bool othersUnderWay(const Ctx &c);
 void dropDevice(Slot &s, std::vector<uint64_t> &dev);
 void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev);
 
+// ---- Room around the buffer that nvCOMP decodes a part's zstd strips to (gpuroom.h): a long range of addresses behind it, and a shorter one in front,
+// that one small block of the device's memory lies behind, again and again. A strip whose headers allow it that far out needs no following (zstdFollowed).
+// Only a slot's own buffer has it, made so once following such strips in the context's reads took 20 ms, reckoned (8 ns a sequence and 1.3 us a block, one thread's time:
+// not timed, so that the same reads always go the same way), with memory at ease, and after a refusal, or once a read short of memory let it go, when it took twice as
+// long as before, up to 1.28 s: reads short of memory now and then do not have it made and let go again and again. Elsewhere, and
+// where the driver does not take it, such strips are followed. The buffer goes by the driver's unmapping, which waits for no work (freeAll).
+// CPPTIFF_GPU_ROOM: 0, none; a number, at most so many MiB behind
+constexpr uint64_t roomMost = (uint64_t)2048 << 20;
+// The room around c's buffer whose first byte is p (all 0: none)
+cpptiff_gpuroom::Room roomOf(const Ctx &c, CUdeviceptr p);
+// The most behind a buffer that is made here (0: none is)
+uint64_t roomAtMost();
+// Which of the lengths that a buffer's room can have holds so many bytes in front and behind (0: none)
+int roomLengthFor(uint64_t front, uint64_t behind);
+// (after a part's strips were followed: the reckoned time of those that room would have served, and the longest length that one needed)
+void noteFollowed(Ctx &c, uint64_t ns, int length);
+// Where such room is due for a part in slot sl, which needs need bytes of its buffers comp, dec, work and temp: whether the driver takes it, found out once, before the part's
+// turn to make buffers. extra: nvCOMP's start (nvStartExtra)
+void roomTry(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], uint64_t extra, FreeCount &fc, bool now = false);
+// Before reserveDevice, none of the part's work queued: sl's buffer for the decoded strips made anew with room, or with a longer one, or where it has room and must grow; the
+// old one goes to dev. False, with everything as it was, where nothing is to be made or it cannot be
+bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, bool now = false);
+// Whether the strips of one part that are about to be followed take so long, ns by the clock and reckoned, that the room is worth making for this part alone (now, above): more than
+// roomNowTimes what the room takes, whatever the buffer's size (a TITAN V: 3.9 ms once a process to find out whether the driver takes it, 1.2 ms to make it, 0.9 ms to let it go).
+// Where the last try or making in the context took longer than that, that time: on a busy machine it can be many times as long. After refusals as much longer as the time after which it is due
+constexpr uint64_t roomTryNs = 3900000, roomMakeNs = 2100000, roomNowTimes = 1;
+bool roomNow(const Ctx &c, uint64_t ns);
+
 // Whether the context's slots that no call has, or its lists of buffers let go, hold GPU buffers: what makeRoom would free
 bool holdsIdle(Ctx &c);
 // The bytes of the buffers of the context's slots, for CPPTIFF_GPU_PROFILE: GPU memory and pinned. Not those let go but not freed yet
@@ -1517,7 +1558,7 @@ void testFailure(const char* where, uint64_t n);
 // a write's part n timing out; "nvsilent:n", nvCOMP's calls for part n of a read or a write not made and taken as 0;
 // "nvcount:0", nvCOMP taken for a build zstdwork.h was not compared with, see zstdCountVersion;
 // "nvcount:1", every zstd frame taken for one whose need is not known;
-// "trees:0", every zstd frame refused whose Huffman trees are followed to the end;
+// "trees:0", every zstd frame refused whose Huffman trees are followed to the end (a part in lent memory);
 // "countestimate:<percent>", "countreserve:<KiB>" and "countcold:0", ":1" or ":2", for a read planned by the count: tempAsk and zstdNeedPerByte in gpureadtiff.cpp; "halfcpus:<n>", as if its
 // threads could run on n CPUs, for the halves of a zstd read: mayHalve there;
 // "lendsays:0", "sayslend:0" or ":1", "fixzero:<ms>", "fixlent:<ms>", "sleepcount:0", "readin:0", "memory:0" or ":1", "nap:<us>", "slowread:<ms>" and "paused:0", for a read that may ask its lender:

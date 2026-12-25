@@ -93,6 +93,7 @@ int main(){
 | `CPPTIFF_GPU_LZW` | `0`: decode LZW on the CPU in GPU reads |
 | `CPPTIFF_GPU_PROFILE` | any value but `0`: print where each GPU call's time went (stderr) |
 | `CPPTIFF_GPU_LEND` | unset: as `0` (the library's switch for reads short of GPU memory is off for now); `1`: all GPU calls borrow what PyTorch/CuPy hold idle, whose own allocations can then fail; `0`: none |
+| `CPPTIFF_GPU_ROOM` | MiB of room for zstd parts (`0`: none) |
 | `CPPTIFF_FORK_DIRECT` | `0`: in a forked child, 1-thread reads also go to the child's helper thread |
 
 Tests only: `CPPTIFF_GPU_TEST_FAIL`, `CPPTIFF_GPU_TEST_NO_CPU`, `CPPTIFF_GPU_WRITE_HOST`, `CPPTIFF_COPY_DIRECTORIES`,
@@ -200,7 +201,7 @@ Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GP
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`, `gpuroom*`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
 | GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |

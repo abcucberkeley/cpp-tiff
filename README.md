@@ -294,6 +294,7 @@ Environment variables. Set them before the process's first GPU call, `gpu_nvcomp
 | `CPPTIFF_GPU_WRITE_PART_MB` | The most a write takes from the GPU at once, at least 1. Default: 256, for zstd up to 2048, less on a full GPU |
 | `CPPTIFF_GPU_KEEP_MB` | Limits the pinned host memory kept by reads that decompress on the CPU. Default: 1024, or an eighth of the memory if that is less. |
 | `CPPTIFF_GPU_LEND` | Not set: for now as `0`; once switched on in the library, only a read short of GPU memory borrows, from what PyTorch or CuPy hold idle, but not of LZW or deflate files; `1`: calls borrow whenever they can; `0`: never (see above) |
+| `CPPTIFF_GPU_ROOM` | Linux: the most room, in MiB of GPU addresses, that the buffers for zstd parts get beside their own bytes. Reads of such files make it after a while: it saves time, and takes 16 or 64 MiB of GPU memory. Default: 2048; `0`: none |
 | `CPPTIFF_GPU_PROFILE` | `1`, or any other value but `0`: print on stderr where each call's time went, how big its parts were, and whether a read was short of GPU memory |
 
 #### Processes made by fork()

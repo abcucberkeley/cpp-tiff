@@ -55,6 +55,7 @@
 //      each read in parts of an eighth of the memory that the buffers held leave, of zstd with 5 threads in halves, each read, but where they are
 //      short of memory. And the deflate stack, with memory for halves, first read with the buffers of a small file held: as the free memory cuts it; the zstd one read
 //      with those of one of 400 MiB held, which take its halves and the parts of plenty: in halves; and the deflate one where nvCOMP cannot size its parts of plenty, which are only looked at: no failure
+//   P35 a first read of zstd with a little less free memory than its parts of plenty take: these are not planned in vain, but for the 2 MiB just below
 //   P36 a file exchanged for a smaller or a larger one after out was made for it: with out's size given, an error and nothing written, alone and in a
 //      batch; the size right, or not given: read
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
@@ -1359,6 +1360,30 @@ int main(int argc, char** argv){
             unlink(many.path.c_str());
         }
         hooks("");
+        // (P35. The least free memory with which the first read of 128 MiB of zstd goes in one part, to the MiB, and the 24 amounts below it. The last
+        // two may be planned in vain: laid out, the compressed strips' alignment takes them over a page of 2 MiB, which the look at parts only cut does not count)
+        {
+            seen.clear();
+            const Rows many = rowFile("gpupartsnear", COMPRESSION_ZSTD, 128, 32);
+            output(out, 128*MiB);
+            const auto first = [&](const uint64_t mb){ return memoryOnly([&]{ return once({&many}, out, mb, 1); }); };
+            uint64_t less = 500, enough = 1000;
+            const Went below = first(less), above = first(enough);
+            while(enough - less > 1){
+                const uint64_t mb = (less + enough)/2;
+                (first(mb).parts == 1 ? enough : less) = mb;
+            }
+            int vain = 0;
+            for(uint64_t mb = enough - 24; mb < enough; mb++){
+                const Went w = first(mb);
+                vain += mb < enough - 2 && w.plans > below.plans;
+                if(!w.ok || w.parts == 1) wrong += " with " + std::to_string(mb) + " MiB free;";
+                seen += " " + std::to_string(w.plans);
+            }
+            shown("P35 zstd, 128 MiB, 1 thread, a first read in one part from " + std::to_string(enough) + " MiB free on, planned " + std::to_string(above.plans) + " times with 1000 and " + std::to_string(below.plans) + " with 500; with 24 to 1 MiB less than it takes", seen, below.parts > 1 && above.parts == 1 && !vain);
+            release(out);
+            unlink(many.path.c_str());
+        }
         unlink(small.path.c_str());
     }
     // (P36)

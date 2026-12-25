@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#define GPUROOM_NAMESPACE cpptiff_gpuroom
+#include "gpuroom.h"
 #ifdef __linux__
 #include <link.h>
 #endif
@@ -99,6 +101,8 @@ struct Api {
     CUresult (*cuGraphLaunch)(void*, CUstream) = nullptr;
     CUresult (*cuGraphExecDestroy)(void*) = nullptr;
     CUresult (*cuGraphDestroy)(void*) = nullptr;
+    // The driver's virtual memory calls, for the room around the decoded strips (gpuroom.h; null when the driver lacks them: no such room then)
+    cpptiff_gpuroom::Calls room;
     // nvCOMP, per codec (null for one the loaded nvCOMP does not have)
     int (*decompressAsync[NCodecs])(const void* const*, const size_t*, const size_t*, size_t*, size_t, void*, size_t,
                                     void* const*, NvcompOpts, int*, void*);

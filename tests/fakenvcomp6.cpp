@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <zstd.h>
@@ -18,7 +19,7 @@ struct O { int b, a, c; char r[52]; };
 struct Al { size_t i, o, t; };
 // (what its first batch in a context takes of the device's memory for good, as nvCOMP's start does; and in which context, counted
 // by resets, it did)
-extern "C" { int cuMemAlloc_v2(unsigned long long*, size_t); long fake_resets(); int fake_works(); void fake_behind(); void fake_work_at(unsigned long long, size_t, void*); }
+extern "C" { int cuMemAlloc_v2(unsigned long long*, size_t); long fake_resets(); int fake_works(); const void* fake_meant(unsigned long long); void fake_behind(); void fake_work_at(unsigned long long, size_t, void*); size_t fake_before(unsigned long long); size_t fake_onward(unsigned long long); size_t fake_ownbehind(unsigned long long, unsigned long long, void*); }
 static size_t startBytes = 0;
 static long startedIn = -1, deflateIn = -1;
 X void fake_start(size_t bytes){ startBytes = bytes; }
@@ -45,8 +46,13 @@ X void fake_result(long batch, long which, size_t at, size_t n, size_t size, int
 static std::atomic<size_t> leastRoom{~(size_t)0};
 X size_t fake_leastroom(){ return leastRoom.exchange(~(size_t)0); }
 X int cuMemGetAddressRange_v2(unsigned long long*, size_t*, unsigned long long);
+// (the least room that a batch of zstd strips had in front of its first strip, since last asked: from the start of the memory that holds the output, or from the
+// first of the strips as stored where these lie in front of it in the same memory; ~0: no batch. fake_leastfrontother: a batch of deflate strips)
+static std::atomic<size_t> leastFront{~(size_t)0}, leastFrontOther{~(size_t)0};
+X size_t fake_leastfront(){ return leastFront.exchange(~(size_t)0); }
+X size_t fake_leastfrontother(){ return leastFrontOther.exchange(~(size_t)0); }
 // (one: decodes a stream into at most cap bytes, and returns whether it did)
-template<class F> static int batch(long &in_, const size_t* cap, size_t* got, size_t n, int* st, void* const* out, F one){
+template<class F> static int batch(long &in_, const void* const* stored, const size_t* cap, size_t* got, size_t n, int* st, void* const* out, F one){
     decodes++;
     if(in_ != fake_resets()){
         unsigned long long p = 0;
@@ -68,6 +74,13 @@ template<class F> static int batch(long &in_, const size_t* cap, size_t* got, si
         if(result.status) st[i] = result.status;
     }
     outBuffer = size;
+    if(size){
+        const char *first = (const char*)out[0], *from = (const char*)base, *part = (const char*)stored[0];
+        for(size_t i = 0; i < n; i++){ first = std::min(first, (const char*)out[i]); part = std::min(part, (const char*)stored[i]); }
+        if(part > from && part <= first) from = part;
+        std::atomic<size_t> &least = &in_ == &startedIn ? leastFront : leastFrontOther;
+        least = std::min<size_t>(least, (size_t)(first - from));
+    }
     char* last = nullptr;
     for(size_t i = 0; i < n; i++) last = std::max(last, (char*)out[i] + cap[i]);
     if(size) leastRoom = std::min<size_t>(leastRoom, (size_t)((char*)base + size - last));
@@ -77,14 +90,34 @@ template<class F> static int batch(long &in_, const size_t* cap, size_t* got, si
 // i-th since fake_batchesclear, false after the last. A batch with watch on fills the memory given, as nvCOMP writes in all that its strips take)
 struct Batch { size_t n, temp; uint64_t need; size_t total, room; };
 static std::vector<Batch> given;
+// (each zstd strip of them: its place from the start of the memory that holds it, and to that memory's end. fake_place: the i-th, false after the last)
+static std::vector<std::pair<size_t, size_t>> places;
+static std::vector<unsigned long long> placed;
+// (the bytes in front of each and from it on that were there then, and its own)
+struct Around { size_t front, on, own; };
+static std::vector<Around> around;
 static std::mutex givenM;
 static bool watch = false;
-X void fake_batchesclear(int on){ std::lock_guard<std::mutex> g(givenM); given.clear(); watch = on != 0; }
+X void fake_batchesclear(int on){ std::lock_guard<std::mutex> g(givenM); given.clear(); places.clear(); placed.clear(); around.clear(); watch = on != 0; }
+X int fake_place(size_t i, size_t* before, size_t* after){ std::lock_guard<std::mutex> g(givenM); if(i >= places.size()) return 0; *before = places[i].first; *after = places[i].second; return 1; }
+// (and its address)
+X unsigned long long fake_placed(size_t i){ std::lock_guard<std::mutex> g(givenM); return i < placed.size() ? placed[i] : 0; }
+X size_t fake_placedaround(size_t i, size_t* front, size_t* own){ std::lock_guard<std::mutex> g(givenM); if(i >= around.size()) return 0; *front = around[i].front; *own = around[i].own; return around[i].on; }
 X int fake_batch(size_t i, size_t* n, size_t* temp, uint64_t* need){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *n = given[i].n; *temp = given[i].temp; *need = given[i].need; return 1; }
 // (its strips' bytes, and the room between the last of them and the end mark)
 X int fake_batchroom(size_t i, size_t* total, size_t* room){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *total = given[i].total; *room = given[i].room; return 1; }
 X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void* temp, size_t tempBytes, void* const* out, O, int* st, void* stream){
     fake_work_at((unsigned long long)temp, tempBytes, stream);
+    // (in every batch the bytes behind the last strip are the read's own: endGap of them, and the end mark)
+    if(n){
+        // (a big upload is left out without work, and the tables with it: they are read where they were to come from)
+        const auto to = (void* const*)fake_meant((unsigned long long)out);
+        const auto sizes = (const size_t*)fake_meant((unsigned long long)cap);
+        unsigned long long last = 0;
+        for(size_t i = 0; i < n; i++) last = std::max(last, (unsigned long long)to[i] + sizes[i]);
+        const size_t own = fake_ownbehind(last, (unsigned long long)temp, stream);
+        if(own < ((size_t)1 << 20) + 16){ std::printf("FAIL the bytes behind the last strip are the read's own: %zu\n", own); std::fflush(stdout); std::_Exit(86); }
+    }
     if(watch){
         fake_zstdwork::Work w;
         for(size_t i = 0; i < n; i++) fake_zstdwork::addFrame(w, (const uint8_t*)in[i], nin[i], cap[i]);
@@ -93,10 +126,10 @@ X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin,
         char* last = nullptr;
         if(n) cuMemGetAddressRange_v2(&base, &size, (unsigned long long)out[0]);
         for(size_t i = 0; i < n; i++){ last = std::max(last, (char*)out[i] + cap[i]); total += cap[i]; }
-        { std::lock_guard<std::mutex> g(givenM); given.push_back({n, tempBytes, fake_zstdwork::workBytes(w, 6100, 0), total, size ? (size_t)((char*)base + size - last) : 0}); }
+        { std::lock_guard<std::mutex> g(givenM); for(size_t i = 0; size && i < n; i++) { const unsigned long long p = (unsigned long long)out[i]; placed.push_back(p); around.push_back({fake_before(p), fake_onward(p), cap[i]}); } for(size_t i = 0; size && i < n; i++) places.push_back({(size_t)((char*)out[i] - (char*)base), (size_t)((char*)base + size - (char*)out[i])}); given.push_back({n, tempBytes, fake_zstdwork::workBytes(w, 6100, 0), total, size ? (size_t)((char*)base + size - last) : 0}); }
         std::memset(temp, 0xEE, tempBytes);
     }
-    return batch(startedIn, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
+    return batch(startedIn, in, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
 }
 X int nvcompBatchedDeflateDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
 // (FAKE_SIZE_MOST: no size for a deflate part that decodes to more bytes than that)
@@ -108,7 +141,7 @@ X int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, O, size_t* t, si
 }
 X int nvcompBatchedDeflateDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void*, size_t, void* const* out, O, int* st, void*){
     libdeflate_decompressor* const d = libdeflate_alloc_decompressor();
-    const int r = batch(deflateIn, cap, got, n, st, out, [&](size_t i, size_t &g){ return libdeflate_deflate_decompress(d, in[i], nin[i], out[i], cap[i], &g) == LIBDEFLATE_SUCCESS; });
+    const int r = batch(deflateIn, in, cap, got, n, st, out, [&](size_t i, size_t &g){ return libdeflate_deflate_decompress(d, in[i], nin[i], out[i], cap[i], &g) == LIBDEFLATE_SUCCESS; });
     libdeflate_free_decompressor(d);
     return r;
 }

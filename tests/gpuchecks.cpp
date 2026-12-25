@@ -165,11 +165,19 @@ int main(int argc, char** argv){
                 check(read({one, two}, true), how+"sound files after it ", err);
                 decodes();
             }
-            // (zstd's Huffman trees are followed to the end for a read that borrows, and only there: such parts refused, for tests)
-            setenv("CPPTIFF_GPU_TEST_FAIL", "trees:0", 1);
-            const bool stays = read({one}, true);
-            check(stays == !(lend && compression == COMPRESSION_ZSTD) && (stays || has(err, onCpu)), how+"the trees followed for a read that borrows only ", err);
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            // (zstd's Huffman trees are followed to the end for a part in lent memory only, whatever the strips' size: such parts refused, for tests)
+            for(const uint64_t bytes : std::vector<uint64_t>{one.x*one.rows*2, (uint64_t)2 << 20}){
+                const uint64_t rows = bytes/(one.x*2);
+                const File strips{dir+"/trees.tif", 5, compression, one.x, 2*rows, 2, rows};     // (few enough for the lent memory)
+                const bool all = compression == COMPRESSION_ZSTD && lend;
+                if(!writeFile(strips)){ check(false, "the file for the trees"); continue; }
+                if(lend) check(read({strips}, true) && has(line, "made its own 0 MiB"), how+"strips of "+std::to_string(bytes)+" bytes in the lent memory ", err+line);
+                setenv("CPPTIFF_GPU_TEST_FAIL", "trees:0", 1);
+                const bool stays = read({strips}, true);
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                check(stays != all && (stays || has(err, onCpu)), how+"strips of "+std::to_string(bytes)+" bytes, their trees "+(all ? "" : "not ")+"followed ", err);
+                unlink(strips.path.c_str());
+            }
             const long inPart = small ? 15 : 32;     // (the strips of the first part)
             struct Case { long which; size_t at, n, size; int status; long from; };
             int number = 0;
@@ -190,8 +198,8 @@ int main(int argc, char** argv){
             }
             // (and those that end the call: its error names the file, here the call's second one. The end mark is at the end of a buffer of the library's
             // own, and in lent memory after that room)
-            const size_t strip = one.x*one.rows*2;
-            auto endRoom = [&](const long strips){ return lend ? (size_t)ctcuda::endGap : outBuffer()/16*16 - 16 - (size_t)strips*(strip + 16); };
+            const size_t strip = one.x*one.rows*2, front = compression == COMPRESSION_ZSTD ? ctcuda::frontGap(strip) : 0;     // (the room in front of the strips)
+            auto endRoom = [&](const long strips){ return lend ? (size_t)ctcuda::endGap : outBuffer()/16*16 - 16 - front - (size_t)strips*(strip + 16); };
             for(const bool all : {false, true}){
                 const std::string which = "case "+std::to_string(++number);
                 read({one}, true);
@@ -210,7 +218,7 @@ int main(int argc, char** argv){
             }
             // (nor a size told for a strip that reaches into that mark, though the mark is as it was; one that ends right before it is read on the CPU)
             read({one}, true);
-            const size_t mark = lend ? 0 : outBuffer()/16*16 - 16;       // (from the first strip's start)
+            const size_t mark = lend ? 0 : outBuffer()/16*16 - 16 - front;       // (from the first strip's start)
             for(const size_t told : {mark, mark + 1, ~(size_t)0}){
                 if(lend && told != ~(size_t)0) continue;
                 result(0, 0, 0, 0, told, 0, -1);
@@ -293,7 +301,7 @@ int main(int argc, char** argv){
                 return ok;
             };
             const bool exact = !std::strcmp(kind, "exact"), kept = !std::strcmp(kind, "kept");
-            const size_t need = (kept ? Z + 1 : Z)*strips*(strip + 16) + ctcuda::endGap + 16, twoMiB = (size_t)2 << 20;
+            const size_t need = (compression == COMPRESSION_ZSTD ? ctcuda::frontGap(strip) : 0) + (kept ? Z + 1 : Z)*strips*(strip + 16) + ctcuda::endGap + 16, twoMiB = (size_t)2 << 20;
             result(-1, -1, 0, 0, 0, 0, -1);
             setFree((uint64_t)6 << 30);
             gpuReleaseTiffBuffers();
