@@ -102,9 +102,10 @@ forks=$(printf '%s\n' "$names" | grep -E 'cpptiff_fork|ForkSafety|RegionThread')
 nf=$(printf '%s' "$forks" | grep -c . || true)
 echo "$lib: $nf exports of the fork handling"
 if [ "$nf" -gt 0 ]; then printf '%s\n' "$forks" | head -10; bad=1; fi
-# Nothing of the GPU reads' and writes' internals (src/gpu, namespace ctcuda; the host decoding and the prepared
-# writes they use, src/stripdecode.h and src/preparedwrite.h) is exported, only their API (gpureadtiff.h, gpuwritetiff.h)
-gpu=$(printf '%s\n' "$names" | grep -E 'ctcuda|decodeStrip|decodeTile|writePreparedTiff|preparedStripRows|PreparedChunk')
+# Nothing of the GPU reads' and writes' internals (src/gpu, namespace ctcuda, and cpptiff_... of the headers shared
+# with cpp-zarr; the host decoding and the prepared writes they use, src/stripdecode.h and src/preparedwrite.h) is
+# exported, only their API (gpureadtiff.h, gpuwritetiff.h)
+gpu=$(printf '%s\n' "$names" | grep -E 'ctcuda|cpptiff_|decodeStrip|decodeTile|writePreparedTiff|preparedStripRows|PreparedChunk')
 ng=$(printf '%s' "$gpu" | grep -c . || true)
 echo "$lib: $ng exports of the GPU internals"
 if [ "$ng" -gt 0 ]; then printf '%s\n' "$gpu" | head -10; bad=1; fi

@@ -8,10 +8,11 @@
 #define CPPTIFF_CUDAAPI_H
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <mutex>
+#include <new>
 #include <string>
-#define GPUROOM_NAMESPACE cpptiff_gpuroom
-#include "gpuroom.h"
+#include <vector>
 #ifdef __linux__
 #include <link.h>
 #endif
@@ -20,6 +21,8 @@
 #if defined(__GNUC__) && !defined(_WIN32)
 #pragma GCC visibility push(hidden)
 #endif
+#define GPUROOM_NAMESPACE cpptiff_gpuroom
+#include "gpuroom.h"
 namespace ctcuda {
 
 typedef int CUresult;
