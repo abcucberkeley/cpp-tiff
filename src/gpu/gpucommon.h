@@ -288,6 +288,11 @@ struct Ctx {
     // (startMarkLeast: the least that a read of that codec since needs beside its output, its buffers not counted as there: one of them for which there
     // was room beside the count in full would have started nvCOMP by that count)
     std::atomic<uint64_t> startMark[NCodecs]{}, startMarkUntil[NCodecs]{}, startMarkLeast[NCodecs]{};
+    // (after a start that a read made only so that later ones can borrow, see startToLend, startMark is what a read that is lent nothing counts so till one of them
+    // would have started nvCOMP with CPPTIFF_GPU_LEND=0, whatever is free: LendKept::onTrial. mostOwn: the most GPU memory a read has taken for buffers of its own; startWork:
+    // memory for the first strips that such a start decodes, kept until a read ends that would have started it: a free waits for the program's work)
+    std::atomic<uint64_t> mostOwn{0};
+    std::atomic<CUdeviceptr> startWork{0};
     // The short second (nvShortNow, nvShortFor): until this steady-clock time (nanoseconds), a codec not started here is
     // taken as short of GPU memory for its start without asking the driver, its work done on the CPU (a strict call
     // fails); and the need and free memory last seen short, for the reason given
@@ -368,6 +373,13 @@ inline uint64_t nvStartBeside(const Ctx &c, const bool zstdDecompressor, const b
 inline uint64_t nvStartNeed(const Ctx &c, const bool zstdDecompressor, const bool fresh = false){
     const uint64_t page = (uint64_t)2 << 20, base = startBase(c), need = base + nvStartBeside(c, zstdDecompressor, fresh);
     return base == nvStartBase ? need : (need + page - 1)/page*page;
+}
+// Whether nvCOMP's zstd decompressor has started in c only so that reads can borrow, which counts for those that are lent nothing as not started (LendKept::onTrial)
+inline bool startedToLend(const Ctx &c){ return c.lend.onTrial.load() && c.startMark[Zstd].load(); }
+// (while that holds: what such a read counts for a start by the smaller count, less what the start took, as startMark is it by the count in full)
+inline uint64_t smallerMark(const Ctx &c){
+    const uint64_t mark = c.startMark[Zstd].load(), less = nvStartBase - startBase(c) + (c.startMemory.load() == StartFree ? nvStartPerSm*(uint64_t)std::max(c.sms, 1) : 0);
+    return mark - std::min(mark, less);
 }
 // What reserveDevice is given as extra for a part in c that uses nvCOMP's zstd decompressor (zstd), its deflate
 // decompressor (deflate) or its zstd compressor (comp): nvStartNeed once for the part when any of those has not started
@@ -567,6 +579,15 @@ void noteHostDecodeForMemory(const std::string &why, const char* codecs);
 // Why a part of nvCOMP (what: "zstd decompressor", "deflate decompressor", "zstd compressor") is not available in a
 // context whose start of it failed, for "nvCOMP is not available (...)"; and the error of the call that met the failure
 std::string nvCannotStartWhy(const char* what);
+// (a read has ended, all of it, and c is current) Whether the GPU has nothing to do for the program: its work on the caller's stream done within 1 ms, and a small
+// copy on a stream of the library's, which other work on the GPU holds up, within 3. Null, or what it was
+const char* gpuFreeFor(const Api* a, Ctx &c, CUstream caller);
+// (then) nvCOMP's zstd decompressor started, on two small frames of our own, so that later reads can borrow: only with the room that the smaller count asks,
+// beside most bytes that reads of the program's need. It waits for no other call. Null: started; else why not. started: whether it has, whatever came after
+constexpr uint64_t startWorkBytes = ((uint64_t)256 << 10) + endGap + markBytes;   // (what Ctx::startWork has)
+const char* startToLend(const Api* a, Ctx &c, uint64_t most, double timeout, bool &started);
+// (what it is reckoned to take of the free memory; more where the driver does not say that the memory for kernels that print is there)
+uint64_t startToLendTakes(Ctx &c);
 std::string nvStartFailedText(const char* what);
 
 // The context's kernels and buffers (loading its kernels the first time, and again after the context was reset; a setup

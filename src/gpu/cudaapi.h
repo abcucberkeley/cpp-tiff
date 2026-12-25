@@ -94,6 +94,8 @@ struct Api {
     CUresult (*cuMemCreate)(unsigned long long*, size_t, const void*, unsigned long long) = nullptr;
     CUresult (*cuMemRelease)(unsigned long long) = nullptr;
     CUresult (*cuMemGetAllocationGranularity)(size_t*, const void*, unsigned int) = nullptr;
+    // (optional: a copy on the GPU, see gpuFreeFor)
+    CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
     CUresult (*cuCtxGetLimit)(size_t*, int) = nullptr;
     CUresult (*cuCtxSetLimit)(int, size_t) = nullptr;
     // (for tests; null when the driver lacks them: a capture begun in a mode and ended, its graph instantiated,

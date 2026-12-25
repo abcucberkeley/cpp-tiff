@@ -2485,7 +2485,7 @@ static void locks(){
     // lender's thread's, let go as the lender is called, planRead's own, which ends with it, and gpuroom.h's, held for its lists alone and let go before anything is called)
     int found = 0;
     std::string where;
-    for(const char* name : {"gpureadtiff.cpp", "gpuwritetiff.cpp", "lendask.h", "forksafety.cpp", "gpu/gpucommon.h", "gpu/gpucommon.cpp", "gpu/cudaapi.h", "gpu/cudaapi.cpp", "gpu/lender_form.h", "gpu/lendkept.h", "gpu/gpuroom.h"}){
+    for(const char* name : {"gpureadtiff.cpp", "gpuwritetiff.cpp", "lendask.h", "forksafety.cpp", "gpu/gpucommon.h", "gpu/gpucommon.cpp", "gpu/cudaapi.h", "gpu/cudaapi.cpp", "gpu/lender_form.h", "gpu/lendkept.h", "gpu/lateaccount.h", "gpu/gpuroom.h"}){
         FILE* const file = std::fopen((std::string(GPUASK_SOURCES)+"/"+name).c_str(), "r");
         if(!file){ check(false, std::string("locks: no ")+name); continue; }
         char line[4096];
@@ -2505,7 +2505,7 @@ static void locks(){
         found += here;
         if(here) where += std::string(" ")+name+" "+std::to_string(here);
     }
-    check(found == 15, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
+    check(found == 16, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
 }
 
 // A read that borrows goes as with 0 from time to time, to compare. Where that read's time cannot be told, the reads after it borrow all the same: 40 of them

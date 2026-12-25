@@ -201,10 +201,10 @@ Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GP
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`, `gpuroom*`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
+| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`, `gpulate*`, `gpuroom*`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
-| GPU work set aside after timeouts (~8 min; with two GPUs visible, also that the other GPU goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |
+| GPU work set aside after timeouts (~8 min; with two GPUs, also that the other goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |
 | the question for idle memory beside threads (no GPU, 8 min) | Linux, g++/`$CXX`, 4 CPUs | `python/tests/gpu_lender_tiff.py`; `threads_walk.py`. It, `gpu_lender.py`, `lender_library.cpp` are cpp-zarr's too |
 | reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
 | pinned memory GPU reads keep | CuPy | `python/tests/gpu_pinned_trim.py <dir>` |

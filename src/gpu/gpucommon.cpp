@@ -1895,6 +1895,136 @@ int startRoom(const Api* a, Ctx &c, const CUstream s, const bool zstdDecompresso
     return !scarce || !freeB || roomProven(a, c, nvStartNeed(c, zstdDecompressor), freeB) ? StartReady : StartShort;
 }
 
+// (a slot of a call that queues little beside, given back at its end, or set aside where its work is not known to have ended)
+namespace {
+struct OneSlot {
+    const Api* a; Ctx &c; Slot &sl; CallSlots of; bool lost = false;
+    OneSlot(const Api* api, Ctx &ctx, const double timeout) : a(api), c(ctx), sl(takeSlot(ctx)) { of.take(0, sl); of.timeout = timeout; }
+    ~OneSlot(){ if(lost || of.lost[0]) setAside(a, c, sl); else giveSlot(c, sl); }
+    bool there() const { return sl.stream && sl.done; }
+};
+}
+const char* gpuFreeFor(const Api* a, Ctx &c, const CUstream caller){
+    if(!a->cuMemcpyDtoDAsync || !c.sentinel) return "no copy can be made on the GPU";
+    OneSlot one(a, c, 0);
+    if(!one.there()) return "no stream of the library's";
+    // (an event of its own: a slot whose event is not done yet counts as one with work of the library's in it)
+    struct Own { const Api* a; CUevent e = nullptr; explicit Own(const Api* x) : a(x) {} ~Own(){ if(e) a->cuEventDestroy(e); } } own(a);
+    if(a->cuEventCreate(&own.e, 2 /* CU_EVENT_DISABLE_TIMING */)){ own.e = nullptr; return "no event"; }
+    const auto within = [&](const double ms){
+        const auto from = std::chrono::steady_clock::now();
+        for(;;){
+            const CUresult r = a->cuEventQuery(own.e);
+            if(!r) return true;
+            if(r != 600 /* CUDA_ERROR_NOT_READY */ || std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count() > 1e-3*ms) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    };
+    // (by an event: cuStreamQuery calls a blocking stream empty while kernels run on the default one)
+    if(a->cuEventRecord(own.e, caller) || !within(1)) return "the program's work goes on";
+    if(a->cuMemcpyDtoDAsync(c.sentinel + 128, c.sentinel, 128, one.sl.stream)) return "no copy can be made on the GPU";
+    // (one still held up as the slot goes back is looked for by whoever waits for the library's work: see besideAtWork)
+    queuedBeside(one.sl.stream);
+    if(a->cuEventRecord(own.e, one.sl.stream) || !within(3)) return "the GPU has other work";
+    one.sl.beside.store(false);
+    return nullptr;
+}
+
+uint64_t startToLendTakes(Ctx &c){
+    SmallerStart small;
+    small.on = true;
+    // (asks for the sign, see printMemoryThere)
+    nvStartExtra(c, true, false);
+    const int has = c.startMemory.load();
+    return has == StartFree || has == StartTaken ? startBase(c) : nvStartBase + nvStartPerSm*(uint64_t)std::max(c.sms, 1);
+}
+
+const char* startToLend(const Api* a, Ctx &c, const uint64_t most, const double timeout, bool &started){
+    // (the call's lists and the frames, nvCOMP's own memory, what they are decoded to, and behind that as much of our own as behind any other batch's strips, see endGap)
+    const uint64_t tempAt = 4096, outAt = (uint64_t)244 << 10, outEnd = (uint64_t)256 << 10;
+    const size_t bytes = (size_t)startWorkBytes;
+    started = false;
+    try{
+        NvStartGuard guard;
+        guard.held[0] = std::unique_lock<std::mutex>(c.nvStartM[0], std::try_to_lock);
+        if(!guard.held[0].owns_lock() || c.nvZstd.load() != NvNotUsed) return "another call starts it";
+        RoomLock room;
+        if(!room.take(c, 0.01)) return "another call takes GPU memory";
+        OneSlot one(a, c, timeout);
+        if(!one.there()) return "no stream of the library's";
+        // (the memory for its first frames goes back where it does not start: a read that ends the trial of a start, and lets go of that memory, comes only after one)
+        struct Back { const Api* a; Ctx &c; const OneSlot &one; const bool &started; ~Back(){ if(started || one.lost) return; if(const CUdeviceptr w = c.startWork.exchange(0)){ a->cuMemFree(w); c.memOwn.store(true); } } } back{a, c, one, started};
+        const uint64_t takes = startToLendTakes(c), inFull = nvStartNeed(c, true);
+        SmallerStart small;
+        small.on = true;
+        const uint64_t before = askFreeMemory(a, c);
+        uint64_t device = 0, pinned = 0;
+        heldBytes(c, device, pinned);
+        if(before < nvStartNeed(c, true) || (most && before + device < takes + most)) return "too little GPU memory is free";
+        CUdeviceptr w = c.startWork.load();
+        if(!w){
+            CUdeviceptr p = 0;
+            if(a->cuMemAlloc(&p, bytes)) return "too little GPU memory is free";
+            c.startWork.store(w = p);
+            c.memOwn.store(true);
+        }
+        uint64_t f = 0;
+        const int got = startRoom(a, c, one.sl.stream, true, f);
+        if(got != StartReady) return got == StartRefused ? "the driver refused the memory" : "too little GPU memory is free";
+        slowStartForTests();
+        const auto* const q = cpptiff_forecast::probe();
+        // (from the slot's pinned buffer, which its last part has left: a copy from pageable memory may wait for other work of the program's, on any stream)
+        std::vector<uint64_t> none;
+        if(one.sl.host && one.sl.hostBytes < 4096) return "its pinned buffer is too small";
+        growPinnedLater(a, one.sl.host, one.sl.hostBytes, 4096, none, 0, false);
+        uint8_t* const up = one.sl.host;
+        std::memset(up, 0, 4096);
+        uint64_t in = 1024, out = outAt, biggest = 0, sum = 0;
+        for(int i = 0; i < 2; i++){
+            const uint64_t t[4] = {w + in, q[i].size, q[i].decoded, w + out};
+            if(in + q[i].size > tempAt || out + q[i].decoded > outEnd) return "its first frames are too big";
+            std::memcpy(up + in, q[i].bytes, q[i].size);
+            for(int k = 0; k < 4; k++) std::memcpy(up + 16*k + 8*i, &t[k], 8);
+            in += alignUp(q[i].size, 256); out += alignUp(q[i].decoded, 256);
+            biggest = std::max<uint64_t>(biggest, q[i].decoded); sum += q[i].decoded;
+        }
+        const NvcompOpts o{};
+        size_t temp = 0;
+        if(a->tempSize6[Zstd] ? a->tempSize6[Zstd](2, biggest, o, &temp, sum, one.sl.stream) : a->tempSize5[Zstd](2, biggest, o, &temp, sum)) return "nvCOMP does not say what its first frames need";
+        if(temp > outAt - tempAt) return "its first frames need more memory";
+        if(a->cuMemcpyHtoDAsync(w, up, 4096, one.sl.stream)) return "the copy of its first frames failed";
+        one.lost = true;
+        const auto first = [&]{ return a->decompressAsync[Zstd]((const void* const*)w, (const size_t*)(w + 16), (const size_t*)(w + 32), (size_t*)(w + 512), 2, (void*)(w + tempAt),
+                                                                outAt - tempAt, (void* const*)(w + 48), o, (int*)(w + 768), one.sl.stream); };
+        const char* const which = "zstd decompressor";
+        std::string failed;
+        try{
+            int r = first();
+            if(nvStartRetry(c.nvZstd, r, false, which)){ r = first(); nvStartRetry(c.nvZstd, r, true, which); }
+            if(r) failed = "nvCOMP";
+        }
+        catch(const NvStartFailed&){ failed = "nvCOMP"; }
+        started = c.nvZstd.load() == NvStarted;
+        uint64_t atFirst = std::max<uint64_t>(inFull, 1);
+        // (counted as not started from here on, before any other read sees it started: what the start took is known only below)
+        if(started){
+            c.startMarkUntil[Zstd].store(~(uint64_t)0);
+            c.startMark[Zstd].store(atFirst);
+            c.lend.onTrial.store(true);
+        }
+        c.memOwn.store(true);
+        if(a->cuEventRecord(one.sl.done, one.sl.stream)) return "its end cannot be waited for";
+        waitFor(a, one.sl.done, timeout, "read", nullptr);
+        one.lost = false;
+        one.sl.beside.store(false);
+        const uint64_t after = askFreeMemory(a, c), took = std::min(takes + ((uint64_t)2 << 20), before - std::min(before, after));
+        // (unless a read of another thread has ended the trial by now)
+        if(started) c.startMark[Zstd].compare_exchange_strong(atFirst, std::max<uint64_t>(inFull - std::min(inFull, took), 1));
+        return failed.empty() ? nullptr : "nvCOMP could not start";
+    }
+    catch(const std::exception&){ return "it failed"; }
+}
+
 // (a start failed in the process: nvCOMP's next call, of any codec and in any context, may return its error once)
 static std::atomic<bool> nvStale{false};
 bool nvStartStale(){ return nvStale.load(); }

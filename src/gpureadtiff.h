@@ -420,7 +420,7 @@ uint8_t gpuReadTiff(const std::vector<GpuTiffRead> &reads, const bool flipXY, vo
 //    So a program finds as much GPU memory free after its calls whether they borrow this way or not. The library's state after a
 //    read decides what the next ones make and keep, so it is not enough that a read that borrows leaves less: it must leave the
 //    same. Every read short of memory, borrowing or not, ends with none of the library's GPU buffers kept, and nvCOMP starts in the
-//    same reads. Two limits: borrowing never happens while another call runs; what the library holds after calls that overlap
+//    same reads, but for a start made for later loans (docs/gpu-memory.md, "When your program can have less memory than with 0"). Two more limits: borrowing never happens while another call runs; what the library holds after calls that overlap
 //    depends on their order, with or without borrowing. After a read that failed with its GPU work still running the two
 //    differ until that work ends, and later calls, which find other amounts of memory free, may keep more of their buffers until
 //    the next read that is short.

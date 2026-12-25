@@ -250,6 +250,29 @@ struct Lending {
         }
         answered = NotVain;
     }
+    // (nvCOMP not started here: whether it may be started as this read ends, so that later ones can borrow, the offers it would have made, and the parts of the first, see
+    // lateStart. trial: it was so started, and a loan is on trial; onTrial: this read had one)
+    bool toStart = false, trial = false, onTrial = false;
+    std::vector<GpuTiffScratch::Offer> wanted;
+    double earlyBytes = 0;    // (its image's, where too little time was spent in such reads for a start: it asked nothing, see LateAccount::tooEarly)
+    uint64_t wantedParts = 1;
+    // What such a read took goes into the account of that start: a loan on trial by the time it took beyond what the forecast said of the way by the CPU, whether or not it taught
+    // anything; and each that did (taught) as it was told, less how long it stood still behind the program's work
+    void bookLate(const bool taught){
+        namespace f = cpptiff_forecast;
+        if(!c || !(asked || earlyBytes > 0) || endMs < 0) return;
+        const bool lent = went == f::Borrow;
+        const int64_t fixed = earlyBytes > 0 && testHookNumber("fixzero", 0) ? 1000*(int64_t)testHookNumber("fixzero", 0) : c->lend.zstd.fixedUs[lent].load();
+        const double ms = fixed >= 0 ? 1e-3*(double)fixed : endMs - makingMs - 1e-6*(double)storage.openNs.load()/std::max(1, threads);
+        if(earlyBytes > 0) return c->lend.late.early(earlyBytes, ms);
+        if(onTrial){
+            c->lend.late.loan(answer, ms);
+            c->lend.lent.fetch_add(1);
+        }
+        if(!taught || !answer.counts) return;
+        const auto at = [&](const double work){ return lent ? f::inside::lentAt(answer, 1, work) : f::inside::zeroAt(answer, answer.times, work); };
+        c->lend.late.read(answer, lent, fixed >= 0 ? ms : std::max(0.0, learntMs - (empty || busyMs <= 0 ? 0 : std::max(0.0, at(busyMs) - at(0)))), decoded);
+    }
     CallerEvents events;
     StorageSeen storage;
     int threads = 1;
@@ -394,7 +417,7 @@ struct Lending {
         return other;
     }
     // For tests (CPPTIFF_GPU_TEST_FAIL=lendsays:0): a line of all this on stderr as the call ends, with a number made of what the context learnt (not of the time spent reading, which every read adds to, nor of how long reads waited)
-    void say(const char* const taught) const {
+    void say(const char* const taught, const char* const start) const {
         uint64_t h = 1469598103934665603ull;
         double pauses = 0, lost = 0, spent = 0;
         if(c){
@@ -415,9 +438,10 @@ struct Lending {
         char one[64];
         for(const Told &x : by){ std::snprintf(one, sizeof one, " %llu:%.3f", (unsigned long long)x.parts, x.ms); all += one; }
         std::fprintf(stderr, "cpp-tiff lending: %s%s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, stood %.3f, asking cost %.3f, its own work %.3f, booked%s, spent %.3f, parts and told:%s\n", half.c_str(), step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, stood %.3f, asking cost %.3f, its own work %.3f, booked%s, spent %.3f, late start %s, on trial %d, lent on trial %u, waited %u, account %.3f of %.3f, risk %.3f, parts and told:%s\n", half.c_str(), step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
                      answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
-                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, stoodMs, costMs, ownMs, booked.empty() ? " nothing" : booked.c_str(), spent, all.empty() ? " none" : all.c_str());
+                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, stoodMs, costMs, ownMs, booked.empty() ? " nothing" : booked.c_str(), spent, start ? start : "none", (int)(c && c->lend.onTrial.load()),
+                     c ? c->lend.lent.load() : 0, c ? c->lend.waited.load() : 0, c ? c->lend.late.lostMs() : 0, c ? c->lend.late.spentMs() : 0, c && asked ? c->lend.late.risk(answer, constants) : 0, all.empty() ? " none" : all.c_str());
     }
 };
 }  // namespace

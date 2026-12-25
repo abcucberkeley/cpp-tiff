@@ -1202,10 +1202,12 @@ struct Caller { CallerFacts facts; uint64_t thread = 0; std::chrono::steady_cloc
 // the read was short of GPU memory (asked: whether that was looked at; wants: what its parts would take by the size nvCOMP names, countWants: by the
 // count of its strips where they were planned by that, and what was free), whether it had GPU work queued in memory lent to it (borrowed), the parts
 // of its own plan, those whose GPU work was begun, and those sent whole (batches). handed: the whole call went to another thread, whose readRun says it.
-// again: it failed in memory lent to it, and what this says is of its second run
+// again: it failed in memory lent to it, and what this says is of its second run. lateMs, lateNot: nvCOMP started at its end for later reads, how long that took, or why it was not
 struct ReadLine {
     bool asked = false, isShort = false, counted = false, borrowed = false, again = false, handed = false;
     uint64_t wants = 0, countWants = 0, freeB = 0, ownParts = 0, begun = 0, batches = 0;
+    double lateMs = 0;
+    const char* lateNot = nullptr;
 };
 }
 static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY, void* stream, const int threadsGiven,
@@ -1874,6 +1876,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                        sl.compBytes != bytes[k][0] || sl.decBytes != bytes[k][1] || sl.workBytes != bytes[k][2] || sl.tempBytes != bytes[k][3];
             }
             ~Give(){
+                if(!lending.used){
+                    uint64_t own = 0;
+                    for(int k = 0; k < 2; k++){
+                        own += s[k]->compBytes + s[k]->decBytes + s[k]->workBytes + s[k]->tempBytes;
+                        for(int i = 0; i < 4; i++) own += mine[k].p[i] ? mine[k].b[i] : 0;
+                    }
+                    if(own > c.mostOwn.load()) c.mostOwn.store(own);
+                }
                 CUevent wait[2] = {nullptr, nullptr};
                 for(int k = 0; k < 2; k++) lostK[k] = lostK[k] || slotsOf.lost[k] || testHook("slotlost", k);
                 if(!slotsOf.why.empty()){ try{ lostWhy = slotsOf.why; } catch(...){} }
@@ -2376,6 +2386,20 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(goes && f && limitFor(planFor(f)) != partMax) plan(planFor(f));
             }
         }
+        // (nvCOMP started only so that reads can borrow: judged as if it had not, which counts its start, whatever the slots hold)
+        const bool onTrial = !scratch && needs[Zstd] && startedToLend(c);
+        cold = cold || onTrial;
+        // (this read would have started nvCOMP with CPPTIFF_GPU_LEND=0: the trial is over, and what that start decoded its first frames in goes as this read ends, so that the program has as
+        // much free as with 0. Not before: a free waits for the program's work, as nvCOMP's start does, and no read before this one would have done either)
+        const auto trialOver = [&](){
+            c.lend.onTrial.store(false);
+            const CUdeviceptr w = c.startWork.exchange(0);
+            if(!w) return;
+            laterDev.push_back((uint64_t)w);
+            if(!c.startMark[Zstd].load()) return;
+            c.startMark[Zstd].fetch_add(startWorkBytes);
+            c.startMarkUntil[Zstd].fetch_add(startWorkBytes);
+        };
         if(cold){
             askAgain();
             if(kept && partMax != was) planLent();
@@ -2447,25 +2471,27 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         SmallerStart small;
         uint64_t full = 0;
         bool late[NCodecs] = {unused[Zstd], unused[Deflate]};
-        // (noted by each read that goes whole while a mark stands, which may ask nothing itself; looked at by those that ask)
+        // (noted by each read that goes whole while a mark stands, which may ask nothing itself; looked at by those that ask. Not after a start only so that reads can
+        // borrow: every read is judged by itself then, see onTrial)
         if(!scratch && !limitSet && parts.size() == 1) for(const int k : {Zstd, Deflate})
-            if(parts[0].nGpu[k] && c.startMark[k].load(std::memory_order_relaxed)) c.startMarkLeast[k].store(std::min(c.startMarkLeast[k].load(), roomFor().one));
+            if(parts[0].nGpu[k] && c.startMark[k].load(std::memory_order_relaxed) && !(onTrial && k == Zstd)) c.startMarkLeast[k].store(std::min(c.startMarkLeast[k].load(), roomFor().one));
         if(cold && !scratch && freeUsed){
             // (start: what nvCOMP's first use here, by this read, must find free beside the parts)
             bool z = false, d = false;
             for(const Part &p : parts){ z = z || p.nGpu[Zstd]; d = d || p.nGpu[Deflate]; }
             full = nvStartExtra(c, z, d);
+            if(onTrial) full = std::max(full, c.startMark[Zstd].load());
             room = roomFor();
             uint64_t mark = 0;
             for(const int k : {Zstd, Deflate}) if(!strict && (k == Zstd ? z : d)){
                 const uint64_t was = c.startMark[k].load();
-                if(was && freeUsed + room.held >= std::min(c.startMarkUntil[k].load(), c.startMarkLeast[k].load() + was)) c.startMark[k].store(0);
+                if(was && !(onTrial && k == Zstd) && freeUsed + room.held >= std::min(c.startMarkUntil[k].load(), c.startMarkLeast[k].load() + was)) c.startMark[k].store(0);
                 else if(was){ mark = std::max(mark, was); late[k] = true; }
             }
             // (asked only near what the count in full needs: with more free nothing changes. Nor where modules load eagerly, where the smaller count isn't tried)
             const bool near = room.grown + std::max(full, mark) + 2*roomSpare > freeUsed;
             if(near && !c.eager && (full || mark) && parts.size() == 1) small.on = worthStart(late);
-            auto count = [&](){ return std::max<uint64_t>(nvStartExtra(c, z, d), small.on ? 0 : mark); };
+            auto count = [&](){ return std::max<uint64_t>(nvStartExtra(c, z, d), !small.on ? mark : onTrial ? smallerMark(c) : 0); };
             start = count();
             // (the free memory was asked before this call made its slots' streams, the first of which takes a page of it on some GPUs: asked once more by
             // such a call, only near what the start needs. Else the start would find less than was planned, and the read go by the CPU with more
@@ -2690,6 +2716,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 startsFrom = yes;
             }
         }
+        // (after a start only so that reads can borrow: one that has room for it all by that count would have started nvCOMP with CPPTIFF_GPU_LEND=0, and those after it go as after
+        // that start. One that starts it in small parts: where those are cut, below)
+        if(onTrial && !isShort && freeUsed){
+            c.startMarkUntil[Zstd].store(startsFrom);
+            if(!startsFrom) c.startMark[Zstd].store(0);
+            trialOver();
+            c.startMarkLeast[Zstd].store(~(uint64_t)0 - c.startMark[Zstd].load());
+        }
         double roomShare = roomFor1(), share = shareOf(roomShare);
         bool ownWorth = isShort && worthIn(0.5*share);
         const bool smallest = isShort && smallestFits();
@@ -2881,6 +2915,16 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             uint64_t staging = 0;
             for(const Part &p : parts) staging = std::max(staging, p.staging);
             return (uint64_t)((double)staging*std::max(roomShare, leastShare()));
+        };
+        // (how many parts the CPU's way has, as pinAsShort and toPinned cut them)
+        auto cpuParts = [&]() -> uint64_t {
+            const uint64_t cap = std::min<uint64_t>(partMax, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
+            uint64_t st = 0, n = 0;
+            for(const Planned &q : units){
+                if(!n || st + q.least + 64 > cap){ n++; st = 0; }
+                st += q.least + 64;
+            }
+            return n;
         };
         auto pinAsShort = [&](){
             const Lending::Making making(lending);
@@ -3437,18 +3481,26 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             StorageSeen::shortOne();
             // (the image's own bytes, which the forecast's prices are of: not the room of a slice's short last strip)
             const double decodedAll = (double)std::accumulate(units.begin(), units.end(), (uint64_t)0, [](const uint64_t n, const Planned &q){ return n + q.least; });
-            if(!l.atOnce && (!window || pinnedRefused)) return no("no pinned buffer");
+            // (start: what such a read counts for nvCOMP's start with CPPTIFF_GPU_LEND=0, whether it has started since or not. One that would start it there goes that way. Any other goes by
+            // the CPU: where it has started, it may borrow all the same, its own way planned and its pinned buffer made only where it asks; where not, the forecast alone is asked, and
+            // nvCOMP may be started once the read has ended, see lateStart)
+            const bool toCpu = start && isShort && !strict && !shortNow && !testHook("shortread", 2) && (allThisWay || testHook("shortread", 1) || (!ownWorth && byCpu)), later = l.atOnce || start;
+            if(!later && (!window || pinnedRefused)) return no("no pinned buffer");
             if(c.hadLost.load() || c.cannotTell.load()) return no("work was set aside");
             if(turn.held || turn.wanting) return no("it waited for its turn");
             if(othersUnderWay(c)) return no("another call is under way");
-            if(start || unused[Zstd] || unused[Deflate]) return no("nvCOMP has not started");
+            const bool toStart = unused[Zstd] && !unused[Deflate] && !l.always && toCpu && who.when == S::ByForecast && !c.eager && !c.startRefused.load() && !testHook("latestart", 0);
+            if(((unused[Zstd] || unused[Deflate]) && !toStart) || (start && !toCpu)) return no("nvCOMP has not started");
             if(!l.events.recorded) return no("no event");
-            // (a read of CPPTIFF_GPU_LEND=1, whose parts are not cut before one is refused: as they will be then, see again. Laid out anew after a no)
-            if(l.atOnce) planOwn(false);
-            const bool always = l.always, fails = strict && (!own.fits || c.lend.failed(who.kind, decodedAll).load());
             // (zstd, with little else beside it. Strips stored as they are or decoded by the CPU gain nothing in a block; deflate and two codecs do not)
             const uint64_t asRead = (uint64_t)decodedAll - imageBytes;
             const bool zstd = strips[Zstd] && !strips[Deflate] && !strips[LzwKind] && (double)asRead <= decodedAll/16;
+            // (too little time spent in such reads for a start: it goes on as one that cannot come to a start, and only its time counts)
+            if(toStart && zstd && c.lend.late.tooEarly(decodedAll)){ l.earlyBytes = decodedAll; return no("nvCOMP has not started"); }
+            // (a read of CPPTIFF_GPU_LEND=1, whose parts are not cut before one is refused: as they will be then, see again. Laid out anew after a no)
+            if(later) planOwn(false);
+            if(start) own.parts = cpuParts();
+            const bool always = l.always, fails = strict && (!own.fits || c.lend.failed(who.kind, decodedAll).load());
             if(!zstd && !always) return no("not a kind that borrows");
             if(who.when == S::ElseFails && !fails) return no("it works without");
             l.decoded = decodedAll;
@@ -3499,9 +3551,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 // (a read turned away for "little to win" renews nothing: so one question that another program held up counts as twice the one before it at most, and none counts for longer than questionHolds says)
                 ~Timing(){
                     l.questionMs = l.tookMs = 1e3*secondsSince(from);
-                    if(l.asked) c.lend.questionTook(l.costMs = l.cost());
+                    if(l.asked && !l.toStart) c.lend.questionTook(l.costMs = l.cost());
                 }
             } timing{l, c, from};
+            l.toStart = toStart;
             l.askedAt = l.at(from);
             // (the strips' headers, where the plan by the count has not looked at them)
             if(zstd){
@@ -3511,7 +3564,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             // (is the caller's stream empty? Whatever was there held nothing of the read back: its GPU work comes after this)
             CUresult there = a->cuEventQuery(l.events.first);
-            while(there == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(l.events.at) < 1e-3) there = a->cuEventQuery(l.events.first);
+            while(!toStart && there == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(l.events.at) < 1e-3) there = a->cuEventQuery(l.events.first);
             if(there && there != 600) return no("the stream cannot be asked");
             l.empty = !there;
             q.busyMs = l.empty ? 0 : -1;
@@ -3528,6 +3581,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     }
                     c.lend.making.store(false);
                 }
+                // (made by a read that can only come to a start: what that took is a cost of it)
+                if(toStart) c.lend.late.tried(1e3*secondsSince(from));
                 if(!always && !fails) return no("the program's work not timed yet");
             }
             // (for tests, CPPTIFF_GPU_TEST_FAIL=fixzero:<ms>, fixlent:<ms>: what the forecast learns of each way, in place of the times that reads take;
@@ -3573,12 +3628,23 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             l.offers = (int)offers.size();
             if(!answers.empty()) l.answer = answers[0];
             if(offers.empty()) return no("as with 0");
+            if(toStart){
+                l.wanted.swap(offers);
+                l.wantedParts = kept[0].parts;
+                return no("nvCOMP has not started");
+            }
+            // (nvCOMP started only so that reads can borrow: a loan only as far as the account of that goes)
+            l.trial = !always && startedToLend(c);
+            if(l.trial && !c.lend.late.mayLend(c.lend.late.risk(l.answer, l.constants))){
+                c.lend.waited.fetch_add(1);
+                return no("the trial waits");
+            }
             ways.swap(kept);
             // (the second event, for the read that is given a block, made before anybody is asked)
             if(!l.events.second) l.events.second = l.events.make(false);
             if(!l.events.second) return no("no second event");
             // (a read of CPPTIFF_GPU_LEND=1 makes the pinned buffer of one that is short only here, and before it asks, as nothing is made while the block is out)
-            if(l.atOnce){
+            if(later){
                 pinAsShort();
                 if(!window || pinnedRefused) return no("no pinned buffer");
             }
@@ -3700,6 +3766,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             l.used = borrows = true;
             l.went = cpptiff_forecast::Borrow;
+            l.onTrial = l.trial;
             askedScratch.base = piece.base;
             askedScratch.bytes = way.bytes;
             askedScratch.fillBlock = true;
@@ -3736,6 +3803,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(shortNow || kept) ownNeed = std::max(planLent(), kept && isShort ? planNeed : 0);
             if(const uint64_t got = lending.second ? 0 : askToLend()) useBlock(got);
             if(!borrows) ahead = ReadAhead();
+            // (planned only for the forecast, nobody asked: as if it had not been)
+            if(start && !borrows && !pinnedMade) own = Own();
             // (as though it had not asked: the pinned buffers that its own way makes are others)
             if(shortNow && !borrows){
                 window = nullptr;
@@ -4132,6 +4201,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     tight = exact = true;
                     tightCap = all;
                     for(const int k : {Zstd, Deflate}) if(late[k]) c.startMark[k].store(0);
+                    if(onTrial) trialOver();
                 }
             }
             if(partly.on) nParts = parts.size();
@@ -5109,9 +5179,77 @@ static void printLine(const ReadLine &l, const size_t reads, const Caller &calle
     if(!profileOn() || !reads || l.handed) return;
     char why[128] = "not asked", also[40] = "";
     if(l.counted) std::snprintf(also, sizeof also, "%llu counted, ", (unsigned long long)(l.countWants >> 20));
+    char late[160] = "";
+    static std::atomic<bool> told{false};
+    if(l.lateMs > 0) std::snprintf(late, sizeof late, ", started nvCOMP for later reads in %.1f ms", l.lateMs);
+    else if(l.lateNot && !told.exchange(true)) std::snprintf(late, sizeof late, ", could not start nvCOMP for later reads: %s", l.lateNot);
     if(l.asked) std::snprintf(why, sizeof why, "wants %llu MiB, %s%llu MiB free", (unsigned long long)(l.wants >> 20), also, (unsigned long long)(l.freeB >> 20));
-    std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %llu\n", l.isShort ? "yes" : "no", why, l.again ? "yes, again" : l.borrowed ? "yes" : "no",
-                 (unsigned long long)l.batches, (unsigned long long)caller.thread);
+    std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %llu%s\n", l.isShort ? "yes" : "no", why, l.again ? "yes, again" : l.borrowed ? "yes" : "no",
+                 (unsigned long long)l.batches, (unsigned long long)caller.thread, late);
+}
+
+// nvCOMP started at the end of a read that went by the CPU for want of memory and that the forecast says would have borrowed, so that later ones can: a read borrows only once nvCOMP has
+// started, and a program whose short reads all go by the CPU never starts it. Only with nothing set (CPPTIFF_GPU_LEND). The read is complete, its slots and buffers given back, its times
+// told. In this order, the cheapest first: what it may cost, see LateAccount; a look whether one of the program's allocators has idle, in one piece, the block that the read would have had and
+// what the start takes, so that the program loses no memory by it; whether the GPU has nothing to do, now and as the last such read ended; and the start, with the room it needs shown to
+// be there (startToLend). Returns what became of it in a few words, null where this read had no part in it
+static const char* lateStart(Lending &l, const Caller &caller, const CUstream s, ReadLine &line){
+    typedef GpuTiffScratch S;
+    if(!l.toStart || l.wanted.empty() || !l.c) return nullptr;
+    Ctx &c = *l.c;
+    LendKept &kept = c.lend;
+    const Api* const a = l.events.a;
+    const auto no = [&](const char* const why){ kept.wasFree.store(false); return why; };
+    if(!kept.late.mayStart(kept.late.risk(l.answer, l.constants))) return no("not enough time spent in such reads yet");
+    if(c.hadLost.load() || c.cannotTell.load() || c.startRefused.load() || c.nvZstd.load() != NvNotUsed || nvShortNow(c)) return no("not here, or not now");
+    bool trying = false;
+    if(othersUnderWay(c) || !kept.trying.compare_exchange_strong(trying, true)) return no("another call is under way");
+    struct Tried {
+        LendKept &k;
+        const std::chrono::steady_clock::time_point from;
+        ~Tried(){ k.late.tried(1e3*secondsSince(from)); k.trying.store(false); }
+    } tried{kept, std::chrono::steady_clock::now()};
+    try{
+        const CaptureRelaxed relaxed(a);
+        const CtxScope scope(a, l.events.ctx);
+        CallInFlight inFlight;
+        if(&context(a, l.events.ctx) != &c) return no("the context was reset");
+        inFlight.enter(c);
+        if(!streamFree(a, s)) return no("a capture");
+        const uint64_t takes = startToLendTakes(c);
+        // (the look: with each offer what the start takes beside it. Unread: a piece would serve)
+        for(S::Offer &o : l.wanted) o.bytes += takes;
+        S::Need need;
+        std::memset(&need, 0, sizeof need);
+        need.size = sizeof need; need.stream = s; need.context = l.events.ctx; need.callerContext = caller.facts.context;
+        need.offers = l.wanted.data(); need.count = l.wanted.size(); need.restReads = l.wantedParts; need.onlyLook = 1; need.zeroMs = l.answer.zeroMs;
+        S::Piece pieces[8];
+        uint64_t got = 0;
+        {
+            const CUcontext ctx = l.events.ctx;
+            LenderThread<S, insideQuestion> thread(*l.who, [a, ctx]{
+                ck(a, a->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+                int mode = 2 /* CU_STREAM_CAPTURE_MODE_RELAXED */;
+                if(a->cuThreadExchangeStreamCaptureMode) a->cuThreadExchangeStreamCaptureMode(&mode);
+            });
+            got = thread.lend(need, pieces);
+        }
+        if(!got && !(l.who->reason == S::Unread && pieces[0].bytes >= l.wanted.back().bytes)){
+            const double ms = 1e3*secondsSince(tried.from);
+            if(l.who->reason == S::OthersRun) kept.othersRun(l.who->kind, l.decoded, ms, ms);
+            else kept.inVain(l.who->kind, l.decoded, ms, ms, std::chrono::duration_cast<std::chrono::nanoseconds>(tried.from.time_since_epoch()).count());
+            return no("nothing idle that holds the block and the start");
+        }
+        if(const char* const busy = gpuFreeFor(a, c, s)) return no(busy);
+        if(!kept.wasFree.exchange(true)) return "the GPU is free";
+        bool started = false;
+        const auto from = std::chrono::steady_clock::now();
+        const char* const why = startToLend(a, c, c.mostOwn.load(), gpuTimeout(30.0), started);
+        if(started) line.lateMs = 1e3*secondsSince(from);
+        else if(c.nvZstd.load() != NvStarted && why && std::strncmp(why, "another call", 12)) line.lateNot = why;
+        return started ? "started" : no(why ? why : "not started");
+    }
+    catch(const std::exception&){ return no("it failed"); }
 }
 
 // A call with what its caller's thread noted (gpuReadTiff), on that thread or on the one it is handed to in a child made by fork()
@@ -5183,7 +5321,9 @@ static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY,
         static std::atomic<bool> told{false};
         if(profileOn() && !StorageSeen::counted() && !told.exchange(true))
             std::fprintf(stderr, "cpp-tiff GPU read: the times of reads are not learnt from: this system does not count how often a thread waits\n");
-        if(testHook("lendsays", 0)) lending.say(taught);
+        if((!r && !failedOnce) || lending.asked) lending.bookLate(taught == nullptr);
+        const char* const start = r || failedOnce ? nullptr : lateStart(lending, caller, (CUstream)stream, line);
+        if(testHook("lendsays", 0)) lending.say(taught, start);
     }
     if(lender && !line.handed){ lender->ownBatches = line.ownParts; lender->batches = line.begun; }
     printLine(line, reads.size(), caller);

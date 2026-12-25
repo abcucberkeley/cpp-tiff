@@ -16,6 +16,7 @@
 #define BORROWFORECAST_NAMESPACE cpptiff_forecast
 #include "borrowforecast.h"
 #include "pricedclock.h"
+#include "lateaccount.h"
 
 namespace ctcuda {
 
@@ -60,6 +61,12 @@ struct LendKept {
     static int sizeOf(const double decoded){ return decoded >= 1 ? std::min(std::ilogb(decoded), sizes - 1) : 0; }
     std::atomic<bool> &failed(const uint64_t kind, const double decoded){ return pauses[kind & 3][sizeOf(decoded)].failed; }
     bool paused(const uint64_t kind, const double decoded) const { return now() < pauses[kind & 3][sizeOf(decoded)].until.load(); }
+    // nvCOMP's start for reads that could borrow only once it has started (startToLend): what it may cost; onTrial: it was made so, and no read since would have
+    // made it with CPPTIFF_GPU_LEND=0 (see Ctx::startMark); trying: a read is at it now; wasFree: the GPU was free as the last read that could have made it ended;
+    // waited: the loans that waited for the account since; lent: those that were given
+    LateAccount late;
+    std::atomic<bool> onTrial{false}, trying{false}, wasFree{false};
+    std::atomic<uint32_t> waited{0}, lent{0};
     // Whether a read of that size may ask now. mine: not 0 where a pause has just ended and this is the read that asks: settled takes it once the answer is there
     bool mayAsk(const uint64_t kind, const double decoded, int64_t &mine){
         Pause &p = pauses[kind & 3][sizeOf(decoded)];
