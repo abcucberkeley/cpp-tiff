@@ -3061,7 +3061,8 @@ static void band(){
         const auto once = [&](S::Lender* const l, const uint64_t freeB){
             gpuReleaseTiffBuffers();
             fake_free(freeB);
-            setenv("CPPTIFF_GPU_TEST_FAIL", l ? "lendsays:0,countcold:1,waits:0,borrow:1,sayslend:1" : "", 1);
+            // (countcold: for both, or a look at the file that a busy machine held up has one of them planned by the size nvCOMP names, as a cold file's is)
+            setenv("CPPTIFF_GPU_TEST_FAIL", l ? "lendsays:0,countcold:1,waits:0,borrow:1,sayslend:1" : "countcold:1", 1);
             std::memset((void*)(uintptr_t)at, 0, bytes);
             said();
             S s;
@@ -3105,7 +3106,7 @@ static void band(){
                 roomy = zero.ok && !l.asked && zero.way == "GPU" && zero.parts == "1" ? roomy + 1 : 0;
                 ways[zero.ok ? zero.way+" "+zero.parts : "fails"]++;
                 cells++;
-                if(!w.empty() && ++bad <= 10) why += "\n     "+std::to_string(half/2)+(half % 2 ? ".5" : "")+" MiB free: "+w+"; "+d.line.substr(0, 700);
+                if(!w.empty() && ++bad <= 10) why += "\n     "+std::to_string(half/2)+(half % 2 ? ".5" : "")+" MiB free: "+w+"; "+d.line.substr(0, 700)+"\n     with 0: "+zero.line.substr(0, 1200);
             }
             std::string all;
             for(auto &x : ways) all += ", "+std::to_string(x.second)+" x "+x.first;

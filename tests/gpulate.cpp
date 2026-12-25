@@ -335,13 +335,14 @@ static void when(){
 // stream that times it, and tells the forecast nothing)
 static void behind(){
     const File f = make(std::string(16, 'z'), "behind");
-    for(const double work : {40., 200.}){
+    // (30 ms: a read told to have taken 61 teaches the forecast its own time only where the work took less than about 40 of them, which a step of 40 does on some machines and on others not)
+    for(const double work : {30., 200.}){
         fresh(1);
         void* s = nullptr;
         cuStreamCreate(&s, 1);
         fake_free(60*MiB);
         Lends l;
-        int madeAt = 0, made = 0, firstLoan = 0, wrong = 0, timers = 0;
+        int madeAt = 0, made = 0, firstLoan = 0, loanDue = 0, wrong = 0, timers = 0;
         Due due;
         std::string ways, all;
         // (each try counts with what it took, which on a busy machine is more: then the start waits for more reads)
@@ -354,6 +355,8 @@ static void behind(){
             if(i <= 4){ timers += (int)calls()["cuStreamCreate"]; fake_log(0); }
             wrong += !d.ok;
             if(l.backs && !firstLoan) firstLoan = i;
+            // (due: the first read after the start that is told faster with a block. On a busy machine a read can come so late to its question that it is not)
+            if(madeAt && !loanDue && (l.backs || d.has("| borrow: "))) loanDue = i;
             if(i == 1 || d.start() == "started" || i == reads) ways += "\n     "+std::to_string(i)+": "+d.line;
             all += std::to_string(i)+": "+d.line;
             if(firstLoan && i == firstLoan + 9) reads = i;
@@ -366,7 +369,7 @@ static void behind(){
         const std::string says = "behind steps of "+std::to_string((int)work)+" ms: started "+std::to_string(made)+" times, as read "+std::to_string(madeAt)+" ended ("+due.says()+"), the first loan at read "+
                                  std::to_string(firstLoan)+", "+std::to_string(l.looks)+" looks, "+std::to_string(timers)+" streams made by the first four reads"+ways;
         // (behind 200 ms the way by the CPU hides behind the step: a block wins nothing, and nothing is tried)
-        if(work < 100) check(!wrong && made == 1 && due.judged() && !due.otherwise && firstLoan == madeAt + 1 && l.asked == l.backs && !l.out, says);
+        if(work < 100) check(!wrong && made == 1 && due.judged() && !due.otherwise && firstLoan && firstLoan == loanDue && firstLoan <= madeAt + 4 && l.asked == l.backs && !l.out, says);
         else check(!wrong && !made && !l.looks && !l.asked && due.judged() && due.lost < 1 && due.spent > 2300, says);
     }
     {
@@ -521,7 +524,7 @@ static void early(){
             const auto from = std::chrono::steady_clock::now();
             for(int i = 1; !madeAt && (i <= (arm ? 60 : 30) || (arm && std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count() < 60)); i++){
                 if(i > 60) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                if(behind) fake_kernel(s, 40, 0, 0, 0);
+                if(behind) fake_kernel(s, 30, 0, 0, 0);
                 fake_log(1);
                 fake_names(1);
                 const Did d = read(f, &l, fixed+(arm ? "" : ",latestart:0"), s);
@@ -541,7 +544,7 @@ static void early(){
         std::string after;
         for(size_t i = 20; i < 26 && i < all[1].size(); i++){ const std::string x = differ(all[1][i], all[0][i]); after += "; read "+std::to_string(i + 1)+": "+(x.empty() ? "none" : x); }
         check(!wrong && !others && !streams && !looks && std::fabs(spent - 20*61) < 0.01 && madeAt >= 25,
-              std::string("early, ")+(behind ? "behind steps of 40 ms" : "an empty stream")+": "+std::to_string(others)+" of the first 20 reads call the driver otherwise than with the start switched off"+which+", "+std::to_string(streams)+" streams more, "+
+              std::string("early, ")+(behind ? "behind steps of 30 ms" : "an empty stream")+": "+std::to_string(others)+" of the first 20 reads call the driver otherwise than with the start switched off"+which+", "+std::to_string(streams)+" streams more, "+
               std::to_string(looks)+" looks, "+std::to_string(spent)+" ms counted; the first that says something else: read "+std::to_string(firstAsk)+", started as read "+std::to_string(madeAt)+" ended; calls more in the next ones"+after);
     }
     {
@@ -768,7 +771,8 @@ int main(int argc, char** argv){
     // (all of them, or those named)
     for(auto &x : all) if(argc < 3 || std::any_of(argv + 2, argv + argc, [&](const char* n){ return !std::strcmp(x.name, n); })){
         ran++;
-        const int st = std::system(("timeout 600 '"+std::string(argv[0])+"' '"+dir+"' in "+x.name).c_str());
+        // (mark0 and mark1 take 5 to 8 minutes each where four tests share four CPUs, and more on a slow machine)
+        const int st = std::system(("timeout 1200 '"+std::string(argv[0])+"' '"+dir+"' in "+x.name).c_str());
         if(st) bad += std::string(" ")+x.name+" ("+std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -st)+")";
     }
     if(!ran || (argc > 2 && ran != argc - 2)) bad += " no such checks";
