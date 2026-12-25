@@ -2334,6 +2334,33 @@ for error in (TimeoutError('alarm'), Alarm('alarm')):
             got.append(x is e)
         wr.pybind11_gpu_relaxed = was
     check(got == [True] * 3, f'7 exceptions through the binding that relaxes the capture mode, the same objects: {got}')
+    # (CPPTIFF_GPU_LEND=1: the error comes as an allocator is made to give back what it caches, and the library is told of what it gave until then.
+    # An allocator's own refusal there is none of the program's: the call goes on)
+    for e, wants in ((error, True), (MemoryError('refused'), False)):
+        for name, holder, attr, call in (("an allocator is asked for all the device holds", wr, '_lend_alloc', lambda: wr._Lend.caches_back(lends())),
+                                         ("CuPy's pool frees its cache", MemoryPool, 'free_all_blocks', lambda: wr._lend_cupy_back(0))):
+            told, caught, was = [], None, getattr(holder, attr, None)
+            kept = {n: getattr(wr, n) for n in ('_lend_told', '_lend_holds', '_lend_total')}
+            cupy_was = sys.modules.get('cupy')
+            setattr(holder, attr, raising_once(e))
+            wr._lend_told, wr._lend_holds, wr._lend_total, sys.modules['cupy'] = lambda *a: told.append(a), lambda *a: (0, 0), lambda *a: M, cupy
+            try:
+                call()
+            except Exception as x:
+                caught = x
+            finally:
+                if was is None:
+                    delattr(holder, attr)
+                else:
+                    setattr(holder, attr, was)
+                for n, f in kept.items():
+                    setattr(wr, n, f)
+                if cupy_was is None:
+                    del sys.modules['cupy']
+                else:
+                    sys.modules['cupy'] = cupy_was
+            check(caught is (e if wants else None) and (len(told) == 1 or not wants and attr == 'free_all_blocks'),
+                  f'7 {type(e).__name__} {"of a signal handler" if wants else "of the allocator"} as {name}: {caught!r}, told {len(told)}')
 for error, raised in (TimeoutError('alarm'), True), (OSError(28, 'no space left'), False), (ValueError('closed'), False):
     was, sys.stderr, got = sys.stderr, Stderr(error), None
     try:

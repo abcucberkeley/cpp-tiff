@@ -2245,6 +2245,7 @@ def _lend_cupy_back(device):
     # 360 ms, with three refused requests of 97 to 133 ms, where they took 54 and 18 ms with CPPTIFF_GPU_LEND=0; with
     # 160 MiB free the first took 178 ms against 57. False where the pool is not CuPy's own or cannot do it (it is then
     # asked, as before)
+    had = None
     try:
         cupy = sys.modules.get('cupy')
         if cupy is None:
@@ -2257,7 +2258,12 @@ def _lend_cupy_back(device):
         # (asked again once the pool has freed: see _lend_nothing_cached)
         _lend_nothing.pop(device, None)
         return True
-    except Exception:
+    except Exception as e:
+        # (an exception of the program's own signal handler is the caller's. The pool may have given its cache back by then)
+        if not _lend_refusal(e):
+            if had is not None:
+                _lend_told('cupy', device, had)
+            raise
         return False
 
 
@@ -2914,8 +2920,11 @@ class _Lend:
             had = _lend_holds(m, self.device)
             try:
                 held, _ = pybind11_gpu_relaxed(lambda: _lend_alloc(m, _lend_total(m, self.device), self.device, self.stream))
-            except Exception:
+            except Exception as e:
                 _lend_told(m, self.device, had)
+                # (an exception of the program's own signal handler is the caller's)
+                if not _lend_refusal(e):
+                    raise
                 continue
             # (given after all: handed back at once)
             _lend_free(m, held)
