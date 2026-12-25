@@ -19,7 +19,15 @@
 //      ask, forecast, elsefails and those that count as none leave after every step what none leaves, and alwaysby what always does: the same result and error text, values, GPU memory
 //      free, pinned bytes, host threads and line of CPPTIFF_GPU_PROFILE (but for its times), with the stand-in the same number of driver calls (one
 //      more for the context of a read with a lender), and no lender is ever asked. told: the program of ask with
-//      the question on (borrow:3): it is told that reads are short, so that this program has reads that would borrow
+//      the question on (borrow:3): it is told that reads are short, so that this program has reads that would borrow.
+//      With the stand-in one difference fails. On a GPU two runs of one program do not always have the same memory: the driver can hold 64 or 128 KiB
+//      more from some step on, or refuse a buffer at the very edge in one process and not in the next, and the program goes on in other parts. (On an A100
+//      it had one whole page of 2 MiB less to give in about 1 process of 25, with as many bytes named as free, before the library's first call.) There one
+//      that differs from none and from none2, none's second run (or from always and always2), is run 5 times more, each time beside both of those. It
+//      fails where a value or a kind of error differs in any run, or where it differs from the first of them in at least 2 runs more than the second
+//      does. Left out are calls before which the two runs had another amount free and of which one or both failed, for want of memory alone: each is
+//      told with both amounts, and more than 5 % of the calls compared fail. Where the second run of none (or always) differs from the first in 4 or 5 of the 5, no
+//      way can differ in 2 more: its values and kinds of error are compared, the rest is not judged, which its line and the last of these say
 //   E2 what a lender's fields say after each kind of call, one used for many calls: the parts planned, and those begun; one bigger than this library
 //      knows is used, and one too small, without a function or of an unknown kind is not touched; a scratch used again says only what the last read did
 //   E3 the words of the profile's line on memory, one line a call, also for calls that fail or go by the CPU, and none for a call with no reads; "borrowed: yes"
@@ -28,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
@@ -120,7 +129,8 @@ struct Driver {
         if(hold) give(hold);
         hold = 0;
         const uint64_t is = freeNow();
-        if(is > cap + 2*MiB && take(&hold, (is - cap)/(2*MiB)*(2*MiB))) hold = 0;
+        // (a GPU's driver can refuse for a moment what it has just said is free: up to a second)
+        if(is > cap + 2*MiB) for(int k = 0; take(&hold, (is - cap)/(2*MiB)*(2*MiB)); k++){ hold = 0; if(k == 50) break; usleep(20000); }
     }
 };
 // (stderr to a file, and what came since the last look)
@@ -196,6 +206,7 @@ static int program(const std::string &dir, const std::string &way, const int ste
         uint64_t sum = 0;
         long calls = 0, tried = 0, looks = 0, triedLooks = 0;
         S s;
+        const uint64_t had = d.freeNow();
         if(d.calls) d.calls();
         if(d.looks) d.looks();
         if(r[4] % 16 == 0){ gpuReleaseTiffBuffers(); what = "release"; if(d.calls) calls = d.calls(); }
@@ -256,8 +267,8 @@ static int program(const std::string &dir, const std::string &way, const int ste
         for(std::string* t : {&line, &err}) for(size_t k; (k = t->find("never_"+way+"_w")) != std::string::npos;) t->replace(k, way.size() + 8, "never__w");
         for(char &c : line) if(c == '\n') c = '~';
         for(char &c : err) if(c == '\n') c = '~';
-        std::printf("%d %s: %d '%s' values %llx, %llu bytes free, %llu pinned, %d threads, %ld driver calls, needed %llu used %llu startShort %d | %s%s\n", i, what.c_str(), bad, err.c_str(), (unsigned long long)sum,
-                    (unsigned long long)d.freeNow(), (unsigned long long)(d.pinned ? d.pinned() : 0), threadsNow(), calls, (unsigned long long)s.needed, (unsigned long long)s.used, (int)s.startShort, line.c_str(),
+        std::printf("%d %s: %d '%s' values %llx, of %llu bytes %llu bytes free, %llu pinned, %d threads, %ld driver calls, needed %llu used %llu startShort %d | %s%s\n", i, what.c_str(), bad, err.c_str(), (unsigned long long)sum,
+                    (unsigned long long)had, (unsigned long long)d.freeNow(), (unsigned long long)(d.pinned ? d.pinned() : 0), threadsNow(), calls, (unsigned long long)s.needed, (unsigned long long)s.used, (int)s.startShort, line.c_str(),
                     (" | "+std::to_string(calls)+" calls and "+std::to_string(looks)+" looks, a try before "+std::to_string(tried)+" and "+std::to_string(triedLooks)+(!before && d.started && d.started() ? ", nvCOMP started" : "")).c_str());
     }
     std::printf("told %d\n", kept ? again : told);
@@ -327,23 +338,27 @@ int main(int argc, char** argv){
     void* const cuda = dlopen("libcuda.so.1", RTLD_NOW);
     const bool sideBySide = cuda && dlsym(cuda, "fake_free");
     std::map<std::string, std::vector<std::string>> said;
+    char self[4096];
+    const ssize_t selfSize = readlink("/proc/self/exe", self, sizeof self - 1);
+    self[selfSize > 0 ? selfSize : 0] = 0;
+    const auto run = [&](const std::string &way){
+        const std::string cmd = "'"+std::string(self)+"' '"+dir+"' way "+way+" "+std::to_string(steps)+" "+std::to_string(seed);
+        FILE* p = popen(cmd.c_str(), "r");
+        std::vector<std::string> lines;
+        std::string t;
+        char b[65536];
+        while(p && std::fgets(b, sizeof b, p)){ t += b; if(t.back() == '\n'){ t.pop_back(); lines.push_back(t); t.clear(); } }
+        const int st = p ? pclose(p) : -1;
+        if(st || (int)lines.size() != steps + 1) lines.push_back("ended with "+std::to_string(st)+" after "+std::to_string(lines.size())+" lines");
+        return lines;
+    };
     {
-        char self[4096];
-        const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-        self[n > 0 ? n : 0] = 0;
         const std::vector<std::string> ways{"none", "none2", "ask", "forecast", "elsefails", "always", "always2", "alwaysby", "kept", "kepttold", "told", "small", "tiny", "nolend", "noback", "kind4"};
         std::vector<std::thread> runs;
         std::mutex m;
         for(const std::string &way : ways){
             runs.emplace_back([&, way]{
-                const std::string cmd = "'"+std::string(self)+"' '"+dir+"' way "+way+" "+std::to_string(steps)+" "+std::to_string(seed);
-                FILE* p = popen(cmd.c_str(), "r");
-                std::vector<std::string> lines;
-                std::string t;
-                char b[65536];
-                while(p && std::fgets(b, sizeof b, p)){ t += b; if(t.back() == '\n'){ t.pop_back(); lines.push_back(t); t.clear(); } }
-                const int st = p ? pclose(p) : -1;
-                if(st || (int)lines.size() != steps + 1) lines.push_back("ended with "+std::to_string(st)+" after "+std::to_string(lines.size())+" lines");
+                const std::vector<std::string> lines = run(way);
                 std::lock_guard<std::mutex> l(m);
                 said[way] = lines;
             });
@@ -351,7 +366,7 @@ int main(int argc, char** argv){
         }
         for(std::thread &r : runs) if(r.joinable()) r.join();
     }
-    const std::vector<std::string> none = said["none"], always = said["always"];
+    const std::vector<std::string> none = said["none"];
     auto count = [&](const std::vector<std::string> &l, const char* w){ int n = 0; for(const auto &s : l) n += s.find(w) != std::string::npos; return n; };
     const int failed = (int)std::count_if(none.begin(), none.end(), [](const std::string &l){ return l.find(" read ") != std::string::npos && l.find(": 1 '") != std::string::npos; });
     // (whether the program met enough of each kind of read: with fewer steps than the 200 of the tests that is chance, and says nothing about the
@@ -363,18 +378,87 @@ int main(int argc, char** argv){
     met(none.size() == (size_t)steps + 1, count(none, "short: yes") >= steps/10 && count(none, "short: no (wants") >= steps/20 && count(none, "short: no (not asked), ") >= steps/20 && failed >= steps/20,
           "E1 the program: "+std::to_string(count(none, "short: yes"))+" reads short, "+std::to_string(count(none, "short: no (wants"))+" with room, "+std::to_string(count(none, "short: no (not asked)"))+
           " that did not ask, "+std::to_string(failed)+" failed");
-    struct Pair { const char* way; const std::vector<std::string> &like; const char* name; };
-    for(const Pair &q : {Pair{"none2", none, "none"}, Pair{"ask", none, "none"}, Pair{"forecast", none, "none"}, Pair{"elsefails", none, "none"}, Pair{"small", none, "none"}, Pair{"tiny", none, "none"}, Pair{"nolend", none, "none"}, Pair{"noback", none, "none"},
-                         Pair{"kind4", none, "none"}, Pair{"always2", always, "always"}, Pair{"alwaysby", always, "always"}}){
-        const std::vector<std::string> l = said[q.way];
+    // (where the two part first, "" where nowhere, and at how many steps)
+    using Lines = std::vector<std::string>;
+    const auto apart = [](const Lines &a, const Lines &b, int &off){
         std::string first;
-        int off = 0;
-        for(size_t i = 0; i < std::max(l.size(), q.like.size()); i++){
-            const std::string a = i < l.size() ? l[i] : "nothing", b = i < q.like.size() ? q.like[i] : "nothing";
-            if(a != b && !off++) first = "\n       "+a+"\n       "+b;
+        off = 0;
+        for(size_t i = 0; i < std::max(a.size(), b.size()); i++){
+            const std::string p = i < a.size() ? a[i] : "nothing", q = i < b.size() ? b[i] : "nothing";
+            if(p != q && !off++) first = "\n       "+p+"\n       "+q;
         }
-        check(!off && l.size() == (size_t)steps + 1, "E1 "+std::string(q.way)+": "+std::to_string(steps)+" steps, "+std::to_string(off)+" that leave something else than with "+q.name+first);
-    }
+        return first;
+    };
+    // (what a line says of its call: its step and name, whether it failed, the error without its numbers and what stands in brackets, the values, and what was free before)
+    struct Did { std::string what, kind, values, had; bool whole = false, fails = false, noMemory = false; };
+    const auto did = [](const std::string &l){
+        Did d;
+        d.what = l;
+        const size_t text = l.find(" '"), after = l.find("' values ", text), of = l.find(", of ", after), bytes = l.find(" bytes ", of);
+        if(text == std::string::npos || text < 3 || after == std::string::npos || of == std::string::npos || bytes == std::string::npos) return d;
+        d.whole = true;
+        d.what = l.substr(0, text - 3);
+        d.fails = l[text - 1] != '0';
+        d.kind = l.substr(text + 2, after - text - 2);
+        d.noMemory = d.kind.find("Not enough GPU memory") != std::string::npos;
+        for(std::string was; was != d.kind;){ was = d.kind; d.kind = std::regex_replace(d.kind, std::regex("[(][^()]*[)]|[0-9]+"), ""); }
+        d.values = l.substr(after + 9, of - after - 9);
+        d.had = l.substr(of + 5, bytes - of - 5);
+        return d;
+    };
+    // (two runs call by call, on a GPU only: the first of which a value or a kind of error differs, "" where none does. Left out, told and counted: a call before
+    // which the two had another amount free and of which at least one failed, for want of memory alone)
+    int compared = 0, leftOut = 0, judged = 0, notJudged = 0;
+    std::string unjudged;
+    const auto otherData = [&](const std::string &way, const Lines &a, const std::string &like, const Lines &b){
+        for(size_t i = 0; i < std::max(a.size(), b.size()); i++){
+            // (the last line is no call: it counts the reads told that they are short, or made again, which goes by what was free. apart compares it)
+            if(i < a.size() && i < b.size() && !a[i].rfind("told ", 0) && !b[i].rfind("told ", 0)) continue;
+            const Did p = did(i < a.size() ? a[i] : "nothing"), q = did(i < b.size() ? b[i] : "nothing");
+            compared++;
+            if(p.what == q.what && p.fails == q.fails && p.kind == q.kind && p.values == q.values) continue;
+            if(p.whole && q.whole && p.what == q.what && p.had != q.had && (p.fails || q.fails) && (!p.fails || p.noMemory) && (!q.fails || q.noMemory)){
+                leftOut++;
+                std::printf("note E1 left out: %s: with %s bytes free before it in a run of %s %s, with %s in one of %s %s\n", p.what.c_str(), p.had.c_str(), way.c_str(), p.fails ? "it found too little" : "it worked",
+                            q.had.c_str(), like.c_str(), q.fails ? "it found too little" : "it worked");
+                continue;
+            }
+            return "\n       "+(i < a.size() ? a[i] : "nothing")+"\n       "+(i < b.size() ? b[i] : "nothing");
+        }
+        return std::string();
+    };
+    // (a way against its like, whose second run is twin, by apart: the head's rule)
+    std::map<std::string, std::vector<Lines>> more;
+    const auto again = [&](const std::string &way, const size_t k){ while(more[way].size() <= k) more[way].push_back(run(way)); };
+    const auto judge = [&](const std::string &way, const std::string &like, const std::string &twin, const std::function<std::string(const Lines &, const Lines &, int &)> &apart, const std::string &also = ""){
+        const Lines &l = said[way], &of = said[like];
+        const bool whole = l.size() == (size_t)steps + 1 && of.size() == (size_t)steps + 1, itsTwin = way == twin;
+        int off = 0, ofTwin = 0;
+        const std::string first = apart(l, of, off), start = "E1 "+way+": "+std::to_string(steps)+" steps, "+std::to_string(off)+" that leave something else than with "+like+also;
+        if(sideBySide || !off || !whole){ judged += !itsTwin; check(!off && whole, start+first); return; }
+        if(!itsTwin) apart(l, said[twin], ofTwin);
+        std::string data = otherData(way, l, like, of);
+        int others = 0, twins = 0;
+        for(size_t k = 0; k < 5 && (itsTwin || ofTwin) && data.empty(); k++){
+            for(const std::string &w : {like, twin, way}) again(w, k);
+            int n = 0;
+            apart(more[twin][k], more[like][k], n);
+            twins += n > 0;
+            data = otherData(twin, more[twin][k], like, more[like][k]);
+            apart(more[way][k], more[like][k], n);
+            others += n > 0;
+            if(data.empty() && !itsTwin) data = otherData(way, more[way][k], like, more[like][k]);
+        }
+        const std::string runs = !itsTwin && !ofTwin ? ", nothing else than with "+twin : ". In 5 runs more "+std::to_string(others)+" differ from "+like+(itsTwin ? "" : ", "+std::to_string(twins)+" of "+twin+" do");
+        // (of 5 runs none can be 2 more than 4)
+        const bool cannot = !itsTwin && data.empty() && twins > 3;
+        judged += !itsTwin && !cannot;
+        notJudged += cannot;
+        if(cannot) unjudged += (unjudged.empty() ? ": " : ", ")+way;
+        check(data.empty() && (cannot || others < twins + 2), start+(data.empty() ? runs+(cannot ? ": NOT JUDGED but for the values and kinds of error, which are the same" : "")+first.substr(0, 1500) : ", A VALUE OR A KIND OF ERROR"+data));
+    };
+    for(const char* way : {"none2", "ask", "forecast", "elsefails", "small", "tiny", "nolend", "noback", "kind4"}) judge(way, "none", "none2", apart);
+    for(const char* way : {"always2", "alwaysby"}) judge(way, "always", "always2", apart);
     // (what is compared of a read whose caller is lent nothing: not what it is told of what it needs and of a short start, nor how often the driver was asked)
     const auto left = [](const std::string &l){
         return std::regex_replace(l, std::regex(", -?[0-9]+ driver calls, needed [0-9]+ used [0-9]+ startShort [01]| [|] lent 0 MiB[^~]*| [|] nvCOMP's start short of GPU memory: its strips decoded on the host|[0-9]+ free-memory queries so far(, )?| [|] -?[0-9]+ calls and [0-9]+ looks, a try before [0-9]+ and [0-9]+(, nvCOMP started)?$"), "");
@@ -395,19 +479,33 @@ int main(int argc, char** argv){
         const bool fewer = std::regex_search(x, pa, plans) && std::regex_search(y, pb, plans) && std::stoi(pa[1]) + 1 == std::stoi(pb[1]);
         return without(x, false) == without(y, false) && fewer && a[4].matched && b[4].matched && more <= 3 && looks <= 1 ? 2 : 0;
     };
+    // (kept and kepttold against none: the first three steps where they part, and how many; kinds: the steps named above, only for one that tells)
+    int kinds[4];
+    const auto apartKept = [&](const bool tells){
+        return [&, tells](const Lines &a, const Lines &b, int &off){
+            std::string first;
+            off = 0;
+            std::fill(kinds, kinds + 4, 0);
+            for(size_t i = 0; i < (size_t)steps; i++){
+                const std::string p = i < a.size() ? left(a[i]) : "nothing", q = i < b.size() ? left(b[i]) : "nothing";
+                const int kind = p != q && tells && i < a.size() && i < b.size() ? named(a[i], b[i]) : 0;
+                if(kind && !kinds[kind]++) continue;
+                if(p != q && off++ < 3) first += "\n       "+p+"\n       "+q;
+            }
+            if(a.size() != (size_t)steps + 1 || a.back().rfind("told ", 0)){ off++; first += "\n       "+(a.empty() ? "nothing" : a.back()); }
+            return first;
+        };
+    };
     for(const char* way : {"kept", "kepttold"}){
-        const std::vector<std::string> l = said[way];
-        std::string first;
-        int off = 0, kinds[4] = {};
-        for(size_t i = 0; i < (size_t)steps; i++){
-            const std::string a = i < l.size() ? left(l[i]) : "nothing", b = i < none.size() ? left(none[i]) : "nothing";
-            const int kind = a != b && !std::strcmp(way, "kepttold") && i < l.size() && i < none.size() ? named(l[i], none[i]) : 0;
-            if(kind && !kinds[kind]++) continue;
-            if(a != b && off++ < 3) first += "\n       "+a+"\n       "+b;
-        }
-        const int again = l.size() == (size_t)steps + 1 && !l.back().rfind("told ", 0) ? std::atoi(l.back().c_str() + 5) : -1;
-        check(!off && again >= 0, "E1 "+std::string(way)+": "+std::to_string(steps)+" steps, "+std::to_string(off)+" that leave something else than with none, "+std::to_string(again)+" reads made again; in other words: "+std::to_string(kinds[1])+" made again, "+std::to_string(kinds[2])+" that starts nvCOMP, "+std::to_string(kinds[3])+" strict with room"+first);
+        const auto rule = apartKept(!std::strcmp(way, "kepttold"));
+        const Lines &l = said[way];
+        int off = 0;
+        rule(l, none, off);
+        judge(way, "none", "none2", rule, ", "+std::string(l.empty() ? "nothing" : l.back().rfind("told ", 0) ? l.back() : l.back().substr(5))+" reads made again; in other words: "+std::to_string(kinds[1])+" made again, "+
+              std::to_string(kinds[2])+" that starts nvCOMP, "+std::to_string(kinds[3])+" strict with room");
     }
+    if(!sideBySide) check(20*leftOut <= compared, "E1 of "+std::to_string(compared)+" calls compared one by one "+std::to_string(leftOut)+" left out"+(20*leftOut <= compared ? "" : ": MORE THAN 5 %, NOT JUDGED")+"; "+std::to_string(judged)+" ways to call judged, "+
+                          std::to_string(notJudged)+" not, but for values and kinds of error"+unjudged+(judged < notJudged ? ". FEWER THAN HALF: THIS RUN SHOWS NOTHING OF THE REST" : ""));
     const std::vector<std::string> told = said["told"];
     const bool toldAll = !told.empty() && !told.back().rfind("told ", 0);
     const int shorts = toldAll ? std::atoi(told.back().c_str() + 5) : 0;
