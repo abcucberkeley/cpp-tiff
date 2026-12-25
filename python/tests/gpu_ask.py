@@ -34,7 +34,7 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     # (one process a group: what a group switches off stays so)
     GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside again againbeside door'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=11, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
+    WANT = dict(values=12, loop=4, never=11, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=8, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -295,6 +295,22 @@ def plain(n):
     pass
 
 
+def hooks_told(n):
+    # The hooks told that the pool asks the device. CuPy's own code, in Cython, is in no frame of Python's: a hook's caller is what asked the pool
+    f, real, me = sys._getframe(), sys._getframe, threading.get_ident()
+    while f.f_code is not MemoryPool.malloc.__code__:
+        f = f.f_back
+    f = f.f_back
+    if f.f_code is getattr(cupy.cuda.alloc, '__code__', None):
+        f = f.f_back
+    sys._getframe = lambda depth=0: f if depth == 1 and threading.get_ident() == me else real(depth + 1)
+    try:
+        for h in list(MemoryHook.hooks().values()):
+            h.alloc_preprocess(device_id=0, mem_size=n)
+    finally:
+        sys._getframe = real
+
+
 class MemoryPool:
     __slots__ = ('over', 'limit', '__weakref__')
 
@@ -305,8 +321,12 @@ class MemoryPool:
         at('alloc')
 
         def missed():
-            for h in list(MemoryHook.hooks().values()):
-                h.alloc_preprocess(device_id=0, mem_size=n)
+            if self.limit and self.total_bytes() + n > self.limit:
+                # (before its hooks are told)
+                cache.give_back()
+                if self.total_bytes() + n > self.limit:
+                    raise OutOfMemoryError('Out of memory allocating')
+            hooks_told(n)
         return Chunk(cache.malloc(n, missed))
 
     def get_limit(self):
@@ -2002,7 +2022,7 @@ def little():
 def uncounted():
     # With CPPTIFF_GPU_LEND=1, a device with 4 MiB free and a pool of CuPy's with 400 MiB idle from the program's own arrays, which the wrapper counts no block of: each
     # read borrows of them, also with CPPTIFF_GPU_STRICT=1 and beside a block in use, and the pool gives nothing back. With no piece big enough each read is right, by the way it
-    # goes with 0, and the pool holds what it held
+    # goes with 0, and the pool holds what it held; also a pool with a limit, which empties itself at a request beyond that, before its hooks are told
     make_cupy()
     # (the program has CuPy alone: PyTorch's allocator would lend here)
     del sys.modules['torch']
@@ -2015,7 +2035,7 @@ def uncounted():
         return free.value, whole.value
     cupy.cuda.runtime.memGetInfo, gone = room, [0]
 
-    def scene(switch, split, strict, idle=400, n=3):
+    def scene(switch, split, strict, idle=(400,), n=3, limit=0):
         for d in (wr._lend_hints, wr._lend_small, wr._lend_vain, wr._lend_unlent, wr._lend_refused, wr._lend_start, wr._lend_short, wr._lend_nothing, wr._lend_idle):
             d.clear()
         os.environ.pop('CPPTIFF_GPU_LEND', None)
@@ -2030,9 +2050,9 @@ def uncounted():
         cpptiff.gpu_release_buffers()
         cache.give_back()
         wr._lend_idle.clear()
-        fill((idle + 64 * split) * M)
+        fill(*[(x + 64 * split) * M for x in idle])
         block = cache.malloc(64 * M) if split else 0
-        gone[0] = cache.gone
+        gone[0], pool.limit = cache.gone, limit * M
         got, free = [], 4 * M
         for i in range(n):
             wr._lend_vain.clear()
@@ -2044,14 +2064,15 @@ def uncounted():
         if split:
             cache.free(block)
         os.environ.pop('CPPTIFF_GPU_STRICT', None)
+        pool.limit = 0
         return got
     for split, strict in ((0, False), (0, True), (1, False), (1, True)):
         got = scene('1', split, strict)
         check(got == [(True, '', True, True)] * 3 and sum(cache.segs.values()) == (400 + 64 * split) * M and not cache.gone - gone[0],
               f"uncounted: 400 MiB idle{' beside a block in use' if split else ''}{', CPPTIFF_GPU_STRICT=1' if strict else ''}: (right, error, by nvCOMP, borrowed) {got}, {sum(cache.segs.values()) >> 20} MiB held after, {cache.gone - gone[0]} bytes given back")
-    # The hook that keeps the pool from asking the device ends the read's own request alone: what a signal's handler asks for meanwhile is served by the device, and so is what
-    # the program asks for later where an interrupt left the hook registered
-    left, said = {}, []
+    # The hook that keeps the pool from asking the device ends the read's own request alone: what a signal's handler asks for meanwhile is served by the device, as much as the
+    # read asks for too, and so is what the program asks for later where an interrupt left the hook registered, which keeps nothing of the read's
+    left, said, want = {}, [], []
 
     def ask(what, n):
         try:
@@ -2063,19 +2084,29 @@ def uncounted():
     def handler():
         if MemoryHook.hooks() and not left:
             left.update(MemoryHook.hooks())
-            cuda.fake_free(4096 * M)
-            ask('meanwhile', 1000 * M)
+            want.append(wr._lend_cupy_requested[0][-1][0])
+            made = cache.made
+            for n in (*want, 1000 * M):
+                cuda.fake_free(4096 * M)
+                ask('meanwhile', n)
+            said.append(f'{cache.made - made} by the device')
     world.hits['alloc'] = handler
-    scene('1', 0, False, n=1)
+    scene('1', 0, False, (213, 213), n=1)
     world.hits.clear()
     MemoryHook.hooks().update(left)
-    cuda.fake_free(4096 * M)
     cache.give_back()
-    for h in left.values():
-        ask('later', h.n)
+    for n in want + want:
+        cuda.fake_free(4096 * M)
+        ask('later', n)
     MemoryHook.hooks().clear()
-    check(said == ['meanwhile served', 'later served'], f"uncounted: the program's own requests beside the read's hook: {said}")
-    ways = [scene(switch, 0, False, 12) for switch in '01'][::-1]
+    check(said == ['meanwhile served'] * 2 + ['2 by the device'] + ['later served'] * 2 and want[0] > 213 * M, f"uncounted: the program's own requests beside the read's hook, of {[x >> 20 for x in want]} MiB as the read's too: {said}")
+    gc.collect()
+    kept = [type(x).__name__ for x in gc.get_objects() if type(x) is wr._Lend]
+    check(len(left) == 1 and not kept, f"uncounted: {len(left)} hook left registered, which keeps of the read's: {kept}")
+    ways = [scene(switch, 0, False, (213, 213), limit=500) for switch in '01'][::-1]
+    check(ways[0] == ways[1] == [(True, '', False, False)] * 3 and sum(cache.segs.values()) == 426 * M and not cache.gone - gone[0],
+          f'uncounted: twice 213 MiB idle in a pool with a limit of 500: with 1 {ways[0]}, with 0 {ways[1]}, {sum(cache.segs.values()) >> 20} MiB held after, {cache.gone - gone[0]} bytes given back')
+    ways = [scene(switch, 0, False, (12,)) for switch in '01'][::-1]
     check(all(x[0] and not x[1] for x in ways[0]) and ways[0] == ways[1] and sum(cache.segs.values()) == 12 * M and not cache.gone - gone[0], f'uncounted: 12 MiB idle: with 1 {ways[0]}, with 0 {ways[1]}, {sum(cache.segs.values()) >> 20} MiB held after')
 
 

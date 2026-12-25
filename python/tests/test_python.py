@@ -5049,6 +5049,8 @@ def free(m, held):
         if held.m == 'torch':
             torch_cache[held.device] = torch_cache.get(held.device, 0) + held.n
 wr._lend_alloc, wr._lend_free = alloc, free
+# (the hook of a request for what CuPy's pool holds: there is no CuPy here to have one. gpu_ask.py has what it does)
+wr._lend_idle_hook = __import__('contextlib').nullcontext
 def _cached_stand(m, device):
     return torch_cache.get(device, 0) if m == 'torch' else _lend_cached0(m, device)
 wr._lend_cached = _cached_stand

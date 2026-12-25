@@ -2990,16 +2990,21 @@ class _Lend:
                     asking.discard(me)
 
     def take_idle(self, n):
-        # A block for a read of what CuPy's pool holds idle otherwise, such as the program's own freed arrays: asked for with a hook that ends the
-        # request before the pool asks the device, so that a miss gives nothing back, collects nothing, and is no refusal to go by for a second
-        if self.key and self.key[0] == 'r' and _lend_cached('cupy', self.device) >= n:
-            try:
-                with _lend_idle_hook(_loaded('cupy'), self, n):
-                    return self.take_now(n)
-            except _IdleMiss:
-                pass
+        # A block for a read of what CuPy's pool holds idle otherwise, such as the program's own freed arrays (see take_held). Not of a pool with a
+        # limit: a request beyond that is refused, and what the pool holds idle given back, before it would ask the device, where the hook acts
+        if self.key and self.key[0] == 'r' and _lend_cached('cupy', self.device) >= n and not _lend_cupy_limit(self.device) and self.take_held(n):
+            return True
         self.asked.append((n, False))
         return False
+
+    def take_held(self, n):
+        # take_now of what CuPy's pool holds: with a hook that ends the request before the pool asks the device, so that a miss (None) gives nothing
+        # back, collects nothing, and is no refusal to go by for a second
+        try:
+            with _lend_idle_hook():
+                return self.take_now(n)
+        except _IdleMiss:
+            return None
 
     def take_now(self, n, known=False):
         # (take's request of the allocator, with the thread's capture mode relaxed, which the binding sets back)
@@ -4001,19 +4006,29 @@ def _idle_hook(cupy):
 _lend_hooks = []
 
 
-def _lend_idle_hook(cupy, lend, n):
-    # The same for a lent call's request of n bytes, which its own thread makes: it ends that request alone, and none once the call has ended, so that a
-    # hook which an interrupt left registered does nothing to the program's own requests (its name its own, else CuPy refuses the next one)
+def _lend_cupy_limit(device):
+    # The most that CuPy's pool may hold on device (set_limit), 0: no limit
+    cupy = _loaded('cupy')
+    return _on_cupy(cupy, device, lambda: cupy.cuda.get_allocator().__self__.get_limit())
+
+
+def _lend_idle_hook():
+    # The same for a request that _Lend.take_held makes on the call's own thread: it ends such a request alone, by the frames that made it (CuPy's own code
+    # is in none), so that what a signal handler asks for meanwhile is served, of any size, and a hook which an interrupt left registered does nothing to
+    # the program's requests and holds nothing of the call's (its name its own, else CuPy refuses the next one)
     if not _lend_hooks:
-        class NoNewBlock(cupy.cuda.MemoryHook):
-            def __init__(self, lend, n):
-                self.name, self.lend, self.n = f'cpp-tiff: idle memory only, {id(self)}', lend, n
+        class NoNewBlock(_loaded('cupy').cuda.MemoryHook):
+            def __init__(self):
+                self.name = f'cpp-tiff: idle memory only, {id(self)}'
 
             def alloc_preprocess(self, **kwargs):
-                if not self.lend.done and kwargs.get('mem_size') == self.n:
-                    raise _IdleMiss()
+                f = sys._getframe(1)
+                while f is not None and f.f_globals is globals():
+                    if f.f_code is _Lend.take_held.__code__:
+                        raise _IdleMiss()
+                    f = f.f_back
         _lend_hooks.append(NoNewBlock)
-    return _lend_hooks[0](lend, n)
+    return _lend_hooks[0]()
 
 
 def _idle_other_pool(torch):

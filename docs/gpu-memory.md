@@ -391,7 +391,7 @@ A call borrows what the last calls of its kind needed. A kind is a read or a wri
 
 The first call of a kind borrows nothing. It makes and frees its own buffers, once more slowly. So does a part that needs more than was borrowed. A write that borrows nothing does not move its kind's size for a need up to an eighth above it.
 
-CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it for a block that an earlier call gave back, or for what is free on the GPU itself. A read also asks for memory that only your own CuPy arrays left in the pool, in a way that ends the request before the pool would ask the GPU. A write uses such memory only once it has failed for want of memory and runs once more.
+CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it for a block that an earlier call gave back, or for what is free on the GPU itself. A read also asks for memory that only your own CuPy arrays left in the pool, in a way that ends the request before the pool would ask the GPU. It does not ask a pool with a limit (`set_limit`) for that, which would empty its cache where it holds no piece that is large enough. A write uses such memory only once it has failed for want of memory and runs once more.
 
 ### Waiting in line
 
