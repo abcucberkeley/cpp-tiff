@@ -1,6 +1,6 @@
 // GPU reads short of GPU memory that may ask their caller's allocator for some (GpuTiffScratch::Lender), without a GPU: tests/fakecuda.cpp stands in for
 // the driver and tests/fakenvcomp6.cpp for nvCOMP. Usage: gpuAskTest <folder> [<name>]: all, or those checks alone; each in a process of its own.
-// Needs the environment that CMakeLists.txt gives its test. The library's switch is off as it is shipped; CPPTIFF_GPU_TEST_FAIL turns it on here.
+// Needs the environment that CMakeLists.txt gives its test. CPPTIFF_GPU_TEST_FAIL sets the library's switch here.
 //   nothing   a lender that has nothing: the values, and call for call the driver's calls, of the read that asks nobody, plus one event
 //   refused   the driver refuses one of the events or the stream that a question needs, once and always: the same, and nothing is freed for it
 //   busy      whether the program's work on the caller's stream is done, and how long it went on: a lender that takes its time, kernels on the stream
@@ -384,7 +384,7 @@ static void records(){
         for(int k = 0; k < 3; k++){
             if(kernel) kernelNext(s, 5);
             fake_seen(s);
-            const Did d = read(way ? &l : nullptr, way == 1 ? "" : "borrow:1", s);
+            const Did d = read(way ? &l : nullptr, way == 1 ? "borrow:0" : "borrow:1", s);
             check(d.ok && fake_records() == (way == 3 ? 2 : 1) && !fake_streamqueries() && l.asked == (way > 1 ? k + 1 : 0), std::string("records: ")+(way == 0 ? "no lender" : way == 1 ? "the switch off" : way == 2 ? "lent nothing" : "lent and given back")+(kernel ? ", a kernel there" : "")+
                   ": "+std::to_string(fake_records())+" events, "+std::to_string(fake_streamqueries())+" questions; "+d.err);
         }

@@ -10,7 +10,7 @@ last 36
 loop 4
 lost 6
 narrow 14
-never 10
+never 11
 text 5
 threads 2
 values 12

@@ -2589,8 +2589,8 @@ uint64_t testHookNumber(const char* where, const uint64_t dflt){
 }
 
 int borrowSwitch(){
-    for(const int n : {BorrowAlways, BorrowForecast, BorrowOldQuestion}) if(testHook("borrow", n)) return n;
-    return BorrowNever;
+    for(const int n : {BorrowNever, BorrowAlways, BorrowOldQuestion}) if(testHook("borrow", n)) return n;
+    return BorrowForecast;
 }
 
 bool &insideQuestion(){

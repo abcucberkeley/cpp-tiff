@@ -1569,8 +1569,8 @@ void testFailure(const char* where, uint64_t n);
 bool testHook(const char* where, uint64_t n);
 // The number n of a hook <where>:<n> that is set, dflt where none is
 uint64_t testHookNumber(const char* where, uint64_t dflt);
-// The library's switch for reads that borrow GPU memory from their caller (GpuTiffScratch's points 13 and 15): never, as shipped. For tests,
-// CPPTIFF_GPU_TEST_FAIL=borrow:<n>: 1 always, 2 where a forecast says that borrowing is faster, 3 the question of point 13
+// The library's switch for reads that borrow GPU memory from their caller (GpuTiffScratch's points 13 and 15): where a forecast says that borrowing is faster. For tests,
+// CPPTIFF_GPU_TEST_FAIL=borrow:<n>: 0 never, 1 always, 2 as shipped, 3 the question of point 13
 enum Borrow { BorrowNever = 0, BorrowAlways = 1, BorrowForecast = 2, BorrowOldQuestion = 3 };
 int borrowSwitch();
 // Whether this thread is one that a read asks its caller on, and is in the caller's lend or back now (lender_form.h): a read made there asks nobody

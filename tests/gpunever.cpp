@@ -1,4 +1,4 @@
-// With the library's switch for borrowing at never, as it is shipped, a read borrows nothing, and whatever its caller says of borrowing it is in every
+// With the library's switch for borrowing at never (CPPTIFF_GPU_TEST_FAIL=borrow:0) a read borrows nothing, and whatever its caller says of borrowing it is in every
 // step the read of a caller that says nothing (GpuTiffScratch's points 13 and 15). Usage: gpuNeverTest <folder> [<steps> [<seed>]]; on a GPU, or
 // with no GPU with tests/fakecuda.cpp in the driver's place (the environment that CMakeLists.txt gives its test). Without either it is skipped.
 //   E1 a program of 200 steps made at random (reads of zstd, LZW and uncompressed strips and tiles at ease and short of memory, down to none free,
@@ -281,7 +281,7 @@ int main(int argc, char** argv){
     if(argc > 5 && !std::strcmp(argv[2], "way")) return program(dir, argv[3], std::atoi(argv[4]), (unsigned)std::atoi(argv[5]));
     const int steps = argc > 2 ? std::atoi(argv[2]) : 200;
     const unsigned seed = argc > 3 ? (unsigned)std::atoi(argv[3]) : 1;
-    unsetenv("CPPTIFF_GPU_TEST_FAIL");
+    setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0", 1);
     unsetenv("CPPTIFF_GPU_PROFILE");
     omp_set_num_threads(2);
     {
@@ -305,7 +305,7 @@ int main(int argc, char** argv){
                 if(d.init(0) || !make || make(&own, 0, 0)) _exit(78);
             }
             d.setCtx(own);
-            setenv("CPPTIFF_GPU_TEST_FAIL", "callerfacts:0", 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "callerfacts:0,borrow:0", 1);
             setenv("CPPTIFF_GPU_PROFILE", "1", 1);
             Said said(dir+"/never_fork.txt");
             const std::string me = std::to_string((long)syscall(SYS_gettid));
@@ -533,7 +533,7 @@ int main(int argc, char** argv){
             if(left) d.leave(hold, left);
             else if(d.fake) d.leave(hold, 1500*MiB);
             else if(hold){ d.give(hold); hold = 0; }
-            setenv("CPPTIFF_GPU_TEST_FAIL", hook, 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", (std::string(hook)+(*hook ? "," : "")+"borrow:0").c_str(), 1);
             said.now();
             S s = as;
             s.lender = &one;
@@ -610,7 +610,7 @@ int main(int argc, char** argv){
             const bool b = again.isShort && again.needed && again.used && again.least;
             d.leave(hold, 1500*MiB);
             const bool c = !gpuReadTiff({r}, false, nullptr, 2, err, &again) && !again.isShort && !again.needed && !again.used && !again.least && again.pinning == 0;
-            unsetenv("CPPTIFF_GPU_TEST_FAIL");
+            setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0", 1);
             check(a && b && c, std::string("E2 one scratch used again: in a block ")+(a ? "right" : "WRONG")+", told that it is short "+(b ? "right" : "WRONG")+", with room "+(c ? "right" : "WRONG"));
         }
         words("one lent a block of a file that is not there", lzw, "", 0, false, "short: no \\(not asked\\)", "/nowhere/never.tif", lent, "no", 0);

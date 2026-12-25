@@ -34,7 +34,7 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     # (one process a group: what a group switches off stays so)
     GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside again againbeside door'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=10, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
+    WANT = dict(values=12, loop=4, never=11, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -458,8 +458,8 @@ def fill(*pieces):
 
 
 def begin(kind=Tensor, switch='borrow:1', piece=PIECE):
-    # A program that has read before, with room, so that nvCOMP has started, and whose allocator holds an idle piece
-    hooks('')
+    # A program that has read before, with room, so that nvCOMP has started, and whose allocator holds an idle piece. (borrow:0: what is made ready here borrows nothing)
+    hooks('borrow:0')
     out = kind()
     for i in range(3):
         r = read(out, SHORT if i else 4096 * M)
@@ -538,7 +538,7 @@ def loop():
 
 
 def never():
-    # (as shipped, with CPPTIFF_GPU_LEND=0, and with borrow:3, the library's old question: no lender is given or none is asked)
+    # (with the library's switch at never, with CPPTIFF_GPU_LEND=0, and with borrow:3, the library's old question: no lender is given or none is asked)
     calls, real = [], wr.pybind11_read_tiff_gpu
 
     def noting(*a):
@@ -546,7 +546,7 @@ def never():
         return real(*a)
     out = begin(switch='')
     wr.pybind11_read_tiff_gpu = noting
-    for what, hook, value in (('as shipped', '', None), ('0', 'borrow:1', '0'), ('borrow:3', 'borrow:3', None)):
+    for what, hook, value in (('borrow:0', 'borrow:0', None), ('0', 'borrow:1', '0'), ('borrow:3', 'borrow:3', None)):
         if value:
             os.environ['CPPTIFF_GPU_LEND'] = value
         hooks(hook)
@@ -554,6 +554,11 @@ def never():
         r = read(out)
         os.environ.pop('CPPTIFF_GPU_LEND', None)
         check(none(r) and not cache.used and 'snapshot' not in asked() and calls and (what == 'borrow:3' or calls == [(-1,)]), f'never: {what}: {r[1:]}, {calls}')
+    # (as shipped, with nothing set, the binding is given the lender, and the library decides)
+    hooks('')
+    del calls[:]
+    r = read(out)
+    check(r[0] and not r[1] and len(calls) == 1 and calls[0][3:4] == (wr._IDLE_LENDERS['torch'],), f'never: nothing set, as shipped, the read has a lender: {r[1:]}, {calls}')
     # (a read that may not borrow where it is made, with nothing set: the binding is called as with 0, without a lender. With the profile off, as in most programs: with it there is a
     # lender that says why not, as all other checks here have it. Where nothing is in the way the same read has one)
     told, whole, back = os.environ.pop('CPPTIFF_GPU_PROFILE', None), [], trace.MemoryAllocationCallbacks.callback_list

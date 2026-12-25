@@ -160,12 +160,12 @@ def read_tiff(file_name, z_range=None, num_threads=None, out=None, order='C', gp
 
     GPU memory the read needs beside out: the library's own buffers, kept for the
     next call (gpu_release_buffers() frees them). With CPPTIFF_GPU_LEND not set, a
-    read that the GPU has too little free memory for can borrow (once the library's
-    switch for it is on: for now it borrows nothing, as with 0) memory that PyTorch
-    (out a tensor) or CuPy (a CuPy array) holds idle, if nothing else in the
-    program can ask for it meanwhile; it gives that back as it ends. Such a read
-    keeps no GPU buffers, whether it borrowed or not. With 1 every read may borrow
-    (README.md says when not to set it), with 0 none.
+    read that the GPU has too little free memory for can borrow memory that PyTorch
+    (out a tensor) or CuPy (a CuPy array) holds idle, where the library expects that
+    to be faster and nothing else in the program can ask for it meanwhile; it gives
+    that back as it ends. Such a read keeps no GPU buffers, whether it borrowed or
+    not. With 1 every read may borrow (README.md says when not to set it), with 0
+    none.
 
     When the GPU could not do the read, it raises cpptiff.GpuError; reading the
     file on the CPU may well work. If the error's work_may_still_run is True
@@ -1043,8 +1043,8 @@ def _profile_on():
 
 
 def _lend_env():
-    # (1: lending as described above; not set, or empty: only what _idle_lend borrows, and nothing while the library's own switch says
-    # never, as it is shipped: tests set CPPTIFF_GPU_TEST_FAIL=borrow:1 or borrow:2; anything else, as 0: none)
+    # (1: lending as described above; not set, or empty: only what _idle_lend borrows, and nothing where the library's own switch says
+    # never, as with CPPTIFF_GPU_TEST_FAIL=borrow:0 in tests; anything else, as 0: none)
     global _lend_off, _idle_on, _idle_told, _threads_at_rest
     how = os.environ.get('CPPTIFF_GPU_LEND') or ''
     _idle_on, _idle_told = not how and pybind11_gpu_borrows(), _profile_on()

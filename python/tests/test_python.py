@@ -29,7 +29,7 @@ DTYPES = [np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32,
 COMPRESSIONS = ["none", "lzw", "zstd"]
 
 _failures = []
-# (what a process gets whose reads are to borrow with CPPTIFF_GPU_LEND not set, whatever the forecast says: the library's switch, as it is shipped, says never)
+# (what a process gets whose reads are to borrow with CPPTIFF_GPU_LEND not set, whatever the forecast says)
 BORROWS = {'CPPTIFF_GPU_TEST_FAIL': 'borrow:1'}
 
 
@@ -2544,7 +2544,7 @@ res['strict'] = read()
 print(json.dumps(res), flush=True)
 os._exit(0)
 """
-    label = "lending off by default, on the GPU"
+    label = "which values lend, on the GPU"
     before = len(_failures)
     for lib in (('torch', 'cupy') if have_torch else ('cupy',)):
         for value in (None, '0', '1'):
@@ -2871,7 +2871,7 @@ os.dup2(was, 2)
 print(json.dumps({'log': log}), flush=True)
 os._exit(0)
 """
-NEVER_WAYS = (('unset', {}), ('0', {'CPPTIFF_GPU_LEND': '0'}))
+NEVER_WAYS = (('borrow:0', {'CPPTIFF_GPU_TEST_FAIL': 'borrow:0'}), ('0', {'CPPTIFF_GPU_LEND': '0'}))
 
 
 def never_files(tmp):
@@ -2901,7 +2901,7 @@ def never_apart(first, second):
 
 
 def test_gpu_never(tmp, have_torch, seed=5, ways=NEVER_WAYS, borrows=True):
-    """With CPPTIFF_GPU_LEND not set a program goes as with 0, step for step, as the library's switch says that nothing is borrowed: 200 steps
+    """With CPPTIFF_GPU_LEND not set and the library's switch at never (borrow:0) a program goes as with 0, step for step: 200 steps
     made at random (reads into PyTorch tensors and CuPy arrays, some of a file that is not there and some that
     CPPTIFF_GPU_STRICT=1 makes fail, with the GPU filled down to nothing free and 300 MiB idle in each allocator's cache; writes; releases), by two
     processes for each: the same results, error texts, values, free GPU memory, memory that the allocators hold, host threads, and lines on stderr but for
@@ -2911,7 +2911,7 @@ def test_gpu_never(tmp, have_torch, seed=5, ways=NEVER_WAYS, borrows=True):
     On a failure all logs go to test_gpu_never.json in the working directory. And with borrowing switched on
     (CPPTIFF_GPU_TEST_FAIL=borrow:1) the same program borrows. Needs PyTorch and CuPy and 2.5 GiB free (skipped otherwise)."""
     import json
-    label = f"with CPPTIFF_GPU_LEND not set as with 0{'' if seed == 5 else f', seed {seed}'}"
+    label = f"with the library's switch at never as with CPPTIFF_GPU_LEND=0{'' if seed == 5 else f', seed {seed}'}"
     if not have_torch:
         print(f"{label}  skipped: no PyTorch")
         return
@@ -10141,12 +10141,12 @@ print(json.dumps(res))
 
 
 def test_lend_default():
-    """Lending is off unless CPPTIFF_GPU_LEND is 1, and what the error of a call short of GPU memory then says, with stand-ins
+    """Which values of CPPTIFF_GPU_LEND lend, and what the error of a call short of GPU memory then says, with stand-ins
     for the binding, PyTorch and CuPy (no GPU needed), a child process for each value: 0, "false", "off", "01" and "1 " lend
     nothing (the binding called with no scratch, lend -1, and neither allocator asked anything), for reads and writes of
-    PyTorch's and CuPy's memory and of others'; so do unset and empty, call for call, but where the library's switch is on
-    (CPPTIFF_GPU_TEST_FAIL=borrow:<n>): there reads into PyTorch's and CuPy's memory give it a lender to ask where they are short (what
-    such a read then borrows: test_idle); 1 takes such a call to the lending path; the value is read
+    PyTorch's and CuPy's memory and of others'; so do unset and empty, call for call, but for reads into PyTorch's and CuPy's
+    memory: they give the library a lender to ask where they are short (what such a read then borrows: test_idle), but not where its switch
+    is at never (CPPTIFF_GPU_TEST_FAIL=borrow:0); 1 takes such a call to the lending path; the value is read
     once a process.
     With lending off, "Not enough GPU memory" for the call's own buffers ends with the fixed hint at CPPTIFF_GPU_LEND=1 where
     PyTorch or CuPy is loaded, for any memory. It stays as the library made it for nvCOMP's start, a setup, pinned memory and
@@ -10297,9 +10297,9 @@ if wr._lend_off:
     case('PyTorch loaded alone', Other(), True)
 print(json.dumps(res))
 """
-    label = "lending off by default"
+    label = "which values lend"
     before = len(_failures)
-    for value, hook in [(v, h) for h in ('', 'borrow:1', 'borrow:2') for v in ((None, '', '0', 'false', 'off', '01', '1 ', '1') if h != 'borrow:2' else (None,))]:
+    for value, hook in [(v, h) for h in ('borrow:0', 'borrow:1', 'borrow:2', '') for v in ((None, '', '0', 'false', 'off', '01', '1 ', '1') if h in ('borrow:0', 'borrow:1') else (None, '', '0') if not h else (None,))]:
         env = {k: v for k, v in os.environ.items() if k not in ('CPPTIFF_GPU_LEND', 'CPPTIFF_GPU_STRICT', 'CPPTIFF_GPU_TEST_FAIL', 'CPPTIFF_GPU_KEEP_MB')}
         if hook:
             env['CPPTIFF_GPU_TEST_FAIL'] = hook
@@ -10313,7 +10313,7 @@ print(json.dumps(res))
             check(False, f"{label}, CPPTIFF_GPU_LEND {value!r}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
             continue
         want = lambda k: (['lends', [], []] if value == '1' else
-                          ['worked', [[-1, [4, 0, 0, True] if not value and hook and ' read' in k and 'Other' not in k else False]], []])
+                          ['worked', [[-1, [4, 0, 0, True] if not value and hook != 'borrow:0' and ' read' in k and 'Other' not in k else False]], []])
         bad = {k: v for k, v in r['route'].items() if v != want(k)}
         check(len(r['route']) == 12 and not bad, f"{label}: CPPTIFF_GPU_LEND {value!r}, {hook}: not {want('')}, reads {want('Tensor read')}: {bad}")
         wrong = [s for s in r['said'] if not s[1]]
