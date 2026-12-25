@@ -4181,8 +4181,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!e.freeB && !scratch && !c.cannotTell.load()){ dropDevice(*slots[k], laterDev); fc.known = false; }
             if(fromBufs && scratch && !e.extra && parts[pi].lentNeed && parts[pi].lentNeed <= lent.room()) return;
             uint64_t need = e.need, freeB = e.freeB;
-            // (the driver refused a buffer although the figure of the reads before held it: that is old, and looked at from here on)
-            if(!e.freeB) foundFree = fc.found = 0;
+            // (a buffer found less room than the figure of the reads before held, or the driver refused it: that is old, and looked at from here on)
+            if(e.freeB < foundFree) foundFree = fc.found = 0;
             auto room = [&](){
                 { const Lending::Making making(lending); freedIdle = makeRoom(a, c, laterDev, laterHost); }
                 fc.known = false;

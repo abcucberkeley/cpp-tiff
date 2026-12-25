@@ -50,6 +50,7 @@
 //   R34 (with clock) one that started both zstd's and deflate's decompressor so, or deflate's alone: the reads after it go as in R29
 //   R35 (with clock) reads with a GpuTiffScratch and no block, the first of which finds that start short once its stream is made: the next go the same way by what it
 //      found, the second with one look at the free memory and the third with none
+//   R36 (with clock) a call of a zstd and a deflate file, whose first read makes buffers that its last finds no room beside: the reads after it go the way of reads with none
 //   R30, R32 (with clock) a read that the smaller count does not help goes as without it, in parts and whole: by the free memory asked before its call made its stream
 //   R12 a read that fails with copies queued, by the CPU's way and in a block, returns once they are made: nothing is written after it
 #include <algorithm>
@@ -207,7 +208,7 @@ int main(int argc, char** argv){
     };
     // (a call that reads the slices of such files, each file's one after the other in out, each slice in MATLAB's layout with flip; whether
     // they came out right)
-    auto readStrips = [&](const std::vector<const Strips*> &files, const Ptr out, GpuTiffScratch* s, const bool flip = false){
+    auto readStrips = [&](const std::vector<const Strips*> &files, const Ptr out, GpuTiffScratch* s, const bool flip = false, const int threads = 2){
         std::vector<GpuTiffRead> reads;
         uint64_t at = 0;
         for(const Strips* f : files){
@@ -216,7 +217,7 @@ int main(int argc, char** argv){
         }
         std::memset((void*)out, 1, at);
         e.clear();
-        if(askedRead(reads, flip, nullptr, 2, e, s)) return false;
+        if(askedRead(reads, flip, nullptr, threads, e, s)) return false;
         at = 0;
         for(const Strips* f : files) for(const auto &q : f->v){
             const size_t w = 8192, h = q.size()/w;
@@ -691,6 +692,34 @@ int main(int argc, char** argv){
             const std::string paged = three(edge, true);
             check(failed.empty() && edge < 200*MiB && paged == "CCC" && looks == "1, 0", "R35 three reads with a GpuTiffScratch and no block, nvCOMP not started, " + std::to_string(edge/MiB) + " MiB free, of which the first's stream takes a page: " + paged +
                   " (CCC), looks at the free memory of the second and third " + looks + " (1, 0)" + failed);
+            // (R36. A zstd and a deflate file in one call on one thread, four times, the first the context's first, by steps of 512 KiB around where the first makes buffers that the last of them
+            // finds no room beside, nvCOMP's start behind it: the reads with a GpuTiffScratch and no block go the same way as those with none, all to nvCOMP with 201.5
+            // and 202 MiB free)
+            failed.clear();
+            const Strips flat4 = stripFile("gpushortmark10", COMPRESSION_ADOBE_DEFLATE, std::vector<int>(48, 2), true, quarter);
+            auto heal = [&](const uint64_t free, const bool scratch){
+                std::string by;
+                reset();
+                output(out, 120*MiB);
+                setFree(free);
+                for(int i = 0; i < 4; i++){
+                    GpuTiffScratch s;
+                    s.keep = s.nothingCached = true;
+                    decodes();
+                    if(!readStrips({&few, &flat4}, out, scratch ? &s : nullptr, false, 1)) failed += " " + std::to_string(free/1024) + " KiB: " + e.substr(0, 150);
+                    by += decodes() ? 'G' : 'C';
+                }
+                return by;
+            };
+            std::string otherWay, healed;
+            for(uint64_t free = 198*MiB; free <= 206*MiB; free += MiB/2){
+                const std::string none = heal(free, false), with = heal(free, true);
+                if(none != with) otherWay += " " + std::to_string(free/1024) + " KiB: " + with + " (" + none + ")";
+                if(free == 403*MiB/2 || free == 202*MiB) healed += (healed.empty() ? "" : ", ") + with;
+            }
+            unlink(flat4.path.c_str());
+            check(failed.empty() && otherWay.empty() && healed == "GGGG, GGGG", "R36 zstd and deflate files in one call, four times with a GpuTiffScratch and no block, 198 to 206 MiB free: with 201.5 and 202 " + healed +
+                  " (GGGG, GGGG)" + (otherWay.empty() ? "" : "; ANOTHER WAY THAN WITH NONE:" + otherWay) + failed);
             // (R30. least: the least with which that read goes to nvCOMP in parts beside the count in full, its stream taking nothing. With a page for the
             // stream the start finds less than was planned, and the read goes on in smaller parts)
             failed.clear();
