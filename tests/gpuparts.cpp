@@ -27,7 +27,7 @@
 //   P15 with room for all quarters, reads that grow by 3 % each make buffers only at the first and where the quarter is used up
 //   P16 a stack of 8 MiB, one part, is never short, and goes in one part, from where its buffers fit
 //   P17 a stack read in one part with room, and again once the program has filled the memory: in one part from the buffers held, which stay; in more
-//      parts, right, where those were given back or are too small for another stack; and one of two parts, in two. P17 to P19 for LZW in two halves too,
+//      parts, right, where those were given back or are too small for another stack; and one of two parts, in the smaller ones that the free memory gives. P17 to P19 for LZW in two halves too,
 //      whose later reads go in the parts that the free memory gives, from the same buffers
 //   P21 a stack whose one part does not fit the GPU buffers held, but its parts as cut do: those then, and nothing made, freed or asked twice
 //   P18 the first read of a stack whose one part takes no more than two of its parts as cut by the free memory: in one part from where that has room, and
@@ -58,6 +58,9 @@
 //   P35 a first read of zstd with a little less free memory than its parts of plenty take: these are not planned in vain, but for the 2 MiB just below
 //   P36 a file exchanged for a smaller or a larger one after out was made for it: with out's size given, an error and nothing written, alone and in a
 //      batch; the size right, or not given: read
+//   P37 a later read whose parts the free memory cuts, with the buffers of another file's two parts held: in the parts as cut where those take them and each fills
+//      the GPU (not zstd with 5 threads), else in parts as big as each slot's buffers, more of them or fewer; a few big strips in two, zstd's in one if the buffers take it; nothing
+//      made, freed or asked twice. Not where one slot holds next to nothing, nor where a pinned buffer is missing
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -394,6 +397,20 @@ int main(int argc, char** argv){
         release(out);
         unlink(lzw.path.c_str());
         unlink(pack.path.c_str());
+        // (P37's first case, but that a read let the first slot's pinned buffer go: in the one part of plenty, not in three. All of them pack well: see above)
+        const Rows shape = rowFile("gpupartspin6", COMPRESSION_LZW, 280, 64, 0, 1, true), many = rowFile("gpupartspin7", COMPRESSION_LZW, 128, 64, 0, 1, true), little = rowFile("gpupartspin8", COMPRESSION_PACKBITS, 60, 64);
+        output(out, 280*MiB);
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "201", 1);
+        const Went two = memoryOnly([&]{ return once({&shape}, out, 6000, 1); });
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        setFree(140*MiB);
+        const Went gone = once({&little}, out, 140, 1, nullptr, false, -1, true);
+        setFree(40*MiB);
+        const Went one = once({&many}, out, 40, 1, nullptr, false, -1, true);
+        shown("P37 LZW, 128 MiB, with the GPU buffers of two parts of 200 and 80 MiB held, but not the first pinned one, and 40 MiB free", " " + how(two) + ", " + how(gone) + ", " + std::to_string(gone.pinned >> 10) + " KiB pinned, then " + how(one) + ", " +
+              std::to_string(one.made) + " buffers made", two.parts == 2 && gone.pinned < two.pinned && how(one) == "1" && !one.made);
+        release(out);
+        for(const Rows* q : {&shape, &many, &little}) unlink(q->path.c_str());
         std::printf("%d of %d GPU parts checks passed\n", total_ - failures, total_);
         return failures ? 1 : 0;
     }
@@ -1007,11 +1024,12 @@ int main(int argc, char** argv){
             const Rows more = rowFile("gpupartsheld3", codec, 400, 64, 0, 1, true);
             Ptr out3 = 0;
             output(out3, 400*MiB);
+            // (which take its parts as the free memory cuts them too: in those, as each fills the GPU, see P37)
             // (2,100 MiB free: enough for the parts of plenty, and what is left after the read for smaller ones alone, by which the next read plans)
             const Went two = memoryOnly([&]{ return once({&more}, out3, 2100, 1); });
             setFree(40*MiB);
             const Went w = memoryOnly([&]{ return once({&more}, out3, 40, 1, nullptr, false, -1, true); });
-            if(how(two) != "2" || how(w) != "2" || w.made) wrong += " 400 MiB in two parts;";
+            if(how(two) != "2" || how(w) != "7" || w.made || w.held != two.held) wrong += " 400 MiB in two parts;";
             seen += "; one of 400 MiB: " + how(two) + ", filled " + how(w) + ", " + std::to_string(w.made) + " made";
             release(out3);
             unlink(more.path.c_str());
@@ -1385,6 +1403,65 @@ int main(int argc, char** argv){
             unlink(many.path.c_str());
         }
         unlink(small.path.c_str());
+    }
+    if(mine(Part0)){
+        const auto frees = (long(*)())fn("fake_frees");
+        Ptr out = 0;
+        output(out, 320*MiB);
+        // (what the slots hold: the buffers of a zstd stack in two parts, the first of so many MiB. It takes all four of each slot)
+        // (then: and those of LZW stacks in two parts, the first of so many MiB, bigger but for nvCOMP's memory, which stays)
+        struct Case { const char* what; int codec; uint64_t z; uint32_t rows; int threads; uint64_t first, second; int parts; uint64_t then = 0; };
+        const Rows shape[] = {rowFile("gpupartsslots", COMPRESSION_ZSTD, 280, 64), rowFile("gpupartsslots2", COMPRESSION_ZSTD, 200, 64), rowFile("gpupartsslots4", COMPRESSION_ZSTD, 100, 64)};
+        const std::vector<Case> cases{
+            {"LZW, 128 MiB", COMPRESSION_LZW, 128, 64, 1, 200, 80, 3},
+            {"zstd, 128 MiB", COMPRESSION_ZSTD, 128, 64, 1, 200, 80, 3},
+            {"zstd, 128 MiB, 5 threads", COMPRESSION_ZSTD, 128, 64, 5, 200, 80, 1},
+            {"LZW, 96 MiB in strips of 1 MiB", COMPRESSION_LZW, 96, 512, 1, 200, 80, 2},
+            {"LZW, 260 MiB in strips of 1 MiB", COMPRESSION_LZW, 260, 512, 1, 200, 80, 2},
+            {"zstd, 96 MiB in strips of 1 MiB", COMPRESSION_ZSTD, 96, 512, 1, 200, 80, 1},
+            {"zstd, 260 MiB in strips of 1 MiB", COMPRESSION_ZSTD, 260, 512, 1, 200, 80, 2},
+            {"LZW, 128 MiB, slots of 160 and 40 MiB", COMPRESSION_LZW, 128, 64, 1, 160, 40, 3},
+            {"stored, 200 MiB, slots of 70 and 30 MiB", COMPRESSION_NONE, 200, 64, 1, 70, 30, 5},
+            {"LZW, 128 MiB, slots of 190 and 10 MiB", COMPRESSION_LZW, 128, 64, 1, 190, 10, 1},
+            {"zstd, 128 MiB, slots of 160 and 40 MiB, nvCOMP's memory for 70 and 30", COMPRESSION_ZSTD, 128, 64, 1, 70, 30, 3, 160}};
+        const Rows lzw = rowFile("gpupartsslots5", COMPRESSION_LZW, 200, 64);
+        std::string seen;
+        // (a machine with fewer CPUs too)
+        hooks("halfcpus:5");
+        for(const Case &k : cases){
+            const Rows f = rowFile("gpupartsslots3", k.codec, k.z, k.rows);
+            const Rows &held = shape[k.first + k.second == 280 ? 0 : k.first + k.second == 200 ? 1 : 2];
+            auto parted = [&](const uint64_t first){ setenv("CPPTIFF_GPU_PART_MAX_MB", std::to_string(first + 1).c_str(), 1); };
+            // (so that as they end no more is free than the program leaves: that is the figure the next read plans by. So each goes twice, first for what it takes)
+            parted(k.first);
+            const uint64_t takes = memoryOnly([&]{ return once({&held}, out, 6000, 1); }).kept;
+            Went two;
+            if(k.then){
+                parted(k.then);
+                const uint64_t more = memoryOnly([&]{ return once({&lzw}, out, 0, 1, nullptr, false, -1, true); }).kept;
+                parted(k.first);
+                memoryOnly([&]{ return once({&held}, out, 6000, 1); });
+                parted(k.then);
+                // (with less it would go one part at a time, and keep no buffers. 600 MiB cut the parts to 75)
+                setFree(more + 600*MiB);
+                two = memoryOnly([&]{ return once({&lzw}, out, 0, 1, nullptr, false, -1, true); });
+            }
+            else two = memoryOnly([&]{ return once({&held}, out, (takes >> 20) + 40, 1); });
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+            setFree(40*MiB);
+            frees();
+            const Went w = once({&f}, out, 40, k.threads, nullptr, false, -1, true);
+            const long gone = frees();
+            seen += (seen.empty() ? " " : "; ") + std::string(k.what) + ": " + how(w);
+            if(two.parts != 2 || w.parts != k.parts || w.one || w.two || w.cpu || w.made || gone || w.asked > 1 || w.held != two.held)
+                wrong += " " + std::string(k.what) + ": " + how(two) + ", then " + how(w) + ", " + std::to_string(w.made) + " made, " + std::to_string(gone) + " freed, " + std::to_string(w.asked) + " questions;";
+            unlink(f.path.c_str());
+        }
+        hooks("");
+        shown("P37 the buffers of two parts held and 40 MiB free, parts", seen, true);
+        for(const Rows &f : shape) unlink(f.path.c_str());
+        unlink(lzw.path.c_str());
+        release(out);
     }
     // (P36)
     if(mine(Part1)){

@@ -2348,14 +2348,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         };
         // (whether the free memory cut the parts below what plenty of it gives: strips stored as they are stay as cut, as several parts overlap their
         // reading and copying)
-        auto cutByFree = [&](){
-            return !scratch && !limitSet && codecUnits && parts.size() > 1 && partMax < limitFor(c.memTotal.load());
-        };
-        // (check asked of the parts of at most most bytes, at most atMost of them, cut and measured only: see plentyMayDo)
-        auto ifCut = [&](const uint64_t most, const uint64_t stagingMost, const size_t atMost, const std::function<bool()> &check){
-            std::vector<Part> q;
-            cutInto(q, 0, stagingMost, most);
-            if(q.size() > atMost) return false;
+        auto cutShort = [&](){ return !scratch && !limitSet && parts.size() > 1 && partMax < limitFor(c.memTotal.load()); };
+        auto cutByFree = [&](){ return codecUnits && cutShort(); };
+        // (check asked of the parts q, of which only begin and end are set, measured only)
+        auto ifParts = [&](std::vector<Part> &q, const std::function<bool()> &check){
             for(Part &p : q){
                 for(size_t i = p.begin; i < p.end; i++){
                     const Planned &u = units[i];
@@ -2375,6 +2371,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const bool may = check();
             parts.swap(q);
             return may;
+        };
+        // (and of the parts of at most most bytes, at most atMost of them: see plentyMayDo)
+        auto ifCut = [&](const uint64_t most, const uint64_t stagingMost, const size_t atMost, const std::function<bool()> &check){
+            std::vector<Part> q;
+            cutInto(q, 0, stagingMost, most);
+            return q.size() <= atMost && ifParts(q, check);
         };
         // (whether the parts of plenty may do, by the check given, which looks at parts: asked of them cut and measured only, not laid out, in place of the
         // plan's, which stay as they are. Measured, they stage and decode no more than laid out, so what fails then would fail with the plan too. A
@@ -2397,6 +2399,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // multiprocessor at least. With more memory free than that every read stays as it was, but for a later one that finds buffers held, of whatever reads,
         // that take its halves, where the free memory would cut it or they do not take its bigger part: it goes in them, in place of making others. halfMost: half of what is staged or decoded, with the 64 bytes that cutInto counts for each strip,
         // and the strip that is cut at. LZW reads with room whose parts have a limit of their own do not come here)
+        // (the CPUs asked only by a read that needs them: not by one that reads as the ones before it)
+        const auto zstdThreads = [&]{ return std::min(threads, (int)testHookNumber("halfcpus", omp_get_num_procs())) >= zstdHalfThreads; };
         bool mayHalve = !scratch && !limitSet && !byRows && codecUnits >= 8*(uint64_t)std::max(1, c.sms);
         bool zstd = false, lzw = false;
         uint64_t stagedAll = 0, decodedAll = 0;
@@ -2420,7 +2424,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             mayHalve = q.size() == 1 || (q.size() == 2 && rest < halfRest);
             if(mayHalve && zstd){
                 const uint64_t least = zstdHalfLeast(c.cc);
-                mayHalve = (rest >= zstdHalfRest || (least && codecBytes >= 2*least)) && std::min(threads, (int)testHookNumber("halfcpus", omp_get_num_procs())) >= zstdHalfThreads;
+                mayHalve = (rest >= zstdHalfRest || (least && codecBytes >= 2*least)) && zstdThreads();
             }
         }
         // (a later read: the halves where the buffers held take them, and the free memory would cut it or they do not take its parts. Three parts or more that fill the GPU by themselves, see
@@ -2437,11 +2441,72 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             halved = parts.size() == 2 && allFit();
             if(!halved) plan(was);
         }
+        // (a later read whose parts the free memory cut, by the buffers that the slots hold, the pinned ones too: nothing is asked for, made or let go of for it.
+        // fills: each part has the strips that fill the GPU by itself, 4 for each multiprocessor as in readPartLimit, or nothing is decoded there. Then the parts as cut are
+        // the fast ones: one is staged and uploaded while the other is decoded, which in the one or two parts of plenty, below, happens never or once. Not zstd's with
+        // zstdHalfThreads or more, which stage a part sooner than the GPU decodes it, nor deflate's on compute capability 10.0, where it takes as long in any parts.
+        // Fewer strips than that take as long as if they filled the GPU, so in few parts: two for LZW, as few as there can be for the others.
+        // By the second and third reads of 42 programs, ms before and after, RTX 6000 Ada: LZW in strips of 1,024 rows 2594 and 2246, deflate in such strips 6710 and 5212; in
+        // strips of 32 rows LZW 2621 and 2263, zstd 4094 and 3644. With the short last strips
+        // on the host and the small frames, all of those reads take 0.81 of the time before the three on a B200, and with 1,300 rows a slice 0.91 on an RTX 6000 Ada)
+        auto allHeld = [&](){
+            for(size_t pi = 0; pi < parts.size(); pi++) if(parts[pi].staging > slots[pi % 2]->hostBytes) return false;
+            return allFit();
+        };
+        // (where the buffers do not take them, or a few big strips would go in fewer: at most atMost parts, each as big as its slot's buffers take, or as most where
+        // that is less. Not where a slot would get less than a quarter of a part, beside which next to nothing runs)
+        auto cutBySlots = [&](const uint64_t most, const size_t atMost){
+            const uint64_t beside = 3*endGap + units.size()*(sizeof(Unit) + 5*8 + 2*markBytes);
+            const double temp = parts[0].total[Zstd] ? (double)tempOf(parts[0], *slots[0])/(double)parts[0].total[Zstd] : 0;
+            uint64_t staged[2], decoded[2];
+            for(int k = 0; k < 2; k++){
+                staged[k] = std::min(slots[k]->compBytes, slots[k]->hostBytes);
+                decoded[k] = temp > 0 ? std::min<uint64_t>(slots[k]->decBytes, (uint64_t)((double)slots[k]->tempBytes/temp)) : slots[k]->decBytes;
+                for(uint64_t* const b : {&staged[k], &decoded[k]}) *b = std::min(most, *b - std::min(*b, beside));
+                if((codecUnits ? decoded[k] : staged[k]) < partMax/4) return false;
+            }
+            std::vector<Part> q(1);
+            std::vector<size_t> ends;
+            uint64_t st = 0, de = 0;
+            for(size_t i = 0; i < units.size(); i++){
+                const Planned &u = units[i];
+                const bool gpu = u.how != Raw && u.how != Host;
+                const uint64_t sb = (gpu ? u.stored : u.decoded) + 64, db = gpu ? u.decoded + 64 : 0;
+                const size_t k = ends.size() % 2;
+                if(i > q.back().begin && (st + sb > staged[k] || de + db > decoded[k])){
+                    q.back().end = i;
+                    ends.push_back(i);
+                    if(ends.size() >= atMost) return false;
+                    q.emplace_back();
+                    q.back().begin = i;
+                    st = de = 0;
+                }
+                st += sb;
+                de += db;
+            }
+            q.back().end = units.size();
+            ends.push_back(units.size());
+            if(!ifParts(q, allHeld)) return false;
+            const uint64_t was = plannedFor;
+            plan(8*std::max({partMax, staged[0], staged[1], decoded[0], decoded[1]}), &ends);
+            if(allHeld()) return true;
+            plan(was);
+            return false;
+        };
+        bool byHeld = false, fewest = false;
+        if(!halved && !cold && cutShort()){
+            uint64_t n[NKinds] = {0, 0, 0};
+            for(const Part &p : parts) for(int k = 0; k < NKinds; k++) n[k] += p.nGpu[k];
+            const bool fills = partMax*(n[Zstd] + n[Deflate] + n[LzwKind]) >= 4*(uint64_t)std::max(1, c.sms)*codecBytes;
+            fewest = !fills && (n[Zstd] || n[Deflate]);
+            if(fills && !(n[Zstd] && zstdThreads()) && !(n[Deflate] && c.cc >= 100)) byHeld = allHeld() || cutBySlots(partMax, 2*parts.size());
+            else if(!fills && !fewest) byHeld = (parts.size() == 2 && allHeld()) || cutBySlots(limitFor(c.memTotal.load()), parts.size() - allHeld());
+        }
         // (parts cut so though the slots' buffers, from a read before, hold those of plenty: those then, if every one of them fits its slot's
         // GPU buffers as they are now. No GPU memory is asked for, made or freed for it. Cut, such reads let a bigger buffer go for two small ones,
         // for good. The pinned buffers are not looked at, on purpose: one that was let go is made again, as in any read whose GPU buffers fit;
         // with parts as cut for want of it the read came to the same one part, and asked for the free memory once more)
-        if(!halved && !cold && cutByFree() && slots[0]->decBytes >= partMax){
+        if(!byHeld && !halved && !cold && cutByFree() && slots[0]->decBytes >= partMax){
             const uint64_t was = plannedFor;
             const size_t n = parts.size();
             auto fit = [&](){
@@ -2454,6 +2519,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(!fit()) plan(was);
             }
         }
+        // (big zstd and deflate strips that the parts of plenty have no room for)
+        if(fewest && cutShort()) cutBySlots(limitFor(c.memTotal.load()), parts.size() - allHeld());
         // (cut by the image's rows but too big for the slots' buffers: as cut by the room where those fit, for which nothing is made or let go)
         if(!cold && byRows){
             if(!allFit()){
