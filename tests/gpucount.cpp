@@ -600,7 +600,8 @@ int main(int argc, char** argv){
         for(const double mb : {900., 600., 400., 200., 60.}){
             const Went w = read({&f}, out, mb, 1);
             seen += " " + std::to_string((int)mb) + " " + w.way + ",";
-            if(!fine(w) || w.few || (w.isShort && w.kept)) wrong += " " + std::to_string((int)mb) + ":" + shown(w);
+            // (900: where the host decodes those strips, and the read is not short: planned by the count all the same)
+            if(!fine(w) || w.few || (w.isShort && w.kept) || (mb == 900 && (w.isShort || !w.counted))) wrong += " " + std::to_string((int)mb) + ":" + shown(w);
         }
         check(wrong.empty(), name + ", with less free:" + seen + (wrong.empty() ? "" : " WRONG" + wrong));
         unlink(f.path.c_str());

@@ -20,6 +20,8 @@
 #include <unistd.h>
 #endif
 #include "tiffio.h"
+#include "libdeflate.h"
+#include "zstd.h"
 #include "helperfunctions.h"
 #include "parallelreadtiff.h"
 #include "pathutil.h"
@@ -98,6 +100,10 @@ struct Planned {
     uint32_t read = 0, strile = 0;
     How how = Raw;
     bool tiled = false;
+    // (such a short last strip that the host decodes, so that it takes none of that room, see tailsToHost: how the GPU was to decode it, Raw for every
+    // other strip; and whether its decoded bytes are the image's as they are, with no predictor or byte order to undo)
+    How was = Raw;
+    bool plain = false;
     uint64_t stage = 0, decOff = 0;
 };
 
@@ -453,6 +459,27 @@ bool zstdFollowed(const uint8_t* const p, const uint64_t n, ZstdAllows &allows){
     allows.reach.front = 0;
     allows.reach.most = made.at;
     return true;
+}
+
+// Such a short last strip (Planned::was) decoded straight from its stored bytes into dst, which has room for the image's rows: 288 strips of one row in
+// 1.1 ms by one thread, where libtiff, which changes to each one's directory first, takes 5. False where it is not just those rows, or has anything else
+// to undo, or is damaged: libtiff decodes it then, and its values, or its error, are the ones that the CPU reader gives
+bool tailDecoded(TIFF* tif, const Planned &q, uint8_t* dst, std::vector<uint8_t> &raw){
+    if(!q.plain) return false;
+    // (nothing may be thrown out of the loop over the strips)
+    try{ if(raw.size() < q.stored) raw.resize(q.stored); }
+    catch(const std::exception&){ return false; }
+    thandle_t h = TIFFClientdata(tif);
+    if(TIFFGetSeekProc(tif)(h, (toff_t)q.at, SEEK_SET) != (toff_t)q.at || (uint64_t)TIFFGetReadProc(tif)(h, raw.data(), (tmsize_t)q.stored) != q.stored) return false;
+    if(q.was == GpuZstd){
+        cpptiff_forecast::Work w;
+        ZstdAllows allows;
+        return zstdFrameOk(raw.data(), q.stored, q.least, q.least, w, false, allows) && ZSTD_decompress(dst, (size_t)q.least, raw.data(), (size_t)q.stored) == (size_t)q.least;
+    }
+    libdeflate_decompressor* const d = libdeflate_alloc_decompressor();
+    const bool ok = d && libdeflate_zlib_decompress(d, raw.data(), (size_t)q.stored, dst, (size_t)q.least, nullptr) == LIBDEFLATE_SUCCESS;
+    libdeflate_free_decompressor(d);
+    return ok;
 }
 
 // The version whose line of zstdwork.h's table gives the frames' shares for the nvCOMP loaded; 0 for a build the table was
@@ -1514,6 +1541,17 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             else if(q.how == GpuLzw){ bLzw += q.stored; bLzwOut += q.least; }
             else{ bGpu += q.stored; bGpuOut += q.least; }
         }
+        // Unit q, which the GPU was to decode, decoded on the host, libtiff undoing its predictor and byte order
+        auto toHost = [&](Planned &q){
+            // (the profile line's counts follow)
+            (q.how == GpuLzw ? bLzw : bGpu) -= q.stored;
+            (q.how == GpuLzw ? bLzwOut : bGpuOut) -= q.least;
+            bHost += q.least;
+            q.decoded = q.least;
+            q.how = Host;
+            q.u.swap = 0;
+            q.u.predictor = PREDICTOR_NONE;
+        };
         // Every unit from first on whose codec has not started in c (zstd's or deflate's decompressor), or is one of codecs, or is
         // of any (all), decoded on the host, libtiff undoing its predictor and byte order; whether there was one
         auto hostUnits = [&](const size_t first, const bool* codecs = nullptr, const bool all = false) -> bool {
@@ -1522,15 +1560,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             for(size_t i = first; i < units.size(); i++){
                 Planned &q = units[i];
                 if((q.how == GpuZstd && (zstd || all)) || (q.how == GpuDeflate && (deflate || all)) || (q.how == GpuLzw && all)){
-                    // (the profile line's counts follow)
-                    (q.how == GpuLzw ? bLzw : bGpu) -= q.stored;
-                    (q.how == GpuLzw ? bLzwOut : bGpuOut) -= q.least;
-                    bHost += q.least;
-                    q.decoded = q.least;
-                    q.how = Host;
+                    toHost(q);
                     changed = true;
-                    q.u.swap = 0;
-                    q.u.predictor = PREDICTOR_NONE;
                 }
             }
             return changed;
@@ -1632,16 +1663,36 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (noMemoryText), keeping none of its GPU buffers. Its buffers are then made of the bytes asked, without the
         // quarter more that calls at ease add. A read at ease does none of this and asks nothing more. (One found short before its first part goes
         // two parts at a time where two smaller ones have room, see ownStreams, and does this only where one of them finds none)
-        uint64_t codecBytes = 0, codecUnits = 0, imageBytes = 0, unitMost = 0;
-        for(const Planned &q : units){
-            if(q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw){ codecBytes += q.decoded; imageBytes += q.least; codecUnits++; }
-            unitMost = std::max({unitMost, q.stored, q.decoded});
-        }
+        // (tailBytes: of the image's rows in short last strips that have more room than these; onHost: of those that the host decodes, see tailsToHost)
+        uint64_t codecBytes = 0, codecUnits = 0, imageBytes = 0, unitMost = 0, tailBytes = 0, onHost = 0;
+        auto countUnits = [&](){
+            codecBytes = codecUnits = imageBytes = unitMost = tailBytes = onHost = 0;
+            for(const Planned &q : units){
+                if(q.how == GpuZstd || q.how == GpuDeflate || q.how == GpuLzw){ codecBytes += q.decoded; imageBytes += q.least; codecUnits++; }
+                if(q.least < q.decoded) tailBytes += q.least;
+                if(q.was != Raw) onHost += q.least;
+                unitMost = std::max({unitMost, q.stored, q.decoded});
+            }
+        };
+        countUnits();
         const bool limitSet = std::getenv("CPPTIFF_GPU_PART_MAX_MB") && *std::getenv("CPPTIFF_GPU_PART_MAX_MB");
         // (byRows: a file whose strips' room is at least a quarter more than the image's rows, for its short last strips: its parts are cut by the
         // image's rows, with the limit of these, where what they need, with the whole room, fits the free memory; else by the room as others' are)
         bool byRows = !scratch && !limitSet && codecBytes - imageBytes >= imageBytes/4 && codecUnits;
         auto limitFor = [&](const uint64_t f){ return readPartLimit(byRows ? imageBytes : codecBytes, codecUnits, c.sms, f); };
+        // The short last strips of such a file decoded on the host: their rooms, which double what a part takes, are what makes a read short of memory go in
+        // twice the parts. From then on it is planned as one of a file without them. Not with CPPTIFF_GPU_STRICT=1. Only where the host has next to
+        // nothing to do: tailsTiny, where they are at most 1/512 of the image a CPU (one row of 1,025: whatever the CPUs)
+        const bool tailsTiny = byRows && !strict && tailBytes*512 <= imageBytes*(uint64_t)std::min(threads, omp_get_num_procs());
+        auto tailsToHost = [&](){
+            for(Planned &q : units) if(q.least < q.decoded){
+                q.was = q.how;
+                q.plain = !(q.u.swap && q.u.es > 1) && q.u.predictor == PREDICTOR_NONE;
+                toHost(q);
+            }
+            countUnits();
+            byRows = false;
+        };
         uint64_t partMax = 0;
         std::vector<Part> parts;
         uint64_t soloStagingMax = 0;   // (the most a part of several units stages)
@@ -1723,7 +1774,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (the most that a part of several units stages where parts hold at most most bytes: see plan)
         auto stagingFor = [&](const uint64_t most){
             for(const Planned &q : units)
-                if(q.how == Host) return std::min<uint64_t>(most, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
+                if(q.how == Host && q.was == Raw) return std::min<uint64_t>(most, std::max<uint64_t>(keptPinnedCap()/8*3, (uint64_t)64 << 20));
             return most;
         };
         // (the parts, each laid out, for a free memory of freeMem: 0 for none known. plannedFor: that of the last plan)
@@ -1804,6 +1855,21 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         fc.found = foundFree;
         // (a read that fills its block plans as for plenty of memory: GpuTiffScratch's point 14)
         auto planFor = [&](const uint64_t f){ return fill ? std::max(f, c.memTotal.load()) : f; };
+        // (short: where the free memory, with what the library's own buffers hold of it, cuts parts smaller than plenty does. So the reads of a loop, whose
+        // buffers come and go, all go one way. By a figure of this call: the one kept may be from before another program gave memory back)
+        auto cutsParts = [&](){
+            uint64_t device = 0, pinned = 0;
+            heldBytes(c, device, pinned);
+            return freeMem && readPartLimit(codecBytes, codecUnits, c.sms, freeMem + device) < readPartLimit(codecBytes, codecUnits, c.sms, c.memTotal.load());
+        };
+        if(tailsTiny && cutsParts()){
+            if(!askedNow){
+                askedNow = true;
+                { const Lending::Making making(lending); freeMem = askFreeMemory(a, c); }
+                noteFree(freeMem);
+            }
+            if(cutsParts()) tailsToHost();
+        }
         plan(planFor(freeMem));
         if(asTold) noteFree(told.freeB);
         // (a read whose parts do not fit its slots' buffers, which has not asked yet: asks now, before its first
@@ -2199,6 +2265,33 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             looked = true;
             return zstdNeedPerByte(units, n, rs.size(), version, hs, cut > 0, needPerByte, seen) && version && needPerByte.of(all, cut) >= 0.05*(double)all;
         };
+        // (whether one of those that the host decodes, 8 at most looked at, is not in the page cache: the look at the strips, for the count and before a lender
+        // is asked, is at those that the GPU decodes)
+        auto tailsCold = [&]() -> bool {
+            if(!onHost || testHook("countcold", 2)) return onHost > 0;
+            if(testHook("countcold", 1)) return false;
+            std::vector<const Planned*> tails;
+            for(const Planned &q : units) if(q.was != Raw) tails.push_back(&q);
+            const size_t n = tails.size(), looks = std::min<size_t>(n, 8);
+            bool cold = false;
+            double took = 0;
+            uint8_t head[16];
+            for(size_t i = 0; i < looks && !cold; i++){
+                const Planned &q = *tails[(2*i + 1)*n/(2*looks)];
+                TIFF* const tif = hs.get(0, q.read);
+                const auto t0 = std::chrono::steady_clock::now();
+                cold = !tif || pageCold(tif, q.at) || !readAt(tif, q.at, head, (size_t)std::min<uint64_t>(q.stored, sizeof head));
+                // (as the look at the others tells it, see zstdNeedOf)
+                took += secondsSince(t0);
+                cold = cold || took > (i ? 0.3e-3 : 0.1e-3);
+            }
+            return cold;
+        };
+        // (a read whose short last strips the host decodes: counted, as the GPU's way with them is below, so that it holds no more than that)
+        if(onHost && lookAtStrips(false)){
+            counted = true;
+            plan(plannedFor);
+        }
         // (short last strips whose room of a whole one makes nvCOMP name 256 MiB more for a part than the image's rows would: planned by the count too, with
         // plenty of memory as without, but for a cold file. Every read of the file is, before its parts are held against the slots' buffers: those that
         // the last one made and left are as big as its count, not as what nvCOMP names)
@@ -2615,7 +2708,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (startsSmall: a read that starts nvCOMP by the smaller count, whose way by the count in full is asked for below)
         const bool startsSmall = small.on && full && !isShort;
         const bool couldCpu = (isShort || startsSmall) && std::all_of(units.begin(), units.end(), [&](const Planned &q){
-            return onlyCopied(q) && (!flipXY || (q.u.samples == 1 && (q.how == GpuZstd || q.how == GpuDeflate)));
+            return onlyCopied(q) && (!flipXY || (q.u.samples == 1 && (q.how == GpuZstd || q.how == GpuDeflate || q.was != Raw)));
         });
         const bool byCpu = isShort && couldCpu;
         // (whether the GPU decodes parts of this share of the read faster than the CPU, see partWorth: never deflate where the CPU may. For tests,
@@ -2965,7 +3058,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // nothing may need a bigger buffer then)
             else{
                 want[0] = std::max(shortNow ? staging : windowBytes, unit + sizeof(Unit) + 256);
-                for(const Planned &q : units) decodes[0] = decodes[0] || q.how == Host;
+                for(const Planned &q : units) decodes[0] = decodes[0] || (q.how == Host && q.was == Raw);
                 pinnedDecodes = decodes[0];
                 hostKeep = soloPinnedKeep(decodes[0], unit > soloStagingMax ? 1 : 2, want[0], soloStagingMax, keptPinnedCap());
             }
@@ -3078,7 +3171,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             TIFF* tif = hs.get(t, q.read);
             bool ok = tif != nullptr;
             uint8_t* dst = to + (q.stage - at);
-            if(ok && q.how == Host){
+            if(ok && q.was != Raw && tailDecoded(tif, q, dst, hs.raw[(size_t)t])){}
+            else if(ok && q.how == Host){
                 ok = toDirectory(tif, q.dir, rs[q.read].info);
                 const tmsize_t n = !ok ? -1 : q.tiled ? decodeTile(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t])
                                                     : decodeStrip(tif, q.strile, dst, (tmsize_t)q.decoded, hs.raw[(size_t)t]);
@@ -3173,7 +3267,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         struct ReadAhead { bool there = false, tooBig = false; Part part; std::vector<Planned> units; std::vector<uint64_t> work; cpptiff_forecast::Work holds; } ahead;
         auto readAhead = [&](const size_t first, const size_t last){
             ahead = ReadAhead();
-            for(size_t i = first; i < last; i++) if(units[i].how == Host) return false;
+            for(size_t i = first; i < last; i++) if(units[i].how == Host && units[i].was == Raw) return false;
             ahead.units = units;
             Part &p = ahead.part;
             p.begin = first;
@@ -3493,7 +3587,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(((unused[Zstd] || unused[Deflate]) && !toStart) || (start && !toCpu)) return no("nvCOMP has not started");
             if(!l.events.recorded) return no("no event");
             // (zstd, with little else beside it. Strips stored as they are or decoded by the CPU gain nothing in a block; deflate and two codecs do not)
-            const uint64_t asRead = (uint64_t)decodedAll - imageBytes;
+            const uint64_t asRead = (uint64_t)decodedAll - imageBytes - onHost;
             const bool zstd = strips[Zstd] && !strips[Deflate] && !strips[LzwKind] && (double)asRead <= decodedAll/16;
             // (too little time spent in such reads for a start: it goes on as one that cannot come to a start, and only its time counts)
             if(toStart && zstd && c.lend.late.tooEarly(decodedAll)){ l.earlyBytes = decodedAll; return no("nvCOMP has not started"); }
@@ -3560,7 +3654,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(zstd){
                 if(!looked) blockCounted = lookAtStrips(true) && isShort && !start && !limitSet;
                 l.looks += seen.frames > 0;
-                if(!seen.frames && !always && !fails) return no("not in memory, or not understood");
+                if(!always && !fails && (!seen.frames || tailsCold())) return no("not in memory, or not understood");
             }
             // (is the caller's stream empty? Whatever was there held nothing of the read back: its GPU work comes after this)
             CUresult there = a->cuEventQuery(l.events.first);
@@ -4477,7 +4571,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // (after the reservation: again plans the parts from pi on anew)
             Part &p = parts[pi];
             bool decodes = false;
-            for(size_t i = p.begin; i < p.end && !decodes; i++) decodes = units[i].how == Host;
+            for(size_t i = p.begin; i < p.end && !decodes; i++) decodes = units[i].how == Host && units[i].was == Raw;
             // (a buffer a part decoding on the host grew is marked, one a GPU-decoded part grew not: only the marked
             // ones are let go as a read decoding on the host ends, see freeOrKeep)
             // (with window: from there, whole where it is alone under way and fits, else in pieces. Its GPU buffers are there by now)

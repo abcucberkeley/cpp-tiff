@@ -16,7 +16,7 @@
 
 // (whole: a slice's last strip is stored with rps rows; sized: zstd's frames say their size, which libtiff's do not)
 enum Kind { Smooth, Noise, Constant, Dense };
-struct Stack { int compression; uint64_t x, y, z, rps; Kind kind; bool whole = false, sized = false; uint64_t samples = 1; bool planar = false, predicted = false; };
+struct Stack { int compression; uint64_t x, y, z, rps; Kind kind; bool whole = false, sized = false; uint64_t samples = 1; bool planar = false, predicted = false, big = false, few = false; };
 static int total = 0, failures = 0;
 static void check(const bool ok, const std::string &what, const std::string &err = {}){
     total++;
@@ -27,7 +27,7 @@ static std::string nameOf(const Stack &s){
     const char* const codec = s.compression == COMPRESSION_ZSTD ? (s.sized ? "zstd with sizes" : "zstd") : s.compression == COMPRESSION_LZW ? "LZW" : "deflate";
     const char* const kinds[] = {"smooth", "noise", "constant", "dear to decode"};
     return std::string(codec)+", "+kinds[s.kind]+", "+std::to_string(s.x)+" x "+std::to_string(s.y)+" x "+std::to_string(s.z)+", "+std::to_string(s.rps)+" rows a strip, "+
-           std::to_string(s.samples)+" samples"+(s.planar ? " in planes" : "")+(s.predicted ? ", predictor" : "")+(s.whole ? ", the last strip with all its rows" : "");
+           std::to_string(s.samples)+" samples"+(s.planar ? " in planes" : "")+(s.predicted ? ", predictor" : "")+(s.big ? ", big-endian" : "")+(s.whole ? ", the last strip with all its rows" : "");
 }
 static uint16_t value(const Stack &s, const uint64_t z, const uint64_t y, const uint64_t x, const uint64_t c){
     if(s.kind == Constant) return 1234;
@@ -52,20 +52,22 @@ static void tags(TIFF* t, const Stack &s, const uint64_t rows){
 static bool writeStack(const std::string &path, const Stack &s){
     const std::string all = path+".all.tif";
     const uint64_t strips = (s.y + s.rps - 1)/s.rps, rows = s.whole ? strips*s.rps : s.y, planes = s.planar ? s.samples : 1, per = s.planar ? 1 : s.samples;
-    TIFF* t = TIFFOpen(all.c_str(), "w");
+    TIFF* t = TIFFOpen(all.c_str(), s.big ? "wb" : "w");
     bool ok = t != nullptr;
     for(uint64_t z = 0; ok && z < s.z; z++){
         tags(t, s, rows);
         for(uint64_t p = 0; p < planes; p++) for(uint64_t k = 0; ok && k < strips; k++){
             std::vector<uint16_t> v;
             for(uint64_t r = k*s.rps; r < std::min(rows, (k + 1)*s.rps); r++) for(uint64_t x = 0; x < s.x; x++) for(uint64_t c = 0; c < per; c++) v.push_back(value(s, z, r, x, s.planar ? p : c));
+            // (few: a last strip of half of its bytes)
+            if(s.few && z == 77 && k + 1 == strips) v.resize(v.size()/2);
             ok = TIFFWriteEncodedStrip(t, (uint32_t)(p*strips + k), v.data(), (tmsize_t)(v.size()*2)) == (tmsize_t)(v.size()*2);
         }
         ok = ok && TIFFWriteDirectory(t);
     }
     if(t) TIFFClose(t);
     TIFF* const in = ok ? TIFFOpen(all.c_str(), "r") : nullptr;
-    TIFF* const out = in ? TIFFOpen(path.c_str(), "w") : nullptr;
+    TIFF* const out = in ? TIFFOpen(path.c_str(), s.big ? "wb" : "w") : nullptr;
     ok = out != nullptr;
     for(uint64_t z = 0; ok && z < s.z; z++){
         ok = TIFFSetDirectory(in, (tdir_t)z);
@@ -258,6 +260,8 @@ int main(int argc, char** argv){
         const auto allocs = (long (*)())dlsym(cu, "fake_allocs");
         const Stack s{COMPRESSION_ADOBE_DEFLATE, 512, 513, 200, 512, Smooth};
         const std::string path = dir+"/rows.tif";
+        // (with CPPTIFF_GPU_STRICT=1, where the host decodes none of them for want of memory)
+        setenv("CPPTIFF_GPU_STRICT", "1", 1);
         const uint64_t MiB = 1 << 20, image = s.x*s.y*s.z*2;
         if(!setFree || !allocs || !writeStack(path, s)) check(false, "could not write "+nameOf(s));
         else for(const bool room : {true, false}){
@@ -275,6 +279,7 @@ int main(int argc, char** argv){
                 check(ok && onGpu() && parts == (room ? 1 : 4) && (made > 0) == (which[4] == 'f'), nameOf(s)+(room ? ", room for parts cut by the image's rows, " : ", less room, ")+which+": "+got, err);
             }
         }
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
         if(setFree) setFree(6144*MiB);
         std::remove(path.c_str());
     }
@@ -285,6 +290,7 @@ int main(int argc, char** argv){
         const auto used = (uint64_t (*)())dlsym(cu, "fake_used");
         const Stack s{COMPRESSION_ZSTD, 512, 513, 400, 512, Dense};
         const std::string path = dir+"/kinds.tif";
+        setenv("CPPTIFF_GPU_STRICT", "1", 1);
         const uint64_t MiB = 1 << 20, image = s.x*s.y*s.z*2;
         uint64_t takes = 0;
         if(!setFree || !used || !writeStack(path, s)) check(false, "could not write "+nameOf(s));
@@ -296,8 +302,143 @@ int main(int argc, char** argv){
             if(!takes) takes = used() - before;
             check(ok && onGpu() && has(line, " reads in 1 parts") && has(line, " counted"), nameOf(s)+", "+which+": "+line, err);
         }
+        setenv("CPPTIFF_GPU_STRICT", "0", 1);
         if(setFree) setFree(6144*MiB);
         std::remove(path.c_str());
+    }
+    // (such files read with little free memory: the host decodes the short last strips, 1 KiB each, into the image's rows, and the read goes in the parts, and
+    // with the buffers, of a file without them. Every read of a loop goes that way, also after another file's, and makes no buffer after the first)
+    {
+        const auto setFree = (void (*)(uint64_t))dlsym(cu, "fake_free");
+        const auto allocs = (long (*)())dlsym(cu, "fake_allocs");
+        const uint64_t MiB = 1 << 20;
+        const auto host = [&](){ const size_t at = line.find(" MB decoded on the host"); return at == std::string::npos ? -1.0 : std::atof(line.c_str() + line.rfind(' ', at - 1) + 1); };
+        const auto parts = [&](){ const size_t at = line.find(" reads in "); return at == std::string::npos ? 0 : std::atoi(line.c_str() + at + 10); };
+        std::vector<Stack> kinds;
+        for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE}) for(const bool whole : {false, true}){
+            kinds.push_back({codec, 512, 513, 120, 512, Smooth, whole});
+            kinds.push_back({codec, 512, 513, 120, 512, Smooth, whole, false, 1, false, true});
+            Stack big{codec, 512, 513, 120, 512, Smooth, whole};
+            big.big = true;
+            kinds.push_back(big);
+        }
+        kinds.push_back({COMPRESSION_ZSTD, 512, 513, 120, 512, Smooth, false, true});
+        for(const Stack &s : kinds){
+            const std::string path = dir+"/tails.tif";
+            const uint64_t image = s.x*s.y*s.z*2;
+            const double tails = (double)(s.x*s.z*2)/1e6;
+            const auto some = [&](){ return host() > tails - 0.051 && host() < tails + 0.051 && has(line, "; 0 read on the CPU"); };
+            if(!setFree || !allocs || !writeStack(path, s)){ check(false, "could not write "+nameOf(s)); continue; }
+            for(const bool flip : {false, true}){
+                // (from the second round on also memory that another program gave back since the library last asked)
+                setFree(6144*MiB);
+                gpuReleaseTiffBuffers();
+                bool ok = read({{path, s}}, flip, false, true);
+                check(ok && onGpu(), nameOf(s)+(flip ? ", flipped" : "")+", plenty of memory: "+line, err);
+                gpuReleaseTiffBuffers();
+                setFree(image + 700*MiB);
+                for(int i = 0; i < 4; i++){
+                    allocs();
+                    const uint64_t gone = pinnedFreed();
+                    ok = read({{path, s}}, flip, false, true);
+                    const long made = allocs() - 1;
+                    check(ok && some() && parts() == 1 && (made > 0) == (i == 0) && (!i || pinnedFreed() == gone), nameOf(s)+(flip ? ", flipped" : "")+", little memory, read "+std::to_string(i + 1)+", "+std::to_string(parts())+" parts, "+std::to_string(made)+" buffers made: "+line, err);
+                }
+            }
+            // (memory that another program gave back since the library last asked: the figure it kept is not believed)
+            setFree(6144*MiB);
+            const bool again = read({{path, s}}, false, false, true);
+            check(again && onGpu(), nameOf(s)+", plenty of memory after little: "+line, err);
+            // (just enough for plenty before the library holds any of it: so it is with what the library holds)
+            gpuReleaseTiffBuffers();
+            setFree(image + 2100*MiB);
+            for(int i = 0; i < 3; i++){
+                const bool same = read({{path, s}}, false, false, true);
+                check(same && onGpu(), nameOf(s)+", just plenty of memory, read "+std::to_string(i + 1)+": "+line, err);
+            }
+            gpuReleaseTiffBuffers();
+            setFree(image + 700*MiB);
+            // (with CPPTIFF_GPU_STRICT=1 nothing goes to the host for want of memory)
+            setenv("CPPTIFF_GPU_STRICT", "1", 1);
+            const bool ok = read({{path, s}}, false, false, true);
+            check(ok && onGpu(), nameOf(s)+", little memory, strict: "+line, err);
+            setenv("CPPTIFF_GPU_STRICT", "0", 1);
+            std::remove(path.c_str());
+        }
+        // (strips of 128 rows, too much for two threads: the GPU's, as with plenty of memory)
+        {
+            const Stack s{COMPRESSION_ADOBE_DEFLATE, 512, 640, 120, 512, Smooth};
+            const std::string path = dir+"/many.tif";
+            gpuReleaseTiffBuffers();
+            setFree(s.x*s.y*s.z*2 + 340*MiB);
+            check(writeStack(path, s) && read({{path, s}}, false, false, true) && onGpu(), nameOf(s)+", little memory: "+line, err);
+            std::remove(path.c_str());
+        }
+        // (the parts, the buffers and the way of a file without them: with strips that hardly shrink, whose part stages more than one of strips decoded by the
+        // host may; and with next to no memory, where the read goes by the CPU, in MATLAB's layout too)
+        for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE}) for(const uint64_t beside : {(uint64_t)900, (uint64_t)24}) for(const bool flip : {false, true}){
+            std::string said[2];
+            for(const bool tail : {false, true}){
+                const Stack s{codec, 512, 512 + (uint64_t)tail, 220, 512, beside == 24 ? Smooth : Noise};
+                const std::string path = dir+"/like.tif";
+                setFree(6144*MiB);
+                gpuReleaseTiffBuffers();
+                setFree(s.x*s.y*s.z*2 + beside*MiB);
+                allocs();
+                const uint64_t gone = pinnedFreed();
+                // (twice: what a read leaves is the next one's)
+                const bool ok = writeStack(path, s) && read({{path, s}}, flip, false, true) && read({{path, s}}, flip, false, true);
+                const char* const way = has(line, "strips decoded on the host and placed") ? "by the CPU" : has(line, "one part at a time") ? "one at a time" : has(line, "two parts at a time") ? "two at a time" : "as with room";
+                said[tail] = std::to_string(parts())+" parts, "+std::to_string(allocs() - 2)+" buffers, "+(pinnedFreed() == gone ? "no" : "some")+" pinned memory let go, "+way;
+                check(ok, nameOf(s)+(flip ? ", flipped" : "")+", "+std::to_string(beside)+" MiB: "+said[tail], err);
+                std::remove(path.c_str());
+            }
+            if(std::getenv("SAYALL")) std::printf("like: codec %d, %d MiB, flip %d: %s | %s\n", codec, (int)beside, (int)flip, said[0].c_str(), said[1].c_str());
+            check(said[0] == said[1], "a file with short last strips and little memory, codec "+std::to_string(codec)+", "+std::to_string(beside)+" MiB"+(flip ? ", flipped" : "")+": "+said[1]+", without them "+said[0]);
+        }
+        // (one of them damaged: right or not as where the GPU has it to decode, and the error's text that of a read whose strips the host decodes. The GPU's
+        // says besides that what the process holds there cannot be relied on, where nvCOMP was given the strip: here it never is)
+        for(const int codec : {COMPRESSION_ZSTD, COMPRESSION_ADOBE_DEFLATE}) for(const bool whole : {false, true}) for(const int where : {0, 1, 2, 3}){
+            Stack s{codec, 512, 513, 120, 512, Smooth, whole};
+            // (3: a sound stream of too few bytes)
+            s.few = where == 3;
+            const std::string path = dir+"/bad.tif";
+            uint64_t at = 0, n = 0;
+            bool ok = writeStack(path, s);
+            if(TIFF* const t = ok ? TIFFOpen(path.c_str(), "r") : nullptr){
+                ok = TIFFSetDirectory(t, 77);
+                at = TIFFGetStrileOffset(t, 1); n = TIFFGetStrileByteCount(t, 1);
+                TIFFClose(t);
+            }
+            if(s.few){}
+            else if(FILE* const f = ok && n ? std::fopen(path.c_str(), "r+b") : nullptr){
+                // (its first byte, one in the middle, its last)
+                const long to = (long)(at + (where == 0 ? 0 : where == 1 ? n/2 : n - 1));
+                std::fseek(f, to, SEEK_SET);
+                const int b = std::fgetc(f);
+                std::fseek(f, to, SEEK_SET);
+                std::fputc(b ^ 0x55, f);
+                std::fclose(f);
+            }
+            else ok = false;
+            // (by the GPU, by the host, with little memory)
+            bool right[3] = {false, false, false};
+            std::string errs[3];
+            for(const int way : {2, 1, 0}){
+                gpuReleaseTiffBuffers();
+                setFree(way == 2 ? s.x*s.y*s.z*2 + 700*MiB : 6144*MiB);
+                if(way == 1) setenv("CPPTIFF_GPU_TEST_FAIL", "shortread:3", 1);
+                right[way] = read({{path, s}}, false, false, false);
+                unsetenv("CPPTIFF_GPU_TEST_FAIL");
+                errs[way] = err;
+            }
+            std::string all;
+            for(int way = 0; way < 3; way++) all += std::string(way ? "; " : " ")+(way == 0 ? "GPU" : way == 1 ? "host" : "little memory")+(right[way] ? " right" : " not right")+" \""+errs[way].substr(errs[way].find("could") == std::string::npos ? 0 : errs[way].find("could"))+"\"";
+            check(ok && right[0] == right[2] && right[1] == right[2] && errs[1] == errs[2], nameOf(s)+", damaged at "+std::to_string(where)+":"+all);
+            if(std::getenv("SAYALL")) std::printf("damaged: %s at %d:%s\n", nameOf(s).c_str(), where, all.c_str());
+            std::remove(path.c_str());
+        }
+        setFree(6144*MiB);
     }
     outside += strays();
     check(!outside, std::to_string(outside)+" accesses outside the memory allocated");

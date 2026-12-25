@@ -639,7 +639,7 @@ static void made(){
 static void shortLast(){
     warm();
     const std::string f = path.substr(0, path.size() - 7)+"short.tif";
-    for(const uint64_t rows : {100, 400}){
+    for(const uint64_t rows : {100, 400, 511}){
         TIFF* const t = TIFFOpen(f.c_str(), "w");
         bool ok = t != nullptr;
         for(uint64_t z = 0; ok && z < Z; z++){
@@ -1370,7 +1370,7 @@ static void serve(){
     warm(s);
     const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
         {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}},
-        {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 0, 90}}}};
+        {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips of one row", {{511, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 0, 90}}}};
     int number = 0;
     for(auto &x : all) for(const bool flip : {false, true}){
         std::vector<std::string> f;
@@ -1661,7 +1661,7 @@ static void unread(){
     // (with so little free that every kind here goes by the CPU: then the pinned buffer holds all the strips. One that goes in small parts on the GPU has a smaller one)
     const uint64_t byCpu = 20*MiB;
     const std::vector<std::pair<const char*, std::vector<Kind>>> all{{"strips of 32 KiB", {{16, 0, 1, false, 0, 64}}}, {"strips of 512 KiB, a predictor", {{256, 0, 1, true, 0, 64}}}, {"tiles", {{0, 128, 1, false, 0, 64}}},
-        {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}}, {"zstd's level 19", {{32, 0, 1, false, 0, 64, 32, 0, 19}}}};
+        {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}}, {"zstd's level 19", {{32, 0, 1, false, 0, 64, 32, 0, 19}}}, {"short last strips of one row", {{511, 0, 1, false, 0, 64}}}, {"short last strips of one row, a predictor", {{511, 0, 1, true, 0, 64}}}};
     for(auto &x : all) for(const bool flip : {false, true}){
         std::vector<std::string> f;
         for(auto &k : x.second) f.push_back(make(k, number++));
@@ -3729,10 +3729,10 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 15}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
-                                 {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
+                                 {"serve", serve, 18}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"grow", grow, 16}, {"unread", unread, 50}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

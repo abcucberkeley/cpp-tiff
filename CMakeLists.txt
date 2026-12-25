@@ -658,6 +658,11 @@ if(BUILD_TESTS)
         add_test(NAME gpustrips COMMAND gpuStripsTest ${CMAKE_CURRENT_BINARY_DIR}/gpustrips)
         set_tests_properties(gpustrips PROPERTIES ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
+        # (with a pinned buffer kept that is smaller than a part's strips: a read whose short last strips the host decodes stages as one of a file without them)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpustrips_keep128)
+        add_test(NAME gpustrips_keep128 COMMAND gpuStripsTest ${CMAKE_CURRENT_BINARY_DIR}/gpustrips_keep128)
+        set_tests_properties(gpustrips_keep128 PROPERTIES ENVIRONMENT
+            "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecuda;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp6>;CPPTIFF_GPU_STRICT=0;CPPTIFF_GPU_KEEP_MB=128;OMP_NUM_THREADS=2")
         # (reads short of GPU memory planned by the counted work memory of zstd strips: beside the stand-in with a build id that src/gpu/zstdwork.h has)
         add_library(fakeNvcomp61 SHARED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fakenvcomp6.cpp)
         set_target_properties(fakeNvcomp61 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
