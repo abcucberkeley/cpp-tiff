@@ -32,9 +32,9 @@ if 'CPPTIFF_ASK_CHILD' not in os.environ:
     env.update(CPPTIFF_ASK_CHILD='1', LD_LIBRARY_PATH=folder + ':' + os.environ.get('LD_LIBRARY_PATH', ''), CPPTIFF_GPU_STRICT='0',
                CPPTIFF_NVCOMP_LIBRARY=os.path.join(folder, 'libfakeNvcomp6.so'), OMP_NUM_THREADS='2', CUDA_VISIBLE_DEVICES='', CPPTIFF_GPU_PROFILE='1')
     # (one process a group: what a group switches off stays so)
-    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside door'.split()
+    GROUPS = 'values loop never binding conditions errors text back lost gc threads ends narrow last held given after little steady told uncounted late ending beside again againbeside door'.split()
     # (how many checks each has)
-    WANT = dict(values=12, loop=4, never=10, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, door=4)
+    WANT = dict(values=12, loop=4, never=10, binding=11, conditions=25, errors=23, text=5, back=9, lost=6, gc=6, threads=2, ends=2, narrow=14, last=36, held=8, given=12, after=2, little=4, steady=2, told=2, uncounted=6, late=8, ending=2, beside=22, again=3, againbeside=3, door=4)
     bad = 0
     # (these beside a list in a file of their own: a group that a merge of two changes to this file leaves out fails)
     if sys.argv[1:] in ([], ['list']):
@@ -1230,7 +1230,7 @@ else:
 
 def beside():
     # Beside other Python threads: the real binding, keeper (lender.h) and library, with the wrapper's own two functions
-    questions, lend = [], wr._idle_lend
+    questions, lend, group = [], wr._idle_lend, sys.argv[1]
 
     def noting(*a):
         # (of each question but one that only looks: whether parts are still to be read, for how long the others may stand still, the offers' ms, whether a keeper is to lend)
@@ -1318,6 +1318,45 @@ def beside():
         while not go.is_set():
             time.sleep(0.01)
 
+    def again(other):
+        # (other: beside a thread that waits, which no loan holds up. Beside one that wakes every 10 ms the step rule (steptimes.h) had said no after the dear loans, and rightly kept to it: a run showed
+        # the forecast's one try refused by that rule alone, not by its price. And these times are only what the forecast learns, not real ones, so to that rule's clock no loan here helps)
+        # Three loans that take longer than 0 (165 ms, 0 takes 150), and from then on loans that take 40: does it find out? Only a loan shows what loans take, so a lender that refuses
+        # what the forecast wants to try ends borrowing for good. (A process of its own, as the forecast has to be new: the first three loans count in full. All in one part, below 200 ms)
+        # On a card whose prices were measured: on another one the forecast waits four times as many reads before it tries again
+        os.environ['FAKE_SMS'], sms = '108', ctypes.c_int()
+        cuda.cuDeviceGetAttribute(ctypes.byref(sms), 16, 0)
+        assert sms.value == 108, 'the stand-in for the driver is older than this test: build it again'
+        hook = 'borrow:2,fixzero:150,fixlent:165,lendsays:0'
+        out, got = begin(switch=hook + ',sayslend:0', piece=512 * M), []
+        while len(got) < 40 and not (len(got) > 8 and all(abs(told[0] - 150) < 7.5 for _, _, told, _ in got[-8:])):
+            got.append(one(out))
+        end, loans = start(waits) if other else lambda: None, []
+        # (the first loan by a question with 0's time in it: beside another thread the first such question is in vain, as what that thread uses is not known before)
+        while len(loans) < 60 and sum(borrowed(r) for r, *_ in loans) < 3:
+            hooks('borrow:1,fixzero:150,fixlent:165,lendsays:0' if any(borrowed(r) for r, *_ in loans) else hook + ',sayslend:1')
+            loans.append(one(out))
+            if not borrowed(loans[-1][0]):
+                time.sleep(0.05)
+        # The forecast by itself. It tries once more after 8 reads as with 0, twice as many for each loan in a row that was dearer: 64 here, and some to spare for a read that teaches nothing
+        hooks('borrow:2,fixzero:150,fixlent:40,lendsays:0')
+        then = [one(out)]
+        first = then[0][2]
+        judge(sum(borrowed(r) for r, *_ in loans) == 3 and abs(first[0] - 150) < 7.5 and abs(first[1] - 165) < 9 and not borrowed(then[0][0]),
+              f'{group}: three loans, and the forecast says {first[0]} ms with 0 and {first[1]} borrowed: no more of them for now', got[-3:] + loans + then)
+        while len(then) < 72 and not borrowed(then[-1][0]):
+            then.append(one(out))
+        n = len(then)
+        # (lender.h can say no by the times alone: then the library says that nothing was lent, and the wrapper was not asked)
+        asked_it = [x for x in then if x[1] or x[3] or 'nothing lent' in x[0][2]]
+        judge(borrowed(then[-1][0]), f'{group}: loans take 40 ms from now on: {"borrowed again at read " + str(n) if borrowed(then[-1][0]) else "nothing borrowed"} of 72 at the most, '
+              f'a lender wanted for {len(asked_it)} of them', then[:2] + asked_it[:6] + then[-3:])
+        # (and goes on: all but a read as with 0 now and then, to compare with)
+        on = [one(out) for _ in range(40)]
+        end()
+        n = sum(borrowed(r) for r, *_ in on)
+        judge(n >= 36 and all(r[0] and not r[1] and not r[3] for r, *_ in got + loans + then + on) and not cache.used,
+              f'{group}: and {n} of the next 40 borrowed, told {on[-1][2]}', [x for x in on if not borrowed(x[0])][:6] + on[-1:])
     ran, out_as_run = [0], []
 
     def none_but(no):
@@ -1331,6 +1370,9 @@ def beside():
                 out_as_run.append(len(cache.used))
     make_cupy()
     world.quiet = True
+    if group != 'beside':
+        again(group == 'againbeside')
+        return
     KINDS = (Tensor, 'PyTorch'), (Array, 'CuPy')
     for kind, name in KINDS:
         cache.segs.clear()
@@ -2434,4 +2476,4 @@ def told():
 
 # ---- the groups
 {'values': values, 'loop': loop, 'never': never, 'binding': binding, 'conditions': conditions, 'errors': errors, 'text': text, 'back': back, 'lost': lost, 'gc': collection,
- 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted, 'late': late, 'ending': ending, 'beside': beside, 'door': door}[sys.argv[1]]()
+ 'threads': threads, 'ends': ends, 'narrow': narrow, 'last': last, 'held': held, 'given': given, 'after': after, 'little': little, 'steady': steady, 'told': told, 'uncounted': uncounted, 'late': late, 'ending': ending, 'beside': beside, 'again': beside, 'againbeside': beside, 'door': door}[sys.argv[1]]()

@@ -352,7 +352,9 @@ X R cuCtxPopCurrent_v2(void** c){ calls++; if(c) *c = cur; cur = st[--sp]; retur
 X R cuCtxGetDevice(int* d){ calls++; *d = 0; return 0; }
 // (FAKE_CC: the device's compute capability, major * 10 + minor; 0: none known)
 static int capability(){ const char* const e = std::getenv("FAKE_CC"); return e ? std::atoi(e) : 80; }
-X R cuDeviceGetAttribute(int* v, int a, int){ calls++; *v = a == 13 ? 1410000 : a == 75 ? capability()/10 : a == 76 ? capability()%10 : a == 16 ? 80 : a == 136 ? 0 : 1; return 0; }
+// (FAKE_SMS: its multiprocessors. 108 with the 1.41 GHz it names: an A100, a card whose prices were measured, see src/gpu/pricedclock.h)
+static int multiprocessors(){ const char* const e = std::getenv("FAKE_SMS"); return e ? std::atoi(e) : 80; }
+X R cuDeviceGetAttribute(int* v, int a, int){ calls++; *v = a == 13 ? 1410000 : a == 75 ? capability()/10 : a == 76 ? capability()%10 : a == 16 ? multiprocessors() : a == 136 ? 0 : 1; return 0; }
 struct F { std::string n; long born = resets; };
 // (modules loaded since last read)
 static std::atomic<long> modules{0};

@@ -42,11 +42,15 @@ struct LendKept {
     // that nobody lends to would ask after each loan to a large one. A loan says nothing of a larger block.
     // As a pause ends one read asks, and the others go on without until it has its answer (mayAsk, settled), for as long again as the pause was at most
     enum { sizes = 48, longestPauseMs = 60000, longestDoubledMs = 5000, questionsPaused = 50 };
-    struct Pause { std::atomic<int64_t> until{0}, lasted{0}, noted{0}; std::atomic<uint32_t> us{0}, othersRan{0}, above{0}; };
+    // (failed: with CPPTIFF_GPU_STRICT a read of that size, which would have fitted by the free memory, was refused memory by the driver: the next one asks, whatever the
+    // forecast or a pause says, or it might fail the same way for ever. Until one was served without lent memory: after a loan
+    // the comparison would still be due, and fail again)
+    struct Pause { std::atomic<int64_t> until{0}, lasted{0}, noted{0}; std::atomic<uint32_t> us{0}, othersRan{0}, above{0}; std::atomic<bool> failed{false}; };
     enum : uint32_t { EndedFromAbove = 1, InVainSince = 2 };
     Pause pauses[4][sizes];
     static int64_t now(){ return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     static int sizeOf(const double decoded){ return decoded >= 1 ? std::min(std::ilogb(decoded), sizes - 1) : 0; }
+    std::atomic<bool> &failed(const uint64_t kind, const double decoded){ return pauses[kind & 3][sizeOf(decoded)].failed; }
     bool paused(const uint64_t kind, const double decoded) const { return now() < pauses[kind & 3][sizeOf(decoded)].until.load(); }
     // Whether a read of that size may ask now. mine: not 0 where a pause has just ended and this is the read that asks: settled takes it once the answer is there
     bool mayAsk(const uint64_t kind, const double decoded, int64_t &mine){

@@ -3335,7 +3335,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(asking.says < 2) x.way = asking.says ? f::Borrow : f::AsWithZero;
             l.rest = x;
             // (what is taught is the whole read's time, with the answer that was of the whole read)
-            if(!part) l.answer = x;
+            if(!part){ l.answer = x; l.all.assign(1, x); }
             // (for tests, CPPTIFF_GPU_TEST_FAIL=partsays:0: what the forecast is told of each part)
             if(testHook("partsays", 0)) std::fprintf(stderr, "cpp-tiff lending part %zu: strips %zu to %zu, stored %.0f, decoded %.0f, frames %.0f, strips left %.0f, parts %d, as with 0 %.3f ms\n", part, first, last,
                                                      own.stored*own.times, own.decoded*own.times, own.frames*own.times, own.units*own.times, own.times, x.zeroMs);
@@ -3359,7 +3359,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             // without it, its bytes read again. The program's work is done)
             q.busyMs = 0;
             const f::Answer now = f::ask(c.lend.zstd, l.constants, q);
-            asking.offer = {bytes, 1, std::max(0.0, share*(now.lentMs - asking.before - 1e-3*c.lend.answerUs.load()) - l.readMs)};
+            asking.offer = {bytes, 1, std::max(0.0, share*(now.offerMs - asking.before - 1e-3*c.lend.answerUs.load()) - l.readMs)};
             S::Need &need = asking.need;
             need.offers = &asking.offer; need.count = 1; need.part = part; need.restReads = 0; need.zeroMs = l.always ? 0 : partly.on ? share*std::max(0.0, now.zeroMs - asking.before) : now.zeroMs;
             const uint64_t got = putQuestion();
@@ -3445,13 +3445,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             if(!l.events.recorded) return no("no event");
             // (a read of CPPTIFF_GPU_LEND=1, whose parts are not cut before one is refused: as they will be then, see again. Laid out anew after a no)
             if(l.atOnce) planOwn(false);
-            const bool always = l.always, fails = strict && !own.fits;
+            const bool always = l.always, fails = strict && (!own.fits || c.lend.failed(who.kind, decodedAll).load());
             // (zstd, with little else beside it. Strips stored as they are or decoded by the CPU gain nothing in a block; deflate and two codecs do not)
             const uint64_t asRead = (uint64_t)decodedAll - imageBytes;
             const bool zstd = strips[Zstd] && !strips[Deflate] && !strips[LzwKind] && (double)asRead <= decodedAll/16;
             if(!zstd && !always) return no("not a kind that borrows");
             if(who.when == S::ElseFails && !fails) return no("it works without");
             l.decoded = decodedAll;
+            l.saidFits = strict && own.fits;
             // (for tests, CPPTIFF_GPU_TEST_FAIL=paused:0: a pause that never ends)
             if(!l.noPause && !fails && (!c.lend.mayAsk(who.kind, decodedAll, l.asksForAll) || testHook("paused", 0))){
                 // (for a lender that must know of each read that is short, asked or not: by the CPU time of the program's other threads from one to the next)
@@ -3485,6 +3486,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 c.lend.clock.store(ghz > 0 ? ghz : 0.001);
             }
             l.constants = f::constantsFor(c.cc/10, c.lend.clock.load(), false);
+            // (what a read in a lent block takes beyond its plan: 0 in place of the prices' own 0 to 2.9 ms. On the four cards with prices at least a quarter of the reads measured
+            // took no more than that, and with 0 more loops of short reads find a block that makes them faster, while none came out more than 2 % slower than without borrowing)
+            l.constants.lentMs = 0;
             const f::Batch wholeBatch = batches(1);
             f::Plan atBest;
             atBest.batches = &wholeBatch; atBest.count = 1;
@@ -3542,6 +3546,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 q.lent.batches = &b; q.lent.count = 1; q.lent.inFlight = w.parts > 2 ? 2 : 1;
                 f::Answer x = f::ask(c.lend.zstd, l.constants, q);
                 if(says < 2) x.way = says ? f::Borrow : f::AsWithZero;
+                l.all.push_back(x);
                 if(l.sizes < 16) l.told[l.sizes++] = Lending::Told{w.parts, x.lentMs};
                 // (none taken: the one told to take the least)
                 if(answers.empty() && (l.sizes == 1 || x.way == f::Borrow || x.lentMs < l.answer.lentMs)) l.answer = x;
@@ -3550,10 +3555,19 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 if(w.parts == 1 && testHook("onepart", 0)) continue;
                 // (how long the pieces are out: not the asking, which is in the forecast's time (Constants::lentMs) and which a lender that weighs the offer takes off
                 // itself. One that forgets what its answer took, as Python's does after 5 s, leaves it out once)
-                offers.push_back({w.bytes, 1, std::max(0.0, x.lentMs - before - 1e-3*c.lend.answerUs.load())});
+                offers.push_back({w.bytes, 1, std::max(0.0, x.offerMs - before - 1e-3*c.lend.answerUs.load())});
                 answers.push_back(x);
                 kept.push_back(std::move(w));
             }
+            // (a size that is due to be compared with 0 and is told to be the fastest: the read is the comparison, for every size that is due, and asks nobody)
+            const f::Answer* due = nullptr;
+            double least = 1e300;
+            for(const f::Answer &x : l.all){
+                if(x.way == f::Borrow) least = std::min(least, x.lentMs);
+                else if(x.due && (!due || x.lentMs < due->lentMs)) due = &x;
+            }
+            // (never one with CPPTIFF_GPU_STRICT that would fail as with 0: none of its answers is due, see Question::zeroFails)
+            if(due && !always && due->lentMs < least){ l.answer = *due; answers.clear(); offers.clear(); }
             l.asked = zstd && !fails && !l.atOnce && l.answer.counts;
             if(l.asked) StorageSeen::met();
             l.offers = (int)offers.size();
@@ -5142,6 +5156,7 @@ static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY,
         if(!lending.out()) return r;
         const bool mayRun = r && (lending.mayRun || mk.setAside > 0 || saysWorkMayRun(errString));
         onceMore = r && !mayRun;
+        if(onceMore) lending.failedMs = 1e3*secondsSince(caller.start);
         lending.back(!lending.used ? S::Unused : !r ? S::Used : mayRun ? S::MayRun : S::Again, S::NoReason);
         return r;
     };
@@ -5158,7 +5173,12 @@ static uint8_t readRun(const std::vector<GpuTiffRead> &reads, const bool flipXY,
     }
     if(lending.who){
         lending.endMs = 1e3*secondsSince(caller.start);
-        const char* const taught = r || failedOnce ? "it failed" : lending.teach();
+        if(lending.c && lending.decoded > 0){
+            std::atomic<bool> &failed = lending.c->lend.failed(lending.who->kind, lending.decoded);
+            if(!r && !lending.used && !lending.lentParts) failed.store(false);
+            else if(lending.saidFits && errString.find("Not enough GPU memory") != std::string::npos) failed.store(true);
+        }
+        const char* const taught = lending.teach(r != 0, failedOnce);
         // (said once a process: why reads that may borrow go by the forecast's own numbers here for good)
         static std::atomic<bool> told{false};
         if(profileOn() && !StorageSeen::counted() && !told.exchange(true))

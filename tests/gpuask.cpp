@@ -817,7 +817,8 @@ static void storage(){
     for(int k = 0; k < 20; k++){ d = read(&l, no); taught += d.has("| taught |"); }
     check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads teach: "+d.line);
     const std::string before = d.state();
-    for(int k = 0; k < 3; k++){ d = read(&l, "borrow:2,sayslend:0,memory:0,slowread:5"); check(d.ok && d.has("waited for its storage") && d.state() == before, "storage: a read that waits: "+d.line+before); }
+    double spent = d.number("spent ");
+    for(int k = 0; k < 3; k++){ d = read(&l, "borrow:2,sayslend:0,memory:0,slowread:5"); const double was = spent; spent = d.number("spent "); check(d.ok && d.has("waited for its storage") && d.state() == before && std::fabs(spent - was - d.number("zero ")) < 0.01, "storage: a read that waits: "+d.line+before+", "+std::to_string(was)+" ms of reading before"); }
     taught = 0;
     for(int k = 0; k < 20; k++){ d = read(&l, no); taught += d.has("| taught |"); }
     check(taught >= 18, "storage: "+std::to_string(taught)+" of 20 warm reads after it teach");
@@ -2507,6 +2508,345 @@ static void locks(){
     check(found == 15, "locks: "+std::to_string(found)+" locks declared in the GPU sources:"+where);
 }
 
+// A read that borrows goes as with 0 from time to time, to compare. Where that read's time cannot be told, the reads after it borrow all the same: 40 of them
+static void due(){
+    const auto fake_reset = (void(*)())fn("fake_reset");
+    // (strips, which the CPU takes where memory is short, and tiles, which it does not)
+    const std::vector<Kind> kinds{{16, 0, 1, false, 0, 64}, {0, 256, 1, false, 0, 64}};
+    const std::vector<std::string> files{make(kinds[0], 990), make(kinds[1], 991)};
+    const auto fake_refuse = (void(*)(long, long))fn("fake_refuse");
+    const std::string fixed = "borrow:2,fixzero:900,fixlent:300";
+    // (what keeps such a read from being told: nothing, its files' storage; nothing, and GPU memory that is there as counted but that the driver refuses, so that it goes by the CPU)
+    const char* const what[] = {"strips, told", "strips, it waits for its storage", "tiles, told", "tiles, it goes another way than told"};
+    int first = 0;
+    for(int w = 0; w < 4; w++){
+        const std::vector<Kind> k{kinds[w/2]};
+        const std::vector<std::string> f{files[w/2]};
+        if(w % 2 == 0) first = 0;
+        // (a read that waits for its files' storage by itself teaches nothing, and the reads after it go by other numbers: then the scene begins anew, as it does where another read is due than in the pair's first)
+        int number = 0, waited = 0;
+        std::string moved;
+        for(int go = 0; go < 6; go++){
+        if(number && number != first){ moved += " "+std::to_string(first)+" for "+std::to_string(number); first = number; }
+        number = 0;
+        fake_reset();
+        cuCtxSetCurrent(ctx);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        // (the output and the lender's block went with the context)
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "due: no memory"); return; }
+        warm(s);
+        int borrowed = 0, after = 0, wrong = 0, untold = 0;
+        std::string whys, line;
+        int run = 0;
+        std::string runs;
+        waited = 0;
+        for(int i = 0; i < 200 && after < (w == 1 ? 120 : 40); i++){
+            // (from the read that is due on, by its number)
+            const bool from = first && i >= first;
+            Lends l;
+            l.gives = true;
+            if(from && w == 3) fake_refuse(0, 1 << 30);
+            const Did d = reads(&l, (fixed + (from && w == 1 ? ",readin:0" : "")).c_str(), f, k, false, s, 20*MiB);
+            fake_refuse(0, 0);
+            if(w % 2 && i <= first && d.has("to compare with") != (i == first)){ number = i < first ? i : first + 1; break; }
+            if(!from && d.has("it waited for its storage")){ number = first; waited = 1; break; }
+            if(from && !line.size()) line = d.line;
+            wrong += !d.ok;
+            const bool lent = l.state == (uint64_t)S::Used || l.state == (uint64_t)S::Again;
+            if(from){ if(!lent) run++; else if(run){ runs += " "+std::to_string(run); run = 0; } }
+            if(from && i > first){ after++; borrowed += lent; untold += !lent && !d.has("| taught"); }
+            const size_t why = d.line.find("| borrow: ") == std::string::npos ? d.line.find("| as with 0: ") : d.line.find("| borrow: ");
+            if(whys.size() < 1500) whys += " "+std::to_string(i)+(lent ? ":lent" : ":")+(lent || why == std::string::npos ? "" : d.line.substr(why + 2, d.line.find(',', why) - why - 2))+(i < 40 && !d.has("| taught") ? " (not told)" : "");
+            if(w % 2 == 0 && !first && i && d.has("to compare with")) first = i;
+        }
+        if(number || waited){ if(w % 2 == 0) first = 0; continue; }
+        check(first > 0 && after == (w == 1 ? 120 : 40) && !wrong && (w == 1 ? runs == " 9 2 1 1" : borrowed >= 38), std::string("due, ")+what[w]+": read "+std::to_string(first)+" is due to compare"+(moved.empty() ? moved : " (the numbers changed:"+moved+")")+", "+std::to_string(borrowed)+" of the "+std::to_string(after)+" after it borrow, as with 0 one after another"+runs+", "+std::to_string(untold)+" go as with 0 and are not told, "+std::to_string(wrong)+" wrong;"+whys+"\n     "+line);
+        break;
+        }
+        if(number || waited) check(false, std::string("due, ")+what[w]+": six times a read waited for its storage, or another was due:"+moved);
+    }
+    for(auto &x : files) unlink(x.c_str());
+}
+// With CPPTIFF_GPU_STRICT a read of the forecast's that fits by the free memory, but that the driver refuses: it fails, and the next of its size asks. Once one was served without a loan, the forecast decides again
+static void refusedThen(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const auto fake_refuse = (void(*)(long, long))fn("fake_refuse");
+    setenv("CPPTIFF_GPU_STRICT", "1", 1);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], 996)};
+    std::string did;
+    bool ok = true;
+    // (0: it is refused; 1 to 6: refused still, but lent to; 7: nothing is refused any more, and nothing lent; 8: nor. The forecast lets none of them ask: it has learnt nothing yet)
+    for(int i = 0; i < 9; i++){
+        Lends l;
+        l.gives = i < 7;
+        fake_refuse(0, i < 7 ? 1 << 30 : 0);
+        const Did d = reads(&l, "borrow:2,fixzero:900,fixlent:300", f, k, false, s, 100*MiB);
+        fake_refuse(0, 0);
+        const bool fine = !i ? !d.ok && !l.asked && d.err.find("Not enough GPU memory") != std::string::npos : d.ok && l.asked == (i < 8) && (i > 6 || l.state == (uint64_t)S::Used);
+        ok = ok && fine;
+        if(!fine || i == 1) did += "\n     "+std::to_string(i)+": "+(d.ok ? "right" : d.err)+", asked "+std::to_string(l.asked)+", "+d.line;
+    }
+    // (the same where the read that is refused is the comparison that is due after reads that borrowed: found first with nothing refused, by its number. That may be one earlier or later the next time, as a read that waited for its files' storage teaches nothing: then again, with the number seen)
+    int first = 0, borrowed = 0, moved = 0;
+    std::string then;
+    for(int pass = 0; pass < 2 && moved < 6; pass++){
+        ((void(*)())fn("fake_reset"))();
+        cuCtxSetCurrent(ctx);
+        void* t = nullptr;
+        cuStreamCreate(&t, 1);
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "refusedthen: no memory"); return; }
+        warm(t);
+        for(int i = 0; i < 100 && (pass ? first && i <= first + 6 : !first); i++){
+            Lends l;
+            l.gives = true;
+            const bool from = pass && i >= first;
+            fake_refuse(0, from ? 1 << 30 : 0);
+            const Did d = reads(&l, "borrow:2,fixzero:900,fixlent:300", f, k, false, t, 100*MiB);
+            fake_refuse(0, 0);
+            if(!pass){ if(i && d.has("to compare with")) first = i; continue; }
+            if(i < first ? d.has("to compare with") : i == first && l.asked){ first = i < first ? i : first + 1; moved++; pass = 0; break; }
+            const bool lent = d.ok && (l.state == (uint64_t)S::Used || l.state == (uint64_t)S::Again);
+            if(i == first && (d.ok || l.asked || d.err.find("Not enough GPU memory") == std::string::npos)) then += "\n     "+std::to_string(i)+", due: "+(d.ok ? "right" : d.err)+", asked "+std::to_string(l.asked)+", "+d.line;
+            if(i > first){ borrowed += lent; if(!lent) then += "\n     "+std::to_string(i)+": "+(d.ok ? "right" : d.err)+", asked "+std::to_string(l.asked)+", "+d.line; }
+        }
+    }
+    check(first > 0 && moved < 6 && borrowed == 6 && then.empty(), "refusedthen: read "+std::to_string(first)+" ("+std::to_string(moved)+" times another than before) is due to compare and refused memory, of the six after it "+std::to_string(borrowed)+" borrow and are right"+then);
+    setenv("CPPTIFF_GPU_STRICT", "0", 1);
+    unlink(f[0].c_str());
+    check(ok, "refusedthen: a strict read that the driver refuses memory, six more that are lent some, and two with none refused: "+did);
+}
+// What a read puts into the account of what borrowing may cost, judged on whole reads: a loan whose run failed and was made again once, with all of its run and its question in it, and two
+// questions in vain of one read once, with the time of both
+static void booked(){
+    warm(nullptr);
+    for(const int how : {0, 1}){
+        Lends l;
+        l.ms = 40;
+        l.gives = true;
+        const Did a = read(&l, "borrow:1");
+        const Did b = read(&l, how ? "borrow:1,lent:0" : "borrow:1,lent:2");
+        const double more = b.number("lost ") - a.number("lost "), run = b.number("booked run "), end = b.number("end "), took = b.number("question ");
+        // (the second run is told nowhere, nor is the read a comparison: the account grows by the first run alone, and nothing else changes)
+        check(a.ok && b.ok && l.asked == 2 && l.state == (uint64_t)(how ? S::Unused : S::Again) && runsOf(b) == 2 && b.has("| it failed |") && run >= 40 && run >= took && run < end && std::fabs(run - b.number("(first run ")) < 0.002 && std::fabs(more - run) < 0.01 && !b.has("booked question") &&
+              b.number("spent ") == a.number("spent ") && b.number("| reads ") == a.number("| reads "),
+              std::string("booked, a loan that failed ")+(how ? "before" : "after")+" its block was used: "+std::to_string(more)+" ms more lost, its first run "+std::to_string(run)+" of "+std::to_string(end)+" ms, the question "+std::to_string(took)+": "+b.err+b.line+"; the read before it: "+a.line);
+    }
+    {
+        // (the pause after such a loan goes by all of the run that failed, not by the question alone, which here takes next to nothing)
+        Lends l;
+        l.gives = true;
+        ((void(*)())fn("fake_reset"))();
+        cuCtxSetCurrent(ctx);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "booked: no memory"); return; }
+        warm(s);
+        const Did d = read(&l, "borrow:1,lent:2", s);
+        const double run = d.number("booked run "), took = d.number("question "), pause = d.number("pause ");
+        check(d.ok && l.asked == 1 && run > 2*took && pause >= std::min(5000.0, 50*run) - 1, "booked, the pause after a loan whose run failed: "+std::to_string(pause)+" ms, the run "+std::to_string(run)+", its question "+std::to_string(took)+": "+d.err+d.line);
+    }
+    for(const int how : {0, 1}){
+        // (every loan fails so: what that costs ends the asking, 20 ms or 2 % of the time, not the pauses, which are waited for here)
+        const std::vector<Kind> k{{16, 0, 1, false, 0, 4}};
+        const std::vector<std::string> f{make(k[0], 993)};
+        ((void(*)())fn("fake_reset"))();
+        cuCtxSetCurrent(ctx);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "booked: no memory"); return; }
+        warm(s);
+        const std::string hooks = "borrow:2,fixzero:15,fixlent:5";
+        bool right = true;
+        double before = 0, most = 0, lost = 0, spent = 0;
+        for(int i = 0, used = 0; i < 400 && used < 3; i++){
+            Lends l;
+            l.gives = true;
+            const Did d = reads(&l, hooks.c_str(), f, k, false, s, 2*MiB);
+            right = right && d.ok;
+            used += l.state == (uint64_t)S::Used;
+            before = d.number("lost ");
+        }
+        int asked = 0, last = -1;
+        std::string line;
+        for(int i = 0; i < 60; i++){
+            Lends l;
+            l.gives = true;
+            l.ms = 8;
+            const Did d = reads(&l, (hooks+(how ? ",lent:0" : ",lent:2")).c_str(), f, k, false, s, 2*MiB);
+            right = right && d.ok && (!l.asked || runsOf(d) == 2);
+            if(l.asked){ asked++; last = i; most = std::max(most, d.number("booked run ")); usleep((useconds_t)(1000*std::max(0.0, d.number("pause ")) + 5000)); }
+            lost = d.number("lost ") - before;
+            spent = d.number("spent ");
+            line = d.line;
+        }
+        unlink(f[0].c_str());
+        check(right && asked >= 2 && last < 40 && lost <= 20 + 0.02*spent + most, std::string("booked, 60 reads whose loans all fail ")+(how ? "before" : "after")+" their block is used: "+std::to_string(asked)+" were lent to, the last at read "+
+              std::to_string(last + 1)+", "+std::to_string(lost)+" ms lost, "+std::to_string(most)+" at most at once, of "+std::to_string(spent)+": "+line);
+    }
+    {
+        // (what 0 is told to take is as before such a loan, and the next loan comes as soon, whether it failed after its block was used or before)
+        const std::vector<Kind> k{{16, 0, 1, false, 0, 4}};
+        const std::vector<std::string> f{make(k[0], 994)};
+        int next[2] = {0, 0};
+        double told[2][2] = {}, lost[2][2] = {{-1, -1}, {-1, -1}};
+        bool right = true;
+        std::string lines;
+        for(const int how : {0, 1}){
+            ((void(*)())fn("fake_reset"))();
+            cuCtxSetCurrent(ctx);
+            void* s = nullptr;
+            cuStreamCreate(&s, 1);
+            fake_free(4096*MiB);
+            if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "booked: no memory"); return; }
+            warm(s);
+            const std::string hooks = "borrow:2,fixzero:15,fixlent:5";
+            bool failed = false;
+            for(int i = 0, used = 0; i < 1000 && !next[how]; i++){
+                Lends l;
+                l.gives = true;
+                const bool now = used == 3 && !failed;
+                const Did d = reads(&l, (hooks+(now ? how ? ",lent:0" : ",lent:2" : "")).c_str(), f, k, false, s, 2*MiB);
+                right = right && d.ok;
+                if(now && l.asked){
+                    failed = runsOf(d) == 2;
+                    right = right && failed && l.state == (uint64_t)(how ? S::Unused : S::Again);
+                    told[how][0] = d.number("zero ") - d.number("before ");
+                    lost[how][0] = d.number("lost ");
+                    lines += "\n     "+d.line;
+                    usleep((useconds_t)(1000*std::max(0.0, d.number("pause ")) + 5000));
+                    used = -1;
+                    continue;
+                }
+                if(failed && !told[how][1]) told[how][1] = d.number("zero ") - d.number("before ");
+                // (what later reads that are lent to, or go as with 0, leave as it is)
+                if(failed) lost[how][1] = std::max(lost[how][1], d.number("lost "));
+                if(failed) used--;
+                if(l.state == (uint64_t)S::Used){ if(failed) next[how] = -used - 1; else used++; }
+            }
+        }
+        unlink(f[0].c_str());
+        const bool same = std::fabs(told[0][1] - told[0][0]) < 0.05 && std::fabs(told[1][1] - told[1][0]) < 0.05;
+        check(right && same && next[0] > 0 && next[1] > 0 && next[1] <= next[0] && std::fabs(lost[0][1] - lost[0][0]) < 0.001 && std::fabs(lost[1][1] - lost[1][0]) < 0.001, "booked, after a loan that failed after its block was used and one that failed before: 0 told to take "+std::to_string(told[0][0])+" ms, then "+std::to_string(told[0][1])+
+              ", and "+std::to_string(told[1][0])+", then "+std::to_string(told[1][1])+"; lost "+std::to_string(lost[0][0])+", then "+std::to_string(lost[0][1])+", and "+std::to_string(lost[1][0])+", then "+std::to_string(lost[1][1])+"; the next loan at read "+std::to_string(next[0])+" and "+std::to_string(next[1])+lines);
+    }
+    {
+        // (so little free that it goes by the CPU: the pinned buffer holds its strips, and the lender is asked once more when they are read)
+        const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+        const std::vector<std::string> f{make(k[0], 995)};
+        Lends l;
+        l.ms = 30;
+        l.unread = true;
+        const Did a = reads(&l, "borrow:1", f, k, false, nullptr, 20*MiB);
+        l.did.clear();
+        const Did b = reads(&l, "borrow:1", f, k, false, nullptr, 20*MiB);
+        unlink(f[0].c_str());
+        const double more = b.number("lost ") - a.number("lost ");
+        const double both = b.number("booked question ");
+        check(a.ok && b.ok && l.did == "lend lend" && both >= 60 && both < 100 && std::fabs(more - both) < 0.01 && std::fabs(both - b.number(", question ")) < 0.01, "booked, two questions of a read: "+l.did+", "+std::to_string(more)+" ms more lost: "+b.err+b.line);
+    }
+}
+// Refusals that no pause follows, or few: what bounds the time of the questions is the account. 1,000 reads told as 15 ms, 12 ms a question
+static void byTurns(){
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 4}};
+    const std::vector<std::string> f{make(k[0], 997)};
+    const char* const what[] = {"Unread always", "Unread and other threads by turns", "a loan and other threads by turns"};
+    // (questions of 12 ms, and of 3 ms: less than such a read can win by the constants, or it would ask nobody any more whatever is booked, see questionUs)
+    for(const int ms : {12, 3}) for(int w = 0; w < 3; w++){
+        ((void(*)())fn("fake_reset"))();
+        cuCtxSetCurrent(ctx);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "byturns: no memory"); return; }
+        warm(s);
+        int n = 0, lent = 0, wrong = 0;
+        double asking = 0;
+        std::string last;
+        std::map<std::string, int> whys;
+        for(int i = 0; i < 1000; i++){
+            Lends l;
+            l.ms = ms;
+            const int turn = n;
+            l.gives = w == 2 && turn % 2 == 0;
+            const bool unread = w == 0 || (w == 1 && turn % 2 == 0);
+            l.inside = [&]{ if(!l.gives) l.reason = unread ? S::Unread : S::OthersRun; };
+            const Did d = reads(&l, "borrow:2,fixzero:15,fixlent:5", f, k, false, s, 2*MiB);
+            wrong += !d.ok;
+            if(!l.asked){ const size_t x = d.line.find("offers "), y = d.line.find(", zero", x); whys[x < y && y != std::string::npos ? d.line.substr(x, y - x) : d.line.substr(0, 60)]++; continue; }
+            n++;
+            last = d.line;
+            if(l.state == (uint64_t)S::Used) lent++; else asking += d.number("question ");
+        }
+        check(!wrong && n > 0 && (w < 2 || lent > 0) && asking <= 0.03*15*1000 + 20, std::string("byturns, ")+what[w]+", "+std::to_string(ms)+" ms a question: "+std::to_string(n)+" of 1000 reads asked (the others: "+[&]{ std::string t; for(const auto &w : whys) t += std::to_string(w.second)+" "+w.first+"; "; return t; }()+"), "+std::to_string(lent)+" were lent to, the others' questions took "+std::to_string(asking)+" ms, "+std::to_string(wrong)+" wrong; "+last);
+    }
+    unlink(f[0].c_str());
+}
+// What a read in a lent block is told to take is its plan's time, with no price of the block's own beside it. The stand-in's card is no measured one, and the nearest one's 2.898 ms would be in it.
+// A context's first read is told by the constants alone, beside what passed before its question, so it is told the same every time
+static void price(){
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], 989)};
+    const double want = 6.096;
+    double lent[2] = {-1, -1};
+    std::string line;
+    for(double &x : lent){
+        ((void(*)())fn("fake_reset"))();
+        cuCtxSetCurrent(ctx);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        fake_free(4096*MiB);
+        if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "price: no memory"); return; }
+        warm(s);
+        Lends l;
+        const Did d = reads(&l, "borrow:2", f, k, false, s, 20*MiB);
+        line = d.line;
+        if(d.ok && d.has("the first read")) x = d.number(", lent ") - d.number(", before ");
+    }
+    check(std::fabs(lent[0] - want) < 0.3 && std::fabs(lent[1] - want) < 0.3, "price: two contexts' first reads are told to take "+std::to_string(lent[0])+" and "+std::to_string(lent[1])+" ms in a block, after what passed before the question, "+std::to_string(want)+" expected; "+line);
+    unlink(f[0].c_str());
+}
+// Loans that waited for their storage much longer than the reads as with 0 that did: none is lent to for a while, and then again, as the reads told as with 0 make up for it
+static void stalled(){
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 4}};
+    const std::vector<std::string> f{make(k[0], 998)};
+    ((void(*)())fn("fake_reset"))();
+    cuCtxSetCurrent(ctx);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    fake_free(4096*MiB);
+    if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "stalled: no memory"); return; }
+    warm(s);
+    int wrong = 0, loans = 0, held = 0, until = 0;
+    std::string why;
+    // (known well enough first that it borrows)
+    for(int i = 0, used = 0; i < 400 && used < 3; i++){ Lends l; l.gives = true; wrong += !reads(&l, "borrow:2,fixzero:15,fixlent:5", f, k, false, s, 2*MiB).ok; used += l.state == (uint64_t)S::Used; }
+    for(int i = 0; i < 400 && !why.size(); i++){
+        Lends l;
+        l.gives = true;
+        // (told to have taken 400 ms, the reads as with 0 that wait 15)
+        const Did d = reads(&l, "borrow:2,fixzero:15,fixlent:400,readin:0", f, k, false, s, 2*MiB);
+        wrong += !d.ok;
+        loans += l.state == (uint64_t)S::Used;
+        if(d.has("not faster where it waits")) why = d.line;
+    }
+    for(int i = 0; i < 1000 && !until; i++){
+        Lends l;
+        l.gives = true;
+        const Did d = reads(&l, "borrow:2,fixzero:15,fixlent:5", f, k, false, s, 2*MiB);
+        wrong += !d.ok;
+        if(l.state == (uint64_t)S::Used) until = i + 1; else held++;
+    }
+    check(!wrong && why.size() && loans > 0 && until > 1, "stalled: "+std::to_string(loans)+" loans held up, "+std::to_string(held)+" reads after them as with 0, the first loan at read "+std::to_string(until)+" (0: none in 1000), "+std::to_string(wrong)+" wrong; "+why);
+    unlink(f[0].c_str());
+}
 // Over the free memory in steps of half a MiB, from none to more than a read needs: the way and the parts told of a read's own way are those it runs, and those of
 // the read with CPPTIFF_GPU_LEND=0. With CPPTIFF_GPU_STRICT=1 a read that fails without a loan has asked for one, and works with it
 static void band(){
@@ -3276,7 +3616,7 @@ int main(int argc, char** argv){
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
+                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 7}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

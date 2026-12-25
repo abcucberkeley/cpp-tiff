@@ -108,7 +108,7 @@ CHECK(bf::workBytes(w, 6000, 5) == 248 && bf::workBytes(w, 5300, 5) == 248 && bf
         for(int i = 0; i < 4; i++){ const bf::Constants c = bf::constantsFor(M[i].major, M[i].ghz, false); CHECK(c.measured && c.retry == 8 && c.batch > 0 && c.cpuByte > 0 && c.further > 0 && c.further <= c.sequences && c.uploadGBs > 1); CHECK(bf::constantsFor(M[i].major, 1.01*M[i].ghz, true).measured);
             for(int j = 0; j < i; j++) CHECK(bf::constantsFor(M[j].major, M[j].ghz, false).literals != c.literals); }
         const struct { int major; double ghz; int like; } U[7] = {{8, 1.98, 1}, {8, 2.3, 2}, {9, 1.98, 2}, {9, 1.41, 2}, {12, 2.4, 3}, {6, 0, 0}, {7, 1.7, 0}};
-        for(const auto &u : U){ const bf::Constants c = bf::constantsFor(u.major, u.ghz, false), m = bf::constantsFor(M[u.like].major, M[u.like].ghz, false); CHECK(!c.measured && c.retry == 32 && c.literals == m.literals && c.sequences == m.sequences && c.cpuByte == m.cpuByte); } }
+        for(const auto &u : U){ const bf::Constants c = bf::constantsFor(u.major, u.ghz, false), m = bf::constantsFor(M[u.like].major, M[u.like].ghz, false); CHECK(!c.measured && c.retry == 8 && c.literals == m.literals && c.sequences == m.sequences && c.cpuByte == m.cpuByte); } }
     {   // (sequences of further blocks: at their own price; frames of one block at the first's alone)
         bf::Constants c; c.batch = 1; c.sequences = 2; c.further = 0.5; c.ghz = 1; bf::Work x; x.known = true; x.frames = 1; x.decoded = x.mostDecoded = 131072; x.sequences = x.mostSequences = 8000; bf::Batch b; b.decoded = 131072; b.stored = 1; b.frames = 1;
         CHECK(std::fabs(bf::inside::batchMs(c, x, b, 0) - 17) < 1e-9); x.decoded = x.mostDecoded = b.decoded = 4*131072; CHECK(std::fabs(bf::inside::batchMs(c, x, b, 0) - (1 + 2*2 + 0.5*6)) < 1e-9); }
@@ -314,6 +314,76 @@ CHECK(bf::workBytes(w, 6000, 5) == 248 && bf::workBytes(w, 5300, 5) == 248 && bf
                 v.sequences = v.mostSequences = (uint64_t)(next(0, 0.12)*frame); bf::Batch b2; b2.frames = 64*(1 + (int)next(0, 100)); b2.decoded = b2.frames*frame; b2.stored = b2.frames*stored; bf::Question p; p.work = &v; p.cpus = 1 + (int)next(0, 16); p.zeroOnCpu = true; p.lent.batches = &b2; p.lent.count = 1; p.busyMs = next(0, 600); p.cpuAheadBytes = next(0, 1.2)*b2.decoded;
                 const bf::Answer a = bf::ask(fresh, c, p); const double gain = a.zeroMs - a.lentMs; under += gain > 1e-6 + bf::mostGainMs(c, b2.stored, b2.decoded, b2.frames, p.cpus, true, p.own, p.lent); }
             CHECK(under == 0); }
+    }
+    {   // compared: a comparison that was made counts as made, told or not
+        const bf::Constants c = bf::constantsFor(8, 1.41, false); bf::Batch b; b.decoded = 64e6; b.stored = 32e6; b.frames = 64;
+        const auto asks = [&](const bf::State &s, const bool cpu, const double lent, const double zero){ bf::Question p; p.own.batches = &b; p.own.count = 1; p.lent = p.own; p.zeroOnCpu = cpu; p.cpus = 8; p.given.zeroMs = zero; p.given.zeroHostMs = 1; p.given.lentMs = lent; p.given.content = 3; p.given.measured = true;
+            const bf::Answer x = bf::ask(s, c, p); CHECK(x.due == !std::strcmp(x.why, "to compare with")); CHECK(!x.due || x.way == bf::AsWithZero); return x; };
+        // (borrows until a comparison is due, and says after how many)
+        const auto untilDue = [&](bf::State &s, const bool cpu){ int n = 0; for(; n < 500; n++){ const bf::Answer x = asks(s, cpu, 10, 100); if(x.due) break; CHECK(x.way == bf::Borrow); bf::tell(s, c, x, bf::Borrow, 10); } return n; };
+        const auto words = [](const bf::State &s, const bool spent, const bool waits){ std::vector<uint64_t> v; for(const auto &x : s.learnt) for(const auto &y : x) v.push_back(y.load()); for(const auto &x : s.seen) v.push_back(x.load()); for(const auto &x : s.untold) for(const auto &y : x) v.push_back(y.load()); if(waits) for(const auto &x : s.waits) for(const auto &y : x) v.push_back(y.load());
+            v.push_back(s.lostUs.load()); v.push_back(s.reads.load()); v.push_back(s.busy.load()); if(spent) v.push_back(s.spentUs.load()); return v; };
+        for(const bool cpu : {false, true}){
+            // (not called, it stays due; called with a time that says nothing new, the next ones come after 4, 8, 16, 32, 32 ... borrowed reads: 0 was never measured)
+            { bf::State s; CHECK(untilDue(s, cpu) == 4); for(int i = 0; i < 50; i++) CHECK(asks(s, cpu, 10, 100).due);
+              for(const int n : {8, 16, 32, 32, 32, 32, 32}){ const bf::Answer x = asks(s, cpu, 10, 100); bf::compared(s, &x, 1, 300, false); CHECK(untilDue(s, cpu) == n); }
+              // (one that is told: from there on as version 8)
+              const bf::Answer x = asks(s, cpu, 10, 100); bf::State o; for(int i = 0; i < 4; i++) bf::tell(o, c, asks(o, cpu, 10, 100), bf::Borrow, 10); bf::compared(s, &x, 1, -1, false); bf::tell(s, c, x, bf::AsWithZero, 100); bf::tell(o, c, asks(o, cpu, 10, 100), bf::AsWithZero, 100);
+              CHECK(untilDue(s, cpu) == untilDue(o, cpu)); }
+            // (0 measured once: 6 borrowed reads, then 12, 24, and 32 for good)
+            { bf::State s; bf::tell(s, c, asks(s, cpu, 10, 100), bf::AsWithZero, 100); CHECK(untilDue(s, cpu) == 6); for(const int n : {12, 24, 32, 32, 32}){ const bf::Answer x = asks(s, cpu, 10, 100); bf::compared(s, &x, 1, 300, false); CHECK(untilDue(s, cpu) == n); } }
+            // (never measured, and less was waited: believed of this very read, whatever others of its sort take afterwards)
+            { bf::State s; untilDue(s, cpu); const bf::Answer x = asks(s, cpu, 10, 100); bf::compared(s, &x, 1, 40, false); for(int i = 0; i < 6; i++){ const bf::Answer o = asks(s, cpu, 20, 200); CHECK(o.sort == x.sort && o.sameZero != x.sameZero); bf::tell(s, c, o, bf::AsWithZero, 200); }
+              CHECK(std::fabs(asks(s, cpu, 10, 100).zeroMs - 40) < 0.5); }
+            // (a time: less than 0 is believed to take is believed, more is not, measured before or not)
+            for(const bool measured : {false, true}){ bf::State s; if(measured) bf::tell(s, c, asks(s, cpu, 10, 100), bf::AsWithZero, 100); untilDue(s, cpu); bf::Answer x = asks(s, cpu, 10, 100); CHECK(std::fabs(x.zeroMs - 100) < 1);
+              bf::compared(s, &x, 1, 300, false); untilDue(s, cpu); x = asks(s, cpu, 10, 100); CHECK(std::fabs(x.zeroMs - 100) < 1);
+              bf::compared(s, &x, 1, 40, false); x = asks(s, cpu, 10, 100); CHECK(std::fabs(x.zeroMs - 40) < 0.4 && x.way == bf::Borrow); untilDue(s, cpu); x = asks(s, cpu, 10, 100);
+              bf::compared(s, &x, 1, 9, false); x = asks(s, cpu, 10, 100); CHECK(std::fabs(x.zeroMs - 9) < 0.1 && x.way == bf::AsWithZero && !x.due); }
+            // (disturbed: again at the next read until eight have waited, then once, then no more; its time counts all the same)
+            { bf::State s; untilDue(s, cpu); for(const int times : {9, 2, 1, 1, 1, 1, 1}){ int n = 0; for(; n < 100; n++){ const bf::Answer x = asks(s, cpu, 10, 100); if(!x.due) break; bf::compared(s, &x, 1, 150, true); } CHECK(n == times); untilDue(s, cpu); }
+              const bf::Answer x = asks(s, cpu, 10, 100); bf::tell(s, c, x, bf::AsWithZero, 100); untilDue(s, cpu); bf::Answer y = asks(s, cpu, 10, 100); bf::compared(s, &y, 1, 50, true); y = asks(s, cpu, 10, 100); CHECK(y.due && std::fabs(y.zeroMs - 50) < 0.5); }
+            // (without any time, as failed: due until one has a time, told or not, disturbed or not)
+            const int most = bf::inside::compareBlind;
+            for(const int how : {0, 1, 2, 3}){ bf::State s; untilDue(s, cpu); for(int i = 1; i <= most; i++){ const bf::Answer x = asks(s, cpu, 10, 100); CHECK(x.due); bf::compared(s, &x, 1, -1, i % 2 == 0); if(i < most) CHECK(untilDue(s, cpu) == (i < 3 ? 4 << i : 32)); }
+              for(int i = 0; i < 80; i++){ const bf::Answer x = asks(s, cpu, 10, 100); CHECK(x.due && x.way == bf::AsWithZero); if(i % 2) bf::compared(s, &x, 1, -1, false); }
+              const bf::Answer x = asks(s, cpu, 10, 100); if(how < 2) bf::compared(s, &x, 1, 300, how == 1); else{ if(how == 2) bf::compared(s, &x, 1, -1, false); bf::tell(s, c, x, bf::AsWithZero, 100); } int n = 0; for(; how == 1 && n < 40 && asks(s, cpu, 10, 100).due; n++){ const bf::Answer y = asks(s, cpu, 10, 100); bf::compared(s, &y, 1, 300, true); }
+              CHECK(asks(s, cpu, 10, 100).way == bf::Borrow && (how != 1 || n == 8)); if(!how) CHECK(untilDue(s, cpu) == (most > 3 ? 32 : 4 << most)); }
+            // (offerMs: lentMs where the block is told faster, or not borrowed; of a second try the constants' time, of a first one the least that it may take, and half of 0's at most)
+            { bf::State s; bf::Answer x = asks(s, cpu, 60, 100); CHECK(x.offerMs == x.lentMs); bf::tell(s, c, x, bf::AsWithZero, 100); x = asks(s, cpu, 60, 100); CHECK(x.way == bf::Borrow && x.offerMs == x.lentMs); bf::tell(s, c, x, bf::Borrow, 103); x = asks(s, cpu, 60, 100); CHECK(x.way == bf::AsWithZero && x.offerMs == x.lentMs && x.lentMs > 100);
+              for(int i = 0; i < 30; i++){ x = asks(s, cpu, 60, 100); if(x.second) break; bf::tell(s, c, x, bf::AsWithZero, 100); } CHECK(x.second && x.lentMs > 100 && std::fabs(x.offerMs - 0.5*x.zeroMs) < 1e-6); }
+            { bf::State s; bf::tell(s, c, asks(s, cpu, 30, 100), bf::AsWithZero, 100); bf::tell(s, c, asks(s, cpu, 30, 100), bf::Borrow, 103); bf::Answer x; for(int i = 0; i < 30; i++){ x = asks(s, cpu, 30, 100); if(x.second) break; bf::tell(s, c, x, bf::AsWithZero, 100); } CHECK(x.second && std::fabs(x.offerMs - 30) < 1e-6); }
+            { bf::State s; for(int i = 0; i < 3; i++) bf::tell(s, c, asks(s, cpu, 20.4, 20), bf::AsWithZero, 20); const bf::Answer x = asks(s, cpu, 20.4, 20); if(cpu) CHECK(x.way == bf::AsWithZero && x.offerMs == x.lentMs); else CHECK(x.way == bf::Borrow && !x.second && x.lentMs > x.zeroMs && std::fabs(x.offerMs - 0.5*x.zeroMs) < 1e-6); }
+            // (blocks of three sizes: one call for all, and one step further, not three)
+            { bf::State s; bf::tell(s, c, asks(s, cpu, 10, 100), bf::AsWithZero, 100); const double t[] = {10, 12, 15}; bf::Answer x[3]; for(const double ms : t) for(int i = 0; i < 40; i++) bf::tell(s, c, asks(s, cpu, ms, 100), bf::Borrow, ms);
+              for(int i = 0; i < 3; i++){ x[i] = asks(s, cpu, t[i], 100); CHECK(x[i].due); } bf::compared(s, x, 3, 100, false); for(const double ms : t) CHECK(asks(s, cpu, ms, 100).way == bf::Borrow); CHECK((s.untold[x[0].sort][cpu ? 0 : 1].load() & 0xFFFF) == 1 && !s.untold[x[0].sort][cpu ? 1 : 0].load()); }
+            // (one of three sizes is told: the others' comparison was made too, whatever is said of a time that is not there)
+            for(const bool disturbed : {false, true}){ bf::State s; bf::tell(s, c, asks(s, cpu, 10, 100), bf::AsWithZero, 100); const double t[] = {10, 12, 15}; bf::Answer x[3]; for(const double ms : t) for(int i = 0; i < 40; i++) bf::tell(s, c, asks(s, cpu, ms, 100), bf::Borrow, ms);
+              for(int i = 0; i < 3; i++){ x[i] = asks(s, cpu, t[i], 100); CHECK(x[i].due); } bf::compared(s, x, 3, -1, disturbed); bf::tell(s, c, x[0], bf::AsWithZero, 100); for(const double ms : t) CHECK(asks(s, cpu, ms, 100).way == bf::Borrow); }
+            // (nothing due: only the time spent reading, beside what waiting takes, as far as 0 is taken to need it; none for a read without a time, or none for an answer that does not count)
+            { bf::State s; const bf::Answer x = asks(s, cpu, 99.5, 100); CHECK(!x.due); const std::vector<uint64_t> was = words(s, false, false); bf::compared(s, &x, 1, 60, false); CHECK(s.spentUs.load() == 60000); bf::compared(s, &x, 1, 5000, true); CHECK(s.spentUs.load() == 160000); bf::compared(s, &x, 1, -1, false);
+              bf::compared(s, &x, 1, nan, false); bf::compared(s, &x, 1, inf, true); bf::compared(s, &x, 0, 50, false); bf::compared(s, nullptr, 0, 50, false); const bf::Answer none = bf::Answer(); bf::compared(s, &none, 1, 50, false); CHECK(s.spentUs.load() == 160000 && words(s, false, false) == was); }
+            // (times that are none, for one that is due: as without one, and nothing is learnt)
+            for(const double ms : {nan, inf, -inf, 0.0, 1e12}){ bf::State s; untilDue(s, cpu); const bf::Answer x = asks(s, cpu, 10, 100); bf::compared(s, &x, 1, ms, false); const bf::Answer y = asks(s, cpu, 10, 100); CHECK((y.way == bf::Borrow) == (most > 1) && y.zeroMs == x.zeroMs); }
+            // (a second try that is lent nothing: not called, asked for at every read from the 17th on; called, after 16 reads each time, itself the first of them)
+            for(const bool called : {false, true}){ bf::State s; bf::tell(s, c, asks(s, cpu, 60, 100), bf::AsWithZero, 100); bf::Answer x = asks(s, cpu, 60, 100); CHECK(x.way == bf::Borrow && !x.second); bf::tell(s, c, x, bf::Borrow, 103); std::vector<int> at;
+              for(int i = 1; i <= 90; i++){ x = asks(s, cpu, 60, 100); CHECK(x.second == (x.way == bf::Borrow)); if(x.second){ at.push_back(i); CHECK(x.lentMs > 1.01*x.zeroMs); } if(called) bf::compared(s, &x, 1, -1, false); bf::tell(s, c, x, bf::AsWithZero, 100); }
+              CHECK(at.size() == (called ? 5u : 74u)); for(size_t i = 0; i < at.size(); i++) CHECK(at[i] == (called ? 17 + 16*(int)i : 17 + (int)i)); }
+            // (always disturbed, beside another content of the sort that is told after each: nine times, as alone)
+            { bf::State s; bf::tell(s, c, asks(s, cpu, 10, 100), bf::AsWithZero, 100); untilDue(s, cpu); int n = 0;
+              for(; n < 200; n++){ const bf::Answer x = asks(s, cpu, 10, 100); if(!x.due) break; bf::compared(s, &x, 1, 150, true); const bf::Answer y = asks(s, cpu, 400, 200); CHECK(y.way == bf::AsWithZero && y.sort == x.sort && y.sameZero != x.sameZero); bf::compared(s, &y, 1, -1, false); bf::tell(s, c, y, bf::AsWithZero, 200); }
+              CHECK(n == 9 && asks(s, cpu, 10, 100).way == bf::Borrow); }
+            // (disturbed and failed by turns: the same)
+            { bf::State s; untilDue(s, cpu); int n = 0; for(; n < 200; n++){ const bf::Answer x = asks(s, cpu, 10, 100); if(!x.due) break; bf::compared(s, &x, 1, 150, true); const bf::Answer y = asks(s, cpu, 10, 100); if(y.due) bf::compared(s, &y, 1, -1, false); } CHECK(n == 9 && asks(s, cpu, 10, 100).way == bf::Borrow); }
+            // (a read exactly at a border of the sizes, or one byte above it, offered in 1 to 64 rounds: one sort. And its comparison, told for one of the offers, was made for all)
+            for(const double bytes : {25e6, 1e8, 4e8}) for(const int more : {0, 1}) for(const bool work : {false, true}){ const double all = bytes + more; bf::Work w; w.known = true; w.frames = 64; w.decoded = (uint64_t)all; w.stored = w.decoded/2; w.literals = w.decoded/4; w.sequences = w.decoded/64;
+              bf::State s; bf::Batch m[64]; const auto in = [&](const int rounds){ bf::Batch &r = m[rounds - 1]; r.decoded = all/rounds; r.stored = r.decoded/2; r.frames = 64./rounds; r.units = r.frames; r.times = rounds; bf::Question p; p.own.batches = &r; p.own.count = 1; p.lent = p.own; p.zeroOnCpu = cpu; p.cpus = 8;
+                if(work) p.work = &w; else{ p.given.zeroMs = 100; p.given.zeroHostMs = 1; p.given.lentMs = 10; p.given.content = 3; p.given.measured = true; } return bf::ask(s, c, p); };
+              const int one = in(1).sort; for(int r = 2; r <= 64; r++) CHECK(in(r).sort == one); CHECK(one % 4 == (bytes < 5e7 ? 0 : bytes < 2e8 ? 1 : 2) + more);
+              if(!work){ for(int i = 0; i < 40 && !in(8).due; i++) bf::tell(s, c, in(i % 2 ? 8 : 11), bf::Borrow, 10); bf::Answer x[2] = {in(8), in(11)}; CHECK(x[0].due && x[1].due); bf::compared(s, x, 2, -1, false); bf::tell(s, c, x[1], bf::AsWithZero, 100); CHECK(in(8).way == bf::Borrow && in(11).way == bf::Borrow); } }
+            // (reset, as in a child of fork(), and a new context: nothing of it left)
+            { bf::State s, n; CHECK(words(s, true, true) == words(n, true, true)); untilDue(s, cpu); const bf::Answer x = asks(s, cpu, 10, 100); bf::compared(s, &x, 1, 40, false); CHECK(words(s, true, true) != words(n, true, true)); s.reset(); CHECK(words(s, true, true) == words(n, true, true)); CHECK(untilDue(s, cpu) == 4); }
+        }
     }
     std::printf("%d checks, %d failed\n", done, bad);
     return bad != 0;

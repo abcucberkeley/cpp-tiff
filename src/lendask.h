@@ -211,6 +211,9 @@ struct Lending {
     // (a read that asks for each part by itself: each question is booked by itself, and the lender's thread is one for all of them)
     bool goesOn = false;
     double askedBefore = 0;
+    // (failedMs: from the call's begin to the end of a run that failed in a block and is made again; what this call has put into the account of what borrowing may cost, and booked: said by say)
+    double failedMs = 0, bookedMs = 0;
+    std::string booked;
     void asksAgain(){
         if(asking) return;
         asking = true;
@@ -231,7 +234,16 @@ struct Lending {
         if(answered == OthersRan) c->lend.othersRun(who->kind, decoded, ownCost(), ms);
         else if(answered == Unread) c->lend.otherAnswer(who->kind, decoded);
         else c->lend.inVain(who->kind, decoded, ownCost(), ms, std::chrono::duration_cast<std::chrono::nanoseconds>(from.time_since_epoch()).count());
-        if(asked && !lentParts) cpptiff_forecast::foundNothing(c->lend.zstd, ms);
+        // (a run in the block that failed, as the block goes back: all of it was lost, its questions among it, those booked already not again. The second run is told nowhere)
+        const double lost = failedMs > 0 ? std::max(0.0, failedMs - bookedMs) : lentParts ? 0 : ms;
+        if(asked && lost > 0){
+            cpptiff_forecast::foundNothing(c->lend.zstd, lost);
+            bookedMs += lost;
+            char b[64];
+            std::snprintf(b, sizeof b, " %s %.3f", failedMs > 0 ? "run" : "question", lost);
+            booked += b;
+            if(failedMs > 0){ std::snprintf(b, sizeof b, " (first run %.3f)", failedMs); booked += b; }
+        }
         answered = NotVain;
     }
     CallerEvents events;
@@ -262,6 +274,7 @@ struct Lending {
     const char* step = "not short";
     bool asked = false, empty = false, vain = false;
     cpptiff_forecast::Answer answer;
+    std::vector<cpptiff_forecast::Answer> all;    // (the answers of every size asked about)
     cpptiff_forecast::Constants constants;
     cpptiff_forecast::Answer rest;     // (the answer of the last part asked for)
     cpptiff_forecast::Way went = cpptiff_forecast::AsWithZero;
@@ -309,6 +322,7 @@ struct Lending {
     int lentParts = 0;
     bool halfLent = false;
     std::string half;
+    bool saidFits = false;                                                        // (with CPPTIFF_GPU_STRICT: its own way fits by the free memory, see LendKept::Pause's failed)
     bool asTold = false;                      // (it went the way that the forecast was asked about)
     std::unique_ptr<LenderThread<GpuTiffScratch, insideQuestion>> thread;
     // For tests (CPPTIFF_GPU_TEST_FAIL=heldlocks:0, said by say): the library's locks that the call holds as it calls the lender, tried from a thread of
@@ -323,34 +337,72 @@ struct Lending {
         }).join();
         held += std::string(" ")+when+": "+(h.empty() ? "none" : h)+";";
     }
-    // What the read took goes into what the context has learnt. Returns why not, null where it did
-    const char* teach(){
-        if(!asked) return "not asked";
-        if((!asTold && !halfLent) || workMs < 0) return "another way than told";
-        if(!storage.counts) return "the process's first read that asks";
-        if(storage.waited()) return "it waited for its storage";
-        if(!StorageSeen::counted()) return "waits are not counted here";
+    // What the read took goes into what the context has learnt. Returns why not, null where it did. failed: the read did, again: it failed in a block, or as it was given one, and then went as with 0
+    const char* teach(const bool failed, const bool again){
+        if(!asked) return failed || again ? "it failed" : "not asked";
+        double waited = -1;
+        bool disturbed = false;
+        const char* why = failed ? "it failed" : learnt(waited, disturbed);
+        const bool zero = went == cpptiff_forecast::AsWithZero;
+        if(again && !failed){
+            why = "it failed";
+            disturbed = true;
+        }
+        // (a read that borrowed nothing is the comparison that was due, whether its time can be told or not: or none after it would borrow. Told, its time comes with tell; none only where
+        // it failed. A read as with 0 is told with its wait for room on the GPU inside, however long it was: a read with borrowing off waits there too, so it is 0's own time, and one rare
+        // long wait costs a few reads' time at most.)
+        // (nor is one that failed in a block, or as it was given one, and then went so: what its first run lost is booked, and its second is told nowhere)
+        if(zero && !again) cpptiff_forecast::compared(c->lend.zstd, all.data(), (int)all.size(), why ? waited : -1, disturbed);
+        // (a loan that ended another way than told is told all the same, as one whose own time is not known: so the account of what borrowing may cost has it, and comparisons come)
+        const bool otherLoan = !zero && !again && !failed && !asTold && !disturbed && StorageSeen::counted();
+        // (one that waited, was the first, or the like: only that it was made, or comparisons would never come to a program whose loans always wait)
+        if(why && !otherLoan){
+            if(!zero && !again && !failed) cpptiff_forecast::waited(c->lend.zstd, answer, waited);
+            return why;
+        }
+        cpptiff_forecast::tell(c->lend.zstd, constants, answer, went, waited, cpptiff_forecast::Busy(!asTold ? -1 : empty ? 0 : busyMs));
+        return why;
+    }
+    // (why the read's time is not told, null where it is. waited: the time, above 0 for every read that ended well; disturbed: more is in it than the way takes)
+    const char* learnt(double &waited, bool &disturbed){
+        // (never in a read that ended well: readBody sets it before it ends)
+        if(workMs < 0) return "another way than told";
         const double open = 1e-6*(double)storage.openNs.load()/std::max(1, threads);
         // (to the end of the call: one way gives back GPU buffers of its own there, the other the block)
-        const double waited = endMs - makingMs - open - (went == cpptiff_forecast::AsWithZero ? askedMs + cost() : 0);
-        learntMs = waited;
-        if(open > 0.25*waited) return "opening its files took too long";
-        // (so waited is what the read would have taken without asking, on the clock of the program's work)
-        cpptiff_forecast::tell(c->lend.zstd, constants, answer, went, waited, cpptiff_forecast::Busy(halfLent ? -1 : empty ? 0 : busyMs));
-        return nullptr;
+        const double asking = went == cpptiff_forecast::AsWithZero ? askedMs + cost() : 0;
+        waited = endMs - makingMs - open - asking;
+        // (so that is what the read would have taken without asking, on the clock of the program's work. For one that is not told, more rather than less: with the opening of its files, whose
+        // time is a mean over the threads, and whole where nothing would be left)
+        const double left = waited;
+        if(open > 0.25*waited) waited += open;
+        if(!(waited > 0)) waited = endMs;
+        const char* const other = !asTold && !halfLent ? "another way than told" : nullptr;
+        if(other && went == cpptiff_forecast::AsWithZero) return other;
+        disturbed = true;
+        if(!storage.counts) return "the process's first read that asks";
+        if(storage.waited()) return "it waited for its storage";
+        // (never told apart here: another try would say no more)
+        disturbed = StorageSeen::counted();
+        if(!disturbed) return "waits are not counted here";
+        learntMs = left;
+        if(!(left > 0) || open > 0.25*left) return "opening its files took too long";
+        disturbed = false;
+        return other;
     }
-    // For tests (CPPTIFF_GPU_TEST_FAIL=lendsays:0): a line of all this on stderr as the call ends, with a number made of what the context learnt
+    // For tests (CPPTIFF_GPU_TEST_FAIL=lendsays:0): a line of all this on stderr as the call ends, with a number made of what the context learnt (not of the time spent reading, which every read adds to, nor of how long reads waited)
     void say(const char* const taught) const {
         uint64_t h = 1469598103934665603ull;
-        double pauses = 0, lost = 0;
+        double pauses = 0, lost = 0, spent = 0;
         if(c){
             const auto add = [&](const uint64_t v){ h = (h ^ v)*1099511628211ull; };
             const cpptiff_forecast::State &s = c->lend.zstd;
             for(const auto &x : s.learnt) for(const auto &y : x) add(y.load());
             for(const auto &x : s.seen) add(x.load());
-            add(s.spentUs.load()); add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
+            for(const auto &x : s.untold) for(const auto &y : x) add(y.load());
+            add(s.lostUs.load()); add(s.reads.load()); add(s.busy.load());
             for(const auto &x : c->lend.pauses) for(const auto &y : x) pauses = std::max(pauses, 1e-3*y.us.load());
             lost = 1e-3*(double)c->lend.zstd.lostUs.load();
+            spent = 1e-3*(double)c->lend.zstd.spentUs.load();
         }
         // (every size's time, the shortest first)
         std::vector<Told> by(told, told + sizes);
@@ -359,9 +411,9 @@ struct Lending {
         char one[64];
         for(const Told &x : by){ std::snprintf(one, sizeof one, " %llu:%.3f", (unsigned long long)x.parts, x.ms); all += one; }
         std::fprintf(stderr, "cpp-tiff lending: %s%s | runs %d, looks %d, questions %d, offers %d | %s: %s, zero %.3f, lent %.3f, busy %.3f | took %.3f, buffers %.3f, open %.3f, question %.3f, busy %.3f%s | "
-                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, stood %.3f, asking cost %.3f, its own work %.3f, parts and told:%s\n", half.c_str(), step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
+                     "%s | held:%s | reads %u, pause %.3f, lost %.3f, own parts %llu/%llu, by the %s/%s, state %016llx, before %.3f, end %.3f, learnt %.3f, stood %.3f, asking cost %.3f, its own work %.3f, booked%s, spent %.3f, parts and told:%s\n", half.c_str(), step, runs, looks, questions, offers, answer.way == cpptiff_forecast::Borrow ? "borrow" : "as with 0", answer.why, answer.zeroMs, answer.lentMs,
                      answer.busyMs, workMs, makingMs, 1e-6*(double)storage.openNs.load()/std::max(1, threads), questionMs, busyMs, empty ? " (empty)" : "", taught ? taught : "taught", held.c_str(),
-                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, stoodMs, costMs, ownMs, all.empty() ? " none" : all.c_str());
+                     c ? c->lend.zstd.reads.load() : 0, pauses, lost, (unsigned long long)ownTold, (unsigned long long)ownRan, toldCpu ? "CPU" : "GPU", ranCpu ? "CPU" : "GPU", (unsigned long long)h, beforeMs, endMs, learntMs, stoodMs, costMs, ownMs, booked.empty() ? " nothing" : booked.c_str(), spent, all.empty() ? " none" : all.c_str());
     }
 };
 }  // namespace
