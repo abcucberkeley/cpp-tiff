@@ -8,6 +8,7 @@
 // has walked through, and TIFFSetDirectory reads a directory the map has straight away, where without it the
 // handle walks every directory between the one it is on (or the first) and that one, a read per directory.
 extern "C" int _TIFFGetOffsetFromDirNumber(TIFF* tif, tdir_t dirn, uint64_t* diroff);
+extern "C" int _TIFFGetDirNumberFromOffset(TIFF* tif, uint64_t diroff, tdir_t* dirn);
 extern "C" int _TIFFCheckDirNumberAndOffset(TIFF* tif, tdir_t dirn, uint64_t diroff);
 
 #endif

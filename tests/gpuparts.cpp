@@ -715,7 +715,7 @@ int main(int argc, char** argv){
             opens = 0;
             if(!batch(asks, false, false)) wrong += " failed: " + e;
             seen += (seen.empty() ? " " : ", ") + std::to_string(opens) + " for " + std::to_string(q.second);
-            once1 = once1 && opens > 0 && opens <= 2*q.second + 1;
+            once1 = once1 && opens > 0 && opens <= 2*q.second + 1 + (q.first == &cut);   // (a file cut short is looked at twice)
         }
         counted.clear();
         shown("P0 a batch of 13 reads of 4 files, opens of each for its reads", seen, once1 && isCut);

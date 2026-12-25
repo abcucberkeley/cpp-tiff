@@ -145,6 +145,15 @@ static Told* told = nullptr;
 
 enum Got { Whole, Error, Wrong, Mixed };
 static const uint16_t Unread = 0x3333;
+// The first wrong size that a kind of call gave, which the reading process sends with its counts
+static char wrongSize[96] = "";
+static std::atomic<bool> wrongSizeSet{false};
+static Got sizeIs(const uint64_t x, const uint64_t y, const uint64_t z, const uint64_t bits){
+    if(x == N && y == N && z == Z && bits == 16) return Whole;
+    if(!wrongSizeSet.exchange(true))
+        std::snprintf(wrongSize, sizeof wrongSize, "%llu x %llu x %llu, %llu bits", (unsigned long long)x, (unsigned long long)y, (unsigned long long)z, (unsigned long long)bits);
+    return Wrong;
+}
 struct Call { const char* name; Kind kind; std::function<Got(const char*)> f; };
 // (each slice wholly one of the two images; Mixed: of samples of both, or zeros)
 static Got slices(const std::vector<uint16_t> &v){
@@ -165,8 +174,8 @@ struct Out {
     Got after(const bool read){ return std::count(v.get() + n, v.get() + n + Behind, 0x5A) != (std::ptrdiff_t)Behind ? Wrong : read ? Whole : Error; }
 };
 static const std::vector<Call> calls{
-    {"getTiffInfo", Plain, [](const char* p){ TiffInfo i; if(getTiffInfo(p, i)) return Error; return i.x == N && i.y == N && i.z == Z && i.bits == 16 ? Whole : Wrong; }},
-    {"getImageSize", Plain, [](const char* p){ uint64_t* d = getImageSize(p); if(!d) return Error; const bool r = d[0] == N && d[1] == N && d[2] == Z; std::free(d); return r ? Whole : Wrong; }},
+    {"getTiffInfo", Plain, [](const char* p){ TiffInfo i; if(getTiffInfo(p, i)) return Error; return sizeIs(i.x, i.y, i.z, i.bits); }},
+    {"getImageSize", Plain, [](const char* p){ uint64_t* d = getImageSize(p); if(!d) return Error; const Got r = sizeIs(d[1], d[0], d[2], 16); std::free(d); return r; }},
     {"getDataType", Plain, [](const char* p){ const uint64_t b = getDataType(p); return b == 16 ? Whole : b ? Wrong : Error; }},
     // (these two say 1 for a file they cannot open, too)
     {"getSamplesPerPixel", Plain, [](const char* p){ return getSamplesPerPixel(p) == 1 ? Whole : Wrong; }},
@@ -180,7 +189,7 @@ static const std::vector<Call> calls{
     {"readTiffParallelInfo", Plain, [](const char* p){
         TiffInfo i;
         if(getTiffInfo(p, i)) return Error;
-        if(i.x != N || i.y != N || i.z != Z || i.bits != 16) return Wrong;
+        if(sizeIs(i.x, i.y, i.z, i.bits) == Wrong) return Wrong;
         std::vector<uint16_t> v(N*N*Z, Unread);
         return readTiffParallelInfo(p, i, v.data(), 1) ? slices(v) : Error; }},
     // (a value of no file is one that the read left there: what it reads by the wrong places is all A or B, or the first page's, with no such value)
@@ -260,13 +269,14 @@ int main(int argc, char** argv){
             dup2(none, 2);
             int counts[4] = {0, 0, 0, 0};
             const int e = run(c, path, least, counts);
-            const ssize_t w = write(say[1], counts, sizeof counts);
-            _exit(w == (ssize_t)sizeof counts ? e : 4);
+            const ssize_t w = write(say[1], counts, sizeof counts), t = write(say[1], wrongSize, sizeof wrongSize);
+            _exit(w == (ssize_t)sizeof counts && t == (ssize_t)sizeof wrongSize ? e : 4);
         }
         close(say[1]);
         int status = 0, counts[4] = {0, 0, 0, 0};
         const bool ended = reader > 0 && waitpid(reader, &status, 0) == reader;
-        const bool said = read(say[0], counts, sizeof counts) == (ssize_t)sizeof counts;
+        char size[sizeof wrongSize] = "";
+        const bool said = read(say[0], counts, sizeof counts) == (ssize_t)sizeof counts && read(say[0], size, sizeof size) == (ssize_t)sizeof size;
         close(say[0]);
         int w = 0;
         const bool wrote = waitpid(writer, &w, WNOHANG) == 0;
@@ -275,8 +285,9 @@ int main(int argc, char** argv){
         unlink(path.c_str());
         const bool good = ended && said && wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0;
         failed += !good;
-        std::printf("%s  %s of a file written again meanwhile: %s%d right, %d errors, %d of both images or zeros, %d wrong%s\n", good ? "PASS" : "FAIL", c.name,
+        std::printf("%s  %s of a file written again meanwhile: %s%d right, %d errors, %d of both images or zeros, %d wrong%s%s\n", good ? "PASS" : "FAIL", c.name,
                     ended && WIFSIGNALED(status) ? ("ENDED BY "+std::string(strsignal(WTERMSIG(status)))+"; ").c_str() : "", counts[Whole], counts[Error], counts[Mixed], counts[Wrong],
+                    size[0] ? (" (first: " + std::string(size) + ", where both files are " + std::to_string(N) + " x " + std::to_string(N) + " x " + std::to_string(Z) + ", 16 bits)").c_str() : "",
                     !wrote ? "; the writer ended" : good || counts[Wrong] || !said ? "" : tooMany(counts[Whole], counts[Mixed]) ? "; too many of both or zeros" : !counts[Whole] ? "; no whole file met" : "; no file cut short met");
     }
     std::printf("%d of %d kinds of call right\n", (int)calls.size() - failed, (int)calls.size());

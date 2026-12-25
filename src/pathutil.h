@@ -16,7 +16,7 @@ TIFF* tiffOpenPath(const char* path, const char* mode);
 // 10,000 small images and of planar 256 x 256 images took 1.3 times as long with 1 thread and 2-3 times with 10 (M2 Pro).
 // Windows refuses to cut a local file that is mapped: the writer's truncation fails (ERROR_USER_MAPPED_FILE) for as long
 // as a call has the file open. (Whether the server of a network share refuses it too is not known.)
-#if defined(__linux__)
+#if defined(__linux__) && !defined(CPPTIFF_TEST_WITH_MAP)   // (that one: tests/growing.cpp)
 #define CPPTIFF_READS_WITHOUT_MAP
 static const char* const openToRead = "rm";
 #else

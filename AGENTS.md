@@ -178,7 +178,7 @@ PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; en
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest names: `roundtrip`, `forkunload` and `exitbeside` (not Windows), `nothrow`, `firstfork` and `rewritten` (Linux), `unload` (Windows), `gpuslots`, and the GPU group below.
+- CTest names: `roundtrip`, `growing`, `growing_map` (Linux), `forkunload` and `exitbeside` (not Windows), `nothrow`, `firstfork` and `rewritten` (Linux), `unload` (Windows), `gpuslots`, and the GPU group below.
 - MATLAB (licensed; CI: R2024b): under a minute with the MEX build; ends "MATLAB tests PASSED".
 - The C++ and Python tests use the first visible NVIDIA GPU, some also the second, and fill much of its memory.
   On a shared machine, or to skip them: `CUDA_VISIBLE_DEVICES=`.

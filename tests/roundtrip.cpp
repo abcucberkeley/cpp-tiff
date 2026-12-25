@@ -9,6 +9,7 @@
 // build segfaults, the CTest log shows exactly which step/dtype/compression died.
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <functional>
 #include <cstdint>
 #include <cstdio>
@@ -64,7 +65,9 @@ static FILE* openUtf8(const std::string& path, const char* mode){
 static const char* swapName = nullptr;          // (null: every open as asked)
 static std::vector<std::string> swapPattern;    // (the file of each open in turn; the last one's for those after it)
 static std::atomic<int> swapOpens{0};
+static void openMet();
 static long openFor(const char* path, const int flags, const unsigned mode){
+    openMet();
     if(swapName && !std::strcmp(path, swapName)) path = swapPattern[std::min<size_t>((size_t)swapOpens++, swapPattern.size() - 1)].c_str();
     return syscall(SYS_openat, AT_FDCWD, path, flags, mode);
 }
@@ -83,6 +86,35 @@ extern "C" int open64OfTest(const char* path, int flags, ...){
     const unsigned mode = va_arg(a, unsigned);
     va_end(a);
     return (int)openFor(path, flags | O_LARGEFILE, mode);
+}
+
+// And read(), by which libtiff reads: while cutReads is set, the reads from the cutFrom-th to before the cutTo-th, and those from
+// the cutAgain-th on at or behind the byte cutBehind, meet the end of the file, as when another program cuts it short, fills it and cuts it again;
+// or they read zeros (zerosFirst, zerosAgain), as while that program has made the file's space, but not written its bytes yet.
+// cutSecond: the reads are counted from the file's second open on, and those before it at or behind that byte meet the end.
+static bool cutReads = false;   // (one thread reads then)
+static long readsMet = 0, cutFrom = 0, cutTo = 0, cutAgain = 0;
+static off_t cutBehind = 0;
+static bool zerosFirst = false, zerosAgain = false;
+static int opensMet = 0;
+static off_t cutSecond = 0;
+static void openMet(){ if(cutReads && ++opensMet == 2 && cutSecond) readsMet = 0; }
+extern "C" ssize_t readOfTest(int fd, void* b, size_t n) __asm__("read");
+extern "C" ssize_t readOfTest(int fd, void* b, size_t n){
+    if(cutReads && fd > 2 && cutSecond && opensMet < 2){
+        if(lseek(fd, 0, SEEK_CUR) >= cutSecond) return 0;
+    }
+    else if(cutReads && fd > 2){
+        const long r = readsMet++;
+        const bool first = r >= cutFrom && r < cutTo;
+        if(first || (r >= cutAgain && lseek(fd, 0, SEEK_CUR) >= cutBehind)){
+            if(!(first ? zerosFirst : zerosAgain)) return 0;
+            const ssize_t got = syscall(SYS_read, fd, b, n);
+            if(got > 0) std::memset(b, 0, (size_t)got);
+            return got;
+        }
+    }
+    return syscall(SYS_read, fd, b, n);
 }
 #endif
 
@@ -777,6 +809,32 @@ static double runChild(const char* self, const std::string& f, const char* mode,
     return t;
 }
 #endif
+
+// A stack of 4 images of 4 x 4 behind the header, then their directories, each of 9 tags and more others; the last link is the file's end
+static std::vector<uint8_t> stackByHand(const bool big, const bool swapped, const uint32_t more){
+    const int count = big ? 8 : 2, field = big ? 8 : 4, tags = 9 + (int)more;
+    const uint64_t apart = (uint64_t)count + (uint64_t)tags*(4 + 2*field) + field, first = 16 + 4*32;
+    std::vector<uint8_t> b(first + 4*apart, 7);
+    const auto put = [&](uint64_t at, uint64_t v, int n){ for(int i = 0; i < n; i++) b[at + (swapped ? n - 1 - i : i)] = (uint8_t)(i < 8 ? v >> 8*i : 0); };
+    b[0] = b[1] = swapped ? 'M' : 'I';
+    put(2, big ? 43 : 42, 2);
+    if(big){ put(4, 8, 2); put(6, 0, 2); }
+    put(big ? 8 : 4, first, field);
+    for(uint64_t z = 0; z < 4; z++){
+        const uint64_t d = first + z*apart, tag[9][3] = {{256, 4, 4}, {257, 4, 4}, {258, 3, 16}, {259, 3, 1}, {262, 3, 1}, {273, 4, 16 + z*32}, {277, 3, 1}, {278, 4, 4}, {279, 4, 32}};
+        put(d, (uint64_t)tags, count);
+        for(int i = 0; i < tags; i++){
+            const uint64_t e = d + count + (uint64_t)i*(4 + 2*field);
+            put(e, i < 9 ? tag[i][0] : 60000 + i, 2);
+            put(e + 2, i < 9 ? tag[i][1] : 3, 2);
+            put(e + 4, 1, field);
+            put(e + 4 + field, 0, field);
+            if(i < 9 && tag[i][1] == 4) put(e + 4 + field, tag[i][2], 4); else put(e + 4 + field, i < 9 ? tag[i][2] : 1, 2);
+        }
+        put(d + apart - field, z < 3 ? d + apart : 0, field);
+    }
+    return b;
+}
 
 int main(int argc, char** argv){
 #ifndef _WIN32
@@ -4110,6 +4168,91 @@ int main(int argc, char** argv){
         omp_set_num_threads(prevThreads);
     }
 #endif
+
+    // ---- A file cut short, filled and cut short again while getTiffInfo and getImageSizeZ count its directories, or its space
+    // made, its bytes written and the file cut short again (Linux: with this program's own read(), see cutReads): at whatever
+    // read, the count is right or the answer is an error, never a shorter stack ----
+#ifdef __linux__
+    for(const char* mode : {"w", "wc", "long directories"}){
+        total++;
+        const std::string path = dir + "/cutagain.tif";
+        const std::vector<uint16_t> v(16*16*4, 7);
+        TiffInfo whole, info;
+        cutFrom = cutTo = cutAgain = 1L << 40;   // (never)
+        bool ok = true;
+        if(mode[0] == 'l'){   // (longer than what is read at once of the last one)
+            const std::vector<uint8_t> b = stackByHand(false, false, 60);
+            std::ofstream(path, std::ios::binary).write((const char*)b.data(), (std::streamsize)b.size());
+        }
+        else ok = !writeTiffParallelHelper(path.c_str(), v.data(), 16, mode, 16, 16, 4, 0, false, "lzw", 1, 0, 1);
+        readsMet = 0;
+        cutReads = true;
+        ok = ok && !getTiffInfo(path.c_str(), whole) && whole.z == 4 && whole.offsets.size() == 4 && readsMet;
+        const long reads = readsMet;
+        long calls = 0, shorter = 0;
+        std::string first;
+        std::fflush(stdout);
+        const int saved = dup(1), savedErr = dup(2), null = open("/dev/null", O_WRONLY);   // (getImageSizeZ prints why it fails, and libtiff each time)
+        dup2(null, 1);
+        dup2(null, 2);
+        close(null);
+        // (the second time from the byte behind on: as a whole, or from the last directory on. Zeros again only soon after the
+        // first cut: later they can come just where the last link is asked for, and pass for its 0)
+        const struct { bool zeros, zerosAgain; off_t behind; long soon; } ways[] = {{false, false, 0, 48}, {false, false, (off_t)(ok ? whole.offsets[3] : 0), 48},
+            {true, false, 0, 48}, {true, false, (off_t)(ok ? whole.offsets[3] : 0), 48}, {false, true, 0, 4}};
+        // (and the same while the file is looked at a second time, its last directory having been cut off at the first look)
+        for(const bool second : {false, true}){
+        cutSecond = second && ok ? (off_t)whole.offsets[3] : 0;
+        const long most = mode[0] == 'l' ? 12 : 48;   // (a count of long directories takes ten times as long)
+        for(const auto &way : ways) for(long a = 0; ok && a < reads; a++) for(long b = a; b < a + std::min(most, 24L); b++) for(long c = b; c < b + std::min(most, way.soon); c++){
+            cutBehind = way.behind; zerosFirst = way.zeros; zerosAgain = way.zerosAgain;
+            cutFrom = a; cutTo = b; cutAgain = c; readsMet = 0; opensMet = 0;
+            calls++;
+            bool wrong = getTiffInfo(path.c_str(), info) == 0 && info.z != 4;
+            readsMet = 0; opensMet = 0;
+            const uint32_t z = wrong ? (uint32_t)info.z : getImageSizeZ(path.c_str());
+            wrong = wrong || (z && z != 4);
+            if(wrong && !shorter++)
+                first = " (first: " + std::string(way.zeros ? "zeros in" : "cut in") + " reads " + std::to_string(a) + " to " + std::to_string(b) + ", " + (way.zerosAgain ? "zeros" : "cut") + " from " + std::to_string(c) + ": " + std::to_string(z) + " slices" + (second ? ", second look" : "") + ")";
+        }
+        }
+        cutReads = false;
+        cutSecond = 0;
+        std::fflush(stdout);
+        dup2(saved, 1);
+        dup2(savedErr, 2);
+        close(saved);
+        close(savedErr);
+        if(!ok || shorter) failures++;
+        std::printf("%s  cut while counted  %s: %ld reads a call, %ld calls, %ld a shorter stack without an error%s%s\n", ok && !shorter ? "PASS" : "FAIL",
+                    mode, reads, calls, shorter, first.c_str(), ok ? "" : "; the file was not read whole, or by no read()");
+        std::remove(path.c_str());
+    }
+#endif
+
+    // ---- The last directory's link, by which a list of directories ends, as the last bytes of the file: read with its directory
+    // where that is short, by itself where it is long, in either byte order. The file is whole with it, and cut short without its last byte ----
+    for(const bool big : {false, true}) for(const bool swapped : {false, true}){
+        total++;
+        const std::string path = dir + "/lastlink.tif";
+        std::string wrong;
+        for(const uint32_t more : {0u, 14u, 15u, 16u, 31u, 32u, 33u, 300u}){
+            const int field = big ? 8 : 4, tags = 9 + (int)more;
+            std::vector<uint8_t> b = stackByHand(big, swapped, more);
+            TiffInfo info;
+            int got[3];
+            for(int cut = 0; cut < 3; cut++){   // (whole, without the last byte, and with a last link that leads out of the file)
+                if(cut == 2) for(int i = 0; i < field; i++) b[b.size() - field + i] = i == (swapped ? field - 3 : 2) ? 1 : 0;   // (65536)
+                std::ofstream(path, std::ios::binary).write((const char*)b.data(), (std::streamsize)(b.size() - (cut == 1)));
+                got[cut] = getTiffInfo(path.c_str(), info);
+                if(got[cut] != (cut ? 2 : 0) || info.z != 4)
+                    wrong += (wrong.empty() ? "" : ", ") + std::to_string(tags) + " tags, " + (cut == 1 ? "without the last byte" : cut ? "leading out of the file" : "whole") + ": " + std::to_string(got[cut]) + " and " + std::to_string(info.z) + " slices";
+            }
+        }
+        if(!wrong.empty()) failures++;
+        std::printf("%s  last link           %s, %s: %s\n", wrong.empty() ? "PASS" : "FAIL", big ? "BigTIFF" : "classic", swapped ? "big-endian" : "little-endian", wrong.empty() ? "as it is" : wrong.c_str());
+        std::remove(path.c_str());
+    }
 
     std::printf("\n%d/%d round trips passed\n", total - failures, total);
     return failures ? 1 : 0;

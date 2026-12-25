@@ -395,6 +395,23 @@ if(BUILD_TESTS)
     target_include_directories(roundtripTest PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
     target_link_libraries(roundtripTest PRIVATE cppTiff_shared OpenMP::OpenMP_CXX)
     add_test(NAME roundtrip COMMAND roundtripTest ${CMAKE_CURRENT_BINARY_DIR})
+    # A stack counted while it grows (tests/growing.cpp), on Linux once more with the memory map that the library counts with on
+    # Windows and macOS: with a copy of src/helperfunctions.cpp built so
+    add_executable(growingTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/growing.cpp)
+    set(GROWING_TESTS growing)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(growing_mapTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/growing.cpp ${SRC_DIR}/helperfunctions.cpp ${SRC_DIR}/pathutil.cpp)
+        target_compile_definitions(growing_mapTest PRIVATE CPPTIFF_TEST_WITH_MAP)
+        list(APPEND GROWING_TESTS growing_map)
+    endif()
+    find_package(Threads REQUIRED)
+    foreach(name IN LISTS GROWING_TESTS)
+        set_target_properties(${name}Test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+        target_include_directories(${name}Test PRIVATE ${SRC_DIR} ${LIBTIFF_DIR}/libtiff)
+        target_link_libraries(${name}Test PRIVATE cppTiff_shared OpenMP::OpenMP_CXX Threads::Threads)
+        add_test(NAME ${name} COMMAND ${name}Test ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+    endforeach()
     # GPU reads against the CPU reader (skipped without an NVIDIA GPU and driver; without nvCOMP, zstd and deflate are
     # decoded on the host); the tests load the driver
     # with a copy of their own of src/gpu/cudaapi.cpp, since the library exports nothing of its GPU internals
