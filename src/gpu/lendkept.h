@@ -32,6 +32,14 @@ struct LendKept {
     // (what the last question took, from the look at the strips to the answer, in microseconds: no question where less can be won. Half a
     // millisecond until one was asked)
     std::atomic<uint32_t> questionUs{500};
+    // (until when that holds: for 50 times what the question took, a minute at most. Then it counts as before any was asked, or a program whose questions took long for a
+    // while, as from an allocator with many idle pieces, would not be asked for again once they are short: a read turned away for "little to win" times none)
+    std::atomic<int64_t> questionHolds{0};
+    void questionTook(const double ms){
+        questionHolds.store(now() + (int64_t)(1e6*std::min((double)longestPauseMs, questionsPaused*ms)));
+        questionUs.store((uint32_t)std::min(2.0*questionUs.load(), 1e3*ms) + 1);
+    }
+    double questionMs() const { const uint32_t us = questionUs.load(); return 1e-3*(us > 500 && now() >= questionHolds.load() ? 500 : us); }
     // (of the last question that a lender was asked, what its answer took, in microseconds: see where the offers are made)
     std::atomic<uint32_t> answerUs{0};
     // The pause after a question in vain: 50 times what it took, see pauseOf, and no less than twice the last one up to 5 s, until a read has borrowed. After the second answer in a

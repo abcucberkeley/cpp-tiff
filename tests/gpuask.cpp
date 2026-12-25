@@ -2789,6 +2789,70 @@ static void byTurns(){
     }
     unlink(f[0].c_str());
 }
+// A program whose questions take longer than its reads can win, as from an allocator with many idle pieces, and later not: its reads soon ask only once in a while, and once the questions are short they borrow again
+static void little(){
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 4}};
+    const std::vector<std::string> f{make(k[0], 988)};
+    ((void(*)())fn("fake_reset"))();
+    cuCtxSetCurrent(ctx);
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    fake_free(4096*MiB);
+    if(cuMemAlloc_v2(&out, Z*MiB) || cuMemAlloc_v2(&block, blockBytes)){ check(false, "little: no memory"); return; }
+    warm(s);
+    // (the forecast is made to say yes, so that only what a question takes against what can be won, by the constants between 3 and 12 ms here, decides whether a read asks)
+    const char* const hooks = "borrow:2,sayslend:1";
+    const double longMs = 12;
+    // (What each read has to do goes by what the library says that the last question cost and by when it was asked, not by how fast the reads go, so that a busy machine changes nothing:
+    // 50 times that cost, a minute at most, it counts, at most twice the one before it. A read within that time asks nobody where it counts for 12 ms or more, one that begins after it, or
+    // where it counts for 3 ms at most, asks; what lies between, about one read's time, is not judged)
+    double counts = 0.5, endsFrom = 0, endsTo = 0, costs = 0;
+    int number = 0, wrong = 0, asked = 0, within = 0, over = 0, brief = 0, unjudged = 0;
+    bool any = false;
+    std::string which, unlike;
+    const auto start = Clock::now();
+    const auto one = [&](const double ms){
+        Lends l;
+        l.ms = ms;
+        l.gives = true;
+        const double from = since(start);
+        const Did d = reads(&l, hooks, f, k, false, s, 2*MiB);
+        const double to = since(start);
+        const bool got = l.asked > 0;
+        wrong += !d.ok;
+        const bool no = any && to < endsFrom && counts >= 12, late = any && from > endsTo, yes = late || (any ? counts <= 3 : number >= 12);
+        within += no;
+        over += any && got && !no && counts >= 12;
+        brief += any && yes && counts <= 3;
+        unjudged += !no && !yes;
+        if((no && got) || (yes && !got)) if(unlike.size() < 1000) unlike += "\n     read "+std::to_string(number)+(got ? " asks" : " does not ask")+", from "+std::to_string(from)+" to "+std::to_string(to)+" ms, the last question counts for "+std::to_string(counts)+" ms until "+std::to_string(endsTo)+": "+d.line;
+        if(got){
+            const double cost = d.number("asking cost ");
+            any = true;
+            asked++;
+            costs += cost;
+            counts = std::min(2*counts, cost);
+            // (0.1 ms for what the line rounds)
+            endsFrom = from + std::min(60000.0, 50*cost) - 0.1;
+            endsTo = to + std::min(60000.0, 50*cost) + 0.1;
+            if(asked < 20) which += " "+std::to_string(number);
+        }
+        number++;
+    };
+    const auto judge = [&](const std::string &what, const bool enough){
+        const std::string did = std::to_string(number)+" reads, asked by"+which+(asked >= 20 ? " and more" : "")+"; "+std::to_string(within)+" judged while the last question counted, "+std::to_string(over)+" that asked once it no longer did, "+std::to_string(brief)+" after a short one, "+std::to_string(unjudged)+" not judged, "+std::to_string(wrong)+" wrong";
+        check(!wrong && unlike.empty() && enough, "little, "+what+": "+(unlike.empty() && !wrong && !enough ? "COULD NOT JUDGE, too few reads told anything: " : "")+did+unlike);
+    };
+    for(int i = 0; i < 3000 && unlike.size() < 1000 && (i < 400 || over < 2); i++) one(longMs);
+    judge("questions of 12 ms, "+std::to_string(costs)+" ms of "+std::to_string(since(start)), within >= 100 && over >= 2);
+    number = asked = within = over = brief = unjudged = 0;
+    which.clear();
+    // (on a busy machine many of these take some ms too, and count: so all that had to ask are counted, for two minutes at most, among them three after a short question)
+    const auto enough = [&]{ return over >= 1 && brief >= 3 && over + brief >= 40; };
+    for(const auto from = Clock::now(); since(from) < 120000 && unlike.size() < 1000 && !enough();) one(0);
+    judge("questions that take none", enough());
+    unlink(f[0].c_str());
+}
 // What a read in a lent block is told to take is its plan's time, with no price of the block's own beside it. The stand-in's card is no measured one, and the nearest one's 2.898 ms would be in it.
 // A context's first read is told by the constants alone, beside what passed before its question, so it is told the same every time
 static void price(){
@@ -3616,7 +3680,7 @@ int main(int argc, char** argv){
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
-                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 7}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
+                                 {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 7}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

@@ -3492,14 +3492,14 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             const f::Batch wholeBatch = batches(1);
             f::Plan atBest;
             atBest.batches = &wholeBatch; atBest.count = 1;
-            if(!always && !fails && f::mostGainMs(l.constants, (double)storedAll, decodedAll, (double)codecUnits, cpus, byHost, q.own, atBest) < 1e-3*c.lend.questionUs.load()) return no("little to win");
+            if(!always && !fails && f::mostGainMs(l.constants, (double)storedAll, decodedAll, (double)codecUnits, cpus, byHost, q.own, atBest) < c.lend.questionMs()) return no("little to win");
             const double before = spentBefore();
             struct Timing {
                 Lending &l; Ctx &c; const std::chrono::steady_clock::time_point from;
-                // (a read turned away for "little to win" renews nothing: so one question that another program held up counts as twice the one before it at most)
+                // (a read turned away for "little to win" renews nothing: so one question that another program held up counts as twice the one before it at most, and none counts for longer than questionHolds says)
                 ~Timing(){
                     l.questionMs = l.tookMs = 1e3*secondsSince(from);
-                    if(l.asked) c.lend.questionUs.store((uint32_t)std::min(2.0*c.lend.questionUs.load(), 1e3*(l.costMs = l.cost())) + 1);
+                    if(l.asked) c.lend.questionTook(l.costMs = l.cost());
                 }
             } timing{l, c, from};
             l.askedAt = l.at(from);
