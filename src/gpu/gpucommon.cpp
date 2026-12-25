@@ -438,6 +438,18 @@ void giveSlot(Ctx &c, Slot &s){
     if(c.makeWaits) c.makeCv.notify_all();
 }
 
+// One more in n while it lives: around a wait, in which a thread that the program ends from outside (pthread_cancel) is unwound, and a count taken down by hand
+// after the wait would stay one too high for good
+template<class N> class OneMore {
+public:
+    explicit OneMore(N &n) : of(n) { of++; }
+    ~OneMore(){ of--; }
+    OneMore(const OneMore&) = delete;
+    OneMore& operator=(const OneMore&) = delete;
+private:
+    N &of;
+};
+
 bool MakeTurn::take(Ctx &c, Slot &sl, const size_t staging, const size_t need[4], const uint64_t pinned, const uint64_t device){
     leave();
     if(insideQuestion()) return false;
@@ -472,7 +484,9 @@ bool MakeTurn::take(Ctx &c, Slot &sl, const size_t staging, const size_t need[4]
     late = false;
     const auto from = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> g(c.m);
-    c.makeWaits++;
+    {
+    // (under the lock at both its ends: the wait comes back with it, also as its thread is unwound)
+    const OneMore<int> waits(c.makeWaits);
     while(!(got = takeIdle()) && c.making && c.making <= 2*mine){
         const double left = makeTurnSeconds - std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
         late = left <= 0;
@@ -481,7 +495,7 @@ bool MakeTurn::take(Ctx &c, Slot &sl, const size_t staging, const size_t need[4]
         // ones the wheels promise, as a timed mutex's can, see RoomLock)
         c.makeCv.wait_until(g, std::chrono::system_clock::now() + std::chrono::microseconds((int64_t)(1e6*std::min(left, 0.1)) + 1));
     }
-    c.makeWaits--;
+    }
     if(!got && !c.making){
         c.making = mine;
         ctx = &c;
@@ -1950,13 +1964,14 @@ bool RoomTurn::wait(Ctx &c, const double limit){
     if(!wanting){ wanting = true; c.roomWanted++; }
     auto late = [&](){ return seconds > 0 && waited.seconds() > seconds; };
     if(!held){
-        c.callsWaiting++;
+        {
+        const OneMore<std::atomic<int>> waits(c.callsWaiting);
         for(;;){
             if(c.callsInFlight.load() - c.callsWaiting.load() <= 0 && c.roomTurnM.try_lock()){ held = true; break; }
             if(late()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        c.callsWaiting--;
+        }
         if(!held){
             madeRoom();
             return false;

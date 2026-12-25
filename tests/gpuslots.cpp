@@ -35,6 +35,9 @@
 #include "gpu/gpucommon.h"
 #define ZSTDCHECK_NAMESPACE cpptiff_zstdcheck
 #include "gpu/zstdcheck.h"
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #if !defined(_WIN32)
 #include <csignal>
 #include <sys/wait.h>
@@ -152,6 +155,23 @@ static int endOf(const pid_t pid, const double limit, double &s){
             return -1;
         }
     }
+}
+#endif
+
+#if defined(__linux__) && defined(__GLIBC__)
+// Runs f(arg) on a thread that is ended from outside (pthread_cancel, taking effect where it waits) once there() says it waits: whether it was, and is gone within 5 s
+static bool endedInside(void* (*f)(void*), void* arg, const std::function<bool()> &there){
+    pthread_t t;
+    if(pthread_create(&t, nullptr, f, arg)) return false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(!there() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    pthread_cancel(t);
+    timespec end;
+    clock_gettime(CLOCK_REALTIME, &end);
+    end.tv_sec += 5;
+    void* how = nullptr;
+    return !pthread_timedjoin_np(t, &how, &end) && how == PTHREAD_CANCELED;
 }
 #endif
 
@@ -3688,6 +3708,19 @@ int main(int argc, char** argv){
                 check(got[0] && got[1] && gotAt[1 - first] >= releasedAt[first] && m6.callsWaiting.load() == 0,
                       "M6 two waiters and no other call: both get their turn, the second only after the first's RoomTurn is gone");
             }
+#if defined(__linux__) && defined(__GLIBC__)
+            {
+                // (a thread that the program ends from outside in either wait: nothing it counted stays, and two calls go beside each other as before)
+                struct In { Ctx &c; std::atomic<bool> on{false}; } in{m6};
+                CallInFlight stays; stays.enter(m6);
+                const bool gone = endedInside([](void* a) -> void* { In &i = *(In*)a; CallInFlight self; self.enter(i.c); RoomTurn rt; rt.wait(i.c, 30); return nullptr; }, &in, [&]{ return m6.callsWaiting.load() > 0; });
+                CallInFlight self; self.enter(m6);
+                RoomTurn rt;
+                const bool frees = freesNow(m6), got = rt.wait(m6, 0.2);
+                check(gone && !m6.callsWaiting.load() && !frees && !got, std::string("M6 a call whose thread is ended from outside in RoomTurn::wait: ")+(gone ? "gone" : "still there")+", "+std::to_string(m6.callsWaiting.load())+
+                      " counted as waiting; of two calls after it one "+(frees ? "takes itself to be alone" : "sees the other")+(got ? " and has the turn beside it" : ""));
+            }
+#endif
             {
                 const int before = callsInFlightCount();
                 CallInFlight cf;
@@ -4769,6 +4802,19 @@ int main(int argc, char** argv){
                   "T3 eight reads that wait have the turn one after another, half of them throwing (" + std::to_string(had.load()) + " had it, " +
                   std::to_string(most.load()) + " at a time)");
         }
+#if defined(__linux__) && defined(__GLIBC__)
+        {
+            struct In { Ctx c; Slot* mine; const size_t* need; uint64_t pinned, device; } in;
+            MakeTurn first;
+            first.take(in.c, slotOf(in.c, 0x1000, 0, true), 4000, need, pinned, device);
+            in.mine = &slotOf(in.c, 0x2000, 0, true); in.need = need; in.pinned = pinned; in.device = device;
+            const bool gone = endedInside([](void* a) -> void* { In &i = *(In*)a; MakeTurn t; t.take(i.c, *i.mine, 4000, i.need, i.pinned, i.device); return nullptr; }, &in, [&]{ return waiting(in.c, 1); });
+            int left = -1;
+            const bool free = in.c.m.try_lock();
+            if(free){ left = in.c.makeWaits; in.c.m.unlock(); }
+            check(gone && free && !left && in.c.making, std::string("T3 a read whose thread is ended from outside as it waits for the turn: ")+(gone ? "gone" : "still there")+(free ? "" : ", the lock kept")+", "+std::to_string(left)+" counted as waiting");
+        }
+#endif
         {
             Ctx c;
             Slot &mine = slotOf(c, 0x1000, 0, true);
