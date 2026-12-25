@@ -2791,6 +2791,81 @@ print(json.dumps(res))
     print(f"{label}  {'OK' if len(_failures) == before else 'FAIL'} ({r['free']} MiB free)")
 
 
+def test_gpu_borrowed_back(tmp, have_torch):
+    """With CPPTIFF_GPU_LEND not set, what reads borrow of PyTorch's and of CuPy's idle memory is all back: on a GPU filled but for 40 MiB, with 512 MiB idle
+    in the allocator's cache, 30 reads of 128 MiB of zstd leave torch.cuda.memory_allocated() and the CuPy pool's used_bytes() what they were, to the byte, and,
+    once gpu_release_buffers() has run before and after them, the GPU's free memory too. A child process for each allocator, as the library decides by itself
+    (where that is to borrow for none of the reads, the check says "not judged") and with borrowing switched on (CPPTIFF_GPU_TEST_FAIL=borrow:1). Needs CuPy,
+    PyTorch for its own, nvCOMP and 3 GiB free (skipped otherwise)."""
+    import json
+    import subprocess
+    code = r"""
+import json, os, sys, tempfile
+import numpy as np, cupy, cpptiff
+tmp, lib, MiB = sys.argv[1], sys.argv[2], 1 << 20
+torch = __import__('torch') if lib == 'PyTorch' else None
+runtime, pool = cupy.cuda.runtime, cupy.get_default_memory_pool()
+free = lambda: runtime.memGetInfo()[0]
+if cpptiff.gpu_nvcomp_version()[0] is None or free() < 3 << 30:
+    print(json.dumps({'skip': f'no nvCOMP, or less than 3 GiB of GPU memory free ({free() >> 20} MiB)'}))
+    sys.exit()
+x = ((np.arange(128 * 512 * 1024, dtype=np.int64) // 3) % 2999).astype(np.int16).reshape(128, 512, 1024)
+p = os.path.join(tmp, 'borrowed_back.tif')
+cpptiff.write_tiff(p, x, 'zstd')
+new = (lambda n: torch.empty(n, dtype=torch.uint8, device='cuda')) if torch else (lambda n: cupy.empty(n, np.uint8))
+out = torch.empty(x.shape, dtype=torch.int16, device='cuda') if torch else cupy.empty(x.shape, np.int16)
+value = lambda: out.cpu().numpy() if torch else cupy.asnumpy(out)
+used = lambda: [torch.cuda.memory_allocated() if torch else 0, pool.used_bytes()]
+def settled():
+    cpptiff.gpu_release_buffers()
+    return free()
+# (with room: nvCOMP starts, and what the allocators and CUDA make once is made)
+for i in range(3):
+    cpptiff.read_tiff(p, out=out)
+    right = np.array_equal(value(), x)
+settled()
+idle = new(512 * MiB)
+hold = [runtime.malloc((free() - 40 * MiB) // (2 * MiB) * 2 * MiB)]
+del idle
+os.environ['CPPTIFF_GPU_PROFILE'] = '1'
+def reads(n):
+    with tempfile.TemporaryFile() as f:
+        was = os.dup(2)
+        os.dup2(f.fileno(), 2)
+        try:
+            for i in range(n):
+                cpptiff.read_tiff(p, out=out)
+        finally:
+            os.dup2(was, 2)
+            os.close(was)
+        f.seek(0)
+        return f.read().decode(errors='replace').count('borrowed: yes')
+# (from before the first read that borrows on: a block that only that one kept would else be in both)
+before = used(), settled()
+lent = reads(30)
+after = used(), settled()
+print(json.dumps({'before': before, 'after': after, 'lent': lent, 'right': bool(right and np.array_equal(value(), x))}), flush=True)
+os._exit(0)
+"""
+    label = "what reads borrowed is back"
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CPPTIFF_GPU_') and k != 'PYTORCH_CUDA_ALLOC_CONF'}
+    for lib in ('PyTorch', 'CuPy') if have_torch else ('CuPy',):
+        for more in ({}, BORROWS):
+            name, child = f"{label}, {lib}, {'borrowing switched on' if more else 'nothing set'}", None
+            try:
+                child = run_child([sys.executable, '-c', code, tmp, lib], env=dict(env, **more), capture_output=True, text=True, timeout=300)
+                r = json.loads(child.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError, subprocess.TimeoutExpired) as e:
+                check(False, f"{name}: the child failed ({type(e).__name__}): {(child.stderr[-800:] if child is not None else '')}")
+                continue
+            if 'skip' in r:
+                print(f"{name}  skipped: {r['skip']}")
+                continue
+            said = f"{r['lent']} of 30 reads borrowed; in use of PyTorch's and CuPy's memory, and free on the GPU, before {r['before']}, after {r['after']}"
+            ok = check(r['right'] and r['before'] == r['after'], f"{name}: values right {r['right']}; {said}")
+            print(f"{name}  {'FAIL' if not ok else 'OK' if r['lent'] else 'not judged: no read borrowed'} ({said})")
+
+
 # (the program of test_gpu_never: <folder> <steps> <seed>)
 NEVER = r"""
 import json, os, random, re, sys, tempfile, time, zlib
@@ -11983,6 +12058,7 @@ extern "C" __global__ void spin_fill(unsigned short* p, long long n, long long c
         test_gpu_lend_step(tmp, torch is not None)
         test_gpu_behind_caller(tmp, torch is not None)
         test_gpu_never(tmp, torch is not None)
+        test_gpu_borrowed_back(tmp, torch is not None)
         test_gpu_lending(tmp, torch is not None)
         test_gpu_lending_contexts(tmp, torch is not None)
         test_gpu_nvcomp_start(tmp, torch is not None)
