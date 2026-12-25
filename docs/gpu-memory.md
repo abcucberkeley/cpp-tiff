@@ -239,7 +239,7 @@ Some special cases:
 
 `CPPTIFF_GPU_TIMEOUT` is the number of seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. By default it is 30, plus 1 for each 50 MB of a read's output or a write's data. With `0` there is no limit. The limit exists because nvCOMP can hang on damaged data. On Linux, a process's first larger buffer for zstd strips is checked once, and that check has the limit too (30 without the setting): on a GPU that hangs just then, that call can take up to twice its limit before it fails.
 
-Each wait has the limit for itself, and it starts when the work queued before the call on its stream is done. The work of the CPU between the waits is not timed. After an error the call waits for its GPU work once more, up to the limit. So a read that fails normally returns only once its GPU work has ended.
+Each wait has the limit for itself, and it starts when the work queued before the call on its stream is done. The work of the CPU between the waits is not timed. Programs on the machine's other GPUs can hold up the driver's calls, in rare cases for seconds at a time. A call that waits for others then reaches its limit sooner. After an error the call waits for its GPU work once more, up to the limit. So a read that fails normally returns only once its GPU work has ended.
 
 The limit does not count:
 
@@ -404,7 +404,7 @@ A read that is lent nothing goes as with `0`, and the library's buffers stay for
 
 After such a read, those of its size go as with `0` at once for a while, without asking or waiting in line: 50 times what it lost of its own work, a minute at most, or if that is longer, 50 times all it lost with its waits or twice the last pause, both 5 s at most. Then one read asks again. A read that would fail without memory always asks, and a block lent to a read of that size or a larger one ends the pause.
 
-With `CPPTIFF_GPU_LEND=1`, the first read of a kind takes some ms longer and a read whose question is refused 3 to 8 ms. A lent read may take less time than with `0` or more: from 64 MiB on less on one GPU with 8 CPUs, 1.7 to 2.4 times as long on another with 16 CPUs (warm files). With nothing set, the library borrows only where it expects that to be faster.
+With `CPPTIFF_GPU_LEND=1`, the first read of a kind takes some ms longer and a read whose question is refused 3 to 8 ms. A lent read may take less time than with `0` or more: from 64 MiB on less on one GPU with 8 CPUs, 1.7 to 2.4 times as long on another with 16 CPUs (warm files), also from memory that is free on the GPU. With nothing set, the library borrows only where it expects that to be faster.
 
 ### nvCOMP's start
 
