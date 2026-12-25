@@ -12,6 +12,8 @@
 #include <libdeflate.h>
 #include <vector>
 #include <mutex>
+#include <thread>
+#include <chrono>
 #define ZSTDWORK_NAMESPACE fake_zstdwork
 #include "gpu/zstdwork.h"
 #define X extern "C" __attribute__((visibility("default")))
@@ -24,6 +26,10 @@ static size_t startBytes = 0;
 static long startedIn = -1, deflateIn = -1;
 X void fake_start(size_t bytes){ startBytes = bytes; }
 X int fake_started(){ return startedIn == fake_resets(); }
+// (the first batch in a context takes so long; or fails, as it does where nvCOMP finds its libraries' memory refused)
+static int startMs = 0, startNo = 0;
+X void fake_startms(int ms){ startMs = ms; }
+X void fake_refusestart(int on){ startNo = on; }
 static long decodes = 0;
 // (batches decoded since last read)
 X long fake_decodes(){ const long n = decodes; decodes = 0; return n; }
@@ -61,6 +67,8 @@ template<class F> static int batch(long &in_, const void* const* stored, const s
     if(in_ != fake_resets()){
         unsigned long long p = 0;
         fake_behind();
+        if(startNo) return 1000;
+        if(startMs) std::this_thread::sleep_for(std::chrono::milliseconds(startMs));
         if(startBytes && cuMemAlloc_v2(&p, startBytes)) return 1000;
         in_ = fake_resets();
     }
