@@ -147,7 +147,7 @@ Whether a read that is short of GPU memory goes to the GPU or to the CPU is sett
 
 If the strips' room is at least 1.25 times the bytes of the image (slices of two strips, the second with few rows), zstd and deflate parts are cut by the image's rows, as long as they fit the free memory with all of the room. A part's decompressed strips can then take up to twice the size limit. If they do not fit, the parts are cut by the room.
 
-If the read is short of GPU memory and these short strips hold at most 1/512 of the image for each CPU that the read may use (one row of 1,025, for example), the host decodes them, and the read is planned as one of a file without them. The profile line then counts them as decoded on the host. This never happens with `CPPTIFF_GPU_STRICT=1`, with `CPPTIFF_GPU_PART_MAX_MB`, or in memory that the caller passes.
+If the read is short of GPU memory and these short strips hold at most 1/512 of the image for each CPU that the read may use (one row of 1,025, for example), the host decodes them, and the read is planned as one of a file without them. The profile line then counts them as decoded on the host. Beside the other zstd strips of such a part, the GPU decodes 256 small frames of the library's own, since nvCOMP takes 1 to 5 ms less a call with them where a part has few strips. They take about 0.1 MB of GPU memory. This never happens with `CPPTIFF_GPU_STRICT=1`, with `CPPTIFF_GPU_PART_MAX_MB`, or in memory that the caller passes.
 
 The estimate only sets the size of the parts. nvCOMP always gets at least what the strips of a call were counted to need. If a part needs more than was planned for it, its strips go to nvCOMP in several calls, one after the other in the same memory.
 

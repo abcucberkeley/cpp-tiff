@@ -755,6 +755,8 @@ struct Part {
     bool roomy = false;                               // (decoded into a buffer with room around it, see roomAround)
     uint64_t unitsAt = 0, listAt = 0, arraysAt = 0;   // (offsets in the staging: the unit table, the predictor list, nvCOMP's arrays)
     uint32_t nGpu[NKinds] = {0, 0, 0}, nList = 0;
+    uint32_t nFill = 0;                               // (the small frames of our own beside its zstd strips, not counted in nGpu or total: see fillFrame)
+    uint64_t fillAt = 0;                              // (and the one frame that all of them point to, in the staging)
     uint64_t maxChunk[NKinds] = {0, 0, 0}, total[NKinds] = {0, 0, 0};
     uint32_t esCount[4] = {0, 0, 0, 0};               // (units of 1-, 2-, 4- and 8-byte elements, in that order in the table)
     uint32_t maxRows[4] = {0, 0, 0, 0}, maxTiles[4] = {0, 0, 0, 0};
@@ -764,6 +766,9 @@ struct Part {
     size_t tempNamed = 0;                             // (what nvCOMP itself names for its zstd streams, where the part is planned by the count; else 0)
     LentPart lent;                                    // (its GPU buffers laid out in lent memory: its front and the rest)
     uint64_t lentNeed = 0;                            // (and the bytes of both: see GpuTiffScratch)
+    // (what nvCOMP is given of a codec, and asked its temporary memory by: the strips, and the small frames beside zstd's)
+    uint32_t streams(int codec) const { return nGpu[codec] + (codec == Zstd ? nFill : 0); }
+    uint64_t bytes(int codec) const;
 };
 
 // The room in front of part p's decoded strips: its zstd strips are the first in the buffer
@@ -775,6 +780,27 @@ uint64_t endOf(const Part &p, const PartBufs &v){ return v.from == 1 ? p.endMark
 
 int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
 
+// Small frames of our own, decoded beside the zstd strips of a part whose short last strips the host decodes (Planned::was): nvCOMP takes 0.7 to 4.5 ms a call less
+// for a part's 4 to 200 big strips with small ones among them than without, the most for few, which made such a read slower than one that left it the short ones. A part of
+// 128 strips, ms without, with the slices' own short ones, and with these: RTX 6000 Ada 19.0, 18.3, 18.0; B200 28.1, 26.9, 26.7; TITAN V 37.5, 36.2, 35.6. As many as
+// there were short strips do as well as those, 256 a little better, 1,024 no better. Each one is 16 bytes in one block that repeats a byte; all point to one copy in the part's
+// staging, and each has fillRoom bytes of its own after the statuses, with a mark after its bytes as a strip has: to nvCOMP and to the check of its output they
+// are strips like the others, which no unit places. (For tests, CPPTIFF_GPU_TEST_FAIL=fillers:<n>: so many)
+const uint8_t fillFrame[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 16, (16 << 3) | (1 << 1) | 1, 0, 0, 0};
+const uint64_t fillBytes = 16, fillRoom = fillBytes + markBytes;
+uint32_t fillFrames(const bool tails, const uint64_t strips){ return tails && strips ? (uint32_t)testHookNumber("fillers", 256) : 0; }
+uint64_t Part::bytes(int codec) const { return total[codec] + (codec == Zstd ? nFill*fillBytes : 0); }
+// (to part p, whose staging is laid out but for them: tails: the host has short last zstd strips of it. Their places in nvCOMP's arrays, which are the last thing there, and the frame)
+void addFillers(Part &p, const bool tails){
+    p.nFill = fillFrames(tails, p.nGpu[Zstd]);
+    if(!p.nFill) return;
+    p.fillAt = p.staging + 5*8*(uint64_t)p.nFill;
+    p.staging = p.fillAt + alignUp(sizeof fillFrame, 64);
+}
+// What part p needs of a slot's buffer for the check: what it found, each stream's bytes and status, and the small frames' rooms
+uint64_t workNeed(const uint64_t streams, const uint64_t fill){ return 64 + alignUp(streams*8, 64) + alignUp(streams*4, 64) + fill*fillRoom; }
+uint64_t workNeed(const Part &p){ return workNeed((uint64_t)p.streams(Zstd) + p.nGpu[Deflate] + p.nGpu[LzwKind], p.nFill); }
+
 // Lays out part p's staging: the GPU codecs' stored bytes (zstd's, then deflate's, aligned as nvCOMP asks; a
 // deflate stream's data starts two bytes in, after its zlib header), the other units' bytes, then the tables;
 // and nvCOMP's outputs in the decode buffer. packed: the other units with no gap between those of elements of one size, so that
@@ -782,10 +808,11 @@ int esIndex(uint64_t es){ return es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3; }
 // is without the room of p.behind, which comes later
 void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packed){
     // (only the passes that find something: most files' strips are all of one kind)
-    bool has[4] = {false, false, false, false};
+    bool has[4] = {false, false, false, false}, tails = false;
     uint64_t most = 0;   // (its biggest zstd strip)
     for(size_t i = p.begin; i < p.end; i++){
         const auto how = units[i].how;
+        tails = tails || units[i].was == GpuZstd;
         has[how == GpuZstd ? 0 : how == GpuDeflate ? 1 : how == GpuLzw ? 2 : 3] = true;
         if(how == GpuZstd) most = std::max(most, units[i].decoded);
     }
@@ -848,6 +875,7 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
     // sizes, output pointers, and the bytes of the image's rows
     off += 5*8*(uint64_t)(p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind]);
     p.staging = off;
+    addFillers(p, tails);
     // (for the check of nvCOMP's output. Never less room than endGap, in the smallest part too: one that has no room for it does not go to the GPU)
     p.endMark = p.nGpu[Zstd] + p.nGpu[Deflate] ? alignUp(dec, 16) + endGap : 0;
     if(p.endMark) dec = p.endMark + markBytes;
@@ -856,7 +884,7 @@ void layOut(std::vector<Planned> &units, Part &p, const Ctx &c, const bool packe
 
 // What one strip adds to the sizes of a part, as layOut counts them
 // (least: see Planned)
-struct Weight { uint64_t stored = 0, decoded = 0, least = 0; int kind = -1; bool listed = false; };
+struct Weight { uint64_t stored = 0, decoded = 0, least = 0; int kind = -1; bool listed = false, tail = false; };
 // The sizes that layOut gives a part of the strips from begin to end, without a place written: staging, decoded and what nvCOMP is asked by. For a
 // plan that is only tried: one pass over a few bytes a strip, where layOut goes over the strips themselves five times (0.6 to 0.9 ms for 32,768)
 Part sized(const std::vector<Weight> &w, const size_t begin, const size_t end, const Ctx &c){
@@ -868,9 +896,11 @@ Part sized(const std::vector<Weight> &w, const size_t begin, const size_t end, c
     for(int k = 0; k < NCodecs; k++){ alignIn[k] = std::max<uint64_t>(c.align[k].input, 8); alignOut[k] = std::max<uint64_t>(c.align[k].output, 16); }
     alignIn[LzwKind] = 8;
     alignOut[LzwKind] = alignIn[3] = 16;
+    bool tails = false;
     for(size_t i = begin; i < end; i++){
         const Weight &x = w[i];
         p.nList += x.listed;
+        tails = tails || x.tail;
         if(x.kind < 0){
             in[3] = alignUp(in[3], alignIn[3]) + x.decoded;
             continue;
@@ -887,6 +917,7 @@ Part sized(const std::vector<Weight> &w, const size_t begin, const size_t end, c
     for(const int k : {(int)Zstd, (int)Deflate, (int)LzwKind}) if(p.nGpu[k]) dec = alignUp(dec, alignOut[k]) + out[k];
     const uint64_t gpu = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
     p.staging = alignUp(off, 64) + (uint64_t)(end - begin)*sizeof(Unit) + alignUp((uint64_t)p.nList*4, 64) + 5*8*gpu;
+    addFillers(p, tails);
     p.endMark = p.nGpu[Zstd] + p.nGpu[Deflate] ? alignUp(dec, 16) + endGap : 0;
     p.decoded = p.endMark ? p.endMark + markBytes : dec;
     return p;
@@ -934,16 +965,15 @@ bool joinedCopies(const std::vector<Planned> &units, const Part &p, const std::v
 // the loop; a size it cannot give counts as not fitting (the loop asks again and reports it).
 bool partFits(const Api* a, Part &p, const Slot &sl){
     if(p.staging > sl.compBytes || std::max<uint64_t>(p.decoded, 16) > sl.decBytes) return false;
-    const uint64_t n = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
-    if(64 + alignUp(n*8, 64) + alignUp(n*4, 64) > sl.workBytes) return false;
+    if(workNeed(p) > sl.workBytes) return false;
     for(int codec = 0; codec < NCodecs; codec++){
         if(!p.nGpu[codec]) continue;
         NvcompOpts o{};
         size_t temp = p.tempNeed[codec];
         if(!p.tempAsked[codec] && a->tempSize6[codec]) queuedBeside(sl.stream);
         const int tr = p.tempAsked[codec] ? 0
-                     : a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
-                     : a->tempSize5[codec] ? a->tempSize5[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec]) : -1;
+                     : a->tempSize6[codec] ? a->tempSize6[codec](p.streams(codec), p.maxChunk[codec], o, &temp, p.bytes(codec), sl.stream)
+                     : a->tempSize5[codec] ? a->tempSize5[codec](p.streams(codec), p.maxChunk[codec], o, &temp, p.bytes(codec)) : -1;
         if(tr) return false;
         p.tempNeed[codec] = temp;
         p.tempAsked[codec] = true;
@@ -1717,6 +1747,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 x.least = q.least;
                 x.kind = q.how == GpuZstd ? Zstd : q.how == GpuDeflate ? Deflate : q.how == GpuLzw ? LzwKind : -1;
                 x.listed = q.u.predictor == PREDICTOR_HORIZONTAL;
+                x.tail = q.was == GpuZstd;
                 return x;
             };
             if(trying && weights.empty()) for(const Planned &q : units) weights.push_back(weigh(q));
@@ -2103,6 +2134,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             behind = std::max(endGap, std::min(hookReserve ? hookReserve : reserveMost, (named - planned)/4096*4096)) - endGap;
             return planned;
         };
+        // (what one of the small frames beside a part's zstd strips takes, counted as a strip's: 0 where this build's need is not known, where no strip goes to it)
+        const uint64_t fillWork = [&](){
+            cpptiff_forecast::Work w;
+            return cpptiff_forecast::addFrame(w, fillFrame, sizeof fillFrame, fillBytes) ? cpptiff_forecast::workBytes(w, zstdCountVersion(a), 0) : 0;
+        }();
         auto tempAsk = [&](Part &p, const Slot &sl, size_t &most) -> int {
             most = 0;
             for(int codec = 0; codec < NCodecs; codec++){
@@ -2111,8 +2147,8 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     NvcompOpts o{};
                     size_t temp = 0;
                     if(a->tempSize6[codec]) queuedBeside(sl.stream);
-                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
-                                 : a->tempSize5[codec] ? a->tempSize5[codec](p.nGpu[codec], p.maxChunk[codec], o, &temp, p.total[codec]) : -1;
+                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](p.streams(codec), p.maxChunk[codec], o, &temp, p.bytes(codec), sl.stream)
+                                 : a->tempSize5[codec] ? a->tempSize5[codec](p.streams(codec), p.maxChunk[codec], o, &temp, p.bytes(codec)) : -1;
                     if(tr) return tr;
                     if(counted && codec == Zstd && temp){
                         if(oneChunk != p.maxChunk[Zstd]){
@@ -2143,10 +2179,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             return most;
         };
         // (the statuses' buffer of part p: every unit the GPU decodes counted)
-        auto workOf = [&](const Part &p) -> size_t {
-            const uint64_t n = (uint64_t)p.nGpu[Zstd] + p.nGpu[Deflate] + p.nGpu[LzwKind];
-            return (size_t)(64 + alignUp(n*8, 64) + alignUp(n*4, 64));
-        };
+        auto workOf = [&](const Part &p) -> size_t { return (size_t)workNeed(p); };
         // (what part p needs of a slot's four buffers: the temporary memory first, as asking for it can make the decoded strips' buffer bigger)
         auto needsOf = [&](Part &p, const Slot &sl, size_t (&need)[4]){
             need[3] = tempOf(p, sl);
@@ -3306,7 +3339,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         auto waysFor = [&](const size_t first, const size_t last, const uint64_t most = 256) -> std::vector<LentWay> {
             std::vector<LentWay> ways;
             if(last <= first) return ways;
-            struct Sum { uint64_t staged = 0, room = 0, given = 0, cut = 0; uint32_t n[NKinds] = {0, 0, 0}, lists = 0; };
+            struct Sum { uint64_t staged = 0, room = 0, given = 0, cut = 0; uint32_t n[NKinds] = {0, 0, 0}, lists = 0, tails = 0; };
             std::vector<Sum> sums(last - first + 1);
             uint64_t biggest[NKinds] = {0, 0, 0}, in[NCodecs], out[NCodecs];
             for(int k = 0; k < NCodecs; k++){ in[k] = std::max<uint64_t>(c.align[k].input, 8); out[k] = std::max<uint64_t>(c.align[k].output, 16); }
@@ -3324,6 +3357,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     biggest[kind] = std::max(biggest[kind], roomOf(q));
                 }
                 x.lists += q.u.predictor == PREDICTOR_HORIZONTAL;
+                x.tails += q.was == GpuZstd;
             }
             const Sum &all = sums.back();
             const uint64_t whole = std::max(all.staged, all.room), limit = std::min(all.n[LzwKind] && !all.n[Zstd] && !all.n[Deflate] ? lzwPartMax : ~(uint64_t)0,
@@ -3363,7 +3397,11 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     uint64_t of[NCodecs] = {0, 0};
                     if(all.n[Zstd] && all.n[Deflate]) for(size_t i = from; i < end; i++) if(units[i].how == GpuZstd || units[i].how == GpuDeflate) of[units[i].how == GpuZstd ? Zstd : Deflate] += roomOf(units[i]);
                     if(!all.n[Zstd] || !all.n[Deflate]) of[all.n[Zstd] ? Zstd : Deflate] = y.given - x.given;
-                    for(int k = 0; k < NCodecs; k++){ streams[k] = std::max<uint64_t>(streams[k], y.n[k] - x.n[k]); total[k] = std::max(total[k], of[k]); }
+                    for(int k = 0; k < NCodecs; k++){
+                        const uint64_t fill = k == Zstd ? fillFrames(y.tails > x.tails, y.n[k] - x.n[k]) : 0;
+                        streams[k] = std::max<uint64_t>(streams[k], y.n[k] - x.n[k] + fill);
+                        total[k] = std::max(total[k], of[k] + fill*fillBytes);
+                    }
                     from = end;
                 }
                 if(holds > limit && w.ends.size() < last - first) continue;
@@ -3398,10 +3436,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     uint64_t gpu = 0;
                     for(int k = 0; k < NKinds; k++) gpu += y.n[k] - x.n[k];
                     const bool nv = y.n[Zstd] - x.n[Zstd] + y.n[Deflate] - x.n[Deflate] > 0;
+                    // (the small frames beside them, see fillFrame)
+                    const uint64_t fill = fillFrames(y.tails > x.tails, y.n[Zstd] - x.n[Zstd]);
                     // (between the codecs' strips layOut rounds up once more each)
-                    const uint64_t staging = alignUp(y.staged - x.staged + 16 + in[Zstd] + in[Deflate], 64) + (end - from)*sizeof(Unit) + alignUp((uint64_t)(y.lists - x.lists)*4, 64) + 40*gpu;
+                    const uint64_t staging = alignUp(y.staged - x.staged + 16 + in[Zstd] + in[Deflate], 64) + (end - from)*sizeof(Unit) + alignUp((uint64_t)(y.lists - x.lists)*4, 64) + 40*(gpu + fill) + (fill ? 64 : 0);
                     const uint64_t decoded = y.room - x.room + (y.n[Zstd] > x.n[Zstd] ? frontGap(biggest[Zstd]) : 0) + (all.n[Zstd] && all.n[Deflate] ? out[Deflate] : 0) + (nv ? 16 + endGap + behind + markBytes : 0);
-                    const size_t need[4] = {(size_t)staging, (size_t)std::max<uint64_t>(decoded, 16), (size_t)(64 + alignUp(gpu*8, 64) + alignUp(gpu*4, 64)), nv ? temp : 0};
+                    const size_t need[4] = {(size_t)staging, (size_t)std::max<uint64_t>(decoded, 16), (size_t)workNeed(gpu + fill, fill), nv ? temp : 0};
                     needs.push_back(lentPart(need));
                     from = end;
                 }
@@ -4747,6 +4787,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 else if(q.how == GpuDeflate) nActive[Deflate]++;
                 else if(q.how == GpuLzw) nActive[LzwKind]++;
             }
+            // (and the small frames beside them, the last of zstd's: see fillFrame)
+            const uint32_t nFill = nActive[Zstd] ? p.nFill : 0;
+            nActive[Zstd] += nFill;
+            zstdWork += nFill*fillWork;
             const uint32_t nCodecStreams = nActive[Zstd] + nActive[Deflate] + nActive[LzwKind];
             // (nvCOMP's temporary sizes for the streams still active, before anything is queued: the planned sizes when no
             // read of the part went to the CPU; for fewer streams nvCOMP is asked again, and should it ask more than the
@@ -4764,12 +4808,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     tempMost = std::max<size_t>({tempMost, p.tempNeed[Zstd], 16});
                     continue;
                 }
-                if(p.tempAsked[codec] && n == p.nGpu[codec]) temp = p.tempNeed[codec];
+                if(p.tempAsked[codec] && n == p.streams(codec)) temp = p.tempNeed[codec];
                 else{
                     NvcompOpts o{};
                     if(a->tempSize6[codec]) queuedBeside(sl.stream);
-                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](n, p.maxChunk[codec], o, &temp, p.total[codec], sl.stream)
-                                                       : a->tempSize5[codec](n, p.maxChunk[codec], o, &temp, p.total[codec]);
+                    const int tr = a->tempSize6[codec] ? a->tempSize6[codec](n, p.maxChunk[codec], o, &temp, p.bytes(codec), sl.stream)
+                                                       : a->tempSize5[codec](n, p.maxChunk[codec], o, &temp, p.bytes(codec));
                     if(tr) throw GpuFail("nvCOMP could not size its temporary memory (status "+std::to_string(tr)+")");
                 }
                 // (zstd's: what its frames take, where that is more; kept in p, for the part tried again)
@@ -4777,7 +4821,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     // (for the profile line: the part that needs the most)
                     if(zstdWork >= zstdCounted){ zstdCounted = zstdWork; zstdNamed = temp; zstdAs = zstdCountVersion(a); }
                     temp = zstdWorkNeed(temp, zstdWork);
-                    if(n == p.nGpu[codec]){ p.tempNeed[codec] = temp; p.tempAsked[codec] = true; }
+                    if(n == p.streams(codec)){ p.tempNeed[codec] = temp; p.tempAsked[codec] = true; }
                 }
                 tempMost = std::max<size_t>({tempMost, temp, 16});
             }
@@ -4867,6 +4911,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                     sum += need;
                     n++;
                 }
+                // (the small frames one by one as the strips are: with the last of these, and in as many calls more as they need. One fits wherever a strip does: no
+                // frame is counted less)
+                for(uint32_t i = 0; i < nFill; i++){
+                    if(n && sum + fillWork + 64 > pb.b[3]) end();
+                    sum += fillWork;
+                    n++;
+                }
                 end();
             }
             // (the pinned buffer kept for a part of one unit: only parts that are queued count, not attempts given up)
@@ -4907,6 +4958,16 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 const uint32_t at = esFill[esIndex(u.es)]++;
                 table[at] = u;
                 if(u.predictor == PREDICTOR_HORIZONTAL && !skip) list[nList++] = at;
+            }
+            if(nFill){
+                std::memcpy(tables + (p.fillAt - p.unitsAt), fillFrame, sizeof fillFrame);
+                const uint64_t rooms = pb.p[2] + workNeed(nCodecStreams, 0);
+                for(uint32_t i = 0; i < nFill; i++, zs++){
+                    inPtr[zs] = pb.p[0] + p.fillAt;
+                    inBytes[zs] = sizeof fillFrame;
+                    outBytes[zs] = outLeast[zs] = fillBytes;
+                    outPtr[zs] = rooms + i*fillRoom;
+                }
             }
             if(inPieces) for(uint64_t at = 0, n; at < p.staging - p.unitsAt; at += n){
                 n = std::min(half, p.staging - p.unitsAt - at);

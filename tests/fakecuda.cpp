@@ -925,11 +925,23 @@ X R cuLaunchKernel(void* f, unsigned, unsigned, unsigned, unsigned, unsigned, un
         return 0;
     }
     if(n == "ct_mark"){
+        // (the small frames of the library's own beside a part's zstd strips, in the last places of zstd's: one input for all of them, 16 bytes each. Their
+        // rooms are looked at by themselves: where the part's front is, one after the other with a mark's room between)
+        {
+            const uint64_t *out = *(const uint64_t**)a[0], *size = *(const uint64_t**)a[1], *in = size - 2*(uint64_t)(out - size);
+            const uint32_t all = *(uint32_t*)a[2];
+            uint32_t from = 0, to = 0;
+            for(uint32_t i = 0; i + 1 < all && !to; i++) if(size[i] == 16 && size[i + 1] == 16 && in[i] == in[i + 1]) for(from = i, to = i + 1; to < all && size[to] == 16 && in[to] == in[from]; ) to++;
+            for(uint32_t i = from; i + 1 < to; i++) if(out[i + 1] - out[i] != 32) wrong("the small frames' rooms not one after the other");
+            if(to) placed(q, {out[from], out[to - 1] + 32 - out[from]}, 0);
+            uint64_t first = ~(uint64_t)0;
+            for(uint32_t i = 0; i < all; i++) if(i < from || i >= to) first = std::min(first, out[i]);
+            if(first != ~(uint64_t)0) placed(q, {first, (size_t)(*(uint64_t*)a[3] + 16 - first)}, 1);
+        }
         const uint64_t *out = *(const uint64_t**)a[0], *size = *(const uint64_t**)a[1], ka = *(uint64_t*)a[4], kb = *(uint64_t*)a[5];
         { std::lock_guard<std::mutex> g(M); if(!ka || !kb || !keysSeen.insert({ka, kb}).second) keysAgain++; }
         for(uint32_t i = 0; i < *(uint32_t*)a[2]; i++) if(inMemory(out[i] + size[i])) mark((uint8_t*)(out[i] + size[i]), ka, kb, i, true);
         if(inMemory(*(uint64_t*)a[3])) mark((uint8_t*)*(uint64_t*)a[3], ka, kb, 0xFFFFFFFFu, true);
-        if(*(uint32_t*)a[2]){ uint64_t from = out[0]; for(uint32_t i = 0; i < *(uint32_t*)a[2]; i++) from = std::min(from, out[i]); placed(q, {from, (size_t)(*(uint64_t*)a[3] + 16 - from)}, 1); }
         return 0;
     }
     if(n == "ct_adler"){

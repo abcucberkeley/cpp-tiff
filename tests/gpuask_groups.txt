@@ -32,7 +32,7 @@ pauses 13
 records 24
 refused 17
 sameoffers 2
-serve 18
+serve 24
 shortlast 15
 slowlook 12
 storage 10

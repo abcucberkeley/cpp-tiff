@@ -1372,14 +1372,17 @@ static void serve(){
         {"planes", {{64, 0, 3, true, 0, 20}}}, {"raw strips beside zstd", {{32, 0, 1, false, 20, 60}}}, {"two files", {{32, 0, 1, false, 0, 30}, {0, 256, 1, true, 0, 34}}},
         {"short last strips", {{100, 0, 1, false, 0, 64}}}, {"short last strips of one row", {{511, 0, 1, false, 0, 64}}}, {"short last strips that take more", {{260, 0, 1, false, 0, 64, 0, 0, 0, 90}}}};
     int number = 0;
-    for(auto &x : all) for(const bool flip : {false, true}){
+    // (lots: with 65,536 small frames beside a part's zstd strips in place of 256, whose room an offer's whole 2 MiB would hide)
+    for(auto &x : all) for(const bool flip : {false, true}) for(const bool lots : {false, true}){
+        if(lots && !std::strstr(x.first, "short last")) continue;
+        const char* const hooks = lots ? "borrow:1,fillers:65536,nvcount:0" : "borrow:1";
         std::vector<std::string> f;
         for(auto &k : x.second) f.push_back(make(k, number++));
-        const std::string name = std::string("serve, ")+x.first+(flip ? ", MATLAB's order" : "")+": ";
+        const std::string name = std::string("serve, ")+x.first+(flip ? ", MATLAB's order" : "")+(lots ? ", 65,536 small frames a part" : "")+": ";
         Did z = reads(nullptr, "", f, x.second, flip, s, shortFree);
         const uint64_t held = fake_used(), pinnedB = fake_pinnedheld();
         Lends none;
-        reads(&none, "borrow:1", f, x.second, flip, s, shortFree);
+        reads(&none, hooks, f, x.second, flip, s, shortFree);
         const int n = (int)none.offers.size();
         bool good = z.ok && n > 1;
         std::string why = z.err+std::to_string(n)+" offers";
@@ -1388,7 +1391,7 @@ static void serve(){
             Lends l;
             l.gives = l.watches = true;
             l.serve = k;
-            const Did d = reads(&l, "borrow:1", f, x.second, flip, s, shortFree);
+            const Did d = reads(&l, hooks, f, x.second, flip, s, shortFree);
             const bool parts = l.batches > before && (k || l.batches == l.first);
             const bool fine = d.ok && told(l) == "lend back 3/0 (3/0)" && l.calledOut.empty() && !fake_misplaced() && fake_inblock() > 0 && l.untouched() && parts && runsOf(d) == 1 &&
                               fake_used() == held && fake_pinnedheld() == pinnedB;
@@ -3731,7 +3734,7 @@ int main(int argc, char** argv){
     struct Group { const char* name; void (*run)(); int checks; };
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 15}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
-                                 {"serve", serve, 18}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"serve", serve, 24}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 16}, {"unread", unread, 50}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);

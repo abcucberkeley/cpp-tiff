@@ -17,7 +17,8 @@
 //   C10 a batch of ten files
 //   C13 slices whose short last strip is stored with all the rows of the others, looked at and counted as such
 //   C14 slices of a strip of 1 MiB and one of a row, which has the room of a whole one: counted with plenty of memory too, each kind of strip by itself, where nvCOMP
-//      names 256 MiB more for that room; ten reads of it make their buffers once. Stored with all the rows the count is of those. Not of a cold file, nor with less
+//      names 256 MiB more for that room; ten reads of it make their buffers once. Stored with all the rows the count is of those. Not of a cold file, nor with less.
+//      Images so small that the small frames of the library's own do not fit beside their strips: these go in more calls, each given what is counted for its own
 //   C11 the room between the strips and the end mark whole at every amount of free memory in steps of 64 KiB, or no strip decoded by nvCOMP
 //   C15 the room in front of the decoded strips: never less than the library's frontGap for a call of nvCOMP for zstd strips, here in every read of this test;
 //      in lent memory with the strips as stored, which lie there. None where all are deflate. It is in what a read counts as its need: with room by the count
@@ -183,6 +184,10 @@ int main(int argc, char** argv){
     const auto clearBatches = (void(*)(int))fn(nv, "fake_batchesclear");
     const auto batchAt = (int(*)(size_t, size_t*, size_t*, uint64_t*))fn(nv, "fake_batch");
     const auto batchRoom = (int(*)(size_t, size_t*, size_t*))fn(nv, "fake_batchroom");
+    const auto batchSmall = (size_t(*)(size_t))fn(nv, "fake_batchsmall");
+    const auto refuse = (void(*)(long, long))fn(lib, "fake_refuse");
+    const auto countAll = (void(*)())fn(nv, "fake_countall");
+    const auto countedCalls = (long(*)(long*))fn(nv, "fake_countedcalls");
     const auto leastRoom = (size_t(*)())fn(nv, "fake_leastroom");
     const auto placeAt = (int(*)(size_t, size_t*, size_t*))fn(nv, "fake_place");
     const auto leastFront = (size_t(*)())fn(nv, "fake_leastfront"), leastFrontOther = (size_t(*)())fn(nv, "fake_leastfrontother");
@@ -195,6 +200,7 @@ int main(int argc, char** argv){
     retain(&ctx, 0);
     setCtx(ctx);
     late(1);
+    countAll();
     auto hook = [&](const std::string &h){ setenv("CPPTIFF_GPU_TEST_FAIL", ("countcold:1" + (h.empty() ? "" : "," + h)).c_str(), 1); };
     auto noCpu = [&](const bool on){ setenv("CPPTIFF_GPU_TEST_NO_CPU", on ? "1" : "0", 1); };
     hook("");
@@ -208,6 +214,9 @@ int main(int argc, char** argv){
         long refused = 0, made = 0, calls = 0;
         uint64_t peak = 0, kept = 0;
         int batches = 0, few = 0, most = 0, onCpu = 0;     // (onCpu: reads that the CPU took)
+        size_t strips = 0;     // (the zstd strips in all calls)
+        bool lastAlone = false;     // (whether a call held one small frame alone)
+        size_t small = 0;      // (the small frames of the library's own in all calls, see fillFrame in gpureadtiff.cpp)
         size_t behind = 0;     // (the least room between a call's strips and the end mark, ~0: none)
         size_t front = 0;      // (the least room in front of a call's zstd strips, ~0: none)
         std::vector<size_t> followed;   // (the zstd strips whose sequences were followed: the bytes in front of each)
@@ -296,6 +305,9 @@ int main(int argc, char** argv){
         uint64_t need = 0;
         for(; batchAt((size_t)w.batches, &n, &temp, &need); w.batches++) {
             w.few += temp < need + (w.counted ? 64 : 0);
+            w.small += batchSmall((size_t)w.batches);
+            w.strips += n;
+            w.lastAlone = w.lastAlone || (!n && batchSmall((size_t)w.batches) == 1);
             size_t total = 0, room = 0;
             batchRoom((size_t)w.batches, &total, &room);
             w.rooms += " " + std::to_string(total >> 10) + ":" + std::to_string(room >> 10) + (room < roomLeast(total, need, n) ? "LESS" : "");
@@ -556,8 +568,7 @@ int main(int argc, char** argv){
         unlink(f.path.c_str());
     }
     // C14
-    auto shortLast = [&](const uint64_t z, const bool whole){
-        const uint64_t y = 513, rows = 512;
+    auto shortLast = [&](const uint64_t z, const bool whole, const uint64_t X = ::X, const uint64_t y = 513, const uint64_t rows = 512){
         File f{p + "last.tif", std::vector<uint16_t>(X*y*z), y};
         std::mt19937 rnd(5);
         TIFF* const t = TIFFOpen(f.path.c_str(), "w");
@@ -565,10 +576,11 @@ int main(int argc, char** argv){
         for(uint64_t s = 0; ok && s < z; s++){
             TIFFSetField(t, TIFFTAG_IMAGEWIDTH, (uint32_t)X); TIFFSetField(t, TIFFTAG_IMAGELENGTH, (uint32_t)y); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
             TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, (uint32_t)rows);
-            for(uint64_t q = 0; ok && q < 2; q++){
-                std::vector<uint16_t> v((q && !whole ? 1 : rows)*X);
+            for(uint64_t q = 0; ok && q*rows < y; q++){
+                const uint64_t has = std::min(rows, y - q*rows);
+                std::vector<uint16_t> v((whole ? rows : has)*X);
                 for(uint64_t i = 0; i < v.size(); i++) v[i] = (uint16_t)((rnd() & 7) ? i%50 + s : rnd() & 255);
-                std::copy(v.begin(), v.begin() + (ptrdiff_t)((q ? 1 : rows)*X), f.v.begin() + (ptrdiff_t)((s*y + q*rows)*X));
+                std::copy(v.begin(), v.begin() + (ptrdiff_t)(has*X), f.v.begin() + (ptrdiff_t)((s*y + q*rows)*X));
                 std::vector<char> b(ZSTD_compressBound(v.size()*2));
                 const size_t got = ZSTD_compress(b.data(), b.size(), v.data(), v.size()*2, 1);
                 ok = !ZSTD_isError(got) && TIFFWriteRawStrip(t, (uint32_t)q, b.data(), (tmsize_t)got) == (tmsize_t)got;
@@ -600,10 +612,30 @@ int main(int argc, char** argv){
         for(const double mb : {900., 600., 400., 200., 60.}){
             const Went w = read({&f}, out, mb, 1);
             seen += " " + std::to_string((int)mb) + " " + w.way + ",";
-            // (900: where the host decodes those strips, and the read is not short: planned by the count all the same)
+            // (900: where the host decodes those strips, and the read is not short: planned by the count all the same. Each part has 256 small frames beside its big
+            // strips, once however many calls of nvCOMP it takes, and nvCOMP the memory for them (few); a read that the CPU decodes, none)
+            if(w.small != (w.way == "cpu" ? 0 : 256*w.parts)) wrong += " " + std::to_string((int)mb) + ": " + std::to_string(w.small) + " small frames in " + std::to_string(w.parts) + " parts;";
             if(!fine(w) || w.few || (w.isShort && w.kept) || (mb == 900 && (w.isShort || !w.counted))) wrong += " " + std::to_string((int)mb) + ":" + shown(w);
         }
         check(wrong.empty(), name + ", with less free:" + seen + (wrong.empty() ? "" : " WRONG" + wrong));
+        // (none where the GPU decodes those strips; and so many that the part's strips leave them no room in nvCOMP's memory: in a call of their own)
+        const Went with = read({&f}, out, 900, 1);
+        hook("fillers:0");
+        const Went without = read({&f}, out, 900, 1);
+        hook("fillers:262144");
+        const Went lots = read({&f}, out, 900, 1);
+        hook("");
+        check(!first.small && !cold.small && with.small && !without.small && fine(without) && without.parts == with.parts && without.made == with.made, name + ": " + std::to_string(first.small) + " small frames with plenty of memory, " +
+              std::to_string(with.small) + " with 900 MiB, " + std::to_string(without.small) + " by the hook;" + shown(without));
+        check(fine(lots) && lots.small == 262144*lots.parts && lots.batches == with.batches + (int)lots.parts, name + ", 262,144 small frames a part:" + shown(lots));
+        // (one of them bad, by nvCOMP's report, by its size, by a byte behind it: the read goes to the CPU, as for a strip, which this test does not let it)
+        if(!whole) for(const int how : {0, 1, 2}){
+            result(-1, 130, 0, how == 2, how == 1 ? 15 : 0, how ? 0 : 12, -1);
+            const Went bad = read({&f}, out, 900, 1);
+            result(-1, -1, 0, 0, 0, 0, -1);
+            check(!bad.ok && bad.err.find("would have been read on the CPU") != std::string::npos && bad.small == 256*bad.parts, name + ", a small frame " + (how == 0 ? "that nvCOMP could not decompress" : how == 1 ? "a byte short" : "with a byte behind it changed") + ": " +
+                  (bad.ok ? "read by the GPU" : bad.err));
+        }
         unlink(f.path.c_str());
     }
     {
@@ -613,6 +645,76 @@ int main(int argc, char** argv){
         const Went other = read({&f}, out, 6000, 1);
         hook("");
         check(fine(w) && w.calls == other.calls && w.made == other.made && w.peak == other.peak, "C14 50 slices, for which nvCOMP names less than 256 MiB more:" + shown(w) + "; the other build:" + shown(other));
+        unlink(f.path.c_str());
+    }
+    // (images so small that a part's memory for nvCOMP, planned by its strips, does not hold its 256 small frames too: they go in as many calls as they need, each given what
+    // is counted for its own. At every amount of free memory, and after a read that was refused a buffer, whose buffers are as big as asked, to the byte. The CPU may take a read
+    // that finds no room. These two have small frames where the read may use 8 and 4 CPUs, the images after them
+    // everywhere)
+    {
+        const struct { uint64_t x, y, z; double mb; int threads; } shapes[] = {{49, 65, 1, 8.9, 8}, {20, 129, 4, 134, 4}};
+        const auto procs = (int(*)())dlsym(RTLD_DEFAULT, "omp_get_num_procs");
+        const int cpus = procs ? procs() : 1;
+        for(const auto &c : shapes){
+            const File f = shortLast(c.z, false, c.x, c.y, 64);
+            std::string wrong;
+            int with = 0, split = 0, alone = 0, most = 0, onCpu = 0;
+            auto one = [&](const double mb, const int refusedAt){
+                if(refusedAt >= 0){
+                    setFree(ease);
+                    gpuReleaseTiffBuffers();
+                    setFree((uint64_t)(mb*(double)MiB));
+                    stay = true;
+                    refuse(refusedAt, 1);
+                    read({&f}, out, mb, c.threads);
+                    refuse(0, 0);
+                }
+                const Went w = read({&f}, out, mb, c.threads);
+                stay = false;
+                if(!w.ok && w.err.find("would have been read on the CPU") != std::string::npos){ onCpu++; return; }
+                with += w.small > 0;
+                split += w.small && w.batches > (int)w.parts;
+                alone += w.lastAlone;
+                most = std::max(most, (int)w.most);
+                if(!w.ok || !w.line || w.few || w.noRoom || (w.small && w.small != 256*w.parts)) wrong += " " + std::to_string(mb).substr(0, 5) + " MiB, refused " + std::to_string(refusedAt) + ":" + shown(w);
+            };
+            for(int k = -1; k < 8; k++) one(c.mb, k);
+            for(double mb = 7; mb < 11; mb += 0.1) for(const int k : {-1, 2}) one(mb, k);
+            check(wrong.empty() && (split || cpus < c.threads), "C14 " + std::to_string(c.z) + " x " + std::to_string(c.y) + " x " + std::to_string(c.x) + ", 64 rows a strip: " + std::to_string(with) + " reads with small frames, " + std::to_string(split) +
+                  " in more calls than parts, at most " + std::to_string(most) + " a part, " + std::to_string(alone) + " with one frame alone in a call, " + std::to_string(onCpu) + " by the CPU" + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+            unlink(f.path.c_str());
+        }
+    }
+    // (and images of every width up to 128, among which are some whose last call holds one small frame alone)
+    {
+        std::string wrong;
+        int with = 0, alone = 0;
+        for(uint64_t x = 1; x <= 128; x++){
+            const File f = shortLast(1, false, x);
+            const Went w = read({&f}, out, 8.9, 1);
+            with += w.small > 0;
+            alone += w.lastAlone;
+            if(!w.ok || !w.line || w.few || w.noRoom || w.small != 256*w.parts) wrong += " " + std::to_string(x) + " wide:" + shown(w);
+            unlink(f.path.c_str());
+        }
+        check(wrong.empty() && with && alone, "C14 images of 1 to 128 x 513: " + std::to_string(with) + " reads with small frames, " + std::to_string(alone) + " with one alone in a call" + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+    }
+    // (and a file whose strips are stored as those frames are, to the byte: strips to the stand-in all the same, and right)
+    {
+        File f{p + "alike.tif", std::vector<uint16_t>(8*64*4), 64};
+        const unsigned char bytes[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 16, 0x83, 0, 0, 0};
+        TIFF* const t = TIFFOpen(f.path.c_str(), "w");
+        bool ok = t != nullptr;
+        for(int s = 0; ok && s < 4; s++){
+            TIFFSetField(t, TIFFTAG_IMAGEWIDTH, 8u); TIFFSetField(t, TIFFTAG_IMAGELENGTH, 64u); TIFFSetField(t, TIFFTAG_BITSPERSAMPLE, 16);
+            TIFFSetField(t, TIFFTAG_COMPRESSION, COMPRESSION_ZSTD); TIFFSetField(t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK); TIFFSetField(t, TIFFTAG_ROWSPERSTRIP, 1u);
+            for(uint32_t q = 0; ok && q < 64; q++) ok = TIFFWriteRawStrip(t, q, (void*)bytes, sizeof bytes) == (tmsize_t)sizeof bytes;
+            ok = ok && TIFFWriteDirectory(t);
+        }
+        if(t) TIFFClose(t);
+        if(!ok){ std::printf("FAIL no file\n"); std::exit(1); }
+        const Went w = read({&f}, out, 6000, 1);
+        check(fine(w) && !w.small && w.strips == 256, "C14 256 strips with the bytes of those frames: " + std::to_string(w.strips) + " strips, " + std::to_string(w.small) + " small frames;" + shown(w));
         unlink(f.path.c_str());
     }
     // C10
@@ -1014,6 +1116,11 @@ int main(int argc, char** argv){
     }
     for(const File* f : {&cam, &big}) unlink(f->path.c_str());
     unlink((dir + "/line.txt").c_str());
+    {
+        long few = 0;
+        const long n = countedCalls(&few);
+        check(n > 1000 && !few, "every call of nvCOMP for zstd strips in this test, " + std::to_string(n) + ", given at least what its frames are counted to take: " + std::to_string(few) + " given less");
+    }
     std::printf("%d of %d GPU count checks passed\n", total - failures, total);
     return failures ? 1 : 0;
 }

@@ -60,8 +60,18 @@ X size_t fake_leastfrontother(){ return leastFrontOther.exchange(~(size_t)0); }
 // (so many of the next batches refused before any of their work, as where the driver has no memory for the kernels' code)
 static std::atomic<int> noMemory{0};
 X void fake_nomemory(int n){ noMemory = n; }
+// (how many of the n streams of a call are strips: after them come the small frames of the library's own, maybe one alone. Each is known by its bytes, those of fillFrame in
+// gpureadtiff.cpp, and by where they lie: all of one input, behind nvCOMP's arrays in the same memory, where every strip as stored lies in front of them. table: the array of
+// the inputs' addresses as the call gives it; in: where it is read)
+static size_t stripsOf(const void* const* table, const void* const* in, const size_t* nin, const size_t* cap, const size_t n){
+    static const unsigned char own[] = {0x28, 0xB5, 0x2F, 0xFD, 0x20, 16, 0x83, 0, 0, 0};
+    size_t k = n;
+    while(k && cap[k - 1] == 16 && nin[k - 1] == sizeof own && in[k - 1] == in[n - 1] && (const void*)in[k - 1] > (const void*)table &&
+          !std::memcmp(fake_meant((unsigned long long)in[k - 1]), own, sizeof own)) k--;
+    return k;
+}
 // (one: decodes a stream into at most cap bytes, and returns whether it did)
-template<class F> static int batch(long &in_, const void* const* stored, const size_t* cap, size_t* got, size_t n, int* st, void* const* out, F one){
+template<class F> static int batch(long &in_, const void* const* stored, const size_t* nin, const size_t* cap, size_t* got, size_t n, int* st, void* const* out, F one){
     decodes++;
     if(noMemory > 0 && noMemory-- > 0) return 1000;
     if(in_ != fake_resets()){
@@ -75,9 +85,11 @@ template<class F> static int batch(long &in_, const void* const* stored, const s
     for(size_t i = 0; i < n; i++){ got[i] = cap[i]; st[i] = !fake_works() || one(i, got[i]) ? 0 : 11; if(st[i]) got[i] = 0; }
     unsigned long long base = 0;
     size_t size = 0;
+    const size_t all = n;
+    n = stripsOf(stored, stored, nin, cap, n);
     if(n) cuMemGetAddressRange_v2(&base, &size, (unsigned long long)out[0]);
     const long now = batches++;
-    if(result.which >= 0 && (size_t)result.which < n && (result.batch < 0 || result.batch == now)){
+    if(result.which >= 0 && (size_t)result.which < all && (result.batch < 0 || result.batch == now)){
         const size_t i = (size_t)result.which;
         char* const to = resultBack ? (char*)base + size/16*16 - result.at : (char*)out[i] + cap[i] + result.at;
         if(result.from >= 0 && (size_t)result.from < n) std::memcpy(to, (const char*)out[result.from] + cap[result.from], result.n);
@@ -85,7 +97,7 @@ template<class F> static int batch(long &in_, const void* const* stored, const s
         if(result.size) got[i] = result.size;
         if(result.status) st[i] = result.status;
     }
-    outBuffer = size;
+    if(n || !all) outBuffer = size;
     if(size){
         const char *first = (const char*)out[0], *from = (const char*)base, *part = (const char*)stored[0];
         for(size_t i = 0; i < n; i++){ first = std::min(first, (const char*)out[i]); part = std::min(part, (const char*)stored[i]); }
@@ -100,7 +112,7 @@ template<class F> static int batch(long &in_, const void* const* stored, const s
 }
 // (each batch of zstd strips: how many, the temporary memory given, and what they take of it as zstdwork.h counts it, the strips together. fake_batch: the
 // i-th since fake_batchesclear, false after the last. A batch with watch on fills the memory given, as nvCOMP writes in all that its strips take)
-struct Batch { size_t n, temp; uint64_t need; size_t total, room; };
+struct Batch { size_t n, temp; uint64_t need; size_t total, room, small; };
 static std::vector<Batch> given;
 // (each zstd strip of them: its place from the start of the memory that holds it, and to that memory's end. fake_place: the i-th, false after the last)
 static std::vector<std::pair<size_t, size_t>> places;
@@ -116,32 +128,47 @@ X int fake_place(size_t i, size_t* before, size_t* after){ std::lock_guard<std::
 X unsigned long long fake_placed(size_t i){ std::lock_guard<std::mutex> g(givenM); return i < placed.size() ? placed[i] : 0; }
 X size_t fake_placedaround(size_t i, size_t* front, size_t* own){ std::lock_guard<std::mutex> g(givenM); if(i >= around.size()) return 0; *front = around[i].front; *own = around[i].own; return around[i].on; }
 X int fake_batch(size_t i, size_t* n, size_t* temp, uint64_t* need){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *n = given[i].n; *temp = given[i].temp; *need = given[i].need; return 1; }
+// (the small frames of the library's own beside its strips, which n does not count)
+X size_t fake_batchsmall(size_t i){ std::lock_guard<std::mutex> g(givenM); return i < given.size() ? given[i].small : 0; }
 // (its strips' bytes, and the room between the last of them and the end mark)
 X int fake_batchroom(size_t i, size_t* total, size_t* room){ std::lock_guard<std::mutex> g(givenM); if(i >= given.size()) return 0; *total = given[i].total; *room = given[i].room; return 1; }
+// (every call for zstd frames from now on, watched or not: how many there were, and how many were given less than all of their frames are counted to take)
+static std::atomic<bool> countAll{false};
+static std::atomic<long> countedCalls{0}, tooLittle{0};
+X void fake_countall(){ countedCalls = tooLittle = 0; countAll = true; }
+X long fake_countedcalls(long* few){ *few = tooLittle; return countedCalls; }
 X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void* temp, size_t tempBytes, void* const* out, O, int* st, void* stream){
+    if(countAll){
+        fake_zstdwork::Work w;
+        for(size_t i = 0; i < n; i++) fake_zstdwork::addFrame(w, (const uint8_t*)in[i], nin[i], cap[i]);
+        countedCalls++;
+        tooLittle += tempBytes < fake_zstdwork::workBytes(w, 6100, 0);
+    }
     fake_work_at((unsigned long long)temp, tempBytes, stream);
     // (in every batch the bytes behind the last strip are the read's own: endGap of them, and the end mark)
     if(n){
         // (a big upload is left out without work, and the tables with it: they are read where they were to come from)
         const auto to = (void* const*)fake_meant((unsigned long long)out);
         const auto sizes = (const size_t*)fake_meant((unsigned long long)cap);
+        const size_t k = stripsOf(in, (const void* const*)fake_meant((unsigned long long)in), (const size_t*)fake_meant((unsigned long long)nin), sizes, n);
         unsigned long long last = 0;
-        for(size_t i = 0; i < n; i++) last = std::max(last, (unsigned long long)to[i] + sizes[i]);
-        const size_t own = fake_ownbehind(last, (unsigned long long)temp, stream);
+        for(size_t i = 0; i < k; i++) last = std::max(last, (unsigned long long)to[i] + sizes[i]);
+        const size_t own = k ? fake_ownbehind(last, (unsigned long long)temp, stream) : ~(size_t)0;
         if(own < ((size_t)1 << 20) + 16){ std::printf("FAIL the bytes behind the last strip are the read's own: %zu\n", own); std::fflush(stdout); std::_Exit(86); }
     }
     if(watch){
         fake_zstdwork::Work w;
         for(size_t i = 0; i < n; i++) fake_zstdwork::addFrame(w, (const uint8_t*)in[i], nin[i], cap[i]);
+        const size_t all = n, n = stripsOf(in, in, nin, cap, all);
         unsigned long long base = 0;
         size_t size = 0, total = 0;
         char* last = nullptr;
         if(n) cuMemGetAddressRange_v2(&base, &size, (unsigned long long)out[0]);
         for(size_t i = 0; i < n; i++){ last = std::max(last, (char*)out[i] + cap[i]); total += cap[i]; }
-        { std::lock_guard<std::mutex> g(givenM); for(size_t i = 0; size && i < n; i++) { const unsigned long long p = (unsigned long long)out[i]; placed.push_back(p); around.push_back({fake_before(p), fake_onward(p), cap[i]}); } for(size_t i = 0; size && i < n; i++) places.push_back({(size_t)((char*)out[i] - (char*)base), (size_t)((char*)base + size - (char*)out[i])}); given.push_back({n, tempBytes, fake_zstdwork::workBytes(w, 6100, 0), total, size ? (size_t)((char*)base + size - last) : 0}); }
+        { std::lock_guard<std::mutex> g(givenM); for(size_t i = 0; size && i < n; i++) { const unsigned long long p = (unsigned long long)out[i]; placed.push_back(p); around.push_back({fake_before(p), fake_onward(p), cap[i]}); } for(size_t i = 0; size && i < n; i++) places.push_back({(size_t)((char*)out[i] - (char*)base), (size_t)((char*)base + size - (char*)out[i])}); given.push_back({n, tempBytes, fake_zstdwork::workBytes(w, 6100, 0), total, size ? (size_t)((char*)base + size - last) : 0, all - n}); }
         std::memset(temp, 0xEE, tempBytes);
     }
-    return batch(startedIn, in, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
+    return batch(startedIn, in, nin, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
 }
 X int nvcompBatchedDeflateDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
 // (FAKE_SIZE_MOST: no size for a deflate part that decodes to more bytes than that)
@@ -153,7 +180,7 @@ X int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, O, size_t* t, si
 }
 X int nvcompBatchedDeflateDecompressAsync(const void* const* in, const size_t* nin, const size_t* cap, size_t* got, size_t n, void*, size_t, void* const* out, O, int* st, void*){
     libdeflate_decompressor* const d = libdeflate_alloc_decompressor();
-    const int r = batch(deflateIn, in, cap, got, n, st, out, [&](size_t i, size_t &g){ return libdeflate_deflate_decompress(d, in[i], nin[i], out[i], cap[i], &g) == LIBDEFLATE_SUCCESS; });
+    const int r = batch(deflateIn, in, nin, cap, got, n, st, out, [&](size_t i, size_t &g){ return libdeflate_deflate_decompress(d, in[i], nin[i], out[i], cap[i], &g) == LIBDEFLATE_SUCCESS; });
     libdeflate_free_decompressor(d);
     return r;
 }
