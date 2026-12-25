@@ -62,9 +62,9 @@ static void check(const bool ok, const std::string &what){
 static const uint64_t MiB = 1 << 20, X = 1024, Y = 512, ease = 6144*MiB;    // (slices of 1 MiB)
 // (the strips' contents: stored in half of the bytes and dear to decode; cheap; as a camera's at zstd's level 1; stored as they are; noise that comes again after 5/8 of the strip)
 enum Kind { Dense, Light, Camera, Noise, Again };
-struct File { std::string path; std::vector<uint16_t> v; };
+struct File { std::string path; std::vector<uint16_t> v; uint64_t rows; };
 template <class F> static File make(const std::string &path, const int codec, const uint64_t z, const uint64_t rows, F kindOf, const size_t flushed = 0, const bool all = false, const uint64_t Y = ::Y){
-    File f{path, std::vector<uint16_t>(X*Y*z)};
+    File f{path, std::vector<uint16_t>(X*Y*z), Y};
     std::mt19937 r(7);
     TIFF* const t = TIFFOpen(path.c_str(), "w");
     bool ok = t != nullptr;
@@ -98,9 +98,9 @@ template <class F> static File make(const std::string &path, const int codec, co
 // How far each strip's zstd frame could reach by its headers, on and back, worked out here from the file (a sound one) and from the tables as they are built for a
 // decoder, not from what the library's check makes of their descriptions: a sequence takes its tables' longest lengths, and goes back by the farthest offset of the
 // highest code; with the predefined offsets' table, of the highest code that its sequences use
-// (predefined: how many blocks have that table)
+// (predefined: how many blocks have that table; uneven: how many of these come out even too with a sequence more or less than they have, or without their last byte read)
 struct Reaches { size_t on, back; };
-static std::vector<Reaches> reaches(const File &f, size_t &predefined){
+static std::vector<Reaches> reaches(const File &f, size_t &predefined, size_t &uneven){
     using namespace gpucount_zstdcheck;
     std::vector<Reaches> out;
     TIFF* const t = TIFFOpen(f.path.c_str(), "r");
@@ -141,8 +141,12 @@ static std::vector<Reaches> reaches(const File &f, size_t &predefined){
                 p += used;
             }
             uint64_t codes = 0;
-            predefined += tables.offsets.kind == SeqTable::Predefined;
-            if(tables.offsets.kind == SeqTable::Predefined) walkSequences<Walk::Offsets>(p, (uint64_t)(end - p), n, tables.literals, tables.offsets, tables.matches, room, codes, nullptr);
+            if(tables.offsets.kind == SeqTable::Predefined){
+                auto walk = [&](const uint8_t* const from, const uint64_t count, uint64_t &seen){ return walkSequences<Walk::Offsets>(from, (uint64_t)(end - from), count, tables.literals, tables.offsets, tables.matches, room, seen, nullptr); };
+                uint64_t other = 0;
+                predefined++;
+                uneven += !walk(p, n, codes) + walk(p, n + 1, other) + walk(p, n - 1, other) + walk(p + 1, n, other);
+            }
             int code = tables.offsets.highest;
             while(codes && !(codes >> code & 1)) code--;
             // (offset code 1, and a literal length of 0: the last offset less 1, a byte more for each sequence)
@@ -203,7 +207,7 @@ int main(int argc, char** argv){
         std::string way, err;
         long refused = 0, made = 0, calls = 0;
         uint64_t peak = 0, kept = 0;
-        int batches = 0, few = 0, most = 0;
+        int batches = 0, few = 0, most = 0, onCpu = 0;     // (onCpu: reads that the CPU took)
         size_t behind = 0;     // (the least room between a call's strips and the end mark, ~0: none)
         size_t front = 0;      // (the least room in front of a call's zstd strips, ~0: none)
         std::vector<size_t> followed;   // (the zstd strips whose sequences were followed: the bytes in front of each)
@@ -222,7 +226,7 @@ int main(int argc, char** argv){
     };
     // (stay: a read after another, with what that one left)
     bool stay = false;
-    auto read = [&](const std::vector<const File*> &files, const Ptr out, const double mb, const int threads, GpuTiffScratch* s = nullptr){
+    auto read = [&](const std::vector<const File*> &files, const Ptr out, const double mb, const int threads, GpuTiffScratch* s = nullptr, const bool flip = false){
         Went w;
         if(!stay){
             setFree(ease);
@@ -242,7 +246,7 @@ int main(int argc, char** argv){
         const int was = dup(2), to = open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
         dup2(to, 2);
         setenv("CPPTIFF_GPU_PROFILE", "1", 1);
-        w.ok = gpuReadTiff(reads, false, nullptr, threads, w.err, s) == 0;
+        w.ok = gpuReadTiff(reads, flip, nullptr, threads, w.err, s) == 0;
         unsetenv("CPPTIFF_GPU_PROFILE");
         std::fflush(stderr);
         dup2(was, 2);
@@ -252,7 +256,15 @@ int main(int argc, char** argv){
         std::string text;
         if(FILE* q = std::fopen(log.c_str(), "r")){ char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, q))) text.append(b, n); std::fclose(q); }
         at = 0;
-        if(w.ok) for(const File* f : files){ w.ok = w.ok && !std::memcmp((void*)(out + at), f->v.data(), f->v.size()*2); at += f->v.size()*2; if(!w.ok) w.err = "WRONG VALUES"; }
+        if(const size_t l = text.find(" read on the CPU instead"); l != std::string::npos){ size_t b = l; while(b && std::isdigit((unsigned char)text[b-1])) b--; w.onCpu = std::atoi(text.c_str() + b); }
+        // (MATLAB's order: a slice column by column)
+        auto flipped = [&](const File &f){
+            const uint16_t* const got = (const uint16_t*)(out + at);
+            const uint64_t slices = f.v.size()/(X*f.rows);
+            for(uint64_t z = 0; z < slices; z++) for(uint64_t y = 0; y < f.rows; y++) for(uint64_t x = 0; x < X; x++) if(got[(z*X + x)*f.rows + y] != f.v[(z*f.rows + y)*X + x]) return false;
+            return true;
+        };
+        if(w.ok) for(const File* f : files){ w.ok = w.ok && flip ? flipped(*f) : w.ok && !std::memcmp((void*)(out + at), f->v.data(), f->v.size()*2); at += f->v.size()*2; if(!w.ok) w.err = "WRONG VALUES"; }
         const size_t l = text.find("cpptiff GPU memory: short: ");
         if(l != std::string::npos && text.find("cpptiff GPU memory: ", l + 9) == std::string::npos){
             const char* const q = text.c_str() + l + std::strlen("cpptiff GPU memory: short: ");
@@ -300,7 +312,7 @@ int main(int argc, char** argv){
                std::to_string(w.kept >> 20) + " MiB kept, " + std::to_string(w.calls) + " driver calls " + w.err.substr(0, 200);
     };
     auto fine = [](const Went &w){ return w.ok && w.line && !w.few && !w.noRoom; };
-    const Ptr out = output(256*MiB);
+    Ptr out = output(256*MiB);
     const std::string p = dir + "/gpucount_";
     const File cam = make(p + "cam.tif", COMPRESSION_ZSTD, 64, 16, [](uint64_t){ return Camera; });
     // (nvCOMP started)
@@ -699,10 +711,10 @@ int main(int argc, char** argv){
             return looked == followed && w.heldToStart;
         };
         auto say = [&](const Went &w){ return ", " + std::to_string(w.followed.size()) + " followed, least " + std::to_string(least(w)) + " bytes behind, " + std::to_string(w.told.empty() ? 0 : w.told[0].front) + " in front, " + std::to_string(w.told.size()) + " strips told of," + shown(w); };
-        size_t predefined = 0;
+        size_t predefined = 0, uneven = 0;
         auto reach = [&](const Went &w, const File &file){
-            predefined = 0;
-            const auto should = reaches(file, predefined);
+            predefined = uneven = 0;
+            const auto should = reaches(file, predefined, uneven);
             bool ok = should.size() == w.told.size();
             for(size_t i = 0; ok && i < should.size(); i++) ok = w.told[i].on == should[i].on && w.told[i].back == should[i].back;
             return ok;
@@ -726,6 +738,29 @@ int main(int argc, char** argv){
         hook("follow:0");
         const Went refusedOne = read({&f}, out, 6000, 1);
         check(!refusedOne.ok && refusedOne.err.find("would have been read on the CPU") != std::string::npos && !refusedOne.batches, "C16 a strip refused as it is followed: the read is the CPU's" + shown(refusedOne));
+        // (and one refused by what is in it: a sound frame that comes out a row short, its size not told, as the last strip, which its headers let in and its sequences do not)
+        {
+            const File cut = make(p + "gapscut.tif", COMPRESSION_ZSTD, 32, 128, [](uint64_t){ return Camera; });
+            const size_t bytes = 127*X*2;
+            std::vector<char> b(ZSTD_compressBound(bytes));
+            ZSTD_CCtx* const c = ZSTD_createCCtx();
+            ZSTD_inBuffer in{cut.v.data() + cut.v.size() - 128*X, bytes, 0};
+            ZSTD_outBuffer o{b.data(), b.size(), 0};
+            ZSTD_compressStream2(c, &o, &in, ZSTD_e_continue);
+            const bool ended = !ZSTD_compressStream2(c, &o, &in, ZSTD_e_end);
+            ZSTD_freeCCtx(c);
+            TIFF* const t = TIFFOpen(cut.path.c_str(), "r+");
+            const bool made = ended && t && TIFFSetDirectory(t, 31) && TIFFWriteRawStrip(t, 3, b.data(), (tmsize_t)o.pos) == (tmsize_t)o.pos;
+            if(t) TIFFClose(t);
+            hook("gaps:0");
+            for(const bool flip : {false, true}){
+                const Went w = read({&cut}, out, 6000, 1, nullptr, flip);
+                const bool last = w.told.size() == 128 && w.told.back().looked && std::count(w.followed.begin(), w.followed.end(), w.told.back().front) == 1;
+                check(made && last && !w.ok && w.err.find("would have been read on the CPU") != std::string::npos && !w.batches, std::string("C16 a last strip whose frame comes out a row short, ") + (flip ? "MATLAB's order" : "the file's order") +
+                      ": followed, refused, and the read is the CPU's" + shown(w));
+            }
+            unlink(cut.path.c_str());
+        }
         hook("follow:0");
         stay = true;
         read({&big}, out, 6000, 1);
@@ -741,7 +776,32 @@ int main(int argc, char** argv){
         stay = false;
         const bool right = reach(rows, row);
         check(fine(rows) && gate(rows) && right && rows.told.size() == 4*Y && rows.followed.empty() && predefined > 2*Y, "C16 strips of a row, the offsets that they use, " + std::to_string(predefined) + " with the predefined table" + say(rows));
+        check(predefined && !uneven, "C16 and the sequences of each of these come out even, but not with one more or less, nor without a byte" + (uneven ? ": NOT " + std::to_string(uneven) : std::string()));
         unlink(row.path.c_str());
+        // (a sound frame of 3700 bytes, its size not told, as a strip of 2048. Its headers' check refuses it, so nothing of it is followed)
+        {
+            const File less = make(p + "gapsless.tif", COMPRESSION_ZSTD, 1, 1, [](uint64_t){ return Camera; });
+            std::vector<uint8_t> v(3700), z(ZSTD_compressBound(3700));
+            std::mt19937 r(3);
+            for(size_t i = 0; i < v.size(); i++) v[i] = i < 1200 || (i >= 3000 && i < 3100) ? (uint8_t)r() : v[i - (i < 3000 ? 600 : 3100)];
+            ZSTD_CCtx* const c = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(c, ZSTD_c_contentSizeFlag, 0);
+            z.resize(ZSTD_compress2(c, z.data(), z.size(), v.data(), v.size()));
+            ZSTD_freeCCtx(c);
+            size_t blocks = 0, before = 0, after = 0;
+            reaches(less, blocks, before);
+            TIFF* const t = TIFFOpen(less.path.c_str(), "r+");
+            const bool made = t && TIFFWriteRawStrip(t, (uint32_t)Y - 1, z.data(), (tmsize_t)z.size()) == (tmsize_t)z.size();
+            if(t) TIFFClose(t);
+            reaches(less, blocks, after);      // (the one whose sequences do not all stay in a strip)
+            read({&big}, out, 6000, 1);
+            stay = true;
+            const Went w = read({&less}, out, 6000, 1);
+            stay = false;
+            check(made && !before && after == 1 && !w.ok && w.err.find("would have been read on the CPU") != std::string::npos && w.followed.empty() && w.told.size() == Y && !w.batches,
+                  "C16 a frame longer than its strip: refused by its headers' check, " + std::to_string(w.followed.size()) + " followed, " + std::to_string(w.told.size()) + " strips told of," + shown(w));
+            unlink(less.path.c_str());
+        }
         // (strips of 2 MiB that repeat what lies 1.25 MiB back: the first one's offsets could go back before the buffer)
         const File far = make(p + "gapsfar.tif", COMPRESSION_ZSTD, 8, 1024, [](uint64_t){ return Again; }, 0, false, 1024);
         read({&big}, out, 6000, 1);
@@ -750,6 +810,71 @@ int main(int argc, char** argv){
         stay = false;
         check(fine(back) && gate(back) && !back.made && back.followed.size() == 1 && back.told.size() == 8 && back.told[0].looked && back.told[0].back > front && back.told[0].on <= back.told[0].behind && reach(back, far),
               "C16 the first of strips with far offsets followed, for the room in front" + say(back) + ", up to " + std::to_string(back.told.empty() ? 0 : back.told[0].back) + " back");
+        // (a block one of whose tables is not known, whatever the others say: its frame does not count as staying in, however much room there is)
+        {
+            using namespace gpucount_zstdcheck;
+            std::string wrong;
+            for(int unread = -1; unread < 3; unread++){
+                SeqTables t;
+                SeqTable* const all[3] = {&t.literals, &t.offsets, &t.matches};
+                for(int k = 0; k < 3; k++){ all[k]->set(SeqTable::Predefined, nullptr, 0); if(k != unread) all[k]->names(k == 0 ? Literals : k == 1 ? Offsets : Matches, 6); }
+                Reach reach;
+                reach.block(100, 10, t, 0);
+                if(reach.staysIn((uint64_t)1 << 40, (uint64_t)1 << 41) != (unread < 0)) wrong += " " + std::to_string(unread);
+            }
+            check(wrong.empty(), "C16 a block with a table that is not known: its strip is followed wherever it lies" + wrong);
+        }
+        // (in every way that a part's strips are read, in the file's order and in MATLAB's: the same strips are followed, and one refused sends its read to the CPU. Strips
+        // whose offsets go far back, the first of each part followed, and others, the last ones)
+        const auto startAt = (void(*)(size_t))fn(nv, "fake_start");
+        const auto noMemory = (void(*)(int))fn(nv, "fake_nomemory");
+        const File deep = make(p + "gapsdeep.tif", COMPRESSION_ZSTD, 40, 1024, [](uint64_t){ return Again; }, 0, false, 1024);
+        for(const bool flip : {false, true}) for(const int with : {0, 1, 2}){
+            // (1: nvCOMP started by each read; 2: a part that finds no memory for the kernels, and goes again)
+            const bool starts = with == 1;
+            std::string seen, wrong;
+            int ways = 0, followed = 0;
+            for(const File* g : {&deep, &f}) for(double mb = 28; mb <= 6000; mb = mb < 76 ? mb + 12 : mb < 300 ? mb + 36 : mb*2.4){
+                std::string said;
+                for(const bool refuse : {false, true}){
+                    if(refuse && said.empty()) continue;
+                    if(starts){ reset(); startAt(40*MiB); out = output(128*MiB); }
+                    hook(refuse ? "gaps:0,follow:0" : "gaps:0");
+                    noCpu(refuse);
+                    noMemory(with == 2);
+                    const Went w = read({g}, out, mb, 1, nullptr, flip);
+                    if(!refuse){
+                        if(!fine(w) || !gate(w)) wrong += " " + std::to_string((int)mb) + ":" + say(w);
+                        if(!w.followed.empty() && w.batches){ said = w.way; ways++; followed += (int)w.followed.size(); if(seen.find(w.way) == std::string::npos) seen += " " + w.way; }
+                    }
+                    else if(w.ok || w.err.find("would have been read on the CPU") == std::string::npos) wrong += " " + std::to_string((int)mb) + " refused:" + say(w);
+                }
+            }
+            startAt(0);
+            noMemory(0);
+            if(starts){ reset(); out = output(256*MiB); }
+            noCpu(true);
+            check(wrong.empty() && ways > 4 && seen.find("one") != std::string::npos && (with == 2 || seen.find("room") != std::string::npos), std::string("C16 the same with any amount of free memory, ") + (flip ? "MATLAB's order" : "the file's order") +
+                  (starts ? ", nvCOMP started by each read" : with ? ", a part of each read done again" : "") + ": " + std::to_string(ways) + " reads with " + std::to_string(followed) + " followed, by way of" + seen + (wrong.empty() ? "" : ". WRONG" + wrong.substr(0, 1500)));
+        }
+        unlink(deep.path.c_str());
+        // (three files in a call, strips followed in the last two alone: these are the CPU's when refused, the first one is not)
+        {
+            const File one = make(p + "gapsone.tif", COMPRESSION_ZSTD, 1, 128, [](uint64_t){ return Camera; }), two = make(p + "gapstwo.tif", COMPRESSION_ZSTD, 1, 128, [](uint64_t){ return Camera; });
+            hook("gaps:0");
+            const Went all = read({&f, &one, &two}, out, 6000, 1);
+            size_t in[3] = {0, 0, 0};
+            const size_t a = front + f.v.size()*2, b = a + one.v.size()*2;
+            for(const size_t at : all.followed) in[at < a ? 0 : at < b ? 1 : 2]++;
+            hook("gaps:0,follow:0");
+            noCpu(false);
+            const Went w = read({&f, &one, &two}, out, 6000, 1);
+            noCpu(true);
+            check(fine(all) && gate(all) && !in[0] && in[1] && in[2] && !all.onCpu && w.ok && w.onCpu == 2 && w.batches, "C16 three files, " + std::to_string(in[0]) + ", " + std::to_string(in[1]) + " and " + std::to_string(in[2]) +
+                  " of their strips followed, and refused: " + std::to_string(w.onCpu) + " read by the CPU" + say(w));
+            unlink(one.path.c_str()); unlink(two.path.c_str());
+        }
+        hook("gaps:0");
         unlink(far.path.c_str());
         GpuTiffScratch ask, b;
         ask.askShort = true;

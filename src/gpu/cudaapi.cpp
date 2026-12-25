@@ -1,4 +1,4 @@
-#include "cudaapi.h"
+#include "gpucommon.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -25,6 +25,24 @@
 #endif
 
 namespace ctcuda {
+double gpuTimeout(double dflt){
+    const char* e = std::getenv("CPPTIFF_GPU_TIMEOUT");
+    if(!e || !*e) return dflt;
+    char* end = nullptr;
+    const double v = std::strtod(e, &end);
+    if(end == e || *end || !(v >= 0) || v > 1e9){
+        // (once a process: a call reads it each time)
+        static std::atomic<bool> warned{false};
+        if(!warned.exchange(true)) std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
+        return dflt;
+    }
+    return v;
+}
+
+namespace { thread_local CUevent roomAfter = nullptr; }
+RoomWaitAfter::RoomWaitAfter(const CUevent after){ roomAfter = after; }
+RoomWaitAfter::~RoomWaitAfter(){ roomAfter = nullptr; }
+
 namespace {
 
 void* openLibrary(const std::string &name){
@@ -167,13 +185,18 @@ bool loadDriver(Api &a, std::string &why){
         a.room.back = a.cuMemcpyDtoHAsync;
         a.room.attribute = a.cuDeviceGetAttribute;
         a.room.pointer = [](void* v, int what, cpptiff_gpuroom::Ptr p){ return (int)loaded.cuPointerGetAttribute(v, what, p); };
-        // (for gpuroom.h's try alone: asked for 1 s at most)
+        // (for gpuroom.h's check of a first buffer alone: for as long as a small read waits for its work, from the end of the caller's on, see RoomWaitAfter)
         a.room.wait = [](void* s) -> int {
-            const auto from = std::chrono::steady_clock::now();
+            auto from = std::chrono::steady_clock::now();
+            bool behind = roomAfter != nullptr;
+            const double most = gpuTimeout(30.0);
             for(;;){
                 const CUresult r = loaded.cuStreamQuery(s);
-                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
-                if(r != 600 /* CUDA_ERROR_NOT_READY */ || t > 1) return r;
+                if(r != 600 /* CUDA_ERROR_NOT_READY */) return r;
+                const auto now = std::chrono::steady_clock::now();
+                if(behind && loaded.cuEventQuery(roomAfter) != 600){ behind = false; from = now; }
+                const double t = std::chrono::duration<double>(now - from).count();
+                if(!behind && most > 0 && t > most) return r;
                 if(t > 100e-6) std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         };

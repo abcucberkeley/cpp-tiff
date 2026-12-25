@@ -1569,8 +1569,8 @@ void noteFollowed(Ctx &c, const uint64_t ns, const int length){
 
 namespace {
 // What is made next of the slot's buffer for decoded strips, where a part needs need of its four (its staging's copy, the strips, statuses, nvCOMP's): how many bytes, and with which
-// length of room. false: nothing. Made anew once following took long enough (roomMark), or where the buffer has room and must grow. The block of memory behind the room is a
-// quarter at most of what the slot's four buffers hold with the part's: a shorter room where it would be more, or none. Not where work was ever set aside, since whether that ended
+// length of room. false: nothing. Made anew once following took long enough (roomMark), or where the buffer has room and must grow. The block of memory behind a longer room is a
+// quarter at most of what the slot's four buffers hold with the part's, else the room is the shortest, whose 16 MiB a part of any size may have: small files are read again and again. Not where work was ever set aside, since whether that ended
 // may never have been known, nor without a sentinel (a reset goes unseen)
 struct RoomPlan { size_t bytes; uint64_t part, front, behind; size_t pieces; };
 bool roomPlan(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], const bool now, RoomPlan &w){
@@ -1589,7 +1589,7 @@ bool roomPlan(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], const 
         w.behind = std::min(l.behind, most);
         w.pieces = l.pieces;
         if(!grows && there.behind >= w.behind && there.front >= w.front) return false;
-        if(3*(std::max(w.front, w.behind)/w.pieces) <= w.part) return true;
+        if(!i || 3*(std::max(w.front, w.behind)/w.pieces) <= w.part) return true;
     }
     return false;
 }
@@ -1604,33 +1604,14 @@ bool roomEase(const Api* a, Ctx &c, const RoomPlan &w, const uint64_t extra, Fre
 bool roomNow(const Ctx &c, const uint64_t ns){
     const uint64_t takes = std::max(roomMakeNs + (c.roomTried.load() ? 0 : roomTryNs), std::min<uint64_t>(testHookNumber("roomtook", c.roomTook.load()/1000000)*1000000, 1000000000));
     // (for tests, roomnow:0: always; roomtook:<ms> in place of the time measured)
-    return testHook("roomnow", 0) || ns/1000*20000 > roomNowTimes*takes/1000*(c.roomDue.load()/1000);
+    return testHook("roomnow", 0) || ns/1000*(roomDueNs/1000) > roomNowTimes*takes/1000*(c.roomDue.load()/1000);
 }
 
-void roomTry(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], const uint64_t extra, FreeCount &fc, const bool now){
+bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], const uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, const CUevent after, const bool first, const bool now){
     RoomPlan w;
+    const bool tried = c.roomTried.load();
     // (not in a read that goes by what the reads before it found: the driver is not asked)
-    if(fc.found || c.roomTried.load() || !roomPlan(a, c, sl, need, now, w) || c.roomTrying.exchange(true)) return;
-    bool yes = roomEase(a, c, w, extra, fc);
-    if(yes && !c.roomStream){
-        std::lock_guard<std::mutex> g(c.m);
-        yes = !a->cuStreamCreate(&c.roomStream, 1 /* CU_STREAM_NON_BLOCKING */);
-    }
-    // (no lock held, and not in the turn to make buffers: a process's first can take 0.4 s)
-    const auto t0 = std::chrono::steady_clock::now();
-    try{ yes = yes && roomList().rooms.usable(a->room, c.device, c.roomStream); }
-    catch(...){ yes = false; }
-    c.roomTook.store((uint64_t)std::chrono::nanoseconds(std::chrono::steady_clock::now() - t0).count());
-    // (what was free before it says nothing now)
-    fc.known = false;
-    if(yes) c.roomTried.store(true);
-    else roomAnswer(c, false);
-    c.roomTrying.store(false);
-}
-
-bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], const uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, const bool now){
-    RoomPlan w;
-    if(fc.found || !c.roomTried.load() || !roomPlan(a, c, sl, need, now, w)) return false;
+    if(fc.found || (!tried && !first) || !roomPlan(a, c, sl, need, now, w)) return false;
     RoomList &r = roomList();
     roomFor(dev, 1);
     {
@@ -1639,17 +1620,31 @@ bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], const uint
         if(r.owners.size() + 8 > r.owners.capacity()) r.owners.reserve(2*r.owners.size() + 16);
     }
     bool made = false;
+    struct Trying { std::atomic<bool>* of; ~Trying(){ if(of) of->store(false); } } trying{nullptr};
     {
         // (tried alone: another call makes its buffers, and the next part asks again)
         RoomLock room;
         room.held = std::unique_lock<std::mutex>(c.roomM, std::try_to_lock);
-        if(!room.holds()) return false;
+        if(!room.holds() || (!tried && c.roomTrying.exchange(true))) return false;
+        if(!tried) trying.of = &c.roomTrying;
         kernelsHere(a, c, sl.stream);
-        if(roomEase(a, c, w, extra, fc)){
+        bool ease = roomEase(a, c, w, extra, fc);
+        if(!tried){
+            // (the first without the lock: it can take 0.4 s, and other calls make their buffers meanwhile)
+            room.release();
+            if(ease && !c.roomStream){
+                std::lock_guard<std::mutex> g(c.m);
+                ease = !a->cuStreamCreate(&c.roomStream, 1 /* CU_STREAM_NON_BLOCKING */);
+            }
+        }
+        if(ease){
             CUdeviceptr q = 0;
             const auto t0 = std::chrono::steady_clock::now();
-            made = !r.rooms.make(a->room, c.device, &c, w.bytes, w.front, w.behind, w.pieces, q);
+            const RoomWaitAfter behind(after);
+            try{ made = !r.rooms.make(a->room, c.device, &c, w.bytes, w.front, w.behind, w.pieces, q) && r.rooms.fit(a->room, c.device, &c, q, c.roomStream); }
+            catch(const std::bad_alloc&){}
             c.roomTook.store((uint64_t)std::chrono::nanoseconds(std::chrono::steady_clock::now() - t0).count());
+            // (what was free before it says nothing now)
             fc.known = false;
             if(made){
                 {
@@ -1661,6 +1656,7 @@ bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], const uint
                 sl.decBytes = w.bytes;
                 c.memOwn.store(true);
                 fc.made = true;
+                c.roomTried.store(true);
             }
         }
     }
@@ -2237,20 +2233,6 @@ uint64_t envNumber(const char* name, uint64_t dflt, uint64_t most){
 bool profileOn(){
     const char* e = std::getenv("CPPTIFF_GPU_PROFILE");
     return e && *e && std::strcmp(e, "0");
-}
-
-double gpuTimeout(double dflt){
-    const char* e = std::getenv("CPPTIFF_GPU_TIMEOUT");
-    if(!e || !*e) return dflt;
-    char* end = nullptr;
-    const double v = std::strtod(e, &end);
-    if(end == e || *end || !(v >= 0) || v > 1e9){
-        // (once a process: a call reads it each time)
-        static std::atomic<bool> warned{false};
-        if(!warned.exchange(true)) std::fprintf(stderr, "cpp-tiff: CPPTIFF_GPU_TIMEOUT=\"%s\" is not a number of seconds of 0 (no limit) or more: %.0f s is used\n", e, dflt);
-        return dflt;
-    }
-    return v;
 }
 
 void* streamForHandOff(void* stream, const char* what){

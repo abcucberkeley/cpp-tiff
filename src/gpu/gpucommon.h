@@ -145,6 +145,8 @@ struct WriteSlot {
     ~WriteSlot(){ std::free(enc); }
 };
 
+// (6 ms: the elapsed time of following strips after which their buffer gets room, see roomAround; about what making it takes on the slowest GPU)
+constexpr uint64_t roomDueNs = 6000000;
 // The kernels and reusable buffers of one CUDA context
 struct Ctx {
     CUcontext ctx = nullptr;
@@ -204,9 +206,9 @@ struct Ctx {
     // (those with room around them, see roomAround, whose work had not ended when they were to be freed)
     std::vector<uint64_t> laterRooms;
     // The room around the decoded strips of zstd in this context's slots (see roomAround): the time that strips which room would have served took to follow, reckoned, since
-    // room was last made or refused; after how much it is due; which length they needed (roomLengthFor; 0: none); whether the driver takes such room, found once by roomTry
-    // while no other call waits for it, and a stream of its own to try it on
-    std::atomic<uint64_t> followedNs{0}, roomDue{20000000};
+    // room was last made or refused; after how much it is due; which length they needed (roomLengthFor; 0: none); whether one was made, the first of them
+    // while no other call waits for it, and a stream of its own to check that one on
+    std::atomic<uint64_t> followedNs{0}, roomDue{roomDueNs};
     std::atomic<int> roomWant{0};
     std::atomic<bool> roomTried{false}, roomTrying{false};
     CUstream roomStream = nullptr;
@@ -1021,8 +1023,8 @@ void dropDevice(Slot &s, std::vector<uint64_t> &dev);
 void dropDevice(WriteSlot &s, std::vector<uint64_t> &dev);
 
 // ---- Room around the buffer that nvCOMP decodes a part's zstd strips to (gpuroom.h): a long range of addresses behind it, and a shorter one in front,
-// that one small block of the device's memory lies behind, again and again. A strip whose headers allow it that far out needs no following (zstdFollowed).
-// Only a slot's own buffer has it, made so once following such strips in the context's reads took 20 ms, reckoned (8 ns a sequence and 1.3 us a block, one thread's time:
+// with one small block of the device's memory mapped there again and again. A strip that has the room that its headers ask for needs no following (zstdFollowed).
+// Only a slot's own buffer has it, made so once following such strips in the context's reads took roomDueNs, reckoned (8 ns a sequence and 1.3 us a block, shared by the threads that follow them, as the program loses the time that passes:
 // not timed, so that the same reads always go the same way), with memory at ease, and after a refusal, or once a read short of memory let it go, when it took twice as
 // long as before, up to 1.28 s: reads short of memory now and then do not have it made and let go again and again. Elsewhere, and
 // where the driver does not take it, such strips are followed. The buffer goes by the driver's unmapping, which waits for no work (freeAll).
@@ -1036,16 +1038,15 @@ uint64_t roomAtMost();
 int roomLengthFor(uint64_t front, uint64_t behind);
 // (after a part's strips were followed: the reckoned time of those that room would have served, and the longest length that one needed)
 void noteFollowed(Ctx &c, uint64_t ns, int length);
-// Where such room is due for a part in slot sl, which needs need bytes of its buffers comp, dec, work and temp: whether the driver takes it, found out once, before the part's
-// turn to make buffers. extra: nvCOMP's start (nvStartExtra)
-void roomTry(const Api* a, Ctx &c, const Slot &sl, const size_t need[4], uint64_t extra, FreeCount &fc, bool now = false);
-// Before reserveDevice, none of the part's work queued: sl's buffer for the decoded strips made anew with room, or with a longer one, or where it has room and must grow; the
-// old one goes to dev. False, with everything as it was, where nothing is to be made or it cannot be
-bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, bool now = false);
+// Before reserveDevice, none of the part's work queued, for a part in slot sl that needs need bytes of its buffers comp, dec, work and temp, where such room is due: sl's buffer for the
+// decoded strips made anew with room, or with a longer one, or where it has room and must grow; the old one goes to dev. extra: nvCOMP's start (nvStartExtra). first: also the context's
+// first, which gpuroom.h may check and which can take long: only before the part's turn to make buffers, and it is made with no lock held.
+// after: the event behind the caller's work before the call, which can hold up the check's work too: the check's time limit starts only once it is done, as a read's own does. False, with everything as it was, where nothing is to be made or it cannot be
+bool roomAround(const Api* a, Ctx &c, Slot &sl, const size_t need[4], uint64_t extra, FreeCount &fc, std::vector<uint64_t> &dev, CUevent after, bool first, bool now = false);
 // Whether the strips of one part that are about to be followed take so long, ns by the clock and reckoned, that the room is worth making for this part alone (now, above): more than
-// roomNowTimes what the room takes, whatever the buffer's size (a TITAN V: 3.9 ms once a process to find out whether the driver takes it, 1.2 ms to make it, 0.9 ms to let it go).
+// roomNowTimes what the room takes, whatever the buffer's size (a TITAN V: 0.3 ms once a process to check the first one, 1.2 ms to make it, 0.9 ms to let it go).
 // Where the last try or making in the context took longer than that, that time: on a busy machine it can be many times as long. After refusals as much longer as the time after which it is due
-constexpr uint64_t roomTryNs = 3900000, roomMakeNs = 2100000, roomNowTimes = 1;
+constexpr uint64_t roomTryNs = 300000, roomMakeNs = 2100000, roomNowTimes = 1;
 bool roomNow(const Ctx &c, uint64_t ns);
 
 // Whether the context's slots that no call has, or its lists of buffers let go, hold GPU buffers: what makeRoom would free
@@ -1495,6 +1496,8 @@ std::string gpuCallError(std::string err, const std::string &lostWhy, bool lost,
 // when it is unset or empty, and also when it is not a number of seconds of 0 or more (said once in a process on
 // stderr)
 double gpuTimeout(double dflt);
+// For its life, on this thread: the event after which the time limit of gpuroom.h's check starts (null: at once)
+struct RoomWaitAfter { explicit RoomWaitAfter(CUevent after); ~RoomWaitAfter(); };
 
 // Launches f on a grid of gx x gy blocks of bx x by threads on stream s (NoKernelMemory: no GPU memory for it to run in)
 void launch(const Api* a, CUfunction f, unsigned gx, unsigned gy, unsigned bx, unsigned by, CUstream s, void** args);

@@ -51,9 +51,13 @@ X int cuMemGetAddressRange_v2(unsigned long long*, size_t*, unsigned long long);
 static std::atomic<size_t> leastFront{~(size_t)0}, leastFrontOther{~(size_t)0};
 X size_t fake_leastfront(){ return leastFront.exchange(~(size_t)0); }
 X size_t fake_leastfrontother(){ return leastFrontOther.exchange(~(size_t)0); }
+// (so many of the next batches refused before any of their work, as where the driver has no memory for the kernels' code)
+static std::atomic<int> noMemory{0};
+X void fake_nomemory(int n){ noMemory = n; }
 // (one: decodes a stream into at most cap bytes, and returns whether it did)
 template<class F> static int batch(long &in_, const void* const* stored, const size_t* cap, size_t* got, size_t n, int* st, void* const* out, F one){
     decodes++;
+    if(noMemory > 0 && noMemory-- > 0) return 1000;
     if(in_ != fake_resets()){
         unsigned long long p = 0;
         fake_behind();

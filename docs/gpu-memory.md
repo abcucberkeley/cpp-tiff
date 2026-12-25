@@ -35,9 +35,9 @@ Some words used below:
 
 ## Buffers the library keeps
 
-The library keeps the GPU buffers and the pinned memory of a call for the next one. A read or write has buffers for two parts, so that one can be read or written while the GPU works on the other.
+The library keeps the GPU buffers and the pinned memory of a call for the next one. A read or write has buffers for two parts, so that one can be read or written while the GPU works on the other. Making and freeing GPU buffers can take 0.2 s and more while other programs use the machine's GPUs, so the first calls of a program vary most.
 
-On Linux, a program that reads zstd files may get slightly larger buffers for its zstd parts: in its first read if that is big enough, or after a few. The read that makes such a buffer keeps the one it replaces until it ends. They take 16 or 64 MiB more GPU memory each, at most a quarter of what the part's buffers take, and are made only where four times that and three times the part's buffers are free. They also reserve up to 2 GiB of GPU addresses each, which take no memory. `CPPTIFF_GPU_ROOM=0` turns it off. After a reset of the CUDA context, such buffers stay taken until the process ends if their read had timed out or was still running.
+On Linux, a program that reads zstd files may get slightly larger buffers for its zstd parts: in its first read if that is big enough, or after a while. The read that makes such a buffer keeps the one it replaces until it ends. Together they take 16 or 64 MiB more GPU memory, once a GPU for the whole process and not for each buffer (each worker process has its own); both, where a program makes the larger one while a buffer still uses the smaller. They are made only where four times that and three times the part's buffers are free. They also reserve up to 2 GiB of GPU addresses each, which take no memory. `cpptiff.gpu_release_buffers()` gives this memory back with the buffers; `CPPTIFF_GPU_KEEP_MB` does not cover it, as it limits only pinned host memory. `CPPTIFF_GPU_ROOM=0` turns it off. After a reset of the CUDA context, such buffers stay taken until the process ends if their read had timed out or was still running.
 
 | GPU | Call | GPU memory kept |
 |---|---|---|
@@ -129,8 +129,6 @@ A read usually finds out before its first part that its parts do not fit. If the
 - **Borrowing** ([below](#idle-memory-for-a-read-that-is-short)): a read of LZW strips never does, and one of zstd strips not if two parts fit this way and each holds 410 strips or more, counted the same way. Bigger parts would gain too little.
 
 While a call waits in step 5, other GPU reads and writes that start on that GPU wait before they begin. They go on when that call has its memory or has failed, or when their own limit has passed: `CPPTIFF_GPU_TIMEOUT`, by default 30 s for a read, and 30 s plus 1 s per 50 MB for a write. This limit also holds with `CPPTIFF_GPU_TIMEOUT=0`. A call never fails because of this wait. Calls on other GPUs neither wait nor are waited for.
-
-On a 12 GB GPU a read of a 512 MiB zstd stack, which keeps 3.1 GiB when there is room, worked with 37 MiB free.
 
 A process's first GPU read on a GPU needs about 4 MiB of free memory there for its setup, with `CPPTIFF_GPU_LEND=0` as well. Below that it fails with "for its setup" in [the error](#the-error), also where the CPU could do the work, and so do later reads until there is room. So in a program that fills the GPU, make one small read before that. (Measured on three GPUs with the CUDA context and the output already there: 2 MiB that can be allocated were enough, and a full GPU still reports 1 to 2 MiB as free. A first write needs its setup too, which we did not measure.)
 
@@ -239,7 +237,7 @@ Some special cases:
 
 ## Time limits
 
-`CPPTIFF_GPU_TIMEOUT` is the number of seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. By default it is 30, plus 1 for each 50 MB of a read's output or a write's data. With `0` there is no limit. The limit exists because nvCOMP can hang on damaged data.
+`CPPTIFF_GPU_TIMEOUT` is the number of seconds a call waits for each part's GPU work, so a call with two parts under way can take up to twice that before it fails. By default it is 30, plus 1 for each 50 MB of a read's output or a write's data. With `0` there is no limit. The limit exists because nvCOMP can hang on damaged data. On Linux, a process's first larger buffer for zstd strips is checked once, and that check has the limit too (30 without the setting): on a GPU that hangs just then, that call can take up to twice its limit before it fails.
 
 Each wait has the limit for itself, and it starts when the work queued before the call on its stream is done. The work of the CPU between the waits is not timed. After an error the call waits for its GPU work once more, up to the limit. So a read that fails normally returns only once its GPU work has ended.
 

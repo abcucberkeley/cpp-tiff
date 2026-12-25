@@ -192,6 +192,15 @@ static void settle(const Clock::time_point t){
     std::lock_guard<std::mutex> g(K);
     for(size_t i = 0; i < kernels.size();) if(kernels[i].until <= t){ if(kernels[i].n) std::memset((void*)kernels[i].p, kernels[i].v, kernels[i].n); kernels.erase(kernels.begin() + (long)i); } else i++;
 }
+// (fake_oneline: a stream's query says that it is not ready as long as any stream has such work, as where they share a queue of the driver's)
+static std::atomic<bool> oneLine{false};
+X void fake_oneline(int on){ oneLine = on != 0; }
+static Clock::time_point untilAny(){
+    std::lock_guard<std::mutex> g(K);
+    Clock::time_point t;
+    for(const auto &x : untils) t = std::max(t, x.second);
+    return t;
+}
 X void fake_kernel(void* s, double ms, P p, size_t n, int v){
     timed = true;
     const Clock::time_point t = std::max(Clock::now(), untilOf(s)) + std::chrono::microseconds((long)(1000*ms));
@@ -558,7 +567,20 @@ X R cuMemcpyHtoDAsync_v2(P d, const void* s, size_t n, void* q){ calls++; if(end
     return 0;
 }
 X R cuMemcpyDtoHAsync_v2(void* d, P s, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(s, n)) return 1; note("copy from", n); settle(untilOf(q)); queue(q); ends(q); std::memcpy(d, (void*)s, n); return 0; }
-X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ calls++; if(ended) return ended; if(gone(q)) return 400; if(!within(d, n)) return 1; note("memset", n); placed(q, {d, n}, 0); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
+static std::atomic<long> slowCheck{0};
+// (the next setting of GPU memory to 0xa5, as gpuroom.h's check of a first buffer does: takes ms; since when it does, and whether it is over)
+static std::atomic<bool> checkStarted{false}, checkOver{false};
+X int fake_checkstarted(){ return checkStarted; }
+X int fake_checkover(){ return checkOver; }
+X long fake_slowcheck(long ms){ return slowCheck.exchange(ms); }
+static void slowCheckHere(){
+    const long ms = slowCheck.exchange(0);
+    if(!ms) return;
+    checkStarted = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    checkOver = true;
+}
+X R cuMemsetD8Async(P d, unsigned char v, size_t n, void* q){ calls++; if(ended) return ended; if(v == 0xa5) slowCheckHere(); if(gone(q)) return 400; if(!within(d, n)) return 1; note("memset", n); placed(q, {d, n}, 0); settle(untilOf(q)); queue(q); ends(q); std::memset((void*)d, v, n); return 0; }
 X R cuStreamSynchronize(void* s){ calls++;
     if(ended) return ended;
     if(gone(s)) return 400;
@@ -569,7 +591,7 @@ X R cuStreamSynchronize(void* s){ calls++;
     while(only && s && busy(((Stream*)s)->work)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return 0;
 }
-X R cuStreamQuery(void* s){ calls++; if(ended) return ended; { std::lock_guard<std::mutex> g(W); seenQueries += s == seenStream; } if(const R u = unsafe()) return u; if(timed && Clock::now() < untilOf(s, true)) return 600; if(!gone(s)) ends(s); return gone(s) ? 400 : s && (busy(((Stream*)s)->work) || saysNot((Stream*)s)) ? 600 : 0; }
+X R cuStreamQuery(void* s){ calls++; if(ended) return ended; { std::lock_guard<std::mutex> g(W); seenQueries += s == seenStream; } if(const R u = unsafe()) return u; if(timed && Clock::now() < (oneLine ? untilAny() : untilOf(s, true))) return 600; if(!gone(s)) ends(s); return gone(s) ? 400 : s && (busy(((Stream*)s)->work) || saysNot((Stream*)s)) ? 600 : 0; }
 // (the next stream made takes a page of device memory, as a context's first does on some GPUs, and keeps it)
 static std::atomic<bool> streamPage{false};
 X void fake_streampage(int on){ streamPage = on != 0; }

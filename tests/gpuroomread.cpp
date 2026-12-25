@@ -2,7 +2,7 @@
 // that has the virtual memory calls, and tests/fakenvcomp6.cpp. Every read is checked for its values, and what a strip's check was told of the room around it
 // against what there is. Usage: gpuRoomReadTest <folder>; needs the environment that CMakeLists.txt gives its test
 //   R1 strips followed at first, then buffers with room and none followed; all of it back when the buffers are released; CPPTIFF_GPU_ROOM=0: never
-//   R2 only once enough sequences were followed, at the same read each time
+//   R2 only once enough sequences were followed, at the same read each time; with more threads later, but not where one strip a read is followed
 //   R3 at every amount of free memory the same parts, route and errors with the room and without, also where memory runs short once the buffers have it
 //      and once more with everything released before each read, so that each read that has the memory for it makes the room
 //   R4 each of the calls refused in turn
@@ -13,17 +13,21 @@
 //   R9 a read whose GPU work does not end in time: its buffer stays until that work has ended
 //   R10 the buffers released while another thread reads
 //   R11 another program takes all the free memory between two reads: the next goes the way it goes without the room
-//   R12 a process's first try of such room takes long: another thread's read, which must make buffers, goes on meanwhile
+//   R12 a process's first such buffer takes long to make, and long to check: another thread's reads, which must make buffers, and its release of the buffers go on meanwhile
+//   R27 the program's own work before the read goes on for longer than the read's limit, and holds up every stream: the first such buffer is made after it (in a process of its own)
+//   R26 work that never ends when the first such buffer is checked: the read goes on with a plain buffer and is given up after its limit once more (in a process of its own)
 //   R13 streams that say "not ready" for 1 ms after their event, and for good
 //   R15 how often room is made in loops whose reads let it go
 //   R16 a strip decoded on over the end mark, in a buffer with room: the read made again on the CPU, its values right and no error; without the room, an error
 //   R17 the context reset while two reads hold buffers with room: those stay, whose work was not seen to end
 //   R18 a part whose strips are read before its buffers are made
+//   R28 room around the buffer of one of a read's two slots: each part's strips are told of their own buffer's
 //   R19 work that never ends, in both slots of a read with room: the read gives up in time, later ones are refused at once, nothing is unmapped, given back or used
 //       again, not after a reset of the context either, and the process ends by itself
 //   R20 a read short of memory beside such work of another thread's: it unmaps nothing
 //   R21 strips of a higher level: the room is made for them too, and none is followed then
 //   R24 a strip that needs a little more behind it than the room and the buffer have is followed, and one that has it is not
+//   R25 a file whose buffers are smaller than the room's block gets the shortest room, and none of its strips are followed then
 //   R22 a stack read in two halves, as the free memory asks (mayHalve in gpureadtiff.cpp): the room is made for their buffers, and later reads keep both
 //   R23 the room made in the very read whose strips would be followed too long, before any is: with every amount of free memory that read goes the way it goes without the
 //       room, nvCOMP's start in it too, and each of the calls refused in turn leaves its strips followed; and by the time reckoned
@@ -75,7 +79,7 @@ static void ownClock(const bool on){
 }
 static const uint64_t MiB = 1 << 20, X = 1024, Y = 512, ease = 6144*MiB;    // (slices of 1 MiB)
 struct File { std::string path; std::vector<uint16_t> v; };
-static File make(const std::string &path, const uint64_t z, const uint64_t rows, const unsigned seed, const uint64_t Y = ::Y, const bool noise = false, const int level = 1){
+static File make(const std::string &path, const uint64_t z, const uint64_t rows, const unsigned seed, const uint64_t Y = ::Y, const bool noise = false, const int level = 1, const uint64_t but = ~(uint64_t)0){
     File f{path, std::vector<uint16_t>(X*Y*z)};
     std::mt19937 r(seed);
     TIFF* const t = TIFFOpen(path.c_str(), "w");
@@ -86,7 +90,7 @@ static File make(const std::string &path, const uint64_t z, const uint64_t rows,
         TIFFSetField(t, TIFFTAG_ZSTD_LEVEL, level);
         for(uint64_t q = 0; q < Y/rows; q++){
             uint16_t* const p = f.v.data() + (s*Y + q*rows)*X;
-            for(uint64_t i = 0; i < rows*X; i++) p[i] = (uint16_t)(noise ? r() & (level > 1 ? 15 : 4095) : (r() & 7) ? i%50 + s : r() & 255);
+            for(uint64_t i = 0; i < rows*X; i++) p[i] = (uint16_t)(noise && s*(Y/rows) + q != but ? r() & (level > 1 ? 15 : 4095) : (r() & 7) ? i%50 + s : r() & 255);
             ok = TIFFWriteEncodedStrip(t, (uint32_t)q, p, (tmsize_t)(rows*X*2)) >= 0 && ok;
         }
         ok = TIFFWriteDirectory(t) && ok;
@@ -124,7 +128,7 @@ int main(int argc, char** argv){
     hook(true);
     struct Went { bool ok = false, wrongTold = false, cpu = false; size_t followed = 0, strips = 0, farthest = 0, least = 0; uint64_t limit = 0; long maps = 0, refused = 0; std::string way, err; };
     auto output = [&](const size_t n){ Ptr p = 0; setFree(ease); if(take(&p, n)){ std::printf("FAIL no output\n"); std::exit(1); } return p; };
-    auto read = [&](const File &f, const Ptr out, const int threads, GpuTiffScratch* s = nullptr, const File* const also = nullptr){
+    auto read = [&](const File &f, const Ptr out, const int threads, GpuTiffScratch* s = nullptr, const File* const also = nullptr, void* const stream = nullptr){
         Went w;
         std::memset((void*)out, 1, f.v.size()*2);
         maps(); refused();
@@ -138,7 +142,7 @@ int main(int argc, char** argv){
         const Ptr behind = out + f.v.size()*2;
         std::vector<GpuTiffRead> both{GpuTiffRead{f.path, {}, (void*)(uintptr_t)out}};
         if(also) both.push_back(GpuTiffRead{also->path, {}, (void*)(uintptr_t)behind});
-        w.ok = gpuReadTiff(both, false, nullptr, threads, w.err, s) == 0;
+        w.ok = gpuReadTiff(both, false, stream, threads, w.err, s) == 0;
         unsetenv("CPPTIFF_GPU_PROFILE");
         std::fflush(stderr);
         dup2(was, 2);
@@ -197,23 +201,65 @@ int main(int argc, char** argv){
     const std::string p = dir + "/gpuroom_";
     const File cam = make(p + "cam.tif", 16, 512, 7), small = make(p + "small.tif", 2, 64, 8), more = make(p + "more.tif", 48, 128, 9);
     Ptr out = output(64*MiB);
+    if(std::getenv("ROOM_CHECK")){
+        // (in both the second read makes the first buffer with room. R27's process:)
+        read(cam, out, 2);
+        if(!std::strcmp(std::getenv("ROOM_CHECK"), "27")){
+            void* mine = nullptr;
+            ((int(*)(void**, unsigned))fn(lib, "cuStreamCreate"))(&mine, 1);
+            ((void(*)(int))fn(lib, "fake_oneline"))(1);
+            ((void(*)(void*, double, Ptr, size_t, int))fn(lib, "fake_kernel"))(mine, 1500, 0, 0, 0);
+            const auto t0 = std::chrono::steady_clock::now();
+            const Went w = read(cam, out, 2, nullptr, nullptr, mine);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const Went v = read(cam, out, 2, nullptr, nullptr, mine);
+            const bool well = fine(w) && w.maps && sec > 1.4 && fine(v) && !v.followed && !v.maps && clean() && !mapped();
+            std::printf("CHECK the first buffer behind 1.5 s of the program's own work, a limit of 0.5 s: made, after %.2f s; the next read%s; all back\n", sec, shown(v).c_str());
+            return !well;
+        }
+        // (R26's: its check never ends)
+        hang(1);
+        const auto t0 = std::chrono::steady_clock::now();
+        const Went w = read(cam, out, 2);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const uint64_t held = mapped();
+        hang(0);
+        const Went u = read(cam, out, 2), v = read(cam, out, 2);
+        gpuReleaseTiffBuffers();
+        const bool well = !w.ok && w.err.find("within CPPTIFF_GPU_TIMEOUT (0.5 s)") != std::string::npos && sec > 0.95 && sec < 2 && held && fine(u) && fine(v) && v.followed && !v.maps && mapped() == held && !busyUnmaps();
+        std::printf("CHECK work that never ends from the first buffer's check on, a limit of 0.5 s: given up after %.2f s, %llu MiB kept for good; then reads with plain buffers%s%s\n", sec, (unsigned long long)(held >> 20), shown(u).c_str(), shown(v).c_str());
+        return !well;
+    }
 
     if(!onlyLoops){
-    // (R12's reads, first of all: the try is made once a process. Both reads have buffers to make)
-    bool otherMeanwhile = false;
+    // (R12's reads, first of all: the check is made once a process. Both reads have buffers to make)
+    bool otherMeanwhile = false, checkMeanwhile = false;
     {
         const auto slowOver = (int(*)())fn(lib, "fake_slowover");
         const Ptr other = output(64*MiB);
         read(cam, out, 2);
+        const auto slowCheck = (long(*)(long))fn(lib, "fake_slowcheck");
+        const auto checkStarted = (int(*)())fn(lib, "fake_checkstarted"), checkOver = (int(*)())fn(lib, "fake_checkover");
         slow(800);
+        slowCheck(1500);
         std::atomic<bool> bad{false};
         std::thread first([&]{ setCtx(ctx); std::string err; if(gpuReadTiff({GpuTiffRead{more.path, {}, (void*)(uintptr_t)out}}, false, nullptr, 1, err, nullptr)) bad = true; });
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         std::string err;
         if(gpuReadTiff({GpuTiffRead{more.path, {}, (void*)(uintptr_t)other}}, false, nullptr, 1, err, nullptr)) bad = true;
         const bool meanwhile = !slowOver();
+        for(int i = 0; i < 5000 && !checkStarted(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool started = checkStarted() && !checkOver();
+        const uint64_t before = mapped();
+        for(int k = 0; k < 2; k++){
+            if(gpuReadTiff({GpuTiffRead{more.path, {}, (void*)(uintptr_t)other}}, false, nullptr, 1, err, nullptr)) bad = true;
+            gpuReleaseTiffBuffers();
+        }
+        // (its memory is there still: a release does not touch it)
+        checkMeanwhile = started && !checkOver() && before && mapped() == before;
         first.join();
         otherMeanwhile = !slow(0) && slowOver() && !bad && meanwhile;
+        checkMeanwhile = checkMeanwhile && !slowCheck(0) && checkOver() && !bad;
         out = anew();
     }
     // R1
@@ -239,11 +285,6 @@ int main(int argc, char** argv){
         const Went w = read(cam, out, 2);
         check(fine(w) && w.maps && mapped(), "R1 CPPTIFF_GPU_ROOM=64" + shown(w));
         unsetenv("CPPTIFF_GPU_ROOM");
-        // (its buffers hold less than four times the least block)
-        out = anew();
-        bool none = true;
-        for(int i = 0; i < 4; i++){ const Went w = read(small, out, 2); none = none && fine(w) && w.followed && !w.maps; }
-        check(none, "R1 a small file, four times: no room made");
     }
     // R21 (level 16)
     {
@@ -384,15 +425,18 @@ int main(int argc, char** argv){
     // R23 (what such a making reckons with)
     {
         const char* const now = "gaps:0,roomnow:0,roomtook:0";
-        // (three strips of 4 MiB in many sequences, the last two of them followed, which is reckoned 8.5 ms for one thread: by two threads less than finding out whether the driver takes
-        // the room and making it, though more than making it alone; by one thread more than both)
-        const File three = make(p + "three.tif", 1, 2048, 24, 6144, true, 3);
+        // (two strips of 2 MiB in many sequences, both followed, which is reckoned 4.3 ms for one thread, more than the 2.4 ms that checking and making the room are
+        // reckoned to take, though less than the 6 ms after which later reads make it: made; by two threads half of that: followed)
+        const File both = make(p + "both.tif", 1, 1024, 24, 2048, true, 3);
         out = anew();
         setenv("CPPTIFF_GPU_TEST_FAIL", "gaps:0,roomtook:0", 1);
-        const Went two = read(three, out, 2), one = read(three, out, 1);
-        check(fine(two) && two.followed == 2 && !two.maps && fine(one) && !one.followed && one.maps, "R23 by the time reckoned, two threads and one" + shown(two) + shown(one));
+        const Went two = read(both, out, 2);
+        out = anew();
+        setenv("CPPTIFF_GPU_TEST_FAIL", "gaps:0,roomtook:0", 1);
+        const Went one = read(both, out, 1);
+        check(fine(two) && two.followed == 2 && !two.maps && fine(one) && !one.followed && one.maps, "R23 by the time reckoned, first reads by two threads and by one" + shown(two) + shown(one));
         clean();
-        unlink(three.path.c_str());
+        unlink(both.path.c_str());
         // (the least free memory with which a context's first read makes the room: the part's buffers, three times that beside them, the block four times over, and what nvCOMP's
         // start takes, 38 MiB at least)
         const auto used = (uint64_t(*)())fn(lib, "fake_used");
@@ -431,17 +475,28 @@ int main(int argc, char** argv){
     }
     // R2
     {
-        // (in a new context with one thread and with two, and right after a release, as a program calls that gives the memory back between its reads)
+        // (in a new context with one thread, and twice with two, which take half as long, and right after a release, as a program calls that gives the memory back between its reads)
         std::string at;
-        int first[3] = {-1, -1, -1};
-        for(int k = 0; k < 3; k++){
-            if(k < 2) out = anew();
+        int first[4] = {-1, -1, -1, -1}, alone[2] = {-1, -1};
+        for(int k = 0; k < 4; k++){
+            if(k < 3) out = anew();
             else gpuReleaseTiffBuffers();
             hook(false);
             for(int i = 0; i < 40 && first[k] < 0; i++){ const Went w = read(cam, out, k ? 2 : 1); if(!fine(w)) break; if(w.maps) first[k] = i; }
             at += " " + std::to_string(first[k]);
         }
-        check(first[0] > 1 && first[0] == first[1] && first[2] > 0 && first[2] <= first[0] + 1, "R2 room is made at read" + at);
+        // (one strip of 16 to follow a read: one thread's time, however many there are)
+        const File single = make(p + "one.tif", 16, 512, 11, ::Y, true, 1, 15);
+        size_t one[2] = {0, 0};
+        for(int k = 0; k < 2; k++){
+            out = anew();
+            hook(false);
+            int at1 = -1;
+            for(int i = 0; i < 200 && at1 < 0; i++){ const Went w = read(single, out, k ? 2 : 1); if(!fine(w)) break; if(!i) one[k] = w.followed; if(w.maps) at1 = i; }
+            alone[k] = at1;
+        }
+        check(one[0] == 1 && one[1] == 1 && alone[0] > first[0] && alone[0] == alone[1], "R2 where one strip a read is followed, with one thread and with two: at read " + std::to_string(alone[0]) + " and " + std::to_string(alone[1]) + ", " + std::to_string(one[0]) + " and " + std::to_string(one[1]) + " followed in the first");
+        check(first[0] > 1 && first[1] == first[2] && std::abs(first[1] - 2*first[0]) <= 1 && first[3] > 0 && first[3] <= first[1] + 1, "R2 room is made at read" + at);
         hook(true);
     }
     // R3
@@ -517,6 +572,19 @@ int main(int argc, char** argv){
         }
         unsetenv("CPPTIFF_GPU_ROOM");
         check(wrong.empty() && roomed > 40, "R3 " + std::to_string(looked) + " amounts of free memory, all released before each read: room made in " + std::to_string(roomed) + " reads, not in " + std::to_string(tight) + "; where made " + std::to_string(callsLess) + " to " + std::to_string(callsMore) + " driver calls more beside its own, up to " + std::to_string(heldMore) + " MiB more held" + (wrong.empty() ? "" : ". NOT ALIKE" + wrong.substr(0, 6000)));
+    }
+    // R25
+    {
+        const auto onDevice = (uint64_t(*)())fn(lib, "fake_used");
+        out = anew();
+        const Went first = read(small, out, 1);
+        const uint64_t was = onDevice();
+        const Went second = read(small, out, 1);
+        const uint64_t held = onDevice() - std::min(was, onDevice());
+        const Went third = read(small, out, 1);
+        check(fine(first) && fine(second) && fine(third) && first.followed && !first.maps && second.maps && !third.maps && !third.followed && held >= 16*MiB && held <= 24*MiB,
+              "R25 a file of 2 MiB: " + std::to_string(first.followed) + ", " + std::to_string(second.followed) + " and " + std::to_string(third.followed) + " strips followed, " + std::to_string(second.maps) + " pieces mapped in its second read, " + std::to_string(held >> 20) + " MiB more held");
+        check(clean(), "R25 and all of it back");
     }
     // R4
     {
@@ -675,8 +743,18 @@ int main(int argc, char** argv){
     }
     // R12
     {
-        // (a context in which the try is still to be made: the library asks once a process and device, so this comes first where it is run at all, see main)
-        check(otherMeanwhile, "R12 a first try of 800 ms: another thread's read, with buffers to make, ended before the try did");
+        // (their reads came first, see above)
+        check(otherMeanwhile, "R12 a first buffer that takes 800 ms to make: another thread's read, with buffers to make, ended before it was made");
+        check(checkMeanwhile, "R12 and 1.5 s to check: two reads of another thread with buffers to make, and a release after each, ended before the check did");
+    }
+    // R26, R27
+    for(const int row : {26, 27}){
+        const std::string self = "unset CPPTIFF_GPU_PART_MAX_MB; CPPTIFF_GPU_TIMEOUT=0.5 ROOM_CHECK=" + std::to_string(row) + " timeout 60 " + std::string(argv[0]) + " " + dir + " > " + dir + "/check.txt 2>/dev/null";
+        const int r = std::system(self.c_str());
+        std::string said;
+        if(FILE* q = std::fopen((dir + "/check.txt").c_str(), "r")){ char b[4096]; size_t n; while((n = std::fread(b, 1, sizeof b, q))) said.append(b, n); std::fclose(q); }
+        const size_t from = said.find("CHECK ");
+        check(!r && from != std::string::npos, "R" + std::to_string(row) + " " + (from == std::string::npos ? "exit " + std::to_string(r) : said.substr(from+6, said.find('\n', from)-from-6)));
     }
     }
     if(!std::getenv("ROOM_LAST"))
@@ -758,7 +836,9 @@ int main(int argc, char** argv){
                 gone += (was || w.maps) && !mapped();
             }
             // (all released after each: the program's own doing, shown and not judged)
-            check(!bad && (kind == 3 || made <= 4) && (kind != 1 || shorts == 20) && (kind != 2 || shorts == 8), std::string("R15 40 reads, ") + what[kind] + ": room made " + std::to_string(made) + " times, at reads" + at + ", let go " + std::to_string(gone) + " times; strips followed in " + std::to_string(followed) + " of the others, " + std::to_string(shorts) + " short");
+            // (each time that it was let go for want of memory the room is due after twice as much: 12, 24, 48, 96 and 192 ms, 372 in all for a sixth making. Each of the reads
+            // that are not short, 32 at the most, follows at most its four strips of 5.2 ms by two threads, reckoned: 336 ms in all, five makings)
+            check(!bad && (kind == 3 || made <= (kind ? 5 : 1)) && (kind != 1 || shorts == 20) && (kind != 2 || shorts == 8), std::string("R15 40 reads, ") + what[kind] + ": room made " + std::to_string(made) + " times, at reads" + at + ", let go " + std::to_string(gone) + " times; strips followed in " + std::to_string(followed) + " of the others, " + std::to_string(shorts) + " short");
         }
         hook(true);
     }
@@ -814,6 +894,22 @@ int main(int argc, char** argv){
         unsetenv("CPPTIFF_GPU_PART_MAX_MB");
         check(wasRanges == 2 && fine(w) && !w.maps, "R18 a part whose strips are read before its bigger buffers are made, in a slot that had room: " + std::to_string(was >> 20) + " MiB mapped before" + shown(w));
         check(clean(), "R18 all back");
+    }
+    // R28
+    if(!std::getenv("ROOM_LAST")){
+        // (the first slot's buffer gets room in a read of one part; then a read in parts of its size with making more room taking too long: the first part's strips are not followed, the second's are)
+        const File two = make(p + "two.tif", 32, 512, 13);
+        out = anew();
+        const Ptr big = output(32*MiB);
+        for(int i = 0; i < 3; i++) read(cam, big, 1);
+        const long before = ranges();
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "16", 1);
+        setenv("CPPTIFF_GPU_TEST_FAIL", "gaps:0,roomtook:1000", 1);
+        const Went w = read(two, big, 1);
+        hook(true);
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        check(before == 1 && fine(w) && !w.maps && ranges() == 1 && w.followed && w.followed < w.strips, "R28 parts in two slots, room around the first one's buffer only, " + std::to_string(before) + " such before" + shown(w));
+        check(clean(), "R28 all back");
     }
     // R19 (never: in a process of its own that goes on to its end with such work under way)
     const bool never = std::getenv("ROOM_NEVER") != nullptr;
