@@ -9,7 +9,7 @@ costs 16
 counted 18
 damage 8
 edge 24
-ends 31
+ends 34
 escaped 1
 escapedearly 1
 grow 16

@@ -5096,7 +5096,7 @@ static void printLine(const ReadLine &l, const size_t reads, const Caller &calle
     char why[128] = "not asked", also[40] = "";
     if(l.counted) std::snprintf(also, sizeof also, "%llu counted, ", (unsigned long long)(l.countWants >> 20));
     if(l.asked) std::snprintf(why, sizeof why, "wants %llu MiB, %s%llu MiB free", (unsigned long long)(l.wants >> 20), also, (unsigned long long)(l.freeB >> 20));
-    std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %llu\n", l.isShort ? "yes" : "no", why, l.again ? "again" : l.borrowed ? "yes" : "no",
+    std::fprintf(stderr, "cpptiff GPU memory: short: %s (%s), borrowed: %s, batches: %llu, thread %llu\n", l.isShort ? "yes" : "no", why, l.again ? "yes, again" : l.borrowed ? "yes" : "no",
                  (unsigned long long)l.batches, (unsigned long long)caller.thread);
 }
 

@@ -319,6 +319,9 @@ X R cuGetErrorString(R r, const char** s){ calls++; *s = r == 2 ? "out of memory
 #ifdef FAKE_ROOM
 static int endedNow();
 #endif
+// (the bytes from at on belong to another context, or to no memory at all (none); n 0: neither any more)
+static P notOursAt = 0; static size_t notOursBytes = 0; static bool notOursNone = false; static int ctxOther;
+X void fake_notours(P at, size_t n, int none){ std::lock_guard<std::mutex> g(M); notOursAt = at; notOursBytes = n; notOursNone = none; }
 X R cuPointerGetAttribute(void* d, int a, P p){ calls++;
 #ifdef FAKE_ROOM
     // (as after an error that ended the context: every question is answered with it)
@@ -329,7 +332,9 @@ X R cuPointerGetAttribute(void* d, int a, P p){ calls++;
     if(it == mem.begin()) return 1;
     --it;
     if(p >= it->first + it->second.n) return 1;
-    if(a == 1) *(void**)d = &ctxObj; else if(a == 2) *(unsigned*)d = 2; else if(a == 7) *(unsigned long long*)d = it->second.id;
+    const bool notOurs = p >= notOursAt && p < notOursAt + notOursBytes;
+    if(notOurs && notOursNone) return 1;
+    if(a == 1) *(void**)d = notOurs ? (void*)&ctxOther : (void*)&ctxObj; else if(a == 2) *(unsigned*)d = 2; else if(a == 7) *(unsigned long long*)d = it->second.id;
     else if(a == 9) *(int*)d = 0; else if(a == 8) *(unsigned*)d = 0; else return 1;
     return 0;
 }

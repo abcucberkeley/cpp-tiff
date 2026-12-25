@@ -103,7 +103,7 @@ F(void, fake_free, uint64_t); F(void, fake_slow, int, int); F(void, fake_log, in
 F(void, fake_seen, void*); F(long, fake_records, void); F(long, fake_streamqueries, void); F(long, fake_eventsleft, void); F(long, fake_nocontext, void); F(void, fake_makes, int, long, long);
 F(int, cuInit, unsigned); F(int, cuDevicePrimaryCtxRetain, void**, int); F(int, cuCtxSetCurrent, void*); F(int, cuMemAlloc_v2, Ptr*, size_t); F(int, cuMemFree_v2, Ptr);
 F(int, cuStreamCreate, void**, unsigned); F(int, cuStreamSynchronize, void*); F(int, cuStreamBeginCapture_v2, void*, int); F(int, cuStreamEndCapture, void*, void**);
-F(uint64_t, fake_used, void); F(uint64_t, fake_pinnedheld, void); F(void, fake_block, Ptr, size_t); F(long, fake_misplaced, void); F(long, fake_inblock, void);
+F(uint64_t, fake_used, void); F(uint64_t, fake_pinnedheld, void); F(void, fake_block, Ptr, size_t); F(void, fake_notours, Ptr, size_t, int); F(long, fake_misplaced, void); F(long, fake_inblock, void);
 F(const char*, fake_wrong, void); F(void, fake_exit, long); F(void, fake_launchrefuse, long, long); F(void, fake_hang, int);
 #undef F
 // (nvCOMP's stand-in, which the library loads)
@@ -192,6 +192,9 @@ struct Lends : S::Lender {
             p[0].base = l.bad == 2 ? (void*)host : (void*)(uintptr_t)(l.base() + (l.bad == 3 ? 16 : 0));
             p[0].bytes = l.given - (l.bad == 1 ? 4096 : 0);
             if(l.watches) fake_block(l.base(), l.given);
+            // (5: of another CUDA context; 6: its last page is not the lender's)
+            if(l.bad == 5) fake_notours(l.base(), l.given, 0);
+            if(l.bad == 6) fake_notours(l.base() + l.given - 4096, 4096, 1);
             if(l.bad == 4){
                 uint64_t was = S::Untouched;
                 l.claim.compare_exchange_strong(was, S::TakenByLender);
@@ -1435,9 +1438,19 @@ static void ends(){
     // (hooks; bad; what lend and back were told; runs; whether the read works; the profile's word)
     struct End { const char* hooks; int bad; const char* told; int runs; bool works; const char* borrowed; };
     setenv("CPPTIFF_GPU_PROFILE", "1", 1);
+    // (the line on memory as the programs that read it know it: one a call, whatever became of the call, whether it borrowed said by yes or no)
+    const std::regex agreed("\\bshort: (?:yes|no) \\([^()\\n]*\\)[^\\n]*?, borrowed: (yes|no)\\b[^\\n]*?, thread (\\d+)\\b");
+    std::string kinds, unlike;
+    const auto lineOf = [&](const std::string &what, const std::string &text, const bool borrowed){
+        std::smatch m;
+        size_t n = 0;
+        for(size_t at = text.find("cpptiff GPU memory: "); at != std::string::npos; at = text.find("cpptiff GPU memory: ", at + 1)) n++;
+        if(n != 1 || !std::regex_search(text, m, agreed) || m[1] != (borrowed ? "yes" : "no")) unlike += " | "+what+", "+std::to_string(n)+" lines: "+text;
+        kinds += (kinds.empty() ? "" : ", ")+what;
+    };
     for(const End &e : std::vector<End>{{"", 0, "lend back 3/0 (3/0)", 1, true, "yes"}, {"lent:0", 0, "lend back 2/0 (2/0)", 2, true, "no"}, {"lent:1", 0, "lend back 2/0 (2/0)", 2, true, "no"},
-                                        {"lent:2", 0, "lend back 4/0 (4/0)", 2, true, "again"}, {"part:1", 0, "lend back 4/0 (4/0)", 2, false, "again"}, {"lentless:200000", 0, "lend back 2/3 (2/3)", 1, true, "no"},
-                                        {"", 1, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 2, "lend back 2/2 (2/2)", 1, true, "no"}, {"", 3, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 4, "lend back 2/12 (2/12)", 1, true, "no"},
+                                        {"lent:2", 0, "lend back 4/0 (4/0)", 2, true, "yes, again"}, {"part:1", 0, "lend back 4/0 (4/0)", 2, false, "yes, again"}, {"lentless:200000", 0, "lend back 2/3 (2/3)", 1, true, "no"},
+                                        {"", 1, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 2, "lend back 2/2 (2/2)", 1, true, "no"}, {"", 3, "lend back 2/3 (2/3)", 1, true, "no"}, {"", 4, "lend back 2/12 (2/12)", 1, true, "no"}, {"", 5, "lend back 2/1 (2/1)", 1, true, "no"}, {"", 6, "lend back 2/2 (2/2)", 1, true, "no"},
                                         {"lent:0", 4, "lend back 2/12 (2/12)", 1, true, "no"}, {"lentless:200000,part:1", 0, "lend back 2/3 (2/3)", 1, false, "no"}}){
         Lends l;
         l.gives = l.watches = true;
@@ -1446,13 +1459,18 @@ static void ends(){
         const std::string hooks = std::string("borrow:1")+(*e.hooks ? "," : "")+e.hooks;
         const Did d = read(&l, hooks.c_str(), s);
         fake_block(0, 0);
+        fake_notours(0, 0, 0);
         fake_log(0);
         const uint64_t after = fake_used();
         const bool untouched = l.untouched();
+        lineOf(std::string(e.bad ? "refused" : !e.works ? "failed" : !std::strcmp(e.borrowed, "yes") ? "borrowed" : !std::strcmp(e.borrowed, "no") ? "not borrowed" : "run again")+(e.works ? "" : std::string(", ")+e.borrowed), d.line, e.borrowed[0] == 'y');
         const Did z = e.works ? Did() : read(nullptr, hooks.c_str(), s);
+        if(!e.works) lineOf("failed, no lender", z.line, false);
         check(d.ok == e.works && told(l) == e.told && runsOf(d) == e.runs && l.calledOut.empty() && untouched && d.has((std::string("borrowed: ")+e.borrowed).c_str()) && (e.works ? after == held : !d.err.empty() && d.err == z.err),
               std::string("ends, ")+(e.bad ? "a block that will not do, " : "")+hooks+": "+told(l)+", "+std::to_string(runsOf(d))+" runs, out:"+l.calledOut+(untouched ? "" : ", block written")+", held "+std::to_string(after)+" for "+std::to_string(held)+"; "+d.err+" | "+z.err);
     }
+    lineOf("no lender", read(nullptr, "", s).line, false);
+    check(unlike.empty(), "ends, the line on memory, as agreed: "+kinds+unlike);
     // (after a block that will not do the read goes step by step as one that asked nobody, by the GPU in small parts or by the CPU: but for the question's own calls)
     for(const char* const way : {"", ",shortread:1"}){
         Did a, d;
@@ -1593,8 +1611,8 @@ static void grow(){
     // (files whose last slices take more than their first strips let on, with little named: a strip that fits by itself once its part's memory grew, one
     // that does so nowhere, several calls of nvCOMP in a part planned by the size named, and that memory grown. lentgrow:0: the block has no room for a part to grow)
     struct Late { uint64_t dense, noise; double names; int serve; const char* hooks; const char* told; const char* says; };
-    for(const Late &c : std::vector<Late>{{60, 0, 0.01, 9, "", "lend back 3/0 (3/0)", "up to 954368 given a call"}, {60, 0, 0.05, 2, ",lentgrow:0", "lend back 4/0 (4/0)", "borrowed: again"}, {0, 61, 0.1, 2, ",lentgrow:0", "lend back 3/0 (3/0)", "up to 2 calls a part"},
-                                          {0, 61, 0.1, 2, ",lentgrow:0,stripfits:0", "lend back 4/0 (4/0)", "borrowed: again"},
+    for(const Late &c : std::vector<Late>{{60, 0, 0.01, 9, "", "lend back 3/0 (3/0)", "up to 954368 given a call"}, {60, 0, 0.05, 2, ",lentgrow:0", "lend back 4/0 (4/0)", "borrowed: yes, again"}, {0, 61, 0.1, 2, ",lentgrow:0", "lend back 3/0 (3/0)", "up to 2 calls a part"},
+                                          {0, 61, 0.1, 2, ",lentgrow:0,stripfits:0", "lend back 4/0 (4/0)", "borrowed: yes, again"},
                                           // (the same with the block's room, where the part at its end grows at its start: in one run)
                                           {60, 0, 0.05, 2, "", "lend back 3/0 (3/0)", "borrowed: yes"}, {0, 61, 0.1, 2, "", "lend back 3/0 (3/0)", "borrowed: yes"},
                                           {0, 61, 0.01, 0, "", "lend back 3/0 (3/0)", "up to 1219839 given"},
@@ -3257,7 +3275,7 @@ int main(int argc, char** argv){
     struct Group { const char* name; void (*run)(); int checks; };
     const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 10}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
-                                 {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 31}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
+                                 {"serve", serve, 16}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1},
                                  {"grow", grow, 16}, {"unread", unread, 46}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
