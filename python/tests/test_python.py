@@ -75,11 +75,13 @@ def run_child(args, expect=0, **kw):
             how = f"exit code {child.returncode}" + (f" ({child.returncode:#x})" if child.returncode > 255 else "")
         caller = sys._getframe(1)
         out, err = ((x if isinstance(x, str) else (x or b'').decode(errors="replace")).strip() for x in (out, err))
-        # (its own last words, and the start of faulthandler's)
-        words, fatal, stack = err.partition("Fatal Python error")
+        # (its own last words, and the start of faulthandler's. One that said nothing on stderr said it on stdout, as gpu_lender_tiff.py does, which passes
+        # on there all that its own child says)
+        words, fatal, stack = (err or out).partition("Fatal Python error")
         last = "\n    ".join(words.strip().splitlines()[-8:])[-1500:] + ("\n    " + "\n    ".join((fatal + stack).splitlines()[:12])[:1500] if fatal else "")
+        where = 'stderr' if err or not out else 'stdout (none on stderr)'
         said = f"{caller.f_code.co_name}, line {caller.f_lineno}: a child process " + (f"was still running after {timeout} s" if late else
-                                                                                       f"ended with {how}, not {expect}") + f"; its last lines on stderr:\n    {last or '(none)'}"
+                                                                                       f"ended with {how}, not {expect}") + f"; its last lines on {where}:\n    {last or '(none)'}"
         check(False, said)
         print("FAIL:", said, flush=True)
         if late:
@@ -110,6 +112,13 @@ def test_run_child():
         if name == "never ends":
             check("still running after 10 s" in found[0] and (sys.platform == "win32" or "in stands_still" in said.getvalue()),
                   f"run_child, a child that never ends: its last words and its stack: {said.getvalue()}")
+    # (one that says why on stdout alone, as gpu_lender_tiff.py passes on what its own child says)
+    before = len(_failures)
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_child([sys.executable, "-c", "import sys; print('why it failed'); sys.exit(1)"], capture_output=True, text=True, timeout=120)
+    found = _failures[before:]
+    del _failures[before:]
+    check(len(found) == 1 and "on stdout" in found[0] and "why it failed" in found[0], f"run_child, a child that says why it fails on stdout: {found}")
 
 
 def first_tag(path, tag):
@@ -3694,11 +3703,13 @@ os._exit(0)
                                                            f"{'right' if v['0']['right'] else v['0']['error'][:90]}"
                                                            f"{' (host)' if v['0']['host'] else ''}" for k, v in got.items()))
     # (a shortfall that does not name nvCOMP's start, its allocators unable to lend what the call needs: the run once more
-    # lends with no block, and the buffers it makes are its own, freed at its end, so that the library keeps no more GPU
-    # memory after it than before (with no scratch it would grow the library's slots and keep them): a 128 MiB zstd read
-    # into a CuPy array, its kind warmed, its first run answered by a stand-in with "Not enough GPU memory" and a need
-    # of twice the device's memory, which the allocators refuse; the library's buffers released and CuPy's pool emptied before, the pool
-    # emptied after: the device's free memory after the call within 8 MiB of before, the data right)
+    # has no block and goes as with CPPTIFF_GPU_LEND=0, its buffers kept for the next read (lend 1, GpuTiffScratch::keep, and 4 where no
+    # allocator caches anything), as docs/gpu-memory.md says under "Refusals", until the next read that is lent a block frees them: a 128 MiB
+    # zstd read into a CuPy array, its kind warmed, its first run answered by a stand-in with "Not enough GPU memory" and a need
+    # of twice the device's memory, which the allocators refuse. The device's free memory, the library's buffers released and both allocators'
+    # caches emptied before (PyTorch gives its own back as it refuses, which would count as the read's), CuPy's pool emptied
+    # after, is within 8 MiB of what the same read leaves with CPPTIFF_GPU_LEND=0, and after the next loan, for which the library may wait
+    # a minute after a question in vain, within 8 MiB of before; the data right)
     if os.environ.get('CPPTIFF_GPU_LEND') == '1':
         import cupy
         shp = (128, 512, 1024)
@@ -3712,37 +3723,62 @@ os._exit(0)
         real = cpptiffwrappers.pybind11_read_tiff_gpu
         seen = []
         too_much = 2 * cupy.cuda.runtime.memGetInfo()[1]
+        short = True
         def first_short(*a):
             book = a[4]
             outcome, keep, kept, calls = book
             seen.append(tuple(a[5:8]))
-            if len(seen) == 1:
+            if short and len(seen) == 1:
                 outcome[0] = False
                 outcome[0], outcome[1] = (f'GPU: Not enough GPU memory for this read ({too_much >> 20} MiB more needed, 1 MiB free): '
                                           'a stand-in', too_much)
                 calls.pop(id(outcome), None)
                 raise RuntimeError(outcome[0])
             return real(*a)
-        cpptiff.gpu_release_buffers()
-        cupy.get_default_memory_pool().free_all_blocks()
-        f0 = cupy.cuda.runtime.memGetInfo()[0]
+        def settled(release=False):
+            cupy.cuda.Device().synchronize()
+            if release:
+                cpptiff.gpu_release_buffers()
+                torch.cuda.empty_cache()
+            cupy.get_default_memory_pool().free_all_blocks()
+            return cupy.cuda.runtime.memGetInfo()[0]
+        def one_read():
+            # (its error, or '', and what it left free on the device)
+            del seen[:]
+            try:
+                o.fill(0)
+                cpptiff.read_tiff(pn, out=o)
+                err = ''
+            except Exception as e:
+                err = f'{type(e).__name__}: {e}'
+            left = settled()
+            return err or ('' if np.array_equal(cupy.asnumpy(o), y) else 'wrong values'), left
+        import torch
         cpptiffwrappers.pybind11_read_tiff_gpu = first_short
         try:
-            o.fill(0)
-            cpptiff.read_tiff(pn, out=o)
-            err = ''
-        except Exception as e:
-            err = f'{type(e).__name__}: {e}'
+            f0 = settled(True)
+            err, f1 = one_read()
+            second = seen[1] if len(seen) > 1 else None
+            short, tries, end = False, 0, time.monotonic() + 90
+            lent = False
+            while not err and not lent and time.monotonic() < end:
+                err, f2 = one_read()
+                tries, lent = tries + 1, any(len(a) > 1 and a[1] for a in seen)
+                time.sleep(0.05)
+            # (the same read with CPPTIFF_GPU_LEND=0, which the wrapper reads once a process)
+            os.environ['CPPTIFF_GPU_LEND'], cpptiffwrappers._lend_off = '0', None
+            z0 = settled(True)
+            zero, z1 = one_read()
+            with_0 = [a[0] for a in seen]
         finally:
+            os.environ['CPPTIFF_GPU_LEND'], cpptiffwrappers._lend_off = '1', None
             cpptiffwrappers.pybind11_read_tiff_gpu = real
-        cupy.cuda.Device().synchronize()
-        cupy.get_default_memory_pool().free_all_blocks()
-        f1 = cupy.cuda.runtime.memGetInfo()[0]
-        right = not err and np.array_equal(cupy.asnumpy(o), y)
-        second = seen[1] if len(seen) > 1 else None
-        check(right and second is not None and second[0] == 0 and second[1] == 0 and f1 >= f0 - 8 * (1 << 20),
-              f"{label}, a shortfall not of nvCOMP's start: the run once more {second} (lending, no block), "
-              f"{'right' if right else 'WRONG ' + err[:120]}, the free memory {f0 >> 20} MiB before, {f1 >> 20} MiB after")
+        mib = 1 << 20
+        check(not err and second in ((1, 0, 0), (5, 0, 0)) and not zero and with_0 == [-1] and abs((f0 - f1) - (z0 - z1)) <= 8 * mib and lent and f2 >= f0 - 8 * mib,
+              f"{label}, a shortfall not of nvCOMP's start: the run once more {second} (as with 0, no block), "
+              f"{'right' if not err else 'WRONG ' + err[:120]}, {(f0 - f1) / mib:.0f} MiB of the device's memory kept, {(z0 - z1) / mib:.0f} by the same read with CPPTIFF_GPU_LEND=0 "
+              f"({zero[:120] or 'right'}, {with_0}); {(f0 - f2) / mib if tries else -1:.0f} after the next {tries} reads, the last of them {'' if lent else 'NOT '}lent a block")
+        print(f"{label}, a shortfall not of nvCOMP's start: {(f0 - f1) / mib:.0f} MiB kept, as with 0 {(z0 - z1) / mib:.0f}, and {(f0 - f2) / mib if tries else -1:.0f} after the next loan")
         cpptiff.gpu_release_buffers()
         del o
     else:

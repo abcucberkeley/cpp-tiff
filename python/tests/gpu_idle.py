@@ -3,7 +3,7 @@ CuPy and the binding are stand-ins, the first two with a model of their allocato
 library's question in the middle of a read (gpu_ask.py has the real binding and library). Run by
 test_python.py, or by hand: PYTHONPATH=python python python/tests/gpu_idle.py [programs]. With a GPU, the random programs of 3
 run on the real allocators: ... gpu_idle.py real torch|cupy [programs], for PyTorch also with
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. The checks without a GPU:
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, and some that read LZW and deflate files alone, which borrow nothing as shipped. The checks without a GPU:
  1 a read with room: one call of the binding, and neither allocator is asked anything
  2 a short read borrows the whole need, or what the largest idle piece holds: nothing new from the device, no cache emptied,
    and what PyTorch holds is afterwards what it was, piece for piece; the same for CuPy's pool
@@ -50,6 +50,7 @@ import os
 import random
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -57,18 +58,19 @@ import time
 import types
 import warnings
 import weakref
+import zlib
 
 K, M = 1024, 1024 * 1024
 
 
-def program(seed, place, value):
+def program(seed, place, value, only=None):
     # One random program in place (Real or Model), with CPPTIFF_GPU_LEND value: its requests refused, by number, how many of its
-    # reads borrowed, and how many failed
+    # reads borrowed, and how many failed. only: the kind of file that it reads, else one by its number
     g = random.Random(seed)
     cap = g.choice((600, 1000, 1500, 3000)) * M
     # (every second program: read from a zstd file, with all but 0 to 16 MiB of the memory left idle by the allocator, where a read is short)
     kind, tight = g.randrange(5), seed % 2 == 0
-    place.start(cap, (0, 3, 4)[seed // 2 % 3] if tight else kind, value)
+    place.start(cap, only if only is not None else (0, 3, 4)[seed // 2 % 3] if tight else kind, value)
     sizes = [int(g.uniform(0.2, 200) * M) for _ in range(g.choice((3, 6, 40)))]
     if g.random() < 0.5:
         # (a few sizes in whole pages, as equal layers and batches have)
@@ -112,7 +114,9 @@ def other_memory(a, b):
 
 def followed(log):
     # CuPy's pool, followed from Real.log: after each step the sizes of its used and of its idle blocks, and where a request's block is: (segment,
-    # offset, the size of the idle block it was cut from). A step after which the pool's own sums are others is an error
+    # offset, the size of the idle block it was cut from). The pool cuts a request from an idle block that holds it. Only where none does it asks the
+    # driver for a new segment, and gives its wholly idle ones back first where the driver refuses: its sum is then the same where those took as much
+    # as the request. A step after which the pool's own sums are others, or a block where the pool puts none, is an error
     segs, n, out, others, total = {}, 0, [], log[0][2], log[0][2]
 
     def idle(s):
@@ -120,20 +124,24 @@ def followed(log):
         return [(a, b - a) for a, b in zip(ends[::2], ends[1::2]) if b > a]
 
     def home(p):
-        return next(a for a in segs if a <= p < a + segs[a][1])
+        a = next((a for a in segs if a <= p < a + segs[a][1]), None)
+        assert a is not None, f'the pool went otherwise than followed at step {step}: a block in no segment of its'
+        return a
     for step, (_, _, now, used, got, size, gone) in enumerate(log):
         place = None
         if gone:
             a = home(gone)
             del segs[a][2][gone - a]
-        if now != total and not (got and now == total + size):
+        new = got and all(b < size for s in segs.values() for _, b in idle(s))
+        if now != total + (size if new else 0):
             # (its idle segments went back to the driver)
             segs = {a: s for a, s in segs.items() if s[2]}
+        if new:
+            segs[got], n = [n, size, {}], n + 1
         if got:
-            if now != others + sum(s[1] for s in segs.values()):
-                segs[got], n = [n, size, {}], n + 1
             a = home(got)
-            place = segs[a][0], got - a, next(b for o, b in idle(segs[a]) if o <= got - a < o + b)
+            place = segs[a][0], got - a, dict(idle(segs[a])).get(got - a, 0)
+            assert place[2] >= size, f'the pool went otherwise than followed at step {step}: a block of {size} bytes where {place[2]} are idle'
             segs[a][2][got - a] = size
         blocks = sorted(x for s in segs.values() for x in s[2].values()), sorted(b for s in segs.values() for _, b in idle(s))
         total = now
@@ -164,7 +172,9 @@ class Real:
         self.cupy = __import__('cupy') if name == 'cupy' else None
         self.log, self.borrows = [], []
         self.wr, self.release, self.read_tiff, self.GpuError = wr, cpptiff.gpu_release_buffers, cpptiff.read_tiff, cpptiff.GpuError
-        self.lzw, self.calls, self.moved, self.wrong, self.files, self.taken = 0, [], 0, 0, [], ctypes.c_uint64()
+        self.calls, self.moved, self.wrong, self.files, self.taken = [], 0, 0, [], ctypes.c_uint64()
+        # (how many reads of each codec's files borrowed)
+        self.borrowed = collections.Counter()
         library = wr.pybind11_read_tiff_gpu
 
         def noting(reqs, order, threads, handle, book, lend=-1, *rest):
@@ -174,11 +184,14 @@ class Real:
                 # (36: the read ran in what it had borrowed)
                 self.calls.append(36 if len(book[0]) == 5 and book[0][4] and book[0][4][0] == 3 else lend)
         wr.pybind11_read_tiff_gpu = noting
-        for codec, mb in (('zstd', 32), ('lzw', 96), ('none', 128), ('zstd', 160), ('zstd', 256)):
+        for codec, mb in (('zstd', 32), ('lzw', 96), ('none', 128), ('zstd', 160), ('zstd', 256), ('deflate', 96)):
             n = np.arange(mb * M, dtype=np.uint32)
             v = ((n // 3 + n % 13) * np.uint32(2654435761) >> np.uint32(24)).astype(np.uint8).reshape(-1, 512, 512)
             path = os.path.join(folder, f'{codec}{mb}.tif')
-            cpptiff.write_tiff(path, v, compression=codec)
+            if codec == 'deflate':
+                write_deflate(path, v)
+            else:
+                cpptiff.write_tiff(path, v, compression=codec)
             out = (self.torch.zeros(v.shape, dtype=self.torch.uint8, device='cuda') if self.torch else
                    self.cupy.zeros(v.shape, dtype='uint8'))
             # (with room: nvCOMP's start and the kernels are made here, as for both of the runs compared)
@@ -248,6 +261,9 @@ class Real:
             return s['reserved_bytes.all.current'], s['num_ooms'], s['num_alloc_retries']
         return self.cupy.get_default_memory_pool().total_bytes()
 
+    def codec(self):
+        return re.match('[a-z]+', os.path.basename(self.file[0]))[0]
+
     def read(self):
         before = self.holds()
         del self.calls[:]
@@ -259,12 +275,53 @@ class Real:
         except self.GpuError:
             error = True
         self.moved += self.holds() != before
-        # (an LZW read never borrows, however little memory is free)
-        self.lzw += 36 in self.calls and os.path.basename(self.file[0]).startswith('lzw')
         if 36 in self.calls:
+            self.borrowed[self.codec()] += 1
             self.borrows.append(len(self.log))
         self.note('read')
         return 36 in self.calls, error
+
+
+def write_deflate(path, v):
+    # v (z, y, x) of one byte a sample in strips of 64 KiB of deflate, which the library's writer has not
+    rows, link, out = max(1, 65536 // v.shape[2]), 4, bytearray(b'II*\0\0\0\0\0')
+    for page in v:
+        strips = [zlib.compress(page[y:y + rows].tobytes(), 1) for y in range(0, v.shape[1], rows)]
+        at = [len(out) + sum(map(len, strips[:i])) for i in range(len(strips))]
+        out += b''.join(strips)
+        out += bytes(len(out) % 2)
+        tables, many = len(out), len(strips) > 1
+        out += struct.pack(f'<{2 * len(strips)}I', *at, *map(len, strips)) if many else b''
+        out[link:link + 4] = struct.pack('<I', len(out))
+        tags = ((256, 4, 1, v.shape[2]), (257, 4, 1, v.shape[1]), (258, 3, 1, 8), (259, 3, 1, 8), (262, 3, 1, 1), (273, 4, len(strips), tables if many else at[0]),
+                (277, 3, 1, 1), (278, 4, 1, rows), (279, 4, len(strips), tables + 4 * len(strips) if many else len(strips[0])))
+        out += struct.pack('<H', len(tags)) + b''.join(struct.pack('<HHII', *t) for t in tags) + bytes(4)
+        link = len(out) - 4
+    with open(path, 'wb') as f:
+        f.write(out)
+
+
+def as_shipped(place, n):
+    # Programs that read LZW and deflate files alone, each with the question at always (HOOK), where such reads borrow too, as with CPPTIFF_GPU_LEND=1,
+    # which shows that there was something to borrow, and as shipped, where none may
+    ok = True
+    for kind, codec in ((1, 'lzw'), (5, 'deflate')):
+        got = []
+        for hook in (HOOK, None):
+            before, reads, failed = place.borrowed[codec], 0, 0
+            os.environ.pop('CPPTIFF_GPU_TEST_FAIL', None)
+            if hook:
+                os.environ['CPPTIFF_GPU_TEST_FAIL'] = hook
+            for seed in range(n):
+                failed += program(seed, place, None, kind)[2]
+                reads += place.reads
+            got.append((place.borrowed[codec] - before, reads, failed))
+        os.environ['CPPTIFF_GPU_TEST_FAIL'] = HOOK
+        right = got[0][0] > 0 and got[1][0] == 0 and not got[1][2]
+        ok = ok and right
+        print(f'{"ok  " if right else "FAIL"} {n} random programs that read {codec} files, nothing set: {got[1][0]} of {got[1][1]} reads borrowed, {got[1][2]} failed; '
+              f'with the question at always {got[0][0]} of {got[0][1]}', flush=True)
+    return ok
 
 
 def real(name, n):
@@ -273,13 +330,25 @@ def real(name, n):
     folder = tempfile.mkdtemp()
     try:
         place = Real(name, folder)
-        worse = more = lent = reads = again = checked = 0
+        worse = more = lent = reads = again = checked = redone = 0
         failed, chance = [0, 0], [[0, 0], [0, 0]]
-        for seed in range(n):
+
+        def both(seed):
+            # (a program with nothing set and with 0; how the two parted, with CuPy; and the steps at which reads of the first borrowed)
             a, log, borrows = program(seed, place, None), place.log, place.borrows
             b = program(seed, place, '0')
+            return a, b, tie(log, place.log) if place.cupy and a[0] != b[0] else None, borrows
+
+        for seed in range(n):
+            a, b, parted, borrows = both(seed)
             lent, reads = lent + (a[1] > 0), reads + a[1]
-            parted = tie(log, place.log) if place.cupy and a[0] != b[0] else None
+            if not parted[0] if parted else worse_than(a[0], b[0]):
+                # (the first of two runs can find less memory free by what the program before it left, whatever CPPTIFF_GPU_LEND is: on a TITAN V 16 MiB less after
+                # its first read, with 0 as well when that ran first. So both once more, each now after a run of the same program: what comes from borrowing
+                # comes again, and these two are judged)
+                redone += 1
+                print(f'program {seed}: refused {a[0]}, with 0 {b[0]}: both run once more', flush=True)
+                a, b, parted, borrows = both(seed)
             if parted and parted[0]:
                 # (by chance: over many programs about as many come off better as worse. Those that had borrowed before are judged by themselves)
                 group, came = any(i < parted[1] for i in borrows), worse_than(a[0], b[0])
@@ -299,18 +368,20 @@ def real(name, n):
                 again += program(seed, place, '0')[0] != b[0]
             if seed % 50 == 49:
                 print(f'{seed + 1} programs: {lent} borrowed, {worse} worse', flush=True)
-        ok = not worse and chance[1][1] - chance[1][0] <= 2 * sum(chance[1]) ** 0.5 and not place.moved and not place.wrong and not place.lzw and lent > n // 10 and not place.wr._idle_off
+        lzw, shipped = place.borrowed['lzw'], as_shipped(place, max(4, n // 30))
+        ok = not worse and chance[1][1] - chance[1][0] <= 2 * sum(chance[1]) ** 0.5 and not place.moved and not place.wrong and shipped and lent > n // 10 and redone <= max(1, n // 50) and not place.wr._idle_off
         print(f'{"ok  " if ok else "FAIL"} {n} random programs on {place.name}, {name}: {lent} borrowed, in {reads} reads; {worse} had a request refused that '
-              f'CPPTIFF_GPU_LEND=0 serves, {more} had fewer refused; {chance[1][1]} came off worse and {chance[1][0]} better by where the pool took a block after a read that borrowed, {chance[0][1]} and {chance[0][0]} without one (0 against 0 differed in {again} of {checked}); {place.moved} reads changed what the '
+              f'CPPTIFF_GPU_LEND=0 serves, {more} had fewer refused; {chance[1][1]} came off worse and {chance[1][0]} better by where the pool took a block after a read that borrowed, {chance[0][1]} and {chance[0][0]} without one (0 against 0 differed in {again} of {checked}); {redone} were run once more; {place.moved} reads changed what the '
               f'allocator holds; {place.wrong} programs ended with wrong values; reads that failed {failed[0]}, with 0 {failed[1]}; '
-              f'LZW reads that borrowed {place.lzw}; borrowing ended on {place.wr._idle_off or "no GPU"}')
+              f'LZW reads that borrowed {lzw}, as they do with the question at always, and as shipped {"none" if shipped else "NOT AS THEY SHOULD"}; borrowing ended on {place.wr._idle_off or "no GPU"}')
         return ok
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
 # (the library's switch at the question tested here, not as shipped)
-os.environ['CPPTIFF_GPU_TEST_FAIL'] = 'borrow:1'
+HOOK = 'borrow:1'
+os.environ['CPPTIFF_GPU_TEST_FAIL'] = HOOK
 if sys.argv[1:2] == ['real']:
     sys.exit(not real(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 300))
 
@@ -3842,6 +3913,21 @@ for what, a, b, want in (('two blocks of one size', steps(False), steps(True), (
                          ('blocks of two sizes, the other one taken', steps(False, 96 * M), steps(True, 96 * M), (False, 5)),
                          ('memory gone from the device before', steps(False), steps(True, lost=4 * M), (False, 4)), ('a refusal alone', steps(False), served, (False, 6))):
     check(tie(a, b) == want, f'9 {what}: {tie(a, b)}')
+# 9: and what it goes by (followed): a request that no idle block holds, for which two idle segments of its size together went back to the driver, so that the
+# pool holds as much as before, wherever the new one lies; and a pool that asked the driver although an idle block holds the request, or that put a block
+# where none is idle, is an error
+idle_two = steps(False)[:5]
+for what, step, want in (('a new segment for two that went', ('request', 772 * M, 128 * M, 128 * M, 1 << 50, 128 * M, 0), (2, 0, 128 * M)),
+                         ('a new segment where one of the two was', ('request', 772 * M, 128 * M, 128 * M, 1 << 30, 128 * M, 0), (2, 0, 128 * M)),
+                         ('a new segment beside an idle block that holds it', ('request', 772 * M, 128 * M, 64 * M, 1 << 50, 64 * M, 0), None),
+                         ('a segment more beside an idle block that holds it', ('request', 708 * M, 192 * M, 64 * M, 1 << 50, 64 * M, 0), None),
+                         ('a new segment, the pool larger by less', ('request', 772 * M, 160 * M, 128 * M, 1 << 50, 128 * M, 0), None),
+                         ('a block not wholly in its segment', ('request', 772 * M, 128 * M, 64 * M, (1 << 30) + 32 * M, 64 * M, 0), None)):
+    try:
+        got = followed([*idle_two, step])[-1][1]
+    except AssertionError as e:
+        got = None if 'went otherwise' in str(e) else e
+    check(got == want, f'9 {what}: {got}')
 
 # 8: the threads that read_tiff_batch keeps are none of the program's: beside them a short read borrows as it does alone. While a batch runs, and ever after
 # one was interrupted, whose requests go on there, and run code of the program's, they are threads like any others. What the requests held is let go of by the

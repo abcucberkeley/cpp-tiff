@@ -207,7 +207,7 @@ Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GP
 | the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
 | GPU work set aside after timeouts (~8 min; with two GPUs, also that the other goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |
 | the question for idle memory beside threads (no GPU, 8 min) | Linux, g++/`$CXX`, 4 CPUs | `python/tests/gpu_lender_tiff.py`; `threads_walk.py`. It, `gpu_lender.py`, `lender_library.cpp` are cpp-zarr's too |
-| reads that borrow idle memory, on the real allocators (~30 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
+| reads that borrow idle memory, on the real allocators (10-40 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
 | pinned memory GPU reads keep | CuPy | `python/tests/gpu_pinned_trim.py <dir>` |
 | GPU calls in forked children | CuPy | `python/tests/pyfork_gpu.py <dir> clean` (and `cudaparent`) |
 | MATLAB GPU sections (11, 12 of test_matlab.m) | Parallel Computing Toolbox | the MATLAB line under "Test" |
