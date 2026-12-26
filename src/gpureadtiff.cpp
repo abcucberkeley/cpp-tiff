@@ -5413,8 +5413,8 @@ static void printLine(const ReadLine &l, const size_t reads, const Caller &calle
 // nvCOMP started at the end of a read that went by the CPU for want of memory and that the forecast says would have borrowed, so that later ones can: a read borrows only once nvCOMP has
 // started, and a program whose short reads all go by the CPU never starts it. Only with nothing set (CPPTIFF_GPU_LEND). The read is complete, its slots and buffers given back, its times
 // told. In this order, the cheapest first: what it may cost, see LateAccount; a look whether one of the program's allocators has idle, in one piece, the block that the read would have had and
-// what the start takes, so that the program loses no memory by it; whether the GPU has nothing to do, now and as the last such read ended; and the start, with the room it needs shown to
-// be there (startToLend). Returns what became of it in a few words, null where this read had no part in it
+// what the start takes, so that the program loses no memory by it; whether the GPU has nothing to do, now and as the last read that looked ended; and the start, with the room it needs shown
+// to be there (startToLend). Returns what became of it in a few words, null where this read had no part in it
 static const char* lateStart(Lending &l, const Caller &caller, const CUstream s, ReadLine &line){
     typedef GpuTiffScratch S;
     if(!l.toStart || l.wanted.empty() || !l.c) return nullptr;
@@ -5422,7 +5422,8 @@ static const char* lateStart(Lending &l, const Caller &caller, const CUstream s,
     LendKept &kept = c.lend;
     const Api* const a = l.events.a;
     const auto no = [&](const char* const why){ kept.wasFree.store(false); return why; };
-    if(!kept.late.mayStart(kept.late.risk(l.answer, l.constants))) return no("not enough time spent in such reads yet");
+    // (a read refused by the account looks at nothing: it says nothing against what the last look found. Where a read takes less than about 50 looks, the one after a look mostly is refused, for what that look took)
+    if(!kept.late.mayStart(kept.late.risk(l.answer, l.constants))) return "not enough time spent in such reads yet";
     if(c.hadLost.load() || c.cannotTell.load() || c.startRefused.load() || c.nvZstd.load() != NvNotUsed || nvShortNow(c)) return no("not here, or not now");
     bool trying = false;
     if(othersUnderWay(c) || !kept.trying.compare_exchange_strong(trying, true)) return no("another call is under way");

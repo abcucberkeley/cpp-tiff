@@ -369,7 +369,7 @@ With the variable not set, borrowing takes no memory that your program would hav
 - **nvCOMP started for later reads.** Reads borrow only once nvCOMP's zstd decompressor has started. A program whose reads are all short and go to the CPU would never start it, so the library may start it as such a read ends. It does so only if all of this holds:
   - The program has spent enough time in such reads that the cost is at most 2 % of it. That is after 1.5 s at the earliest; until shortly before that, such a read only notes its time.
   - PyTorch or CuPy hold enough idle for a read's memory and for the start together.
-  - The GPU has nothing to do. On a computer whose CPUs are overloaded it may never start it, since the look for a free GPU then takes too long; reads go on as with `0`.
+  - The GPU has nothing to do, as the library looks at the end of two such reads. The time of these looks is part of the 2 %, so on a computer whose CPUs are overloaded, where a look takes longer, nvCOMP starts later, or in rare cases not at all.
 
   In loops of 200 short reads on an A100 80GB PCIe and a TITAN V, such a program took 22 to 72 % of its time without this start in 20 of 26 cases where a block is faster, 95 to 102 % in the other six, and 100 to 101 % where no block is faster.
 

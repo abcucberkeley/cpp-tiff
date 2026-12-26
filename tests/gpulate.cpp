@@ -3,6 +3,7 @@
 //   mark0, mark1   the start made, then every loan refused: each read goes the way it goes with CPPTIFF_GPU_LEND=0, over the free memory in steps of 2 MiB, with the
 //                  memory for kernels that print taken by the start (0) or there already (1): zstd in parts and whole, deflate, LZW, strips as stored, all in one file
 //   when           at which read it is made and which reads borrow, by the account (LateAccount); a start that takes long: the loans wait
+//   looks          looks that take longer than one read adds to the account: the second that finds the GPU free makes the start, however many reads lie between
 //   says           what CPPTIFF_GPU_PROFILE prints of the start
 //   early          the reads before the time spent could allow a start: the calls of a read with the start switched off
 //   behind         reads that begin behind the program's own GPU work, as in a training loop
@@ -259,9 +260,9 @@ static void mark1(){ mark(1); }
 
 // (fixed times: 61 ms by the CPU, 30 ms with a block)
 static const std::string fixed = on+"shortread:1,fixzero:61,fixlent:30";
-// The read as which nvCOMP must start for later ones, by the reads' own lines: the second of two in a row at which the forecast answers with a block and the account so
-// far, 30 ms and the loan's risk are within 0.02 of the time in such reads, the GPU having been free at both. No fixed number: how long the forecast is not sure depends
-// on the reads, and a try takes longer where the CPUs are busy, since the lender's thread waits for one
+// The read as which nvCOMP must start for later ones, by the reads' own lines: the second that looks, the GPU having been free at both looks. A read looks if the forecast answers with a
+// block and the account so far, 30 ms and the loan's risk are within 0.02 of the time in such reads; those between that do not look count neither way. No fixed number: how long the
+// forecast is not sure depends on the reads, and a try takes longer where the CPUs are busy, since the lender's thread waits for one
 struct Due {
     double lost = 0, spent = 0;
     std::vector<int> busy;     // (reads whose look found the GPU at work: told, and no more than 3)
@@ -274,7 +275,7 @@ struct Due {
             const std::string look = d.start();
             const bool atWork = look == "the program's work goes on" || look == "the GPU has other work";
             if(atWork) busy.push_back(n + 1);
-            row = !atWork && d.has("| borrow: ") && lost + 30 + d.number(", risk ") <= 0.02*d.number(" of ") ? row + 1 : 0;
+            row = atWork ? 0 : row + (d.has("| borrow: ") && lost + 30 + d.number(", risk ") <= 0.02*d.number(" of "));
             started = d.start() == "started";
             otherwise += started != (row == 2);
         }
@@ -327,6 +328,40 @@ static void when(){
         Due due;
         for(int i = 1; i <= 27; i++){ const Did d = read(f, &l, fixed); due.saw(d); told = d.number("| reads "); }
         check(told == 27 - 20 - due.unread && due.judged(), "when: reads told to the forecast by read 27: "+std::to_string((int)told)+"; "+due.says());
+    }
+    unlink(f.path.c_str());
+}
+// (a read of 61 ms lets the account spend 1.22 ms more, and each look here takes 5: so the reads after a look are refused, and the start must come at the second look all the same. busy: the
+// second look finds the program's work under way, so the first counts no more, and the start comes at the fourth)
+static void looks(){
+    const File f = make(std::string(16, 'z'), "looks");
+    for(const bool busy : {false, true}){
+        fresh(1);
+        void* s = nullptr;
+        cuStreamCreate(&s, 1);
+        fake_free(60*MiB);
+        Lends l;
+        l.onLook = [&]{
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if(busy && l.looks == 2) fake_kernel(s, 50, 0, 0, 0);
+        };
+        int wrong = 0, made = 0, madeAt = 0, firstLoan = 0, refused = 0;
+        std::string at, ways;
+        Due due;
+        for(int i = 1; i <= 400 && !firstLoan; i++){
+            const int before = l.looks;
+            const Did d = read(f, &l, fixed, s);
+            due.saw(d);
+            wrong += !d.ok;
+            if(l.looks > before){ at += " "+std::to_string(i); ways += "\n     "+std::to_string(i)+": "+d.line; }
+            else if(l.looks && !madeAt) refused += d.start() == "not enough time spent in such reads yet";
+            if(d.start() == "started"){ made++; if(!madeAt) madeAt = i; }
+            if(l.backs && !firstLoan) firstLoan = i;
+        }
+        const int least = busy ? 4 : 2;
+        check(!wrong && made == 1 && l.looks == least && refused >= 2*(least - 1) && !due.otherwise && due.judged() && due.lost >= 5*least && firstLoan > madeAt && l.asked == l.backs && !l.out,
+              std::string("looks of 5 ms, ")+(busy ? "the second beside the program's work" : "the GPU free")+": started "+std::to_string(made)+" times, as read "+std::to_string(madeAt)+" ended ("+due.says()+"), looks at reads"+at+", "+std::to_string(refused)+
+              " reads between them refused by the account, the first loan at read "+std::to_string(firstLoan)+", "+std::to_string(wrong)+" wrong"+ways);
     }
     unlink(f.path.c_str());
 }
@@ -747,7 +782,7 @@ static void others(){
 int main(int argc, char** argv){
     dir = argc > 1 ? argv[1] : ".";
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"mark0", mark0, 12}, {"mark1", mark1, 12}, {"when", when, 3}, {"behind", behind, 3}, {"early", early, 3}, {"never", never, 12}, {"room", room, 6}, {"others", others, 5}, {"says", says, 5}};
+    const std::vector<Group> all{{"mark0", mark0, 12}, {"mark1", mark1, 12}, {"when", when, 3}, {"looks", looks, 2}, {"behind", behind, 3}, {"early", early, 3}, {"never", never, 12}, {"room", room, 6}, {"others", others, 5}, {"says", says, 5}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

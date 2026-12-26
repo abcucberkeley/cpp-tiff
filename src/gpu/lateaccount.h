@@ -28,7 +28,7 @@ public:
     bool mayStart(const double risk) const { return holds(startMs + risk); }
     bool mayLend(const double risk) const { return holds(risk); }
     // Whether a read of so many bytes comes too early to ask: more than earlyReads such reads before the time spent could allow a start. So many ask before it, for the forecast: the
-    // first may teach it nothing, it can take three to be sure, and a start needs two in a row that say so. Once a read was not too early, none is
+    // first may teach it nothing, it can take three to be sure, and a start needs two that say so. Once a read was not too early, none is
     bool tooEarly(const double bytes){
         std::lock_guard<std::mutex> g(m);
         return !open && !(open = msPerByte*(earlyBytes + earlyReads*bytes) >= startMs/startShare);

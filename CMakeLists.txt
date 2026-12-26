@@ -767,7 +767,7 @@ if(BUILD_TESTS)
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpulate)
         # (its groups that go by a few ms of the clock have the machine to themselves; the two others take 10 minutes)
         add_test(NAME gpulate COMMAND gpuLateTest ${CMAKE_CURRENT_BINARY_DIR}/gpulate mark0 mark1)
-        add_test(NAME gpulate_times COMMAND gpuLateTest ${CMAKE_CURRENT_BINARY_DIR}/gpulate when behind early never room others says)
+        add_test(NAME gpulate_times COMMAND gpuLateTest ${CMAKE_CURRENT_BINARY_DIR}/gpulate when looks behind early never room others says)
         set_tests_properties(gpulate_times PROPERTIES RUN_SERIAL TRUE)
         set_tests_properties(gpulate gpulate_times PROPERTIES TIMEOUT 2700 ENVIRONMENT
             "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakecudastart;CPPTIFF_NVCOMP_LIBRARY=$<TARGET_FILE:fakeNvcomp61>;CPPTIFF_GPU_STRICT=0;OMP_NUM_THREADS=2")
