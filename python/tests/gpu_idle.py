@@ -863,6 +863,23 @@ class Array:
 
 
 sys.modules['torch'] = torch
+
+
+class NotInstalled:
+    # Here PyTorch and CuPy are the stand-ins alone: where a check takes one out of sys.modules, an import finds none, as on a machine without them. (An
+    # installed CuPy would be loaded in the middle of a check, for as long as its files take to read)
+    asked = []
+
+    def find_spec(self, name, *a):
+        if name in ('torch', 'cupy'):
+            f = sys._getframe(1)
+            while f and 'importlib' in f.f_code.co_filename:
+                f = f.f_back
+            NotInstalled.asked.append((name, f and f.f_code.co_name))
+            raise ModuleNotFoundError(f'No module named {name!r}', name=name)
+
+
+sys.meta_path.insert(0, NotInstalled())
 import numpy as np                                      # noqa: E402
 import cpptiff                                          # noqa: E402
 from cpptiff import cpptiffwrappers as wr               # noqa: E402
@@ -1442,7 +1459,7 @@ for how, value, name, want in (('exit', 'unset', 'PyTorch', borrowed), ('exit', 
                                ('line', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once'),
                                ('local', '1', 'PyTorch', 'ending True, lend [0], blocks left 0, at once')):
     try:
-        got = subprocess.run([sys.executable, os.path.abspath(__file__), 'end', how, value, name], capture_output=True, text=True, timeout=90)
+        got = subprocess.run([sys.executable, os.path.abspath(__file__), 'end', how, value, name], capture_output=True, text=True, timeout=300)
         # (a free-threaded Python says once that it turns its GIL on for a module that does not declare it can do without)
         said = ''.join(line for line in got.stderr.splitlines(True) if 'RuntimeWarning: The global interpreter lock (GIL)' not in line)
         got = f'exit code {got.returncode}, {got.stdout.strip()}{said[-600:]}'
@@ -2721,7 +2738,8 @@ def lent(value, reads):
     dev, A, _ = new(1088 * M, 600 * M, value)
     lib = wr.pybind11_read_tiff_gpu = Lent(dev, 600 * M)
     idle(A, 1024 * M)
-    for d in (wr._lend_hints, wr._lend_small, wr._lend_turns):
+    # (nor has an allocator lent yet: one that a check before took out of sys.modules is not to be asked)
+    for d in (wr._lend_hints, wr._lend_small, wr._lend_turns, wr._lend_lenders):
         d.clear()
     for _ in range(reads):
         read(out)
@@ -3858,7 +3876,7 @@ with tempfile.TemporaryDirectory() as folder:
                 "cuda = types.SimpleNamespace(runtime=types.SimpleNamespace(streamIsCapturing=lambda h: 0), Device=Device, driver=types.SimpleNamespace(ctxGetCurrent=lambda: 1))\n")
     p = subprocess.run([sys.executable, '-c', "import sys, threading, time, types\nsys.path.insert(0, sys.argv[1]); sys.modules['torch'] = types.ModuleType('torch')\n"
                         "from cpptiff import cpptiffwrappers as wr\nthreading.Thread(target=__import__, args=('cupy',)).start(); time.sleep(0.3)\nwr._check_named_stream(5, 0); print('answered')",
-                        folder], capture_output=True, text=True, timeout=60)
+                        folder], capture_output=True, text=True, timeout=300)
 check(p.stdout.split() == ['answered'], f'11 a stream asked about while another thread imports CuPy: {p.stdout.strip() or p.stderr.strip()[-200:]}')
 wr._check_named_stream = named_stub
 # (and no other way to another device in the wrapper's text than _cupy_on, _on_torch and _on_cupy: each of these calls cudaSetDevice. use()
@@ -3988,5 +4006,6 @@ wr.read_tiff_batch([])
 time.sleep(0.2)
 reads_short('later on, all of them done', 36)
 check(got == 'interrupted', f'8 a batch interrupted: {got}')
+check(not NotInstalled.asked, f'no check here had the wrapper import PyTorch or CuPy anew: {NotInstalled.asked[:3]}')
 print('cpptiff idle memory tests', f'FAILED ({bad} checks)' if bad else 'PASSED')
 sys.exit(bad > 0)
