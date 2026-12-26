@@ -776,13 +776,52 @@ static void others(){
         const std::string lines = said();
         check(!wrong && fake_started(), "others, 4 threads: "+std::to_string((int)wrong)+" wrong, started "+std::to_string(fake_started())+whyWrong);
     }
+    {
+        // (one other call, of another thread, that comes in after the read has begun and is under way as it ends: no start beside it, though the count finds one call only. When it must come
+        // in depends on the machine, so it does after 0.5 to 7.5 ms in turn, until three reads have met it. Alone again, the next reads start it)
+        fresh(1);
+        fake_free(4096*MiB);
+        Ptr to = 0;
+        cuMemAlloc_v2(&to, f.bytes());
+        fake_free(60*MiB);
+        void *s = nullptr, *other = nullptr;
+        cuStreamCreate(&s, 1); cuStreamCreate(&other, 1);
+        fake_kernel(other, 0.01, 0, 0, 0);
+        std::atomic<int> wrong{0};
+        int kept = 0, beside = 0, alone = 0;
+        std::string ways;
+        Lends l;
+        int reads = 0;
+        while(reads < 100 && kept < 3 && !fake_started()){
+            const int i = reads++;
+            std::atomic<bool> ended{false};
+            std::thread b([&]{
+                cuCtxSetCurrent(ctx);
+                std::this_thread::sleep_for(std::chrono::microseconds(500 + 500*(i%15)));
+                fake_kernel(other, 80, 0, 0, 0);
+                std::string err;
+                wrong += gpuReadTiff({GpuTiffRead{f.path, {}, (void*)(uintptr_t)to}}, false, other, 1, err, nullptr) != 0;
+                ended = true;
+            });
+            const Did d = read(f, &l, yes+"fixzero:3000,fixlent:30", s);
+            const bool under = !ended;
+            b.join();
+            wrong += !d.ok;
+            kept += d.start() == "another call is under way";
+            beside += under && d.start() == "started";
+            ways += " "+d.start()+",";
+        }
+        for(int i = 1; i <= 4 && !fake_started(); i++){ const Did d = read(f, &l, yes+"fixzero:3000,fixlent:30", s); wrong += !d.ok; alone = i; }
+        check(!wrong && !beside && kept && fake_started() == 1, "others, one other call: "+std::to_string((int)wrong)+" wrong, "+std::to_string(beside)+" starts beside it, "+std::to_string(kept)+" of "+std::to_string(reads)+" reads kept from it by that call, started by read "+
+              std::to_string(alone)+" after it, alone:"+ways);
+    }
     unlink(f.path.c_str());
 }
 
 int main(int argc, char** argv){
     dir = argc > 1 ? argv[1] : ".";
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"mark0", mark0, 12}, {"mark1", mark1, 12}, {"when", when, 3}, {"looks", looks, 2}, {"behind", behind, 3}, {"early", early, 3}, {"never", never, 12}, {"room", room, 6}, {"others", others, 5}, {"says", says, 5}};
+    const std::vector<Group> all{{"mark0", mark0, 12}, {"mark1", mark1, 12}, {"when", when, 3}, {"looks", looks, 2}, {"behind", behind, 3}, {"early", early, 3}, {"never", never, 12}, {"room", room, 6}, {"others", others, 6}, {"says", says, 5}};
     if(argc > 3 && !std::strcmp(argv[2], "in")){
         omp_set_num_threads(2);
         for(auto &x : all) if(!std::strcmp(x.name, argv[3])){

@@ -5438,6 +5438,8 @@ static const char* lateStart(Lending &l, const Caller &caller, const CUstream s,
         CallInFlight inFlight;
         if(&context(a, l.events.ctx) != &c) return no("the context was reset");
         inFlight.enter(c);
+        // (again, with this one counted: above, one other call goes unseen, as the read's own no longer counts. Loading the modules would wait for its work, with no limit)
+        if(othersUnderWay(c)) return no("another call is under way");
         if(!streamFree(a, s)) return no("a capture");
         const uint64_t takes = startToLendTakes(c);
         // (the look: with each offer what the start takes beside it. Unread: a piece would serve)
