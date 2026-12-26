@@ -176,7 +176,7 @@ static int program(const std::string &dir, const std::string &way, const int ste
     if(!d.fake && d.freeNow() > 1600*MiB && d.take(&filler, (d.freeNow() - 1536*MiB)/(2*MiB)*(2*MiB))){ std::printf("no filler\n"); return 1; }
     Said said(dir+"/never_"+way+".txt");
     setenv("CPPTIFF_GPU_PROFILE", "1", 1);
-    if(way == "told") setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:3", 1);
+    if(way == "told") setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:3,countcold:1", 1);
     std::mt19937 g(seed);
     LenderFor lender(way == "forecast" ? S::ByForecast : way == "elsefails" ? S::ElseFails : S::AskAlways);
     const bool lends = way == "forecast" || way == "elsefails" || way == "alwaysby",
@@ -284,7 +284,9 @@ int main(int argc, char** argv){
     const int steps = argc > 2 && !standins ? std::atoi(argv[2]) : 200;
     // (2: its steps notice more planted faults than 1's, such as an "again" that forgets to look at the last part's work)
     const unsigned seed = argc > 3 ? (unsigned)std::atoi(argv[3]) : 2;
-    setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0", 1);
+    // (countcold: the files taken as in memory, as they are, whatever a look at them takes: held up for 0.3 ms on a busy machine it has a read short of memory planned as one
+    // of a cold file, in more parts, and a strict one fail for want of room, in one program and not in the other)
+    setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0,countcold:1", 1);
     unsetenv("CPPTIFF_GPU_PROFILE");
     omp_set_num_threads(2);
     {
@@ -541,7 +543,7 @@ int main(int argc, char** argv){
             if(left) d.leave(hold, left);
             else if(d.fake) d.leave(hold, 1500*MiB);
             else if(hold){ d.give(hold); hold = 0; }
-            setenv("CPPTIFF_GPU_TEST_FAIL", (std::string(hook)+(*hook ? "," : "")+"borrow:0").c_str(), 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", (std::string(hook)+(*hook ? "," : "")+"borrow:0,countcold:1").c_str(), 1);
             said.now();
             S s = as;
             s.lender = &one;
@@ -611,14 +613,14 @@ int main(int argc, char** argv){
             again.base = nullptr;
             again.bytes = 0;
             again.askShort = true;
-            setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:3", 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:3,countcold:1", 1);
             gpuReleaseTiffBuffers();
             d.leave(hold, 60*MiB);
             gpuReadTiff({r}, false, nullptr, 2, err, &again);
             const bool b = again.isShort && again.needed && again.used && again.least;
             d.leave(hold, 1500*MiB);
             const bool c = !gpuReadTiff({r}, false, nullptr, 2, err, &again) && !again.isShort && !again.needed && !again.used && !again.least && again.pinning == 0;
-            setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0", 1);
+            setenv("CPPTIFF_GPU_TEST_FAIL", "borrow:0,countcold:1", 1);
             check(a && b && c, std::string("E2 one scratch used again: in a block ")+(a ? "right" : "WRONG")+", told that it is short "+(b ? "right" : "WRONG")+", with room "+(c ? "right" : "WRONG"));
         }
         words("one lent a block of a file that is not there", lzw, "", 0, false, "short: no \\(not asked\\)", "/nowhere/never.tif", lent, "no", 0);
