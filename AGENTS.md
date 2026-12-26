@@ -6,7 +6,7 @@
 > `python3 .github/scripts/check_agents_md.py` must pass. It finds names that are gone, not new ones: add new
 > arguments, variables and options by hand. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.9.1`.
+> Checked against release `1.10.0`.
 
 ## What this is
 
@@ -26,9 +26,9 @@ and RGB/RGBA; reads into and writes from GPU memory on Linux. Python and MATLAB 
 
 ```sh
 python -m pip install -U pip                # an older pip (before 20.3) silently takes cpp-tiff 1.1.3
-python -m pip install "cpp-tiff>=1.9"       # wheels only
-python -m pip install "cpp-tiff[gpu]>=1.9"  # adds nvCOMP; gpu=True also needs CuPy: pip install cupy-cuda12x
-python -c "import importlib.metadata as m, cpptiff; print(m.version('cpp-tiff'))"   # 1.9.1
+python -m pip install "cpp-tiff>=1.10"       # wheels only
+python -m pip install "cpp-tiff[gpu]>=1.10"  # adds nvCOMP; gpu=True also needs CuPy: pip install cupy-cuda12x
+python -c "import importlib.metadata as m, cpptiff; print(m.version('cpp-tiff'))"   # 1.10.0
 python -c "import numpy as np, cpptiff; cpptiff.write_tiff('t.tif', np.ones((3, 4, 5), np.uint16)); print(cpptiff.read_tiff('t.tif').shape)"
 ```
 
