@@ -12,7 +12,8 @@
 // Usage: gpuTest <scratch folder> [damaged | sound | big | capture]   (damaged: only the damaged and crafted files;
 // sound: everything but those, for a GPU that others work on too, since a damaged file can leave a GPU's decoder unusable;
 // big: also a strip that decodes to almost 4 GB, which needs 10 GB of GPU memory and 20 GB of host memory; capture: only
-// the checks beside CUDA graph captures, see captureChecks; any other word is an error, and nothing is read)
+// the checks beside CUDA graph captures, see captureChecks; any other word is an error, and nothing is read).
+// With CPPTIFF_TEST_SOUND=1 it runs as with sound where no mode is given: how ctest leaves those files out
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -950,7 +951,8 @@ int main(int argc, char** argv){
     ck(A->cuDeviceGet(&dev, 0), "cuDeviceGet");
     ck(A->cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     ck(A->cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-    const std::string mode = argc > 2 ? argv[2] : "";
+    const char* const soundOnly = std::getenv("CPPTIFF_TEST_SOUND");
+    const std::string mode = argc > 2 ? argv[2] : soundOnly && !std::strcmp(soundOnly, "1") ? "sound" : "";
     if(!mode.empty() && mode != "damaged" && mode != "sound" && mode != "big" && mode != "capture"){
         std::printf("FAIL  no such mode: %s (damaged, sound, big or capture)\n", mode.c_str());
         return 1;

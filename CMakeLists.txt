@@ -829,4 +829,11 @@ if(BUILD_TESTS)
     # A test that finds nothing here to run on (no GPU, say) ends with 77, and ctest then says "Skipped" in place of "Passed"
     get_property(cpptiff_tests DIRECTORY PROPERTY TESTS)
     set_tests_properties(${cpptiff_tests} PROPERTIES SKIP_RETURN_CODE 77)
+    # Those that need a GPU: ctest -L card. The others that are named gpu* run with stand-ins for the driver and nvCOMP
+    foreach(t gpu gpucapture gpuwrite gpulend gpulost gpumem gpumem_host gpunever_card gpuwarm gpuwarm_keep0 gpufork_clean gpufork_cudaparent
+              nvcomp_device nvcomp_fallback nvcomp_note nvcomp_off nvcomp_refused)
+        if(TEST ${t})
+            set_property(TEST ${t} PROPERTY LABELS card)
+        endif()
+    endforeach()
 endif()

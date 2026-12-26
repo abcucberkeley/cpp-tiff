@@ -46,8 +46,8 @@ a = cpptiff.read_tiff("a.tif", [2, 5])                      # slices 2, 3, 4: 0-
 f = cpptiff.read_tiff("a.tif", order="F")                   # MATLAB's (y, x, z), F-contiguous
 ```
 
-- Color: (z, y, x, c), with `order="F"` (y, x, c, z); a single (y, x, c) image needs `rgb=True`. `out=` reads into an
-  existing NumPy or GPU array. Also `read_tiff_batch`, `get_image_shape`, `gpu_available`, `gpu_nvcomp_version`,
+- Color: (z, y, x, c), with `order="F"` (y, x, c, z); a single (y, x, c) image needs `rgb=True` (else: a
+  stack). `out=` reads into a NumPy or CuPy array or PyTorch CUDA tensor of `get_image_shape`'s shape. Also `read_tiff_batch`, `gpu_available`, `gpu_nvcomp_version`,
   `gpu_release_buffers`, `GpuError`: docstrings in `python/cpptiff/cpptiffwrappers.py`.
 
 #### MATLAB
@@ -59,7 +59,7 @@ sz = getImageSizeMex('a.tif');                 % [y x z], color [y x z c]
 
 #### C++
 Headers `parallelreadtiff.h`, `parallelwritetiff.h`, `helperfunctions.h`, `gpureadtiff.h`, `gpuwritetiff.h` (in
-`src/`, installed under the prefix's `include`); link `-lcppTiff`. Writers return 0 on success; `getTiffInfo`
+`src/`, installed under the prefix's `include`); link `-lcppTiff -Wl,-rpath,<lib>`. Writers return 0 on success; `getTiffInfo`
 returns 2 for a file that is cut short (`info.z` slices can be read); `free` what readers return; GPU calls can be
 lent GPU memory (`GpuTiffScratch`). Modes "w", "wc", "wf", "a": `README.md`. `~` in names: `expandTilde` first.
 
@@ -139,11 +139,10 @@ mexSrc/         MEX sources and compile_<name>.m scripts for the release builds
 tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=ON, see benchmarks/README.md
 ```
 
-`src/gpu/kernels_ptx.h` is generated from `src/gpu/kernels.cu` by `python3 src/gpu/gen_kernels_ptx.py` (CUDA 12's
-NVRTC: `pip install nvidia-cuda-nvrtc-cu12`; no GPU). Regenerate it only when
-`kernels.cu` changes: other NVRTC builds change lines. `python/LICENSE`, `python/THIRD_PARTY_NOTICES.md`, `python/licenses/` copy the root's.
-Configuring downloads libtiff 4.7.1, zlib, libdeflate and zstd, pinned by hash,
-and adds a fix to libtiff's `tif_zip.c` (`CMakeLists.txt`): check it when updating libtiff.
+`src/gpu/kernels_ptx.h` is generated from `src/gpu/kernels.cu` by `python3 src/gpu/gen_kernels_ptx.py` (`pip install
+nvidia-cuda-nvrtc-cu12`), only when `kernels.cu` changes: other NVRTC builds change lines. `python/LICENSE`, `python/THIRD_PARTY_NOTICES.md`, `python/licenses/` copy the root's.
+Configuring downloads libtiff 4.7.1, zlib, libdeflate and zstd, pinned by hash, and adds a fix to libtiff's
+`tif_zip.c` (`CMakeLists.txt`): check it when updating libtiff.
 
 ### Build
 
@@ -156,8 +155,8 @@ cmake --build build --parallel 8                     # ~25 s on 8 cores, 0.4 GB 
 cmake --install build --prefix install               # the library in install's lib, headers in its include
 ```
 
-`pip install python/` from a clone fails on Linux (its CMake finds no CMakeLists.txt in `python/`). Build the module
-like CI, without its path maps, against `install` (Linux; macOS, Windows: tests.yml):
+`pip install python/` from a clone fails on Linux. Build the module like CI, without its path maps, against `install`
+(Linux; others: tests.yml), and use it with `PYTHONPATH=<clone>/python`:
 
 ```sh
 python -m pip install numpy "pybind11>=3.1.0"
@@ -173,15 +172,16 @@ ones: Linux, Parallel Computing Toolbox), linked to `install` by RPATH. The rele
 ### Test
 
 ```sh
-ctest --test-dir build --output-on-failure              # C++: 26 to 42 min; -j 4, on Linux with no GPU and 16 GB: 18 to 30 (GPU tests without one: "Skipped")
-PYTHONPATH=python python python/tests/test_python.py    # Python: 3 to 4 min; ends "cpptiff Python tests PASSED"
+ctest --test-dir build --output-on-failure -j 4         # C++: ~1 hour, 16 GB (macOS 7 min). With a GPU: this with CUDA_VISIBLE_DEVICES=, then -L card without -j
+PYTHONPATH=python python python/tests/test_python.py    # Python: 4 min, 30 with a GPU; ends "cpptiff Python tests PASSED"
 matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'install'), fullfile(pwd, 'mex')); test_matlab(fullfile(pwd, 'mex'))"
 ```
 
-- CTest names: `roundtrip`, `growing`, `growing_map` (Linux), `forkunload` and `exitbeside` (not Windows), `nothrow`, `firstfork` and `rewritten` (Linux), `unload` (Windows), `gpuslots`, and the GPU group below.
+- CTest names: `roundtrip`, `growing`, `growing_map` (Linux), `forkunload` and `exitbeside` (not Windows), `nothrow`, `firstfork` and `rewritten` (Linux), `unload` (Windows), `gpu*`, `nvcomp_*`, `lenderform`, `steptimes`, `forecast*`.
 - MATLAB (licensed; CI: R2024b): a minute with the MEX build; ends "MATLAB tests PASSED".
 - The C++ and Python tests use the first visible NVIDIA GPU (some the second too) and fill much of its memory.
-  Skip them: `CUDA_VISIBLE_DEVICES=`. Shared GPU: `CPPTIFF_TEST_SOUND=1`.
+  Skip them: `CUDA_VISIBLE_DEVICES=`. Shared GPU: `CPPTIFF_TEST_SOUND=1` leaves out the damaged files.
+- The Python tests compile with `g++`/`$CXX`; one newer than Python's libstdc++ fails ("GLIBCXX_...").
 - No linter or formatter. A change adds a test (`tests/` or `python/tests/test_python.py`) and updates `README.md`.
   Before a commit the C++ and Python tests pass, after `mexSrc/` changes MATLAB's, after library changes also
   `bash .github/scripts/check_exports.sh install/lib/libcppTiff.so` and
@@ -189,24 +189,25 @@ matlab -batch "addpath('.github/scripts', 'tests'); build_mex(fullfile(pwd, 'ins
 
 ### Tests that CI does not run
 
-CI has no GPU: these skip there. They need what "GPU" lists, nvCOMP for its cases. In a clone:
+CI has no GPU: these skip there. In a clone:
 
 ```sh
 python -m pip install "nvidia-libnvcomp-cu12>=5,<7" "cupy-cuda12x[ctk]"   # [ctk]: CUDA libraries CuPy loads (CuPy 14: Python 3.10+)
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu126   # PyPI's (CUDA 13) breaks this CuPy
 export CPPTIFF_NVCOMP_LIBRARY=$(python -c "import site; print(site.getsitepackages()[0])")/nvidia/libnvcomp/lib64/libnvcomp.so.6
 ```
 
-Without that variable the C++ tests and MATLAB try only `libnvcomp.so.6` and `.5` on the loader's path. Run a row's
-Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GPU_LEND=1`.
+Without it the C++ tests and MATLAB look for `libnvcomp.so.6` and `.5` on the loader's path alone. Run a row's
+Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GPU_LEND=1` (not `gpu_idle.py`).
 
 | Tests | Need | Run |
 |---|---|---|
-| C++ GPU: `gpu*`, `nvcomp_*` (no GPU: `gpuask`, `gpuidle`, `gpushort*`, `gpuorder`, `gpulist`, `gpuheld*`, `gpuparts*`, `gpustrips`, `gpukernels`, `gpucount`, `gpuchecks`, `gpuended`, `gpunever`, `gpulate*`, `gpuroom*`; `lenderform`, `steptimes`, `forecast*`) | the build above | `ctest --test-dir build --output-on-failure -R 'gpu|nvcomp|lender|steptimes|forecast'` |
+| C++ on a GPU (~20 min) | the build above | `ctest --test-dir build -L card` |
 | Python GPU part of the suite | CuPy; PyTorch for the lending checks, else skipped | the Python test line above |
 | the question to PyTorch/CuPy (no GPU) | the build above | `python/tests/gpu_ask.py`, with `CPPTIFF_TEST_STANDINS=build/fakecuda` |
 | GPU work set aside after timeouts (~8 min; with two GPUs, also that the other goes on) | CuPy with `[ctk]` (cuBLAS), PyTorch | `python/tests/gpu_lost_work.py <dir>` |
 | the question for idle memory beside threads (no GPU, 8 min) | Linux, g++/`$CXX`, 4 CPUs | `python/tests/gpu_lender_tiff.py`; `threads_walk.py`. It, `gpu_lender.py`, `lender_library.cpp` are cpp-zarr's too |
-| reads that borrow idle memory, on the real allocators (~10 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
+| reads that borrow idle memory, on the real allocators (~30 min) | PyTorch; CuPy | `python/tests/gpu_idle.py real torch` (and `real cupy`) |
 | pinned memory GPU reads keep | CuPy | `python/tests/gpu_pinned_trim.py <dir>` |
 | GPU calls in forked children | CuPy | `python/tests/pyfork_gpu.py <dir> clean` (and `cudaparent`) |
 | MATLAB GPU sections (11, 12 of test_matlab.m) | Parallel Computing Toolbox | the MATLAB line under "Test" |
@@ -215,7 +216,7 @@ Python script as `PYTHONPATH=python python <script>`, and again with `CPPTIFF_GP
 Run the GPU rows before a release and after GPU code changes (`src/gpu*`, `*gpumex.cpp`, the wrappers' GPU parts).
 
 ### CI
-- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 30 to 60 minutes. Jobs: license
+- `.github/workflows/tests.yml`: every push (branches, tags), pull requests, by hand; 80 minutes. Jobs: license
   copies and this file's check; C++ and Python on ubuntu-24.04 (Python 3.11, 3.12, 3.15, 3.14t, 3.15t), macos-15 (3.12, 3.15),
   windows-2025 (build, build-path and export checks, both suites); C++ and the export check with the release's
   Windows GCC 12.2; MATLAB tests on the three systems. Every job gates; it builds no release.
@@ -225,7 +226,7 @@ Run the GPU rows before a release and after GPU code changes (`src/gpu*`, `*gpum
   exports with `CPPTIFF_API` (`src/apiexport.h`) and name it in `own_api` in `.github/scripts/check_exports.sh`, which
   fails on anything else, as `check_build_paths.sh` does on build-machine paths.
 - The Linux wheel image pinned in `python/pyproject.toml` changes only together with cpp-zarr's (one shared libgomp).
-- A commit message is one sentence, past tense: what changed and why, with its measurements. Branches: `main`, `dev`.
+- A commit message is one sentence, past tense: what changed and why, with its measurements. Branches: `main` (releases), `dev` (work for the next).
 
 ### Releases
 - The version is in `CMakeLists.txt` (`project(... VERSION ...)`) and `python/setup.py` (`version=`), and in this
