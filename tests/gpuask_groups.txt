@@ -43,7 +43,8 @@ threads 4
 uncounted 2
 unread 50
 unwound 1
-waits 24
+waits 35
+pairs 28
 wrapper 9
 band 18
 offered 11

@@ -20,6 +20,24 @@
 
 namespace ctcuda {
 
+// Whether a read that asks waits to see the caller's stream empty. One that is may take as long as byMs to say so where another process is on the card (measured: 0.5 ms and less in 99 of 100). Behind
+// longer work of the program's, as in a loop that queues a training step before each read, the wait is in vain and costs the read up to byMs: so not after as many reads in a row (enough) as measured
+// such work. A stream that said so late ends the row, as its wait was worth it: with two reads a step the second would else be taken for busy, and get no loan, at every step. One taken for busy that
+// was not, or nearly, ends it too, and if the wait had been skipped it takes twice as many from then on (at most most, never fewer again). An empty stream says nothing. Threads may lose a count
+struct StreamLook {
+    static constexpr double byMs = 1;
+    static constexpr int most = 64;
+    std::atomic<int> inRow{0}, enough{2};
+    bool waits() const { return inRow.load() < enough.load(); }
+    void late(){ inRow.store(0); }
+    void behind(const double ms){
+        const int n = inRow.load(), e = enough.load();
+        if(ms > byMs){ if(n < most) inRow.store(n + 1); return; }
+        if(n >= e && e < most) enough.store(2*e);
+        inRow.store(0);
+    }
+};
+
 struct LendKept {
     // (zstd's: the only strips whose time is forecast)
     cpptiff_forecast::State zstd;
@@ -30,6 +48,7 @@ struct LendKept {
     // at its reads. making: a read makes it now)
     std::atomic<void*> askStream{nullptr};
     std::atomic<bool> making{false};
+    StreamLook look;
     // (what the last question took, from the look at the strips to the answer, in microseconds: no question where less can be won. Half a
     // millisecond until one was asked)
     std::atomic<uint32_t> questionUs{500};

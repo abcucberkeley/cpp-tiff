@@ -3693,6 +3693,48 @@ static void asking(){
         check(good, std::string("asking, own way the ")+(byCpu ? "CPU's" : "GPU's")+", work of "+std::to_string((int)work)+" ms: told to take"+did);
     }
 }
+// Is the stream empty? One that is may not say so at once, so a read asks for up to 1 ms, but only once where enough reads in a row were behind longer work of the program's (StreamLook, src/gpu/lendkept.h).
+// By this program's clock. work: in ms; 0.6 stands for an empty stream that is late to say so; empty, least, most: what the read finds, and how long it takes to
+struct Step { double work; bool empty; double least, most; };
+static void emptyLooks(const std::string &name, void* s, const std::vector<std::string> &f, const std::vector<Kind> &k, const std::vector<Step> &steps){
+    int step = 0;
+    for(const Step &x : steps){
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        if(x.work > 0) fake_kernel(s, x.work, 0, 0, 0);
+        Lends l;
+        const Did d = reads(&l, "borrow:2,sayslend:0,shortread:0,nap:2000", f, k, false, s, 88*MiB);
+        const double took = d.number("question ");
+        check(d.ok && d.has("(empty)") == x.empty && took >= x.least && took < x.most, name+", is the stream empty, read "+std::to_string(step++)+", work of "+std::to_string(x.work)+" ms: "+(x.empty ? "empty" : "busy")+", found out in "+
+              std::to_string(took)+" ms: "+d.err+d.line);
+    }
+}
+// Loops of two and three reads a step, of which the later ones find a stream that is empty but says so late: none may be taken for busy, or not again, whatever the first read of each step is behind
+static void pairs(){
+    void* s = nullptr;
+    cuStreamCreate(&s, 1);
+    warm(s);
+    const std::vector<Kind> k{{16, 0, 1, false, 0, 64}};
+    const std::vector<std::string> f{make(k[0], 0)};
+    { Lends l; reads(&l, "borrow:2,sayslend:0", f, k, false, s, shortFree); }
+    clockNs = Clock::now().time_since_epoch().count();
+    const Step vain{50, false, 0.9, 1.2}, quick{50, false, 0, 0.1}, late{0.6, true, 0.2, 0.9}, wrong{0.6, false, 0, 0.1}, empty{0, true, 0, 0.1};
+    emptyLooks("pairs, late", s, f, k, {vain, late, vain, late, vain, late, vain, late});
+    emptyLooks("pairs, at once", s, f, k, {vain, empty, vain, empty, quick, empty, quick, empty});
+    emptyLooks("pairs, two and one", s, f, k, {wrong, vain, vain, late, vain, vain, late, vain, vain, late});
+    // (reads that borrow behind such work count as well)
+    int lent = 0;
+    for(int i = 0; i < 4; i++){
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        fake_kernel(s, 50, 0, 0, 0);
+        Lends l;
+        l.gives = true;
+        const Did d = reads(&l, "borrow:2,sayslend:1,shortread:0,nap:2000", f, k, false, s, 88*MiB);
+        lent += d.ok && d.has("lending: lent");
+    }
+    check(lent == 4, "pairs, lent: "+std::to_string(lent)+" of 4 reads behind 50 ms of work");
+    emptyLooks("pairs, after loans", s, f, k, {quick});
+    unlink(f[0].c_str());
+}
 // What asking costs a read is the time by which it ends later because it asked. Beside 5 (the CPU's way: 17), 50 and 500 ms of the program's own work, for reads whose own way is the GPU's and
 // the CPU's, with a lender that says Unread first, so that the read waits for that work before it asks again: with a block, with none and with one it cannot use, whether later
 // reads ask, and what the pause goes by. By a clock of this program's own (clockNs): it shows what the account does with a wait, not that the wait works in real time, which
@@ -3776,7 +3818,8 @@ static void waits(){
         }
         if(byCpu && work == 50){
             // (strips that are read at once, and a CPU's way that needs as long as the reads before took: while it waited the CPU would have decoded them, so that time is lost. But no work of the
-            // library's own: that is only what of the question neither waited nor was the lender's, 1.5 ms for each answer here, and what the pause goes by)
+            // library's own: that is only what of the question neither waited nor was the lender's, 1.5 ms for each answer here, and what the pause goes by. By this clock next to nothing, as it does not
+            // wait to see the stream empty: the reads before were behind such work)
             Lends l;
             l.unread = true;
             l.ms = 1.5;
@@ -3784,18 +3827,20 @@ static void waits(){
             const Did d = go(l, "borrow:2,sayslend:1,nap:0,readin:0", true);
             const double all = d.number("question "), own = d.number("its own work "), stood = d.number("stood "), cost = d.number("asking cost ");
             sleeps(std::max(0.0, d.number("pause ")) + 5);
-            check(d.ok && told(l) == "lend lend (1/0)" && all - stood < 5 && cost > 5 && cost < 16.1 && own > 0.05 && own < all - stood + 0.01 && std::fabs(d.number("lost ") - before - cost) < 0.1, name+"nothing, for strips read at once: asking took "+
+            check(d.ok && told(l) == "lend lend (1/0)" && all - stood < 5 && cost > 5 && cost < 16.1 && own > 0 && own < 0.2 && std::fabs(d.number("lost ") - before - cost) < 0.1, name+"nothing, for strips read at once: asking took "+
                   std::to_string(all)+", waited "+std::to_string(stood)+" of it, cost "+std::to_string(cost)+", its own work "+std::to_string(own)+", booked "+std::to_string(d.number("lost ") - before)+": "+told(l)+" "+d.err+d.line);
         }
         if(work > 20) continue;
-        // (a lender that takes its time over a no: that is in what asking cost, and not in the library's own work of it)
+        // (a lender that takes its time over a no: that is in what asking cost, and not in the library's own work of it, next to nothing here as well)
         Lends l;
         l.ms = 40;
         const Did d = go(l, "borrow:2,sayslend:1", true);
         const double cost = d.number("asking cost "), own = d.number("its own work ");
         sleeps(std::max(0.0, d.number("pause ")) + 5);
-        check(d.ok && l.asked == 1 && cost > 33 && cost < 60 && own > 0.02 && own < 10, name+"40 ms for a no: "+std::to_string(cost)+" ms, "+std::to_string(own)+" of them its own work: "+told(l)+" "+d.err+d.line);
+        check(d.ok && l.asked == 1 && cost > 33 && cost < 60 && own > 0 && own < 0.2, name+"40 ms for a no: "+std::to_string(cost)+" ms, "+std::to_string(own)+" of them its own work: "+told(l)+" "+d.err+d.line);
     }
+    emptyLooks("waits", s, f, k, {{0.6, false, 0, 0.1}, {0.6, true, 0.2, 0.9}, {50, false, 0.9, 1.2}, {50, false, 0.9, 1.2}, {50, false, 0.9, 1.2}, {50, false, 0.9, 1.2}, {50, false, 0, 0.1}, {0, true, 0, 0.1}, {50, false, 0, 0.1},
+        {0.6, false, 0, 0.1}, {0.6, true, 0.2, 0.9}});
     unlink(f[0].c_str());
 }
 int main(int argc, char** argv){
@@ -3806,7 +3851,7 @@ int main(int argc, char** argv){
     for(size_t i = 0; i < values.size(); i++) values[i] = (uint16_t)(i%X < 300 ? (i/4 + i%13)*2654435761u >> (20 + (i >> 24)%3) : i/X);
     // (each with the number of its checks, so that none is left out unseen)
     struct Group { const char* name; void (*run)(); int checks; };
-    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 24}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 15}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
+    const std::vector<Group> all{{"asking", asking, 7}, {"waits", waits, 35}, {"pairs", pairs, 28}, {"nothing", nothing, 7}, {"refused", refused, 17}, {"busy", busy, 16}, {"pauses", pauses, 13}, {"counted", counted, 18}, {"records", records, 24}, {"own", own, 1}, {"wrapper", wrapper, 9}, {"parts", parts, 320}, {"edge", edge, 24}, {"made", made, 3}, {"shortlast", shortLast, 15}, {"sameoffers", sameOffers, 2}, {"slowlook", slowLook, 12}, {"costs", costs, 16}, {"storage", storage, 10}, {"uncounted", uncounted, 2},
                                  {"capture", capture, 36}, {"none", none, 4}, {"exchanged", exchanged, 6}, {"context", context, 1},
                                  {"serve", serve, 24}, {"taken", taken, 9}, {"piece", piece, 10}, {"half", half, 2}, {"offered", offered, 11}, {"ends", ends, 34}, {"lost", lost, 2}, {"lostused", lostused, 1}, {"escaped", escaped, 1}, {"escapedearly", escapedearly, 1}, {"unwound", unwound, 1}, {"hung", hung, 1}, {"inuse", inuse, 15},
                                  {"grow", grow, 16}, {"unread", unread, 50}, {"apart", apart, 38}, {"damage", damage, 8}, {"inside", inside, 7}, {"strict", strictly, 14}, {"threads", threads, 4}, {"behind", behind, 14}, {"once", once, 21}, {"locks", locks, 6}, {"captured", captured, 12}, {"band", band, 18}, {"due", due, 4}, {"refusedthen", refusedThen, 2}, {"booked", booked, 10}, {"byturns", byTurns, 6}, {"stalled", stalled, 1}, {"price", price, 1}, {"little", little, 2}, {"narrow", narrow, 12}, {"startfits", startFits_, 5}, {"needs", needs, 36}};

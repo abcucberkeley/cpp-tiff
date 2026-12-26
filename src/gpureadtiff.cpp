@@ -3765,7 +3765,9 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             }
             // (is the caller's stream empty? Whatever was there held nothing of the read back: its GPU work comes after this)
             CUresult there = a->cuEventQuery(l.events.first);
-            while(!toStart && there == 600 /* CUDA_ERROR_NOT_READY */ && secondsSince(l.events.at) < 1e-3) there = a->cuEventQuery(l.events.first);
+            const bool waits = !toStart && there == 600 /* CUDA_ERROR_NOT_READY */ && c.lend.look.waits();
+            while(waits && there == 600 && 1e3*secondsSince(l.events.at) < StreamLook::byMs) there = a->cuEventQuery(l.events.first);
+            if(waits && !there) c.lend.look.late();
             if(there && there != 600) return no("the stream cannot be asked");
             l.empty = !there;
             q.busyMs = l.empty ? 0 : -1;
@@ -5264,6 +5266,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         toldShort = ToldShort();
         if(lending.asked){
             lending.busyMs = lending.empty ? 0 : lending.events.busyMs();
+            if(!lending.empty && lending.busyMs >= 0) c.lend.look.behind(lending.busyMs);
             lending.workMs = 1e3*secondsSince(caller.start);
             lending.asTold = (borrows || partly.on || (!partly.lent && pinnedRoute == lending.answer.zeroOnCpu)) && !hostStart && std::none_of(rs.begin(), rs.end(), [](const ReadState &q){ return q.cpu; });
             lending.halfLent = !lending.half.empty() && !hostStart && std::none_of(rs.begin(), rs.end(), [](const ReadState &q){ return q.cpu; });
