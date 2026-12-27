@@ -61,6 +61,11 @@
 //   P37 a later read whose parts the free memory cuts, with the buffers of another file's two parts held: in the parts as cut where those take them and each fills
 //      the GPU (not zstd with 5 threads), else in parts as big as each slot's buffers, more of them or fewer; a few big strips in two, zstd's in one if the buffers take it; nothing
 //      made, freed or asked twice. Not where one slot holds next to nothing, nor where a pinned buffer is missing
+//   P38 a later LZW read cut by the free memory, with the buffers of a big zstd stack in one slot and none for decoded strips in the other: in the parts as cut,
+//      nvCOMP's temporary memory in place of those, nothing made, freed or asked twice, and the zstd stack then finds it where it was. The same with a scratch that has
+//      no block, and in a call with strips stored as they are or for the CPU; not with zstd strips, nor where the second of two parts would be small. Another call, and
+//      one that lets go of all buffers, while such a read is at work; and one that finds no memory for its kernels, whose second slot is set aside, or whose work does
+//      not end: nothing freed in use or twice, and in the end every buffer can be let go of
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -1461,6 +1466,137 @@ int main(int argc, char** argv){
         shown("P37 the buffers of two parts held and 40 MiB free, parts", seen, true);
         for(const Rows &f : shape) unlink(f.path.c_str());
         unlink(lzw.path.c_str());
+        release(out);
+    }
+    if(mine(Part0)){
+        const auto frees = (long(*)())fn("fake_frees");
+        const auto noLaunch = (void(*)(long))fn("fake_nolaunch");
+        const Rows big = rowFile("gpupartstemp1", COMPRESSION_ZSTD, 200, 64), flat = rowFile("gpupartstemp2", COMPRESSION_NONE, 160, 64), lzw = rowFile("gpupartstemp3", COMPRESSION_LZW, 128, 64);
+        Ptr out = 0;
+        output(out, 200*MiB);
+        setFree(ease);
+        gpuReleaseTiffBuffers();
+        std::string seen;
+        // (the zstd stack in one part, with 220 MiB free after it, by which the next read plans: one stored as it is, in three parts, which gives the second slot its staging. The
+        // reads after it plan by the 120 MiB or so that this leaves)
+        const uint64_t takes = memoryOnly([&]{ return once({&big}, out, 6000, 1); }).kept;
+        auto hold = [&]{
+            const Went one = memoryOnly([&]{ return once({&big}, out, (takes >> 20) + 220, 1); }), last = memoryOnly([&]{ return once({&flat}, out, 0, 1, nullptr, false, -1, true); });
+            if(one.parts != 1 || last.parts != 3 || !last.made || last.held <= one.held + 64*MiB || last.held > one.held + 100*MiB)
+                wrong += " held by " + how(one) + " and " + how(last) + ", " + std::to_string(one.held >> 20) + " and " + std::to_string(last.held >> 20) + " MiB;";
+            return last;
+        };
+        // (each read but the first of hold makes and frees nothing)
+        auto later = [&](const Rows &f, const int parts, const uint64_t held, GpuTiffScratch* s = nullptr){
+            frees();
+            const Went w = once({&f}, out, 40, 1, s, false, -1, true);
+            const long gone = frees();
+            seen += " " + how(w);
+            if(w.parts != parts || w.one || w.two || w.cpu || w.made || gone || w.asked > 1 || w.held != held)
+                wrong += " " + how(w) + " in place of " + std::to_string(parts) + ", " + std::to_string(w.made) + " made, " + std::to_string(gone) + " freed, " + std::to_string(w.asked) + " questions, " + std::to_string(w.held >> 20) + " MiB held of " + std::to_string(held >> 20) + ";";
+        };
+        const uint64_t held = hold().held;
+        for(const Rows* q : {&lzw, &big, &lzw, &big}) later(*q, q == &lzw ? 3 : 1, held);
+        shown("P38 LZW, 128 MiB, and zstd, 200 MiB, with one slot's buffers for the zstd stack held and the other's staging alone, parts", seen, true);
+        // (one whose caller has a scratch and no block for it, which gives back what it made: that is nothing)
+        seen.clear();
+        GpuTiffScratch noBlock;
+        later(lzw, 3, held, &noBlock);
+        later(big, 1, held);
+        shown("P38 the LZW read with a scratch that has no block, then the zstd stack, parts", seen, !noBlock.used);
+        // (72 MiB, in one part, as in parts of 64 and 8 next to nothing would run beside the first)
+        seen.clear();
+        const Rows uneven = rowFile("gpupartstemp8", COMPRESSION_LZW, 72, 64);
+        later(uneven, 1, held);
+        shown("P38 LZW, 72 MiB, whose second part would be small, parts", seen, true);
+        // (strips that the CPU decodes, or that are stored as they are, beside the LZW ones: the same way. With zstd strips on the GPU nvCOMP's memory is theirs: not so)
+        seen.clear();
+        const Rows pack = rowFile("gpupartstemp4", COMPRESSION_PACKBITS, 40, 64), plain = rowFile("gpupartstemp5", COMPRESSION_NONE, 40, 64), some = rowFile("gpupartstemp6", COMPRESSION_ZSTD, 40, 64);
+        for(const Rows* q : {&pack, &plain, &some}){
+            frees();
+            const Went w = once({&lzw, q}, out, 40, 1, nullptr, false, -1, true);
+            const long gone = frees();
+            seen += " " + how(w);
+            if((q == &some ? w.parts != 1 : w.parts < 3) || w.made || gone || w.held != held) wrong += " " + std::to_string(w.made) + " made, " + std::to_string(gone) + " freed;";
+        }
+        later(big, 1, held);
+        shown("P38 with 40 MiB of PackBits, stored as they are and of zstd in the same call, and the zstd stack again, parts", seen, true);
+        // (another call while the read is at work, and one that lets go of all that is held: the read's buffers stay, and it is right. held: until its thread is at its first wait)
+        seen.clear();
+        const auto holdOn = (void(*)(int))fn("fake_hold");
+        const auto isHeld = (int(*)())fn("fake_held");
+        const Rows small = rowFile("gpupartstemp7", COMPRESSION_LZW, 4, 64);
+        Ptr out2 = 0;
+        output(out2, 4*MiB);
+        std::memset((void*)out, 1, 128*MiB);
+        frees(); freedInUse(); strays();
+        bool good[2] = {false, false};
+        std::thread t([&]{
+            setCtx(ctx);
+            std::string e1;
+            holdOn(1);
+            good[0] = !askedRead({GpuTiffRead{lzw.path, {}, (void*)(uintptr_t)out}}, false, nullptr, 1, e1);
+        });
+        for(int i = 0; i < 20000 && !isHeld(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool during = isHeld();
+        gpuReleaseTiffBuffers();
+        std::string e2;
+        good[1] = !askedRead({GpuTiffRead{small.path, {}, (void*)(uintptr_t)out2}}, false, nullptr, 1, e2);
+        gpuReleaseTiffBuffers();
+        const uint64_t while_ = used();
+        holdOn(0);
+        t.join();
+        good[0] = good[0] && !std::memcmp((void*)out, lzw.v.data(), lzw.v.size()*2);
+        good[1] = good[1] && !std::memcmp((void*)out2, small.v.data(), small.v.size()*2);
+        const long wrongFrees = freedInUse() + strays();
+        seen += std::string(during ? " under way" : " over already") + ", " + std::to_string(while_ >> 20) + " MiB held then of " + std::to_string(held >> 20) + "; " + (good[0] ? "right" : "WRONG") + " and " + (good[1] ? "right" : "WRONG") + ", " + std::to_string(wrongFrees) + " buffers freed in use or twice";
+        shown("P38 another read and gpuReleaseTiffBuffers while the LZW read is at work", seen, during && good[0] && good[1] && while_ >= held && !wrongFrees);
+        gpuReleaseTiffBuffers();
+        release(out2);
+        // (a launch of the kernels that finds no memory, and all after it: the read is right by the CPU's way, and gives back what it held)
+        seen.clear();
+        hold();
+        refuse(0, 1 << 30);
+        noLaunch(1);
+        const Went byCpu = once({&lzw}, out, 40, 1, nullptr, false, -1, true);
+        refuse(0, 0);
+        noLaunch(-1);
+        setFree(ease);
+        const Went after = once({&big}, out, 0, 1, nullptr, false, -1, true);
+        const long wrongAfter = freedInUse() + strays();
+        shown("P38 no memory for the kernels in the middle of the LZW read, then the zstd stack, parts", " " + how(byCpu) + ", then " + how(after) + ", " + std::to_string(wrongAfter) + " buffers freed in use or twice", after.parts == 1 && !wrongAfter);
+        // (the second slot alone set aside, as where its end cannot be told, then the first alone, and then a read whose work does not end, an error: nothing is freed while that goes
+        // on, whoever asks. Then the reads after it are right, each buffer is some slot's, and all of them can be let go of, each once. The second slot keeps the temporary memory that
+        // it has for its strips, so that the zstd stack makes its own again; the first takes it along, and the stack leaves no more held than before)
+        const auto hang = (void(*)(int))fn("fake_hang");
+        for(const int aside : {1, 0, -1}){
+            const bool stops = aside < 0;
+            seen.clear();
+            gpuReleaseTiffBuffers();
+            const uint64_t none = used(), had = hold().held;
+            frees(); freedInUse(); strays();
+            if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
+            else hooks(("slotlost:" + std::to_string(aside)).c_str());
+            const std::string before = wrong;
+            const Went lost = once({&lzw}, out, 40, 1, nullptr, false, -1, true);
+            wrong = before;
+            hooks("");
+            if(stops) gpuReleaseTiffBuffers();
+            const long gone = frees();
+            const uint64_t still = used();
+            hang(0);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            setFree(ease);
+            const Went next = once({&big}, out, 0, 1, nullptr, false, -1, true), again = once({&lzw}, out, 0, 1, nullptr, false, -1, true), big2 = once({&big}, out, 0, 1, nullptr, false, -1, true);
+            gpuReleaseTiffBuffers();
+            const long bad = freedInUse() + strays();
+            const uint64_t left = used();
+            seen = std::string(lost.ok ? " no error, parts " + how(lost) : " an error") + ", " + std::to_string(gone) + " buffers freed, " + std::to_string(still >> 20) + " MiB held of " + std::to_string(had >> 20) + "; then parts " + how(next) + ", " + std::to_string(next.made) + " made, " + std::to_string(next.held >> 20) + " MiB held, " + how(again) + ", " + how(big2) + "; " +
+                   std::to_string(left >> 20) + " MiB once all is let go of of " + std::to_string(none >> 20) + "; " + std::to_string(bad) + " buffers freed in use or twice";
+            shown(stops ? "P38 the LZW read's work does not end" : aside ? "P38 the LZW read's second slot set aside" : "P38 the LZW read's first slot set aside", seen,
+                  lost.ok != stops && lost.parts == (stops ? 0 : 3) && !gone && still == had && left == none && !bad && (aside != 1 || next.made > 0) && (aside != 0 || next.held <= had));
+        }
+        for(const Rows* q : {&big, &flat, &lzw, &pack, &plain, &some, &small, &uneven}) unlink(q->path.c_str());
         release(out);
     }
     // (P36)
