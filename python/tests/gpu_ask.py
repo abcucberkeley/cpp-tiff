@@ -328,6 +328,7 @@ class MemoryPool:
                 if self.total_bytes() + n > self.limit:
                     raise OutOfMemoryError('Out of memory allocating')
             hooks_told(n)
+            self.over(n)
         return Chunk(cache.malloc(n, missed))
 
     def get_limit(self):
@@ -810,9 +811,10 @@ def conditions():
     kept = dict(cache.segs)
     cache.segs.clear()
     fill(80 * M, 80 * M)
-    made = cache.made
+    made, tried = cache.made, cache.tried
     r = read(array)
-    check(borrowed(r) and cache.made == made and not cache.used and not wr._idle_off, f'conditions: CuPy, two pieces of 80 MiB: {r[1:]}, the device asked {cache.made - made} times')
+    check(borrowed(r) and cache.made == made and cache.tried == tried and not cache.used and not wr._idle_off,
+          f'conditions: CuPy, two pieces of 80 MiB: {r[1:]}, the device asked {cache.tried - tried} times')
     cache.segs.clear()
     cache.segs.update(kept)
 
@@ -853,11 +855,23 @@ def conditions():
     pool = Own()
     r = read(array)
     check(none(r) and not {'own', 'alloc', 'snapshot'} & set(asked()) and "class of the program's own" in r[2], f"conditions: a pool of a class of the program's: not asked: {r[1:]}, {asked()}")
-    # (over an allocator of its own: which that is CuPy does not say. The piece is idle, and no other memory is asked for)
-    pool = MemoryPool(lambda n: None)
-    made = cache.made
+    # (over an allocator of its own: which that is CuPy does not say. The piece is idle, and no other memory is asked for: nor with two pieces that
+    # are smaller than what is asked for first, where the pool would call that allocator)
+    its_calls = []
+    pool = MemoryPool(its_calls.append)
+    tried = cache.tried
     r = read(array)
-    check(borrowed(r) and cache.made == made, f"conditions: a pool over the program's allocator: its idle piece: {r[1:]}, {asked()}")
+    tried = cache.tried - tried
+    kept = dict(cache.segs)
+    cache.segs.clear()
+    fill(80 * M, 80 * M)
+    tried -= cache.tried
+    two = read(array)
+    tried += cache.tried
+    check(borrowed(r) and borrowed(two) and not its_calls and not tried,
+          f"conditions: a pool over the program's allocator: its idle piece: {r[1:]}; two of 80 MiB: {two[1:]}; the allocator asked for {its_calls}, the device {tried} times")
+    cache.segs.clear()
+    cache.segs.update(kept)
     pool = was
     pool.limit = 1
     r = read(array)

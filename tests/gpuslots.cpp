@@ -3060,7 +3060,9 @@ int main(int argc, char** argv){
                     return (CUresult)moduleError;
                 }
                 used += moduleRoom;
-                *m = (CUmodule)(uintptr_t)0x6000;
+                // (another one with each load, as a driver gives them)
+                static uintptr_t loads = 0;
+                *m = (CUmodule)(0x6000 + 0x10*loads++);
                 log += 'm';
                 return 0;
             };
@@ -3307,6 +3309,18 @@ int main(int argc, char** argv){
                 const bool e2 = nvStartExtra(h, true, false) == 4*mib && h.startMemory.load() == StartFree;
                 moduleRoom = 38*mib;
                 check(e1 && e2, "K4 a module whose load takes nothing: the 40 MiB counted on, until the sign says that they are there");
+                // (memory refused after the sign: the driver can have let go of it, so it is counted again and a load takes it back. Once: the sign
+                // isn't asked any more in that context)
+                memoryRefused(h);
+                const bool e4 = h.startMemory.load() == StartNotTaken && nvStartExtra(h, true, false) == 44*mib;
+                device(44*mib, 0);
+                const bool e5 = startRoom(&k, h, true, f) == StartReady && log == "lqmqprq" && h.startModule != itsH && h.startMemory.load() == StartTaken;
+                const std::string l5 = log;
+                const CUmodule second = h.startModule;
+                memoryRefused(h);
+                device(6*mib, 0);
+                const bool e6 = nvStartExtra(h, true, false) == 4*mib && startRoom(&k, h, true, f) == StartReady && log == "lqprq" && h.startModule == second;
+                check(e4 && e5 && e6, "K4 memory refused after the sign: counted again and taken by one more load (" + l5 + "), and by no third (" + log + ")");
                 // (another error than CUDA_ERROR_INVALID_VALUE is no sign; nor is any asked where the driver has no relaxed capture mode)
                 Ctx x, y;
                 fresh(x, 400);
