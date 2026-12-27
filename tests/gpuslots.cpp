@@ -3264,6 +3264,11 @@ int main(int argc, char** argv){
                 const bool b2 = startRoom(&k, c, true, f) == StartReady && log == "lqmqprq" && c.startMemory.load() == StartTaken && c.startModule && f == 6*mib &&
                                 nvStartNeed(c, true) == 4*mib && loadedPtx.find("vprintf") != std::string::npos;
                 const std::string l2 = log;
+                // (a start again in that context: the module is there, no second one is loaded)
+                const CUmodule its = c.startModule;
+                device(6*mib, 0);
+                const bool b4 = startRoom(&k, c, true, f) == StartReady && log == "lqprq" && c.startModule == its && c.startMemory.load() == StartTaken;
+                check(b4, "K4 a second start after our module took its memory: a piece and no second module (" + log + ")");
                 // (with room for the count in full nothing of it)
                 Ctx d;
                 fresh(d, 0);
@@ -3294,6 +3299,10 @@ int main(int argc, char** argv){
                 moduleRoom = 0;
                 device(44*mib, 0);
                 const bool e1 = startRoom(&k, h, true, f) == StartReady && log == "lqmqprq" && h.startMemory.load() == StartOther && nvStartExtra(h, true, false) == 44*mib;
+                const CUmodule itsH = h.startModule;
+                device(44*mib, 0);
+                const bool e3 = startRoom(&k, h, true, f) == StartReady && log == "lqprq" && h.startModule == itsH && h.startMemory.load() == StartOther;
+                check(e3, "K4 a second start after a module whose load took nothing: a piece and no second module (" + log + ")");
                 signError = 1;
                 const bool e2 = nvStartExtra(h, true, false) == 4*mib && h.startMemory.load() == StartFree;
                 moduleRoom = 38*mib;
