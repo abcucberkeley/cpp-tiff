@@ -398,7 +398,7 @@ A call borrows what the last calls of its kind needed. A kind is a read or a wri
 
 The first call of a kind borrows nothing. It makes and frees its own buffers, once more slowly. So does a part that needs more than was borrowed. If a write borrowed nothing and needed at most an eighth more than its kind's size, that size stays.
 
-CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it for a block that an earlier call gave back, or for what is free on the GPU itself. A read also asks for memory that only your own CuPy arrays left in the pool. Such a request ends before the pool would ask the GPU. So where the block is not there, a pool without a limit neither refuses it nor gives its cache back. A read does not ask a pool with a limit (`set_limit`) for what your arrays left, which would empty its cache where it holds no piece that is large enough. A write uses such memory only once it has failed for want of memory and runs once more.
+CuPy's pool cannot say whether it holds a block whole. A call that runs for the first time asks it for a block that an earlier call gave back, or for what is free on the GPU itself. A read also asks for memory that only your own CuPy arrays left in the pool, but a zstd read only once [nvCOMP has started](#nvcomps-start-1). Such a request ends before the pool would ask the GPU. So where the block is not there, a pool without a limit neither refuses it nor gives its cache back. A read does not ask a pool with a limit (`set_limit`) for what your arrays left, which would empty its cache where it holds no piece that is large enough. A write uses such memory only once it has failed for want of memory and runs once more.
 
 ### Waiting in line
 
@@ -449,6 +449,11 @@ A read asks for this only if the GPU would be clearly faster than the CPU thread
 Other reads use nvCOMP if the GPU has room for its start by itself. If nvCOMP started only in memory that an allocator gave back, such reads stay on the CPU until the GPU has room for the start and the read without that memory.
 
 A read whose buffers do not fit beside nvCOMP's start borrows nothing, and the reads like it go on as without borrowing. After 1 s, then 2 s, 4 s and so on up to 60 s, one of them looks whether there is room by now. Their buffers are the library's own and are kept until a call short of GPU memory or `gpu_release_buffers()` frees them.
+
+With CuPy this can last for the whole program. What PyTorch's cache could give back counts as room here, but what CuPy's pool holds idle does not, as the pool cannot say what it holds in one piece. If the GPU is nearly full before the process's first zstd read, `1` can then borrow nothing, however much the pool holds idle. In our test on one GPU, with 100 and with 191 MiB free, 240 such reads in a row took as long as with `0`. There are two ways round it:
+
+- Leave `CPPTIFF_GPU_LEND` unset. The library then starts nvCOMP after some reads and borrows from there on: in the same test from read 14 to 18, and the 240 reads took about a third of the time.
+- Make one zstd read before the program fills the GPU. `1` then borrowed from the first read on.
 
 cpp-tiff empties a cache on purpose in two more cases, both for CuPy's pool: when it has no room for what a call needs in its second run, and when it has none for a write that needs a bigger block than before.
 
