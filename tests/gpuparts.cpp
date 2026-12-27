@@ -66,6 +66,8 @@
 //      no block, and in a call with strips stored as they are or for the CPU; not with zstd strips, nor where the second of two parts would be small. Another call, and
 //      one that lets go of all buffers, while such a read is at work; and one that finds no memory for its kernels, whose second slot is set aside, or whose work does
 //      not end: nothing freed in use or twice, and in the end every buffer can be let go of
+//   P39 a later deflate read of strips with short last ones, with the buffers of a zstd stack's two parts held: in parts cut by the image's rows where each slot's temporary memory
+//      of nvCOMP takes their strips, in place of its buffer for those, which the zstd stack then finds where it was. With a slot set aside and work that does not end too
 //   P0 a batch that names files again, 8 crops of one among them: its files' own values, also of two files of one name in two folders and of one cut
 //      short, which fails where a read is for the whole of it, whichever read comes first; and each file looked at once
 #include <algorithm>
@@ -1596,7 +1598,80 @@ int main(int argc, char** argv){
             shown(stops ? "P38 the LZW read's work does not end" : aside ? "P38 the LZW read's second slot set aside" : "P38 the LZW read's first slot set aside", seen,
                   lost.ok != stops && lost.parts == (stops ? 0 : 3) && !gone && still == had && left == none && !bad && (aside != 1 || next.made > 0) && (aside != 0 || next.held <= had));
         }
-        for(const Rows* q : {&big, &flat, &lzw, &pack, &plain, &some, &small, &uneven}) unlink(q->path.c_str());
+        // (P39: a zstd stack in two parts, a slot each, with 100 MiB free after it. Then strips of 4 MiB, the second of each slice with a quarter of its rows)
+        wrong.clear();
+        seen.clear();
+        const Rows two = rowFile("gpupartstemp9", COMPRESSION_ZSTD, 128, 64), tails = rowFile("gpupartstemp10", COMPRESSION_ADOBE_DEFLATE, 120, 2048, 0, 5), less = rowFile("gpupartstemp11", COMPRESSION_ADOBE_DEFLATE, 60, 2048, 0, 5);
+        const char* const nv = std::getenv("CPPTIFF_NVCOMP_LIBRARY");
+        void* const nvcomp = nv ? dlopen(nv, RTLD_NOW) : nullptr;
+        const auto names = nvcomp ? (void(*)(size_t))dlsym(nvcomp, "fake_deflatenames") : nullptr;
+        if(names) names(MiB);
+        else wrong += " no fake_deflatenames;";
+        // (nvCOMP's first deflate read asks the driver for more)
+        once({&tails}, out, 6000, 1);
+        setenv("CPPTIFF_GPU_PART_MAX_MB", "65", 1);
+        const uint64_t takes2 = memoryOnly([&]{ return once({&two}, out, 6000, 1); }).kept;
+        const Went both = memoryOnly([&]{ return once({&two}, out, (takes2 >> 20) + 100, 1); });
+        unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        const uint64_t held2 = both.held;
+        // (in the same two parts, for which each slot's temporary memory has to be where it was)
+        auto twoAgain = [&](){
+            setenv("CPPTIFF_GPU_PART_MAX_MB", "65", 1);
+            later(two, 2, held2);
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+        };
+        for(GpuTiffScratch* s : {(GpuTiffScratch*)nullptr, (GpuTiffScratch*)nullptr, &noBlock}){
+            later(tails, 2, held2, s);
+            twoAgain();
+        }
+        shown("P39 deflate, 120 MiB in strips of 4 MiB and short last ones, and zstd, 128 MiB, whose two parts' buffers are held, parts", seen, both.parts == 2);
+        // (with as much temporary memory as the strips take, which is then more than their buffers: as before)
+        seen.clear();
+        if(names) names(0);
+        later(tails, 4, held2);
+        if(names) names(MiB);
+        shown("P39 the same where nvCOMP asks for more than the decoded strips' buffers have, parts", seen, true);
+        seen.clear();
+        later(less, 2, held2);
+        twoAgain();
+        shown("P39 60 MiB of such strips, which the image's rows would leave in one part, and the zstd stack, parts", seen, true);
+        // (one slot alone set aside, the other's buffers then change back, or work that does not end: the stack after it leaves no more held than before, and nothing is left once
+        // all is let go of)
+        for(const int aside : {1, 0, -1}){
+            const bool stops = aside < 0;
+            seen.clear();
+            gpuReleaseTiffBuffers();
+            const uint64_t none = used();
+            setenv("CPPTIFF_GPU_PART_MAX_MB", "65", 1);
+            const uint64_t had = memoryOnly([&]{ return once({&two}, out, (takes2 >> 20) + 100, 1); }).held;
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+            frees(); freedInUse(); strays();
+            if(stops){ setenv("CPPTIFF_GPU_TIMEOUT", "1", 1); hang(1); }
+            else hooks(("slotlost:" + std::to_string(aside)).c_str());
+            const std::string before = wrong;
+            const Went lost = once({&tails}, out, 40, 1, nullptr, false, -1, true);
+            wrong = before;
+            hooks("");
+            if(stops) gpuReleaseTiffBuffers();
+            const long gone = frees();
+            const uint64_t still = used();
+            hang(0);
+            unsetenv("CPPTIFF_GPU_TIMEOUT");
+            setFree(ease);
+            setenv("CPPTIFF_GPU_PART_MAX_MB", "65", 1);
+            const Went next = once({&two}, out, 0, 1, nullptr, false, -1, true);
+            unsetenv("CPPTIFF_GPU_PART_MAX_MB");
+            const Went again = once({&tails}, out, 0, 1, nullptr, false, -1, true);
+            gpuReleaseTiffBuffers();
+            const long bad = freedInUse() + strays();
+            const uint64_t left = used();
+            seen = std::string(lost.ok ? " no error, parts " + how(lost) : " an error") + ", " + std::to_string(gone) + " buffers freed, " + std::to_string(still >> 20) + " MiB held of " + std::to_string(had >> 20) + "; then parts " + how(next) + ", " + std::to_string(next.made) + " made, " + std::to_string(next.held >> 20) + " MiB held, " + how(again) + "; " +
+                   std::to_string(left >> 20) + " MiB once all is let go of of " + std::to_string(none >> 20) + "; " + std::to_string(bad) + " buffers freed in use or twice";
+            shown(stops ? "P39 the deflate read's work does not end" : aside ? "P39 the deflate read's second slot set aside" : "P39 the deflate read's first slot set aside", seen,
+                  lost.ok != stops && lost.parts == (stops ? 0 : 2) && !gone && still == had && next.held <= had && left == none && !bad);
+        }
+        if(names) names(0);
+        for(const Rows* q : {&big, &flat, &lzw, &pack, &plain, &some, &small, &uneven, &two, &tails, &less}) unlink(q->path.c_str());
         release(out);
     }
     // (P36)

@@ -171,10 +171,14 @@ X int nvcompBatchedZstdDecompressAsync(const void* const* in, const size_t* nin,
     return batch(startedIn, in, nin, cap, got, n, st, out, [&](size_t i, size_t &g){ g = ZSTD_decompress(out[i], cap[i], in[i], nin[i]); return !ZSTD_isError(g); });
 }
 X int nvcompBatchedDeflateDecompressGetRequiredAlignments(O, Al* a){ a->i = a->o = a->t = 1; return 0; }
+// (of: the temporary memory of a deflate part, as many bytes as it decodes but where a test wants as little as nvCOMP's own asks for)
+static size_t deflateNamed = 0;
+X void fake_deflatenames(size_t of){ deflateNamed = of; }
 // (FAKE_SIZE_MOST: no size for a deflate part that decodes to more bytes than that)
 X int nvcompBatchedDeflateDecompressGetTempSize(size_t, size_t, O, size_t* t, size_t total, void*){
     const char* const most = std::getenv("FAKE_SIZE_MOST");
     if(most && total > std::strtoull(most, nullptr, 10)) return 10;
+    if(deflateNamed) total = deflateNamed;
     *t = total;
     return 0;
 }

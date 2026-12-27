@@ -983,8 +983,9 @@ bool partFits(const Api* a, Part &p, const Slot &sl){
 }
 
 // nvCOMP's temporary memory in slot from and the buffer of the decoded strips in slot to change places: a read without zstd and deflate strips on the GPU
-// has no use for the first, which zstd reads leave three times as big as what they decode. Nothing is made or let go of; again, and all is as it was. Both
-// slots are the read's own, and it is under the lock, so that another call that counts the buffers (heldBytes) counts each once
+// has no use for the first, and one of deflate strips for a few MiB of it, where zstd reads leave it three times as big as what they decode. Nothing is
+// made or let go of; again, and all is as it was. Both slots are the read's own, and it is under the lock, so that another call that counts the buffers
+// (heldBytes) counts each once
 void tempForDecoded(Ctx &c, Slot &from, Slot &to){
     std::lock_guard<std::mutex> g(c.m);
     std::swap(from.temp, to.dec);
@@ -1971,13 +1972,13 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         // (whether the call queued a copy into an output on the caller's stream: a file read on the CPU, copied after the
         // GPU's work; such a copy, like part work, may still write into out when a wait after it fails)
         bool callerCopy = false;
-        // (the slots whose buffers changed places for this read, see tempForDecoded; -1: none did)
-        int tempFrom = -1, tempTo = -1;
+        // (the slots whose buffers changed places for this read, from and to, see tempForDecoded: none, one pair or two)
+        int moved[2][2] = {{0, 0}, {0, 0}}, nMoved = 0;
         struct Give {
             const Api* a; Ctx &c; Slot** s; const bool &ended; const bool &callerCopy; bool* queuedOn; bool* lostK; double timeout; const CUevent &after;
             std::string &lostWhy; bool &lostAny; std::vector<uint64_t> &dev, &host; const bool &hostRoute; const uint64_t &hostKeep;
             const bool &memChanged; const uint64_t &foundFree; const FreeCount &fc; const bool &noMemory; const bool &ownFreed; const CUdeviceptr (*held)[4]; const size_t (*bytes)[4]; PartBufs* mine; uint64_t &ownMade; int &nAside; CallInFlight* ending; const CallSlots &slotsOf;
-            Lending &lending; AfterBack &later; const int &tempFrom, &tempTo;
+            Lending &lending; AfterBack &later; const int (*moved)[2]; const int &nMoved;
             // (the sizes too: a buffer let go of and made bigger can come back at the same address)
             bool grew(const Slot &sl, const int k) const {
                 return sl.comp != held[k][0] || sl.dec != held[k][1] || sl.work != held[k][2] || sl.temp != held[k][3] ||
@@ -2023,10 +2024,12 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 }
                 // (looked at before the buffers change back: slotsHeld says where each is for this read)
                 const bool grown[2] = {grew(*s[0], 0), grew(*s[1], 1)};
-                // (not where the slot with the other's temporary memory is set aside, whose work may still write into it; nor where one of the two was let go of or outgrown.
-                // Where the slot that gave it is, whose own work has no use for it, it goes aside with that one, as it would have)
-                if(tempFrom >= 0 && !lostK[tempTo] && s[tempFrom]->temp == held[tempFrom][3] && s[tempTo]->dec == held[tempTo][1])
-                    tempForDecoded(c, *s[tempFrom], *s[tempTo]);
+                // (not where the slot with the other's temporary memory, or its own, for its strips is set aside, whose work may still write into it; nor where one of the two was let go
+                // of or outgrown. Where only the slot that gave it is, whose own work has no use for it, it goes aside with that one, as it would have)
+                for(int m = 0; m < nMoved; m++){
+                    const int from = moved[m][0], to = moved[m][1];
+                    if(!lostK[to] && s[from]->temp == held[from][3] && s[to]->dec == held[to][1]) tempForDecoded(c, *s[from], *s[to]);
+                }
                 for(int k = 0; k < 2; k++){
                     if(lostK[k]){
                         lostAny = true;
@@ -2080,7 +2083,7 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
                 catch(...){}
             }
         } give{a, c, slots, ended, callerCopy, queuedOn, lostK, timeout, callerDone, lostWhy, lostAny, laterDev, laterHost, hostRoute, hostKeep,
-               memChanged, foundFree, fc, noMemory, ownFreed, slotsHeld, slotsBytes, mine, ownMade, mk.setAside, &inFlight, ownSlots, lending, keeps.after, tempFrom, tempTo};
+               memChanged, foundFree, fc, noMemory, ownFreed, slotsHeld, slotsBytes, mine, ownMade, mk.setAside, &inFlight, ownSlots, lending, keeps.after, moved, nMoved};
         // A read short of GPU memory ends with none of the library's GPU buffers held, its slots' and the idle ones, and the free memory
         // asked anew: one that borrows (it fills a block, GpuTiffScratch's point 14), one that goes to the CPU, one in small parts,
         // and one that finds no room only later. So the library's state after it is the same whether the caller lends or not, and so is
@@ -2510,26 +2513,43 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
             plan(was);
             return false;
         };
-        // (nvCOMP's temporary memory in slot from in place of the decoded strips' buffer in slot to, or that changed back: slotsHeld follows, so that nothing counts as made)
+        // (nvCOMP's temporary memory in slot from in place of the decoded strips' buffer in slot to, or that changed back: slotsHeld follows, so that nothing counts as made.
+        // A buffer with room around it stays where it is, as the library looks for those among the slots' buffers of decoded strips: false)
         auto change = [&](const int from, const int to){
+            if(slots[from]->tempBytes <= slots[to]->decBytes || roomOf(c, slots[to]->dec).own) return false;
             tempForDecoded(c, *slots[from], *slots[to]);
             std::swap(slotsHeld[from][3], slotsHeld[to][1]);
             std::swap(slotsBytes[from][3], slotsBytes[to][1]);
-            const bool on = tempFrom < 0;
-            tempFrom = on ? from : -1;
-            tempTo = on ? to : -1;
+            moved[nMoved][0] = from;
+            moved[nMoved++][1] = to;
+            return true;
         };
-        // (whether the slots' buffers hold the parts once the biggest temporary memory is in place of the smallest buffer of decoded strips. As they were after it)
+        auto changeBack = [&](){
+            while(nMoved){
+                const int from = moved[--nMoved][0], to = moved[nMoved][1];
+                tempForDecoded(c, *slots[from], *slots[to]);
+                std::swap(slotsHeld[from][3], slotsHeld[to][1]);
+                std::swap(slotsBytes[from][3], slotsBytes[to][1]);
+            }
+        };
+        // (whether the slots' buffers hold the parts once the biggest temporary memory is in place of the smallest buffer of decoded strips. As they were after it.
+        // Not for two parts of which the second is less than a quarter of the first, beside which next to nothing runs)
         const int from = slots[1]->tempBytes > slots[0]->tempBytes, to = slots[1]->decBytes < slots[0]->decBytes;
         auto heldWithTemp = [&](){
-            // (not for two parts of which the second is less than a quarter of the first, beside which next to nothing runs)
-            if(parts.size() == 2 && 4*parts[1].staging < parts[0].staging) return false;
-            // (a buffer with room around it stays where it is: the library looks for those among the slots' buffers of decoded strips)
-            if(slots[from]->tempBytes <= slots[to]->decBytes || roomOf(c, slots[to]->dec).own) return false;
-            change(from, to);
-            const bool all = allHeld();
-            change(from, to);
+            const bool all = !(parts.size() == 2 && 4*parts[1].staging < parts[0].staging) && change(from, to) && allHeld();
+            changeBack();
             return all;
+        };
+        // (whether they hold two parts or more of deflate strips alone, which need a few MiB of temporary memory, once each slot's is in place of its smaller buffer of
+        // decoded strips. They stay so if they do)
+        auto deflateWithTemp = [&](){
+            uint64_t n[NKinds] = {0, 0, 0};
+            for(const Part &p : parts) for(int k = 0; k < NKinds; k++) n[k] += p.nGpu[k];
+            if(parts.size() < 2 || !n[Deflate] || n[Zstd] || n[LzwKind]) return false;
+            for(int k = 0; k < 2; k++) change(k, k);
+            if(nMoved && allHeld()) return true;
+            changeBack();
+            return false;
         };
         bool byHeld = false, fewest = false, lzwFills = false;
         if(!halved && !cold && cutShort()){
@@ -2567,9 +2587,10 @@ static uint8_t readBody(const std::vector<GpuTiffRead> &reads, const bool flipXY
         }
         // (big zstd and deflate strips that the parts of plenty have no room for)
         if(fewest && cutShort()) cutBySlots(limitFor(c.memTotal.load()), parts.size() - allHeld());
-        // (cut by the image's rows but too big for the slots' buffers: as cut by the room where those fit, for which nothing is made or let go)
+        // (cut by the image's rows but too big for the slots' buffers: as cut by the room where those fit, for which nothing is made or let go. Not deflate's where the
+        // buffers that a zstd read left take them with nvCOMP's temporary memory for the decoded strips: fewer of them, as many as with nothing held)
         if(!cold && byRows){
-            if(!allFit()){
+            if(!allFit() && !deflateWithTemp()){
                 byRows = false;
                 plan(plannedFor);
                 if(!allFit()){ byRows = true; plan(plannedFor); }
