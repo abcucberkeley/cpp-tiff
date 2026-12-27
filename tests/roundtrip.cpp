@@ -491,6 +491,80 @@ static bool writeLongDeflate(const std::string& path, const uint8_t* data, uint3
     return ok;
 }
 
+// uint16 slices of x*y, gray or planar color (spp 3, data chunky), in strips of rps rows (or square tiles) with a predictor
+// (1 or 2), each a zlib stream of stored blocks made by hand. whole: a short last strip holds all rps rows. One strip or
+// tile, bad of slice badSlice, ends as end says: LongSound holds 3 rows more and is sound; from MoreStops on, its values are
+// wrong and its data longer than it is, by rest bytes, as a damaged stream's can be.
+enum class ZipEnd { Sound, WrongSum, NoSum, LongSound, MoreStops, MoreWrongSum, MoreBadBlock };
+static bool writeEndedDeflate(const std::string& path, const std::vector<uint16_t>& data, uint32_t x, uint32_t y, uint32_t z, uint32_t spp, uint32_t rps,
+                              uint32_t tile, uint16_t predictor, bool whole, uint32_t badSlice, uint32_t bad, ZipEnd end, uint32_t rest){
+    TIFF* tif = TIFFOpen(path.c_str(), "w8");
+    if(!tif) return false;
+    bool ok = true;
+    for(uint32_t k = 0; k < z && ok; k++){
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, x);
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, y);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)16);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, (uint16_t)spp);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, spp == 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, spp == 3 ? PLANARCONFIG_SEPARATE : PLANARCONFIG_CONTIG);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+        TIFFSetField(tif, TIFFTAG_PREDICTOR, predictor);
+        if(tile){ TIFFSetField(tif, TIFFTAG_TILEWIDTH, tile); TIFFSetField(tif, TIFFTAG_TILELENGTH, tile); }
+        else TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, rps);
+        const uint32_t w = tile ? tile : x, h = tile ? tile : rps == 0xFFFFFFFFu ? y : rps, across = (x + w - 1)/w, n = across*((y + h - 1)/h);
+        for(uint32_t s = 0; s < n*spp && ok; s++){
+            const uint32_t plane = s/n, top = s%n/across*h, left = s%n%across*w, rows = tile || whole ? h : std::min(h, y - top);
+            std::vector<uint16_t> px((size_t)w*rows, 0);
+            for(uint32_t r = 0; r < rows && top + r < y; r++)
+                for(uint32_t c = 0; c < w && left + c < x; c++) px[(size_t)r*w + c] = data[(((size_t)k*y + top + r)*x + left + c)*spp + plane];
+            const ZipEnd e = k == badSlice && s == bad ? end : ZipEnd::Sound;
+            const bool more = e >= ZipEnd::MoreStops;
+            if(more) for(uint16_t& v : px) v = (uint16_t)(v ^ 0x0101);
+            if(predictor == PREDICTOR_HORIZONTAL)
+                for(uint32_t r = 0; r < rows; r++) for(uint32_t c = w - 1; c > 0; c--) px[(size_t)r*w + c] = (uint16_t)(px[(size_t)r*w + c] - px[(size_t)r*w + c - 1]);
+            std::vector<uint8_t> f = {0x78, 0x01};
+            uint32_t a = 1, b = 0;
+            const auto block = [&](const uint8_t* p, uint32_t len, bool last){
+                for(uint32_t v : {last ? 1u : 0u, len, len >> 8, ~len, ~len >> 8}) f.push_back((uint8_t)v);
+                f.insert(f.end(), p, p + len);
+                for(uint32_t i = 0; i < len; i++){ a = (a + p[i])%65521; b = (b + a)%65521; }
+            };
+            block((const uint8_t*)px.data(), (uint32_t)(px.size()*2), !more && e != ZipEnd::LongSound);
+            if(more || e == ZipEnd::LongSound){
+                const std::vector<uint8_t> after(more ? rest : (size_t)3*w*2, 0x5A);
+                block(after.data(), (uint32_t)after.size(), e == ZipEnd::MoreWrongSum || e == ZipEnd::LongSound);
+            }
+            if(e == ZipEnd::MoreBadBlock) f.insert(f.end(), {0x07, 0, 0, 0, 0, 0, 0, 0});   // (a block of the kind that does not exist)
+            else if(e != ZipEnd::NoSum && e != ZipEnd::MoreStops){
+                if(e == ZipEnd::WrongSum || e == ZipEnd::MoreWrongSum) a ^= 1;
+                for(uint32_t v : {b >> 8, b, a >> 8, a}) f.push_back((uint8_t)v);
+            }
+            ok = (tile ? TIFFWriteRawTile(tif, s, f.data(), (tmsize_t)f.size()) : TIFFWriteRawStrip(tif, s, f.data(), (tmsize_t)f.size())) == (tmsize_t)f.size();
+        }
+        ok = ok && TIFFWriteDirectory(tif);
+    }
+    TIFFClose(tif);
+    return ok;
+}
+
+// The same file by libtiff's scanlines, every plane of every slice in order: 1 the values, 0 others, -1 an error
+static int scanlinesAs(const std::string& path, const std::vector<uint16_t>& data, uint32_t x, uint32_t y, uint32_t z, uint32_t spp){
+    TIFF* tif = TIFFOpen(path.c_str(), "r");
+    if(!tif) return -1;
+    int result = 1;
+    std::vector<uint16_t> line(x);
+    for(uint32_t k = 0; k < z && result >= 0; k++){
+        if(k && !TIFFReadDirectory(tif)) result = -1;
+        for(uint32_t p = 0; p < spp; p++) for(uint32_t r = 0; r < y && result >= 0; r++){
+            if(TIFFReadScanline(tif, line.data(), r, (uint16_t)p) < 0){ result = -1; break; }
+            for(uint32_t c = 0; c < x; c++) if(line[c] != data[(((size_t)k*y + r)*x + c)*spp + p]) result = 0;
+        }
+    }
+    TIFFClose(tif);
+    return result;
+}
+
 // ---- Stacks of directories unlike each other ------------------------------
 // One directory a slice, each as its MixedDir says (size, pixels, rows per
 // strip or tile size, codec, planar), its data chunky (y, x, c) in host order.
@@ -3143,6 +3217,73 @@ int main(int argc, char** argv){
         else { std::printf("FAIL  %-14s %s that hold more than the image takes  (setup=%d full=%d flip=%d page=%d)\n", "long-deflate", what, (int)setup, (int)a, (int)f, (int)o); failures++; }
         free(all); free(flip); free(one);
         std::remove(lp.c_str());
+    }
+
+    // ---- Deflate strips and tiles by how their data end (CPU reads only): damaged data that are longer than
+    // their strip and then stop, break or have a wrong checksum fail the read (it gave the wrong values), as a wrong
+    // checksum does; longer data with a right one, a short last strip stored whole and data without a checksum are read.
+    // The documented limit: a last or only strip that could hold more rows beyond the image's than 2 % of them is read as before
+    // where its data go on for more than 2 % of the image, also when they are damaged or their checksum is wrong
+    {
+        // (rest: the bytes of more data, -1: 2 % of the image, -2: a byte over them)
+        struct { const char* name; ZipEnd end; bool whole; int rest = 37; } const ends[] = {
+            {"sound",                          ZipEnd::Sound,        false},
+            {"wrong checksum",                 ZipEnd::WrongSum,     false},
+            {"no checksum",                    ZipEnd::NoSum,        false},
+            {"longer, right checksum",         ZipEnd::LongSound,    false},
+            {"more data, no end",              ZipEnd::MoreStops,    false},
+            {"more data, wrong checksum",      ZipEnd::MoreWrongSum, false},
+            {"more data, a bad block",         ZipEnd::MoreBadBlock, false},
+            {"more data, 2 %, no end",         ZipEnd::MoreStops,    false, -1},
+            {"more data, 2 %, wrong checksum", ZipEnd::MoreWrongSum, false, -1},
+            {"more data, over 2 %, no end",    ZipEnd::MoreStops,    false, -2},
+            {"last whole",                     ZipEnd::Sound,        true},
+            {"last whole, no checksum",        ZipEnd::NoSum,        true},
+            {"last whole, wrong checksum",     ZipEnd::WrongSum,     true},
+            {"last whole, more data, no end",  ZipEnd::MoreStops,    true}};
+        // (rps 60: one strip that could hold more rows than the image; 1152 rows by 14: 10 rows more, under 2 %)
+        struct { uint32_t x, y, rps, tile; } const shapes[] = {
+            {40, 44, 1, 0}, {40, 44, 7, 0}, {40, 44, 16, 0}, {40, 44, 43, 0}, {40, 44, 60, 0}, {40, 44, 0xFFFFFFFFu, 0},
+            {8, 1025, 1024, 0}, {8, 1153, 128, 0}, {8, 1152, 14, 0}, {40, 44, 16, 16}};
+        const std::string ep = dir + "/ended_deflate.tif";
+        for(const auto& e : ends) for(const bool tiles : {false, true}){
+            if(tiles && (e.whole || e.end == ZipEnd::NoSum)) continue;   // (a tile without a checksum is an error, as before)
+            total++;
+            std::string bad;
+            for(const auto& g : shapes) for(const uint16_t predictor : {PREDICTOR_NONE, PREDICTOR_HORIZONTAL}) for(const uint32_t z : {1u, 3u}) for(const uint32_t spp : {1u, 3u}){
+                if((g.tile != 0) != tiles || (spp == 3 && predictor != PREDICTOR_HORIZONTAL)) continue;   // (3: planar color)
+                const uint32_t ex = g.x, ey = g.y, h = tiles ? g.tile : g.rps == 0xFFFFFFFFu ? ey : g.rps, plane = tiles ? 9 : (ey + h - 1)/h, n = plane*spp;
+                std::vector<uint16_t> px((size_t)ex*ey*z*spp);
+                for(uint16_t& v : px) v = (uint16_t)(byteDist(rng)*257 + 3);
+                std::vector<uint8_t> want(px.size()*2);
+                std::memcpy(want.data(), px.data(), want.size());
+                // (the first strip or tile, one in the middle, the last)
+                for(const uint32_t at : {0u, n/2, n - 1}){
+                    const uint32_t rows = tiles || at % plane != plane - 1 ? h : ey - (plane - 1)*h;   // (the image's rows in it)
+                    if((e.whole && (at != n - 1 || rows == h)) || (e.end == ZipEnd::NoSum && !e.whole && rows == 1)) continue;   // (a strip of one row without a checksum is an error, as before)
+                    const uint32_t percent2 = ex*2*ey/50, rest = e.rest < 0 ? percent2 - 1 - e.rest : e.rest;
+                    const bool more = e.end >= ZipEnd::MoreStops;
+                    const uint32_t beyond = (e.whole ? (h - rows)*ex*2 : 0) + (more ? rest : 0);
+                    const bool unchecked = (h - rows)*50 > ey && beyond > percent2;
+                    const int expected = more ? (unchecked ? 0 : -1) : e.end == ZipEnd::WrongSum && !unchecked ? -1 : 1;
+                    const std::string cell = " y" + std::to_string(ey) + " rps" + std::to_string(g.rps) + " p" + std::to_string(predictor) + " z" + std::to_string(z) + (spp == 3 ? " planar" : "") + " at" + std::to_string(at);
+                    step("deflate-ends", e.name, cell.c_str());
+                    if(!writeEndedDeflate(ep, px, ex, ey, z, spp, g.rps, g.tile, predictor, e.whole, z - 1, at, e.end, rest)){ bad += cell + " not written"; continue; }
+                    for(const bool flip : {false, true}) for(const int threads : {1, 4}){
+                        const int got = readsAs(ep, want, ex, ey, z, spp, 2, -1, 0, flip, threads);
+                        if(got != expected) bad += cell + (flip ? " flip" : "") + " t" + std::to_string(threads) + (got > 0 ? ": read" : got ? ": an error" : ": wrong values");
+                    }
+                    // (and by the calls that return the memory they made: none for a failed read)
+                    void* r = readTiffParallelWrapperNoXYFlip(ep.c_str(), {});
+                    if((!r ? -1 : std::memcmp(r, want.data(), want.size()) == 0) != expected) bad += cell + " wrapper";
+                    free(r);
+                    if(!tiles && scanlinesAs(ep, px, ex, ey, z, spp) != expected) bad += cell + " scanlines";
+                }
+            }
+            if(bad.empty()) std::printf("PASS  %-14s %s: %s\n", "deflate-ends", tiles ? "tiles" : "strips", e.name);
+            else { std::printf("FAIL  %-14s %s: %s (%s)\n", "deflate-ends", tiles ? "tiles" : "strips", e.name, bad.substr(0, 600).c_str()); failures++; }
+        }
+        std::remove(ep.c_str());
     }
 
     // ---- Unreadable and damaged files: report failure, never crash.

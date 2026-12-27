@@ -166,11 +166,70 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LIBTIFF_DIR}/l
 string(REPLACE "(size_t)occ, NULL);\n\n            tif->tif_rawcp += tif->tif_rawcc;\n"
        "(size_t)occ, NULL);\n\n            if (res == LIBDEFLATE_INSUFFICIENT_SPACE)\n                break; /* cpp-tiff: zlib decodes it */\n            tif->tif_rawcp += tif->tif_rawcc;\n"
        CPPTIFF_TIF_ZIP "${CPPTIFF_TIF_ZIP}")
+# A second change, cpp-tiff's own, to stay when the first is removed: zlib stops where the strip or tile is full. Damaged data
+# that are longer than their strip were never decoded to their end, where the checksum is, and gave wrong pixels without an
+# error. The rest is now decoded and thrown away: an error in it, or a wrong checksum, fails the strip. Data that just stop
+# (no checksum) are still read if they hold the strip and nothing more, or a short last strip with all its rows. A rest of more
+# than 16 whole strips and 64 KiB fails it too: a small file could keep a reader busy for hours.
+# A short last strip stored with all its rows, as some writers do, would cost sound files time, up to twice as much with two
+# strips an image. So where a strip (the last one, or the only one) could hold rows beyond the image's for more than 2 % of them,
+# its rest is decoded for up to 2 % of the image: one that ends in there is checked like every other, and one that goes on is
+# read without the check, whether a writer filled it up or it is damaged.
+# (total_out is 32 bits on Windows: a strip of 4 GiB or more is not checked there)
+string(REPLACE "    tif->tif_rawcp = sp->stream.next_in;\n\n    return (1);\n" [=[
+    /* cpp-tiff: the strip or tile is full, and its data are decoded to their end */
+    {
+        const uint32_t rps = tif->tif_dir.td_rowsperstrip;
+        const uint32_t length = tif->tif_dir.td_imagelength;
+        const uint32_t row = isTiled(tif) ? 0 : tif->tif_row % rps;
+        const uint32_t left = isTiled(tif) ? 0 : length - (tif->tif_row - row);
+        /* (a strip is read whole, from its first row, or row by row up to its last; the sizes take time beside narrow rows) */
+        const int last = row == 0 || row + 1 == rps || row + 1 == left;
+        const uint64_t size = !last ? 0 : isTiled(tif) ? TIFFTileSize64(tif) : TIFFVStripSize64(tif, left < rps ? left : rps);
+        if (last && size == sp->stream.total_out)
+        {
+            const uint64_t full = rps == (uint32_t)-1 ? length : rps;
+            const int unchecked = !isTiled(tif) && left < full && (full - left) * 50 > length;
+            const uint64_t most = unchecked ? TIFFVStripSize64(tif, length) / 50
+                                            : 16 * (isTiled(tif) ? size : TIFFVStripSize64(tif, length < rps ? length : rps)) + 65536;
+            uint8_t rest[16384];
+            uint64_t more = 0;
+            int state;
+            do
+            {
+                const uInt room = most + 1 - more < sizeof(rest) ? (uInt)(most + 1 - more) : (uInt)sizeof(rest);
+                const uInt avail_in_before = TIFF_CLAMP_UINT64_TO_INT32_MAX(tif->tif_rawcc);
+                sp->stream.avail_in = avail_in_before;
+                sp->stream.next_out = rest;
+                sp->stream.avail_out = room;
+                state = inflate(&sp->stream, Z_PARTIAL_FLUSH);
+                tif->tif_rawcc -= (avail_in_before - sp->stream.avail_in);
+                more += room - sp->stream.avail_out;
+            } while (state == Z_OK && more <= most);
+            /* (Z_BUF_ERROR: the data stop with no end; Z_OK: more than most) */
+            if (state != Z_STREAM_END && !(unchecked && state == Z_OK) &&
+                (state != Z_BUF_ERROR ||
+                 (more != 0 && (isTiled(tif) || size + more != TIFFVStripSize64(tif, rps)))))
+            {
+                TIFFErrorExtR(tif, module, "Decoding error after scanline %lu, %s",
+                              (unsigned long)tif->tif_row,
+                              state == Z_OK ? "the data go on after the strip or tile"
+                              : state == Z_BUF_ERROR ? "the data stop without their end" : SAFE_MSG(sp));
+                sp->read_error = 1;
+                return (0);
+            }
+        }
+    }
+
+    tif->tif_rawcp = sp->stream.next_in;
+
+    return (1);
+]=] CPPTIFF_TIF_ZIP "${CPPTIFF_TIF_ZIP}")
 set(CPPTIFF_TIF_ZIP_C "${tiff_BINARY_DIR}/cpptiff/tif_zip.c")
 get_target_property(CPPTIFF_TIFF_SOURCES tiff SOURCES)
 list(TRANSFORM CPPTIFF_TIFF_SOURCES REPLACE "^(.*/)?tif_zip\\.c$" "${CPPTIFF_TIF_ZIP_C}")
-if(NOT CPPTIFF_TIF_ZIP MATCHES "cpp-tiff:" OR NOT CPPTIFF_TIF_ZIP_C IN_LIST CPPTIFF_TIFF_SOURCES)
-    message(FATAL_ERROR "libtiff's tif_zip.c is not the one this change was made for. If this libtiff has the fix b7b8eac52 (issue 930), remove the change")
+if(NOT CPPTIFF_TIF_ZIP MATCHES "cpp-tiff: zlib decodes it" OR NOT CPPTIFF_TIF_ZIP MATCHES "cpp-tiff: the strip or tile is full" OR NOT CPPTIFF_TIF_ZIP_C IN_LIST CPPTIFF_TIFF_SOURCES)
+    message(FATAL_ERROR "libtiff's tif_zip.c is not the one these changes were made for. If this libtiff has the fix b7b8eac52 (issue 930), remove the first of them")
 endif()
 set(CPPTIFF_TIF_ZIP_OLD "")
 if(EXISTS "${CPPTIFF_TIF_ZIP_C}")

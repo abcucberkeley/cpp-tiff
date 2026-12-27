@@ -141,8 +141,8 @@ tests/          C++ tests (CTest) and test_matlab.m; benchmarks/: -DBUILD_BENCH=
 
 `src/gpu/kernels_ptx.h` is generated from `src/gpu/kernels.cu` by `python3 src/gpu/gen_kernels_ptx.py` (`pip install
 nvidia-cuda-nvrtc-cu12`), only when `kernels.cu` changes: other NVRTC builds change lines. `python/LICENSE`, `python/THIRD_PARTY_NOTICES.md`, `python/licenses/` copy the root's.
-Configuring downloads libtiff 4.7.1, zlib, libdeflate and zstd, pinned by hash, and adds a fix to libtiff's
-`tif_zip.c` (`CMakeLists.txt`): check it when updating libtiff.
+Configuring downloads libtiff 4.7.1, zlib, libdeflate and zstd, pinned by hash, and makes two changes to
+libtiff's `tif_zip.c` (`CMakeLists.txt`): check it when updating libtiff.
 
 ### Build
 

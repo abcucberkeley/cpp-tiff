@@ -502,6 +502,109 @@ def write_described_tiff(path, arr, desc, compression=1, tile=0):
         f.write(out)
 
 
+def test_deflate_ends(tmp):
+    """Deflate strips and tiles by how their data end, read on the CPU alone (into NumPy arrays: never give these files to a
+    GPU). Damaged data that are longer than their strip and then stop, have a wrong checksum or break are an error
+    (through 1.9.1 the read gave the wrong pixels), as a wrong checksum is; the pixels are read where longer data have a right
+    checksum, where a short last strip is stored with all its rows and where there is no checksum. The documented limit: a strip
+    that could hold over 2 % more rows than the image has (the last one, or the only one) is read as before, also with a wrong
+    checksum or damaged, where its data go on for more than 2 % of the image. Gray, and planar color."""
+    path = os.path.join(tmp, "deflate_ends.tif")
+    # (how it ends, a short last strip stored whole, read right; whole and wrong: an error for 1152 rows by 14 alone)
+    ends = (("sound", False, True), ("wrong checksum", False, False), ("no checksum", False, True),
+            ("sound, longer", False, True), ("more, no end", False, False), ("more, wrong checksum", False, False), ("more, broken", False, False),
+            ("more, over 2 %, no end", False, False), ("sound", True, True), ("no checksum", True, True), ("wrong checksum", True, False), ("more, no end", True, False))
+    rng = np.random.default_rng(5)
+
+    def stored(raw, end):
+        if end == "sound, longer":
+            return zlib.compress(raw + rng.bytes(240))
+        if not end.startswith("more"):
+            data = zlib.compress(raw)
+            return data[:-4] + bytes([data[-4] ^ 255]) + data[-3:] if end == "wrong checksum" else data[:-4] if end == "no checksum" else data
+        c = zlib.compressobj()                       # (wrong pixels, then more bytes than the strip holds: 2 % of the 44 rows are 70)
+        data = c.compress(bytes(b ^ 1 for b in raw) + rng.bytes(300 if "over" in end else 40))
+        if end == "more, wrong checksum":
+            data += c.flush()
+            return data[:-1] + bytes([data[-1] ^ 1])
+        data += c.flush(zlib.Z_FULL_FLUSH)
+        return data + b"\x07" * 8 if end == "more, broken" else data
+
+    for (end, whole, good), (y, x, rps, tile), (predictor, spp), z in itertools.product(
+            ends, ((44, 40, 7, 0), (44, 40, 43, 0), (44, 40, 60, 0), (1025, 8, 1024, 0), (1153, 8, 128, 0), (1152, 8, 14, 0), (44, 40, 0, 16)),
+            ((1, 1), (2, 1), (2, 3)), (1, 3)):
+        if tile and whole:
+            continue
+        unseen = not good and (whole and (y, rps) != (1152, 14) or rps == 60 and "over" in end)
+        if end == "no checksum" and (tile or y % rps == 1 and not whole):   # (such a tile, or strip of one row, is an error, as before)
+            continue
+        a = (rng.poisson(200, (z, y, x, spp)) * 7).astype("<u2")
+        out = bytearray(b"II" + struct.pack("<HI", 42, 0))
+        link = 4
+        h, w = (tile, tile) if tile else (rps, x)
+        corners = [(p, r, c) for p in range(spp) for r in range(0, y, h) for c in range(0, x, w)]   # (color: planar)
+        for k in range(z):
+            offsets, counts = [], []
+            for i, (p, r, c) in enumerate(corners):
+                part = a[k, r:r + h, c:c + w, p]
+                px = np.zeros((h if tile or whole else part.shape[0], w), "<u2")
+                px[:part.shape[0], :part.shape[1]] = part
+                if predictor == 2:
+                    px[:, 1:] = px[:, 1:] - px[:, :-1]
+                # (in the last slice: the last strip or tile; one that is longer and not stored whole: one in the middle, or the
+                # first of an image of two strips)
+                at = len(corners) - 1 if whole or end in ("sound", "wrong checksum", "no checksum") else len(corners) // 2 if rps not in (43, 1024) else 0
+                data = stored(px.tobytes(), end if k == z - 1 and i == at else "sound")
+                offsets.append(len(out))
+                counts.append(len(data))
+                out += data
+            entries = [(256, 4, [x]), (257, 4, [y]), (258, 3, [16] * spp), (259, 3, [8]), (262, 3, [2 if spp == 3 else 1]),
+                       (277, 3, [spp]), (284, 3, [2 if spp == 3 else 1]), (317, 3, [predictor])]
+            if tile:
+                entries += [(322, 4, [tile]), (323, 4, [tile]), (324, 4, offsets), (325, 4, counts)]
+            else:
+                entries += [(273, 4, offsets), (278, 4, [rps]), (279, 4, counts)]
+            ifd, nxt = _append_ifd(out, sorted(entries), "<")
+            out[link:link + 4] = struct.pack("<I", ifd)
+            link = nxt
+        with open(path, "wb") as f:
+            f.write(out)
+        want = a if spp == 3 else a[..., 0]
+        want = want if z > 1 else want[0]
+        for order, threads in itertools.product("CF", (1, 4)):
+            what = (f"deflate data that end with {end}{', last strip whole' if whole else ''}, {'tiles' if tile else f'strips of {rps}'}, {y} rows, "
+                    f"predictor {predictor}, {spp} colors, {z} slices, order {order}, {threads} threads")
+            try:
+                got = cpptiff.read_tiff(path, num_threads=threads, order=order)
+            except RuntimeError as e:
+                check(not good and not unseen, f"{what}: {e}")
+                continue
+            right = np.array_equal(got, want if order == "C" or z == 1 else np.moveaxis(want, 0, -1))
+            if unseen:
+                check(right == (end == "wrong checksum"), f"{what}: {'read right' if right else 'wrong pixels'}")
+            else:
+                check(good and right, f"{what}: {'read right' if right else 'wrong pixels'}{'' if good else ', not an error'}")
+    # A strip whose sound data are longer by more than 16 strips and 64 KiB is an error, so that a small file keeps no reader
+    # busy for long (2 and 16 strips: read)
+    y, x = 44, 40
+    for n, good in ((2, True), (16, True), (60, False)):
+        px = np.arange(y * x, dtype="<u2").reshape(y, x)
+        data = zlib.compress(px.tobytes() + bytes(n * px.nbytes))
+        out = bytearray(b"II" + struct.pack("<HI", 42, 0)) + data
+        ifd, _ = _append_ifd(out, [(256, 4, [x]), (257, 4, [y]), (258, 3, [16]), (259, 3, [8]), (262, 3, [1]), (273, 4, [8]),
+                                   (278, 4, [y]), (279, 4, [len(data)])], "<")
+        out[4:8] = struct.pack("<I", ifd)
+        with open(path, "wb") as f:
+            f.write(out)
+        try:
+            got = np.array_equal(cpptiff.read_tiff(path, num_threads=1), px)
+        except RuntimeError:
+            got = "an error"
+        check(got is True if good else got == "an error",
+              f"a deflate strip whose data are {n} strips longer: {got}")
+    os.remove(path)
+
+
 def write_planar_tiff(path, arr, rps, compression=1, byteorder="<", desc=None):
     """Planar (PLANARCONFIG=2) RGB or RGBA TIFF: each color stored as its own
     image, every strip of the first color, then of the next. arr is
@@ -11268,6 +11371,7 @@ def main():
     check(cpptiff.get_image_shape(path) == ij_g16.shape, f"ImageJ stack shape {cpptiff.get_image_shape(path)}")
     check(cpptiff.get_image_shape(path, order="F") == fortran(ij_g16, False).shape, "ImageJ stack shape, order='F'")
     os.remove(path)
+    test_deflate_ends(tmp)
     # Files with an ImageJ description that the ImageJ reader does not read (more than one directory, compressed,
     # tiled): their shape is their directories, the slices read_tiff reads, not the description's images= count
     dz = make((4, 30, 40), np.uint16, rng)
