@@ -340,7 +340,8 @@ This section is about `CPPTIFF_GPU_LEND` not set. With nothing set, the library 
 - **Not in the finalizers that run as Python ends:** a read in an `atexit` function borrows as any other, if that function was registered after `cpptiff` was imported, but one in a `__del__` that Python's last garbage collection calls doesn't. As Python ends, the library waits for its own threads that are just asking for Python's lock to borrow memory: as a rule not noticeably, at most 5 seconds (10 with cpp-zarr in the same process). A read that asks later goes on without borrowed memory. Where `cpptiff` is first imported in an `atexit` function, reads borrow nothing. If such a function starts a thread that imports it, set `CPPTIFF_GPU_LEND=0` before that.
 - **Nor in these cases:**
   - a CUDA graph is being captured;
-  - PyTorch records its memory history, or has `max_split_size_mb` or `roundup_power2_divisions` in its settings, or, before PyTorch 2.8, the read is made inside `torch.cuda.use_mem_pool`, or a graph of `torch.compile` makes the read;
+  - PyTorch records its memory history, or has `max_split_size_mb` or `roundup_power2_divisions` in its settings, or a graph of `torch.compile` makes the read;
+  - in PyTorch 2.5 to 2.7: while any thread of the program is inside `torch.cuda.use_mem_pool`; in a program that has PyTorch's class `MemPoolContext` under a name of its own, or a class made from it; and in a free-threaded Python;
   - CuPy's pool has a limit, or is a class of the program's own made from `MemoryPool`;
   - `CPPTIFF_GPU_PART_MAX_MB` is set, or the read needs less than 16 MiB;
   - work of a timed-out call may still run. After a call that timed out, reads in this process borrow nothing more on that GPU, and nothing on its other GPUs until the work has ended and one more call has run on that GPU.

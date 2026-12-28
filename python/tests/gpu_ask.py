@@ -116,7 +116,7 @@ class Cache:
 
 
 cache = Cache()
-world = types.SimpleNamespace(node=None, history=False, capturing=False, active=None, hits={}, seen=[], freed=[], settings={'max_split_size': -1, 'roundup_power2_divisions': {}, 'expandable_segments': False}, quiet=False)
+world = types.SimpleNamespace(node=None, history=False, capturing=False, hits={}, seen=[], freed=[], settings={'max_split_size': -1, 'roundup_power2_divisions': {}, 'expandable_segments': False}, quiet=False)
 
 
 def at(place, *what):
@@ -197,10 +197,10 @@ torch.__version__, torch.UntypedStorage, torch.device = '2.9.0+cu128', UntypedSt
 torch.cuda = types.SimpleNamespace(
     current_stream=Anything, set_stream=lambda s: None, default_stream=Anything, ExternalStream=Anything, Stream=Anything, current_device=lambda: 0, _exchange_device=lambda d: 0,
     _maybe_exchange_device=lambda d: 0, set_device=lambda d: None, memory_stats_as_nested_dict=lambda d=None: counted(), is_current_stream_capturing=capturing, get_allocator_backend=lambda: 'native',
-    memory=types.SimpleNamespace(_snapshot=snapshot), is_initialized=lambda: True, caching_allocator_delete=raw_delete,
+    memory=types.SimpleNamespace(_snapshot=snapshot, MemPoolContext=type('MemPoolContext', (), {})), is_initialized=lambda: True, caching_allocator_delete=raw_delete,
     caching_allocator_alloc=lambda n, device=None, stream=None: raw_alloc(n, stream))
 torch._C = types.SimpleNamespace(
-    _MemPoolContext=types.SimpleNamespace(active_pool=lambda: world.active), _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history, _cuda_memoryStats=stats,
+    _MemPoolContext=object, _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history, _cuda_memoryStats=stats,
     _cuda_cudaCachingAllocator_raw_alloc=raw_alloc, _cuda_cudaCachingAllocator_raw_delete=raw_delete)
 sys.modules['torch'], sys.modules['torch.cuda._gpu_trace'] = torch, trace
 
@@ -753,7 +753,8 @@ def conditions():
         off(f'a callback in {name}', lambda: getattr(trace, name).callback_list.append(len), lambda: getattr(trace, name).callback_list.clear(), where='_gpu_trace', asks=False)
     off('inside backward()', *setting(world, 'node', object()), where='backward()', asks=False)
     off('a memory history', *setting(world, 'history', True), where='history', asks=False)
-    off("a pool of the program's", *setting(world, 'active', (1, 0)), where='memory pool', asks=False)
+    held = []
+    off("a pool of the program's", lambda: held.append(torch.cuda.memory.MemPoolContext()), held.clear, where='memory pool', asks=False)
     off('a setting of the allocator', *setting(world, 'settings', dict(world.settings, max_split_size=64 * M)), where='max_split_size_mb')
     # (d6) a CUDA context of the program's own is current, on that GPU
     mine = ctypes.create_string_buffer(64)

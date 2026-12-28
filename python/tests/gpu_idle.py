@@ -370,7 +370,7 @@ def real(name, n):
                 print(f'{seed + 1} programs: {lent} borrowed, {worse} worse', flush=True)
         lzw, shipped = place.borrowed['lzw'], as_shipped(place, max(4, n // 30))
         ok = not worse and chance[1][1] - chance[1][0] <= 2 * sum(chance[1]) ** 0.5 and not place.moved and not place.wrong and shipped and lent > n // 10 and redone <= max(1, n // 50) and not place.wr._idle_off
-        print(f'{"ok  " if ok else "FAIL"} {n} random programs on {place.name}, {name}: {lent} borrowed, in {reads} reads; {worse} had a request refused that '
+        print(f'{"ok  " if ok else "FAIL"} {n} random programs on {place.name}, {name} {sys.modules[name].__version__}: {lent} borrowed, in {reads} reads; {worse} had a request refused that '
               f'CPPTIFF_GPU_LEND=0 serves, {more} had fewer refused; {chance[1][1]} came off worse and {chance[1][0]} better by where the pool took a block after a read that borrowed, {chance[0][1]} and {chance[0][0]} without one (0 against 0 differed in {again} of {checked}); {redone} were run once more; {place.moved} reads changed what the '
               f'allocator holds; {place.wrong} programs ended with wrong values; reads that failed {failed[0]}, with 0 {failed[1]}; '
               f'LZW reads that borrowed {lzw}, as they do with the question at always, and as shipped {"none" if shipped else "NOT AS THEY SHOULD"}; borrowing ended on {place.wr._idle_off or "no GPU"}')
@@ -509,7 +509,7 @@ class OutOfMemoryError(RuntimeError):
 # (capturing: the stream that is being captured into a CUDA graph; settings: the allocator's in force, None where the snapshot does not have them; slow: seconds a snapshot takes)
 plain = {'max_split_size': -1, 'roundup_power2_divisions': {1: 0, 2: 0}, 'expandable_segments': False}
 world = types.SimpleNamespace(A=None, asks=[], node=None, history=False, capturing=None, elsewhere=False, settings=plain, slow=0, expandable=False,
-                              pool=None, active=None, B=None, relaxed=[], backend='native', hit=False, uncached=None, held=[], managed=0)
+                              pool=None, B=None, relaxed=[], backend='native', hit=False, uncached=None, held=[], managed=0)
 
 
 def noted(what, f):
@@ -542,7 +542,7 @@ def raw_alloc(n, stream):
             raise OutOfMemoryError('CUDA out of memory')
         world.uncached[a] = n
         return a
-    if world.elsewhere or world.pool == threading.get_ident():
+    if world.elsewhere or world.pool == threading.get_ident() or Binding.opened:
         # (as if the allocator took a new segment, although a piece is idle, of memory another process has just freed; or for the
         # program's pool that use_mem_pool named on this thread)
         world.A.dev.free += n
@@ -576,6 +576,49 @@ def stats(device):
 
 
 on_stream = threading.local()
+
+
+class Binding:
+    # (PyTorch 2.5 to 2.7: on each thread it says which pool that thread opened, while every thread's requests go there. torch._C has it, as _MemPoolContext, in the tests of those
+    # versions alone. elsewhere: how many objects ended on another thread than their own, whose pool PyTorch would then change;
+    # asked: how often active_pool was called, which would end a pool that has gone a second time: no read may)
+    __slots__ = 'before', 'thread', '__weakref__'
+    here, opened, elsewhere, asked = threading.local(), 0, 0, 0
+
+    def __init__(self, pool):
+        self.before, self.here.pool, self.thread = getattr(self.here, 'pool', None), pool, threading.get_ident()
+
+    def __del__(self):
+        self.here.pool = self.before
+        Binding.elsewhere += self.thread != threading.get_ident()
+
+    @staticmethod
+    def active_pool():
+        Binding.asked += 1
+        return getattr(Binding.here, 'pool', None)
+
+
+def pytorchs_class():
+    # (as PyTorch makes it: two of its modules have it by name, and nothing else. No line of this file may keep it)
+    class MemPoolContext(Binding):
+        def __init__(self, pool):
+            super().__init__(pool)
+
+        @staticmethod
+        def active_pool():
+            return Binding.active_pool()
+    torch.cuda.MemPoolContext = torch.cuda.memory.MemPoolContext = MemPoolContext
+
+
+@contextlib.contextmanager
+def use_mem_pool(pool):
+    ctx = torch.cuda.memory.MemPoolContext(pool)
+    Binding.opened += 1
+    try:
+        yield
+    finally:
+        Binding.opened -= 1
+        del ctx
 
 
 class UntypedStorage:
@@ -619,8 +662,9 @@ torch.cuda = types.SimpleNamespace(
     memory=types.SimpleNamespace(_snapshot=noted('snapshot', snapshot)), is_initialized=lambda: True,
     caching_allocator_delete=lambda a: raw_delete(a))
 torch._C = types.SimpleNamespace(
-    _MemPoolContext=types.SimpleNamespace(active_pool=lambda: world.active), _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history, _cuda_memoryStats=stats,
+    _current_autograd_node=lambda: world.node, _cuda_isHistoryEnabled=lambda: world.history, _cuda_memoryStats=stats,
     _cuda_cudaCachingAllocator_raw_alloc=noted('block', raw_alloc), _cuda_cudaCachingAllocator_raw_delete=lambda a: raw_delete(a))
+pytorchs_class()
 
 
 class Tensor:
@@ -1645,11 +1689,11 @@ for name, out in (('PyTorch', Tensor()), ('CuPy', Array())):
               f'8 {name}, CPPTIFF_GPU_KEEP_MB={mb!r}, CPPTIFF_GPU_LEND {lend!r}: {got}, asked {world.asks}')
 
 # 4
-def forbidden(what, setup, out=Tensor, calls=(16, -1), stream=None, warned=0):
+def forbidden(what, setup, out=Tensor, calls=(16, -1), stream=None, warned=0, pieces=(1024 * M,)):
     # (calls: see Library; a lender is given where nothing on the calling thread forbids it. warned: how many warnings)
     # (a read before learns where the program's threads stand: the next one knows)
-    dev, A, lib = new(1088 * M, 600 * M)
-    idle(A, 1024 * M)
+    dev, A, lib = new(sum(pieces) + 64 * M, 600 * M)
+    idle(A, *pieces)
     before, err = A.state(), io.StringIO()
     undo = setup() or (lambda: None)
     try:
@@ -1856,9 +1900,387 @@ forbidden('settings not known, roundup_power2_divisions set', both(put(world, 's
           calls=(16, -1))
 forbidden('expandable segments', both(put(world, 'expandable', True), put(world, 'settings', dict(plain, expandable_segments=True))), calls=(16, 36))
 forbidden('inside use_mem_pool, PyTorch 2.8 and later', put(world, 'pool', threading.get_ident()), calls=(16, 36))
-forbidden('inside use_mem_pool, PyTorch 2.5 to 2.7', put(world, 'active', object()), calls=(16, -1))
+
+
+class Pooled:
+    # PyTorch 2.5 to 2.7: reads, each with the binding's calls wanted, and what the program does between them
+    def __init__(self, what, free=1088 * M, held=1024 * M):
+        self.what, self.lib, self.got = what, new(free, 600 * M)[2], []
+        if held:
+            idle(world.A, held)
+        self.before, self.inside = world.A.state()[1:], None
+        torch._C._MemPoolContext = Binding
+        vars(wr._idle_pools).update(refs=None, of=None, free=None)
+
+    def read(self, *calls):
+        got = read(Tensor())
+        if -1 in [k for ks in self.lib.kept for k in ks]:
+            # (a read before learns where the program's threads stand: the next one knows)
+            del self.lib.kept[:]
+            got = read(Tensor())
+        self.got.append(([c[0] for c in got[0]], list(calls), got[1]))
+        return self
+
+    def open(self):
+        # (a thread opens a pool, and waits inside)
+        up, self.go = threading.Event(), threading.Event()
+
+        def run():
+            with use_mem_pool(object()):
+                up.set()
+                self.go.wait(20)
+        self.inside = threading.Thread(target=run, daemon=True)
+        self.inside.start()
+        up.wait(5)
+        return self
+
+    def late(self):
+        # (a thread calls the class, and waits before it has the pool to call it with; made: it goes on, and waits inside)
+        up, self.makes, self.there, self.go = [threading.Event() for _ in range(4)]
+
+        def pool():
+            up.set()
+            self.makes.wait(20)
+            return object()
+
+        def run():
+            it = torch.cuda.memory.MemPoolContext(pool())  # noqa: F841
+            Binding.opened += 1
+            self.there.set()
+            self.go.wait(20)
+            Binding.opened -= 1
+        self.inside = threading.Thread(target=run, daemon=True)
+        self.inside.start()
+        up.wait(5)
+        return self
+
+    def made(self):
+        self.makes.set()
+        self.there.wait(5)
+        return self
+
+    def close(self):
+        self.go.set()
+        self.inside.join(5)
+        self.inside = None
+        return self
+
+    def end(self):
+        if self.inside is not None:
+            self.close()
+        del torch._C._MemPoolContext
+        check(all(got == want and not error for got, want, error in self.got) and world.A.state()[1:] == self.before and not wr._idle_off,
+              f"4 use_mem_pool, PyTorch 2.5 to 2.7, {self.what}: {[got for got, _, _ in self.got]} (wanted {[want for _, want, _ in self.got]}), "
+              f'PyTorch\'s memory {"as it was" if world.A.state()[1:] == self.before else "CHANGED"}, off: {bool(wr._idle_off)}')
+
+
+NOT, YES, ROOM = (16, -1), (16, 36), (16,)
+abi = getattr(sys, 'abiflags', None)
+
+
+def pooled(own=lambda: None):
+    # Whether the library's thread takes a pool of the program's own to be open, nothing remembered. own: what the program does before, and has as long as it is asked
+    torch._C._MemPoolContext, wr._idle_pools.free = Binding, None
+    try:
+        has = own()
+        return wr._idle_other_pool(torch)
+    finally:
+        del torch._C._MemPoolContext
+        has = None
+
+
+def an_object():
+    return torch.cuda.memory.MemPoolContext(object())
+
+
+if 't' not in (abi or ''):
+    Pooled('never used').read(*YES).read(*YES).end()
+    t = Pooled('the reading thread inside, before the first read')
+    with use_mem_pool(object()):
+        t.read(*NOT).read(*NOT)
+    t.read(*YES).end()
+    t = Pooled('the reading thread inside later, and out again').read(*YES)
+    with use_mem_pool(object()):
+        t.read(*NOT)
+    t.read(*YES).end()
+    Pooled('another thread inside since before the first read').open().read(*NOT).read(*NOT).close().read(*YES).end()
+    Pooled('another thread inside later').read(*YES).open().read(*NOT).read(*NOT).close().read(*YES).open().read(*NOT).close().read(*YES).end()
+    Pooled('another thread inside for a while between two reads').read(*YES).open().close().read(*YES).end()
+    # (no object yet, but its thread has the class in hand)
+    Pooled('another thread about to make an object').read(*YES).late().read(*NOT).read(*NOT).made().read(*NOT).close().read(*YES).end()
+    Pooled('reads with room', 4096 * M, 0).read(*ROOM).read(*ROOM).end()
+    # (the class by a name of the program's own, wherever that is: nothing, as long as it is there)
+    t, names = Pooled('the class by a name of its own').read(*YES), [torch.cuda.memory.MemPoolContext]
+    t.read(*NOT).read(*NOT).open().read(*NOT).close().read(*NOT)
+    names.clear()
+    t.read(*YES).end()
+    t = Pooled("the class in a local variable of a function's")
+
+    def by_a_local():
+        it = torch.cuda.memory.MemPoolContext  # noqa: F841
+        t.read(*NOT).read(*NOT)
+    by_a_local()
+    t.read(*YES).end()
+
+    class Own(torch.cuda.memory.MemPoolContext):
+        pass
+    t = Pooled('a class of its own made from it').read(*NOT).read(*NOT)
+    del Own
+    gc.collect()
+    t.read(*YES).end()
+    # (another class in its place, as after a reload: nothing any more, as a pool of the old one's would not be seen. With two references of the program's in place of PyTorch's
+    # two names, the old one has as many as the new one has in PyTorch's places)
+    t, names = Pooled('another class in its place').read(*YES), [torch.cuda.memory.MemPoolContext] * 2
+    pytorchs_class()
+    t.read(*NOT).read(*NOT).open().read(*NOT).close().read(*NOT).end()
+    torch.cuda.MemPoolContext = torch.cuda.memory.MemPoolContext = names.pop()
+    names.clear()
+    # (what gc.freeze() sets aside is seen all the same)
+    t = Pooled('another thread inside, and gc.freeze()').open()
+    gc.freeze()
+    t.read(*NOT).read(*NOT).close().read(*YES)
+    gc.unfreeze()
+    t.read(*YES).end()
+
+    # (whatever holds the object, the class has one more reference)
+    class Slot:
+        __slots__ = ('it',)
+
+        def __init__(self):
+            self.it = an_object()
+
+    def in_a_frame():
+        def frames():
+            it = an_object()  # noqa: F841
+            yield
+        g = frames()
+        next(g)
+        return g
+
+    def on_a_thread():
+        up, go = threading.Event(), threading.Event()
+
+        def run():
+            it = an_object()  # noqa: F841
+            up.set()
+            go.wait(20)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        up.wait(5)
+        return types.SimpleNamespace(t=t, go=go)
+
+    def twice(inside):
+        # (one namespace under both names of PyTorch's: the other one has the class no more)
+        was, one = torch.cuda.memory, torch.cuda
+        one.memory = one
+        del was.MemPoolContext
+        try:
+            return pooled(an_object if inside else lambda: None)
+        finally:
+            one.memory, was.MemPoolContext = was, one.MemPoolContext
+
+    def by_two_names(inside):
+        torch.cuda.memory.Another = torch.cuda.memory.MemPoolContext
+        try:
+            return pooled(an_object if inside else lambda: None)
+        finally:
+            del torch.cuda.memory.Another
+
+    def meanwhile():
+        # (a pool that another thread opens while PyTorch's own references are counted)
+        asked, has = gc.get_referents, []
+
+        def opens(*what):
+            if not has:
+                has.append(an_object())
+            return asked(*what)
+        gc.get_referents = opens
+        try:
+            return pooled()
+        finally:
+            gc.get_referents = asked
+            has.clear()
+
+    def threads_object():
+        held = on_a_thread()
+        try:
+            return pooled()
+        finally:
+            held.go.set()
+            held.t.join(5)
+
+    def traced(own):
+        # (with a trace function Python before 3.13 has one more reference to each local variable)
+        def traces(*a):
+            return traces
+        sys.settrace(traces)
+        try:
+            return pooled(own)
+        finally:
+            sys.settrace(None)
+
+    kinds = {'an object in a container': lambda: pooled(lambda: [{'it': an_object()}]), 'in a slot': lambda: pooled(Slot), "in a generator's frame": lambda: pooled(in_a_frame),
+             "in a local variable of a thread's": threads_object, 'on its own': lambda: pooled(an_object), 'three': lambda: pooled(lambda: [an_object() for _ in range(3)]),
+             'with a trace function': lambda: traced(an_object), 'one module under both names': lambda: twice(True), 'two names in one module': lambda: by_two_names(True),
+             'made while the places are counted': meanwhile}
+    none = {'': pooled, 'with a trace function': lambda: traced(lambda: None), 'one module under both names': lambda: twice(False), 'two names in one module': lambda: by_two_names(False)}
+    for what, f in kinds.items():
+        got = [f(), pooled()]
+        check(got == [True, False], f'4 use_mem_pool, {what}: a pool is open {got[0]}, after it {got[1]}')
+    for what, f in none.items():
+        got = f()
+        check(got is False, f'4 use_mem_pool, no object, {what or "nothing else"}: a pool is open {got}')
+    # (cpp-zarr asks the same way in the same process: neither may have a reference to the class that the other one finds)
+    def in_turn(states, own=lambda: None):
+        first, said = wr._idle_pools, []
+        torch._C._MemPoolContext = Binding
+        try:
+            has = own()  # noqa: F841
+            for wr._idle_pools in states * 2:
+                said.append(wr._idle_other_pool(torch))
+        finally:
+            del torch._C._MemPoolContext
+            wr._idle_pools = first
+        return said
+
+    def nothing_known():
+        return types.SimpleNamespace(refs=None, of=None, free=None)
+
+    def two_libraries():
+        states = nothing_known(), nothing_known()
+        said = [in_turn(states), in_turn(states, an_object), in_turn(states)]
+        check(said == [[False] * 4, [True] * 4, [False] * 4], f'4 use_mem_pool, two libraries that ask in turn: a pool is open {said[0]}, with one open {said[1]}, after it {said[2]}')
+    two_libraries()
+
+    # (a class that has gone, as after a reload: the function goes on counting, as the keeper calls it in the middle of its question)
+    def a_class_that_goes():
+        first, state = [torch.cuda.memory.MemPoolContext], nothing_known()
+        pytorchs_class()
+        said = in_turn((state,))
+        torch.cuda.MemPoolContext = torch.cuda.memory.MemPoolContext = first.pop()
+        gc.collect()
+        said += [state.of(), type(next(iter(state.refs, None), None)), *in_turn((state,)), pooled()]
+        check(said == [False, False, None, int, True, True, False], f'4 use_mem_pool, a class that has gone: {said}')
+    a_class_that_goes()
+
+    # (one thread inside, while another one opens and closes pools)
+    on, interval, held = [True], sys.getswitchinterval(), on_a_thread()
+
+    def comes_and_goes():
+        while on[0]:
+            an_object()
+    other = threading.Thread(target=comes_and_goes, daemon=True)
+    sys.setswitchinterval(1e-4)
+    other.start()
+    until, n, wrong = time.monotonic() + 1, 0, 0
+    while time.monotonic() < until or n < 1000:
+        n, wrong = n + 1, wrong + (pooled() is not True)
+    on[0] = False
+    other.join()
+    sys.setswitchinterval(interval)
+    held.go.set()
+    held.t.join(5)
+    check(not wrong, f'4 use_mem_pool, a thread inside beside one that opens and closes pools: taken for none {wrong} times of {n}')
+
+    # (Ctrl+C at each line of the question: the next answer is right)
+    def cut(k):
+        at = [0]
+
+        def traces(frame, what, _):
+            if what == 'line' and frame.f_code.co_filename == wr.__file__:
+                at[0] += 1
+                if at[0] == k:
+                    sys.settrace(None)
+                    raise KeyboardInterrupt
+            return traces
+        sys.settrace(traces)
+        try:
+            wr._idle_other_pool(torch)
+        except KeyboardInterrupt:
+            return True
+        finally:
+            sys.settrace(None)
+        return False
+
+    lines, wrong = [], []
+    torch._C._MemPoolContext = Binding
+    for inside in (False, True):
+        held = on_a_thread() if inside else None
+        for k in range(1, 1000):
+            vars(wr._idle_pools).update(refs=None, of=None, free=None)
+            came, got = cut(k), wr._idle_other_pool(torch)
+            if got is not inside:
+                wrong.append((inside, k, got))
+            if not came:
+                lines.append(k - 1)
+                break
+        if held:
+            held.go.set()
+            held.t.join(5)
+    del torch._C._MemPoolContext
+    check(not wrong and len(lines) == 2 and min(lines) > 20, f'4 use_mem_pool, Ctrl+C at each of {lines} lines of the question: {wrong[:4] or "then answered right"}')
+
+    # (a pool that another thread opens once the piece has been chosen, and waits inside: what the keeper compares has changed)
+    t, real_snapshot = Pooled('another thread that goes inside between the choice and the request').read(*YES), torch.cuda.memory._snapshot
+
+    def opens():
+        got = real_snapshot()
+        if t.inside is None:
+            t.open()
+        return got
+    with contextlib.ExitStack() as last:
+        last.callback(with_thread(Mine)())
+        t.read(*YES)
+        torch.cuda.memory._snapshot = opens
+        last.callback(setattr, torch.cuda.memory, '_snapshot', real_snapshot)
+        t.read(*NOT)
+    kept = [k for ks in t.lib.kept for k in ks]
+    t.close().read(*YES).end()
+    check(kept[-1:] == [-2] and -4 not in kept, f'4 use_mem_pool, the keeper there: {kept}')
+    # (beside a thread, a pool that is open as the keeper takes its first numbers and left before it looks, and another one at the request)
+    t, steps = Pooled('one pool left and another opened within a question').read(*YES), []
+    real_snapshot, real_stats, real_history = torch.cuda.memory._snapshot, torch._C._cuda_memoryStats, torch._C._cuda_isHistoryEnabled
+
+    def step(n, change):
+        # (once each, in this order, and on the library's thread)
+        if len(steps) == n and threading.current_thread() is not threading.main_thread():
+            steps.append(('numbers', 'look', 'pieces')[n])
+            change()
+
+    def numbers(*a):
+        step(0, t.open)
+        return real_stats(*a)
+
+    def look():
+        step(1, t.close)
+        return real_history()
+
+    def pieces():
+        got = real_snapshot()
+        step(2, t.open)
+        return got
+    with contextlib.ExitStack() as last:
+        last.callback(with_thread(Mine)())
+        t.read(*YES)
+        torch.cuda.memory._snapshot, torch._C._cuda_memoryStats, torch._C._cuda_isHistoryEnabled = pieces, numbers, look
+        last.callback(setattr, torch.cuda.memory, '_snapshot', real_snapshot)
+        last.callback(setattr, torch._C, '_cuda_memoryStats', real_stats)
+        last.callback(setattr, torch._C, '_cuda_isHistoryEnabled', real_history)
+        t.read(*NOT)
+    check(steps == ['numbers', 'look', 'pieces'], f'4 use_mem_pool, one pool left and another opened within a question: what the row did: {steps}')
+    t.close().read(*YES).end()
+sys.abiflags = 't'
+Pooled('a free-threaded Python').read(*NOT).read(*NOT).end()
+check(Binding.asked == Binding.elsewhere == 0, f'4 use_mem_pool: active_pool() called {Binding.asked} times, {Binding.elsewhere} objects ended on another thread than their own')
+if abi is None:
+    del sys.abiflags
+else:
+    sys.abiflags = abi
 forbidden("inside torch.compile's graphs", compiled, calls=(-1,))
 forbidden('expandable segments, turned off since', put(world, 'expandable', True), calls=(16, -1))
+# (beside another thread, with two pieces that hold the block)
+mapped = both(both(put(world, 'expandable', True), put(world, 'settings', dict(plain, expandable_segments=True))), with_thread(Mine))
+forbidden('expandable segments, two pieces that hold the block, beside a thread', mapped, calls=(16, 36), pieces=(1024 * M, 900 * M))
 forbidden('settings not known, none set', put(world, 'settings', None), calls=(16, 36))
 forbidden("a CuPy pool with a limit", put(pool, 'limit', 1 << 40), Array, (16, -1))
 for managed in (False, True):
