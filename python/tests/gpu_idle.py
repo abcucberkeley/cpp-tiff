@@ -999,6 +999,7 @@ def context_of(context, what, ptr):
 # (cuDevicePrimaryCtxRelease: one call of C, as the driver's, so that no interrupt comes in it)
 # (the contexts of the arrays and the streams of the tests in more than one context, and each such question about an array)
 memory, questions, stream_of = {}, [], {}
+driver_itself = wr._gpu_driver
 wr._gpu_driver = lambda: types.SimpleNamespace(cuPointerGetAttribute=lambda c, what, ptr: context_of(c._obj, what, ptr), cuStreamSynchronize=lambda s: noting('sync', 0)(s),
                                              cuMemcpyDtoH_v2=lambda to, ptr, n: driver_copy(to, ptr, n), cuCtxGetCurrent=lambda c: setattr(c._obj, 'value', current.context) or 0, cuCtxSetCurrent=lambda c: current.set_context(c.value or 0) or 0,
                                              cuCtxGetDevice=lambda d: setattr(d._obj, 'value', current.device) or 0, cuStreamGetCtx=lambda s, c: setattr(c._obj, 'value', stream_of.get(s.value, 0)) or int(s.value not in stream_of),
@@ -1819,6 +1820,41 @@ def raw_thread():
 
 
 forbidden('nothing in the way', lambda: None, calls=(16, 36))
+
+
+def first_question(name, out, beside):
+    # (the same where the wrapper has not asked the driver anything yet, as in a program whose reads have all had room: neither an import nor the lookup of the driver's
+    # library comes on the library's thread)
+    import builtins
+    import ctypes
+    here, found, was = threading.get_ident(), [], (wr._gpu_driver, list(wr._gpu_cuda), builtins.__import__, ctypes.CDLL)
+    driver = was[0]()
+    # (one for all threads here, where the stand-in is made at every use: what a thread keeps is its own)
+    driver.cuDevicePrimaryCtxRelease = lambda d: current.kept.remove(d)
+
+    def told(f, only=None):
+        def g(what, *a, **k):
+            if threading.get_ident() != here and (only is None or what == only):
+                found.append(what)
+            return driver if what == only else f(what, *a, **k)
+        return g
+
+    def setup():
+        undo = with_thread(Mine)() if beside else lambda: None
+        wr._gpu_driver, wr._gpu_cuda[:], builtins.__import__, ctypes.CDLL = driver_itself, [], told(was[2]), told(was[3], 'libcuda.so.1')
+
+        def back():
+            wr._gpu_driver, wr._gpu_cuda[:], builtins.__import__, ctypes.CDLL = was
+            undo()
+        return back
+    what = f"the process's first question of {name}{', beside a thread' if beside else ''}"
+    forbidden(what, setup, out, (16, 36))
+    check(not found, f"4 {what}: looked up on the library's thread {found}")
+
+
+for beside in (False, True):
+    first_question('PyTorch', Tensor, beside)
+    first_question('CuPy', Array, beside)
 
 
 def contexts(now, of):

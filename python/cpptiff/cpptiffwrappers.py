@@ -1050,10 +1050,11 @@ def _lend_env():
     how = os.environ.get('CPPTIFF_GPU_LEND') or ''
     _idle_on, _idle_told = not how and pybind11_gpu_borrows(), _profile_on()
     if _idle_on:
-        # (nothing is imported on the library's thread, see _idle_lend)
+        # (nothing is imported on the library's thread, see _idle_lend: what its questions ask the driver is looked up here, ctypes with it)
         import ctypes  # noqa: F401
         from . import _threads_at_rest as at_rest
         _threads_at_rest = at_rest
+        _gpu_driver()
     _lend_off = how != '1'
     return _lend_off
 
