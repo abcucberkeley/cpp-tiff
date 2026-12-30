@@ -2269,6 +2269,43 @@ if 't' not in (abi or ''):
         t.read(*NOT)
     check(steps == ['numbers', 'look', 'pieces'], f'4 use_mem_pool, one pool left and another opened within a question: what the row did: {steps}')
     t.close().read(*YES).end()
+
+
+def imports_nothing(beside):
+    # (nothing is imported on the library's thread: a program may have put a function of its own in place of __import__, one that takes a lock, and read while it holds that lock, as in
+    # a module that reads as it is imported. There the lock is waited for up to 2 s, not for good)
+    import builtins
+    real, lock, here, found, stuck = builtins.__import__, threading.RLock(), threading.get_ident(), [], []
+
+    def locking(name, *a, **k):
+        if threading.get_ident() != here:
+            found.append(name)
+        got = lock.acquire(timeout=2)
+        try:
+            return real(name, *a, **k)
+        finally:
+            lock.release() if got else stuck.append(name)
+    t = Pooled(f'nothing imported on the library\'s thread{", beside a thread" if beside else ""}')
+    with contextlib.ExitStack() as last:
+        if beside:
+            last.callback(with_thread(Mine)())
+            t.read(*YES)
+        last.callback(setattr, builtins, '__import__', real)
+        builtins.__import__ = locking
+        for _ in range(3):
+            # (each time as at a program's first question, where PyTorch's own references are counted)
+            vars(wr._idle_pools).update(refs=None, of=None, free=None)
+            with lock:
+                t.read(*YES)
+        counted = wr._idle_pools.free
+    check(counted is not None and not found and not stuck, f'4 use_mem_pool{", beside a thread" if beside else ""}: imports on the library\'s thread {found}, waited for the lock in vain {stuck}, '
+          f'references counted {counted}')
+    t.end()
+
+
+if 't' not in (abi or ''):
+    imports_nothing(False)
+    imports_nothing(True)
 sys.abiflags = 't'
 Pooled('a free-threaded Python').read(*NOT).read(*NOT).end()
 check(Binding.asked == Binding.elsewhere == 0, f'4 use_mem_pool: active_pool() called {Binding.asked} times, {Binding.elsewhere} objects ended on another thread than their own')
